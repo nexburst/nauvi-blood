@@ -13,7 +13,7 @@ fn draw_deploy(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     // The frame, the head and the buttons, with the gaps between.
     let left = h - 34.0 - 17.0 - 8.0 - 12.0 - BTN_H
     let inner = w - 42.0
-    for e in [s.missing.clone(), b.error.clone()] { if !e.is_empty() { left -= tall(mut v, base.multi_line(e), look.BASE, inner) + 8.0 } }
+    for (e, size) in [(s.missing.clone(), look.SM), (b.error.clone(), look.BASE)] { if !e.is_empty() { left -= tall(mut v, base.multi_line(e), size, inner) + 8.0 } }
     frame(mut v, t, "deploy", b.title(), w, if compact { .Hug } else { .Fixed { pt: h } }, 8.0, ui.Insets.xy(21.0, 17.0), if s.menu.is_some() { .Shut } else { close.clone() }) { mut v =>
         v.row("head", ui.Box { h: .Fixed { pt: 17.0 }, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
             line(mut v, "title", b.title(), look.MD, look.BOLD, t.text, inner - 280.0)
@@ -30,11 +30,10 @@ fn draw_deploy(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         match b.step {
             .Form => deploy_form(s, c, mut v, inner, left)
             .Preview => deploy_preview(b, c, mut v, inner, left)
-            .Done => deploy_done(b, t, mut v)
+            .Done => deploy_done(b, t, mut v, inner)
         }
-        wrong(mut v, t, "missing", s.missing, look.SM)
-        wrong(mut v, t, "error", b.error, look.BASE)
-        gap(mut v, "g-end", 0.0)
+        wrong(mut v, t, "missing", s.missing, look.SM, inner)
+        wrong(mut v, t, "error", b.error, look.BASE, inner)
         let list: Vec<Press> = match b.step {
             .Form => [Press { key: "cancel", label: "Cancel", disabled: b.busy, msg: close.clone() }, Press { key: "preview", label: if b.busy { "Rendering…" } else { "Dry run" }, kind: .Primary, disabled: !can_preview(s), tip: b.denied.clone(), msg: dep(.Preview) }]
             .Preview => [
@@ -43,7 +42,7 @@ fn draw_deploy(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             ]
             .Done => if b.way == .Upgrade { [Press { key: "close", label: "Close", kind: .Primary, msg: close.clone() }] } else { [Press { key: "open", label: "Open release", msg: dep(.OpenRelease) }, Press { key: "close", label: "Close", kind: .Primary, msg: close.clone() }] }
         }
-        buttons(mut v, t, list)
+        buttons(mut v, t, 4.0, list)
     }
 }
 
@@ -55,8 +54,8 @@ fn deploy_form(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f32) {
     let b = s.dep
     let left = room
     if b.addon is .Some(a) {
-        para(mut v, "lead", a.summary, look.BASE, look.REGULAR, t.text)
-        facts(mut v, t, "facts", [("Chart", "${a.chart} ${a.version} (app ${a.app_version})"), ("Repository", a.repo_url.clone()), ("Installs", base.join(a.components, ", "))], v.measure_text("Repository", ui.Font.sized(look.BASE, look.REGULAR)).ceil(), look.MONO)
+        para(mut v, "lead", a.summary, look.BASE, look.REGULAR, t.text, w)
+        facts(mut v, t, "facts", [("Chart", "${a.chart} ${a.version} (app ${a.app_version})"), ("Repository", a.repo_url.clone()), ("Installs", base.join(a.components, ", "))], w, v.measure_text("Repository", ui.Font.sized(look.BASE, look.REGULAR)).ceil(), look.MONO)
         left -= tall(mut v, a.summary, look.BASE, w) + 8.0 + 3.0 * line_of(look.BASE) + 4.0 + 8.0
     }
     // The fields flow over as many rows as they need.
@@ -86,7 +85,7 @@ fn deploy_form(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f32) {
     let own = b.way != .Upgrade
     for (key, e) in [("name-error", if own { release_name_error(b.name.value) } else { "" }), ("ns-error", if own { namespace_error(b.ns.value) } else { "" }), ("sources-error", b.sources_error.clone()), ("defaults-error", b.defaults_error.clone()), ("denied", "")] {
         if e.is_empty() { continue }
-        wrong(mut v, t, key, e, look.SM)
+        wrong(mut v, t, key, e, look.SM, w)
         left -= tall(mut v, base.multi_line(e), look.SM, w) + 8.0
     }
     if b.addon is .Some(a) { for o in a.options { left -= draw_option(b, o, c, mut v, w) + 8.0 } }
@@ -101,17 +100,16 @@ fn deploy_form(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f32) {
     if !b.denied.is_empty() { left -= tall(mut v, b.denied, look.SM, w) + 8.0 }
     let pane_h = std.num.max(left, 60.0f32)
     pane(mut v, t, pane_h) { mut v => v.scope("ed", { move m => dep(.Values { m: move m }) }) { mut v => code.draw(b.values, c, mut v, "ed", "Values", w - 2.0, pane_h - 2.0) } }
-    check(mut v, t, "reveal", "Show Secret values in the dry run", b.reveal, dep(.Reveal))
-    wrong(mut v, t, "denied", b.denied, look.SM)
+    check(mut v, t, "reveal", "Show Secret values in the dry run", look.BASE, b.reveal, dep(.Reveal))
+    wrong(mut v, t, "denied", b.denied, look.SM, w)
 }
 
 fn deploy_field(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, from: str) {
     let t = c.theme
     let b = s.dep
-    let open = s.menu is .Some(m) && m.of == .Ns
     match key {
         "create" => {
-            check(mut v, t, "box", "Create the namespace if it is missing", b.create_ns, dep(.CreateNs))
+            check(mut v, t, "box", "Create the namespace if it is missing", look.BASE, b.create_ns, dep(.CreateNs))
             return
         }
         "from" => { v.text("t", from, v.style(inked(look.SM, look.REGULAR, t.muted))); return }
@@ -121,8 +119,8 @@ fn deploy_field(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, from: str
     match key {
         "name" => field(mut v, t, "field", "Release name", b.name, dep(.Preview), dep(.Close), { move change => dep(.Name { change: move change }) })
         "ns" => {
-            field(mut v, t, "field", "Namespace", b.ns, if open && s.menu is .Some(m) { .Choose { i: m.lit } } else { dep(.Preview) }, if open { .Shut } else { dep(.Close) }, { move change => dep(.Ns { change: move change }) })
-            pick_keys(mut v, s, .Ns)
+            field(mut v, t, "field", "Namespace", b.ns, dep(.Preview), dep(.Close), { move change => dep(.Ns { change: move change }) })
+            v.on_key(.Down, ui.Mods {}, .Menu { of: .Ns })
         }
         "source" => select(mut v, s, c, "pick", "Chart repository", .Source, false)
         _ => select(mut v, s, c, "pick", "Chart version", .DepVersion, b.versions().is_empty())
@@ -136,10 +134,10 @@ fn draw_option(b: Deploy, o: helm.MetricsAddonOption, c: front.Ctx, mut v: ui.Vi
     let hint = if o.id == helm.KUBELET_INSECURE_TLS && looks_local(context) { "$context looks like a local cluster: metrics-server stays unready there without this." } else { "" }
     let h = 14.0 + 19.0 + 2.0 + tall(mut v, o.detail, look.SM, w - 40.0) + if hint.is_empty() { 0.0 } else { 2.0 + tall(mut v, hint, look.SM, w - 40.0) }
     v.col("option-${o.id}", ui.Box { h: .Fixed { pt: h }, gap: 2.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
-        check(mut v, t, "on", o.label, b.options.contains(o.id), dep(.Option { id: o.id.clone() }))
+        check(mut v, t, "on", o.label, look.BASE, b.options.contains(o.id), dep(.Option { id: o.id.clone() }))
         v.col("more", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 22.0 } }) { mut v =>
-            muted(mut v, t, "detail", o.detail)
-            if !hint.is_empty() { para(mut v, "hint", hint, look.SM, look.REGULAR, t.amber) }
+            muted(mut v, t, "detail", o.detail, w - 40.0)
+            if !hint.is_empty() { para(mut v, "hint", hint, look.SM, look.REGULAR, t.amber, w - 40.0) }
         }
     }
     h
@@ -149,7 +147,7 @@ fn deploy_preview(b: Deploy, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f3
     let t = c.theme
     let .Some(p) = b.preview else { return }
     let left = room
-    para(mut v, "lead", "${base.multi_line(p.summary)}.", look.BASE, look.REGULAR, t.text)
+    para(mut v, "lead", "${base.multi_line(p.summary)}.", look.BASE, look.REGULAR, t.text, w)
     v.describe_live_polite()
     left -= tall(mut v, "${p.summary}.", look.BASE, w) + 8.0
     let under: Vec<str> = []
@@ -160,37 +158,37 @@ fn deploy_preview(b: Deploy, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f3
         let context = c.context_name(b.cluster)
         facts(mut v, t, "facts", [
             ("Chart", "${a.chart} ${a.version}"), ("Repository", a.repo_url.clone()), ("Into", "${release_key(r.ns, r.name)} on ${if context.is_empty() { "the current context" } else { context }}"), ("Options", if args.is_empty() { "none" } else { base.join(args, " ") })
-        ], v.measure_text("Repository", ui.Font.sized(look.BASE, look.REGULAR)).ceil(), look.MONO)
+        ], w, v.measure_text("Repository", ui.Font.sized(look.BASE, look.REGULAR)).ceil(), look.MONO)
         left -= 4.0 * line_of(look.BASE) + 6.0 + 8.0
         under.push("Nothing has been installed yet. Install runs helm install with exactly these settings.")
     }
     left -= under.len().to_f32() * 23.0
     let notes = b.addon.is_none() && !p.notes.trim().is_empty()
-    let notes_h = std.num.min(180.0, p.notes.trim_end().split("\n").len().to_f32() * 14.0 + 18.0)
+    let notes_h = std.num.min(180.0, written_lines(mut v, p.notes, w).len().to_f32() * 14.0 + 18.0)
     if notes { left -= 16.0 + 8.0 + if b.notes { notes_h + 4.0 } else { 0.0f32 } }
     let h = std.num.max(left, 60.0f32)
     pane(mut v, t, h) { mut v =>
         if b.way == .Upgrade { v.scope("diff", { move m => dep(.Diff { m: move m }) }) { mut v => code.draw_diff(b.diff, c, mut v, "d", "Manifest changes", w - 2.0, h - 2.0) } } else { v.scope("ed", { move m => dep(.Shown { m: move m }) }) { mut v => code.draw(b.shown, c, mut v, "ed", "Rendered manifest", w - 2.0, h - 2.0) } }
     }
-    for i in 0..under.len() { muted(mut v, t, "under$i", under[i]) }
+    for i in 0..under.len() { muted(mut v, t, "under$i", under[i], w) }
     if !notes { return }
     v.col("notes", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
         v.row("open", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, gap: 3.0 }) { mut v =>
             v.on_click(dep(.Notes))
             v.describe_switch(b.notes)
             v.describe_click_label("Notes")
-            look.icon_turned(mut v, "icon", .ChevronRight, 12.0, t.text, b.notes)
+            v.row("mark", ui.Box { w: .Fixed { pt: 11.0 }, h: .Hug }) { mut v => v.text("t", if b.notes { "▼" } else { "▶" }, v.style(look.ink(8.0, look.REGULAR, t.text))) }
             v.text("t", "Notes", v.style(inked(look.BASE, look.REGULAR, t.text)))
         }
-        if b.notes { v.scroll("text", ui.Box { h: .Fixed { pt: notes_h } }) { mut v => written(mut v, t, "t", p.notes) } }
+        if b.notes { v.scroll("text", ui.Box { h: .Fixed { pt: notes_h } }) { mut v => written(mut v, t, "t", p.notes, w) } }
     }
 }
 
-fn deploy_done(b: Deploy, t: look.Theme, mut v: ui.View<Msg>) {
+fn deploy_done(b: Deploy, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
     let .Some(r) = b.result else { return }
-    para(mut v, "lead", "${base.multi_line(r.summary)}.", look.BASE, look.REGULAR, t.green)
+    para(mut v, "lead", "${base.multi_line(r.summary)}.", look.BASE, look.REGULAR, t.green, w)
     v.describe_live_polite()
-    if b.addon is .Some(a) { muted(mut v, t, "next", if a.id == .MetricsServer { "Usage shows up once metrics-server is ready, usually within a minute or two." } else { "The usage charts use it once its pods are ready; the Disk column on Nodes follows after its first scrapes." }); return }
-    if r.notes.trim().is_empty() { muted(mut v, t, "none", "The chart has no notes."); return }
-    v.scroll("notes", ui.Box { h: .Hug, max_h: 180.0 }) { mut v => written(mut v, t, "t", r.notes) }
+    if b.addon is .Some(a) { muted(mut v, t, "next", if a.id == .MetricsServer { "Usage shows up once metrics-server is ready, usually within a minute or two." } else { "The usage charts use it once its pods are ready; the Disk column on Nodes follows after its first scrapes." }, w); return }
+    if r.notes.trim().is_empty() { muted(mut v, t, "none", "The chart has no notes.", w); return }
+    v.scroll("notes", ui.Box { h: .Hug, max_h: 184.0, pad: ui.Insets { top: 4.0 } }) { mut v => written(mut v, t, "t", r.notes, w) }
 }

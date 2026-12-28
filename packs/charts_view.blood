@@ -7,9 +7,9 @@ const CHART_COLUMNS: [(f32, f32); 4] = [(180.0, 2.0), (100.0, 0.0), (110.0, 0.0)
 fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let l = s.shelf
-    let w = c.room.w - 32.0 - if s.chart.on { PANEL } else { 0.0f32 }
+    let w = c.room.w - 32.0
     v.col("charts", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
-        if !s.missing.is_empty() { above(mut v, "missing", s.missing, t.error_text) }
+        if !s.missing.is_empty() { above(mut v, "missing", s.missing, t.error_text, w) }
         if l.bare() { no_repos(l, t, std.num.min(560.0, w), mut v); return }
         v.row("repobar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0 }) { mut v =>
             let said = if !l.repos_loaded { "Reading repositories…" } else if l.repos.is_empty() { "No chart repositories configured." } else { "${if l.repos.len() == 1 { "Repository" } else { "Repositories" }}: ${base.join(l.repos.map({ r => r.name.clone() }), ", ")}" }
@@ -21,7 +21,7 @@ fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             draw_repos(l, t, true, w, mut v)
             gap(mut v, "g-repos", 8.0)
         }
-        if !l.error.is_empty() { above(mut v, "error", "Could not search the repositories: ${l.error}", t.error_text) }
+        if !l.error.is_empty() { above(mut v, "error", "Could not search the repositories: ${l.error}", t.error_text, w) }
         let wide = widths(CHART_COLUMNS, w)
         table_head(mut v, t, CHART_HEAD, [], wide)
         if !l.loaded { waiting(mut v, t, 12.0, "Loading…"); return }
@@ -76,7 +76,7 @@ fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) 
     let small = look.ButtonSpec { disabled: l.busy, h: 20.0 }
     v.col("repos", ui.Box { h: .Hug, gap: 6.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(13.0, 9.0), ..ui.Style.plain() }) }) { mut v =>
         v.describe_pane_title("Chart repositories")
-        wrong(mut v, t, "error", l.repos_error, look.SM)
+        wrong(mut v, t, "error", l.repos_error, look.SM, w - 28.0)
         if !l.repos.is_empty() {
             v.col("list", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
                 for r in l.repos {
@@ -90,8 +90,8 @@ fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) 
                     }
                 }
             }
-        } else if hint && l.repos_loaded && l.repos_error.is_empty() { para(mut v, "none", "No chart repositories yet. Add one below, for example bitnami, https://charts.bitnami.com/bitnami.", look.BASE, look.REGULAR, t.muted) }
-        for i in 0..l.notes.len() { para(mut v, "note$i", base.multi_line(l.notes[i]), look.SM, look.REGULAR, t.amber); v.describe_live_polite() }
+        } else if hint && l.repos_loaded && l.repos_error.is_empty() { para(mut v, "none", "No chart repositories yet. Add one below, for example bitnami, https://charts.bitnami.com/bitnami.", look.BASE, look.REGULAR, t.muted, w - 28.0) }
+        for i in 0..l.notes.len() { para(mut v, "note$i", base.multi_line(l.notes[i]), look.SM, look.REGULAR, t.amber, w - 28.0); v.describe_live_polite() }
         v.row("add", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             look.input(mut v, t, "name", "name", l.name, .Fixed { pt: 110.0 }, 29.0, { move change => .Shelf { m: .Name { change: move change } } })
             v.describe_pane_title("Repository name")
@@ -109,17 +109,17 @@ fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) 
 fn draw_chart(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let p = s.chart
-    let left = c.room.h - 43.0 - 45.0 - 34.0
+    let left = panel_room(c)
     if !p.versions_error.is_empty() { left -= tall(mut v, p.versions_error, look.BASE, PANEL - 33.0) + 24.0 }
     panel(mut v, t, "chart", "Chart", p.name, .Chart { m: .Close }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed { pt: 45.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-            v.text("label", "Version", v.style(inked(look.SM, look.REGULAR, t.text)))
+        v.row("bar", ui.Box { h: .Fixed { pt: 45.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            bar_label(mut v, t, "Version")
             select(mut v, s, c, "pick", "Chart version", .Version, p.versions.is_empty())
             v.rect("push", ui.Box { h: .Fixed { pt: 1.0 } })
             look.button(mut v, t, "install", "Install…", "", look.ButtonSpec { kind: .Primary, disabled: !s.missing.is_empty() || p.now.is_none(), h: BTN_H }, .Chart { m: .Install })
             look.tip(mut v, if s.missing.is_empty() { "Install this chart version into the cluster" } else { s.missing.clone() })
         }
-        if !p.versions_error.is_empty() { v.col("versions-error", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => wrong(mut v, t, "t", p.versions_error, look.BASE) } }
+        if !p.versions_error.is_empty() { v.col("versions-error", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => wrong(mut v, t, "t", p.versions_error, look.BASE, PANEL - 33.0) } }
         let list: Vec<(str, bool, Msg)> = []
         for (tab, label) in CHART_TABS { list.push((label.clone(), p.tab == tab, .Chart { m: .Tab { tab } })) }
         tabs(mut v, t, list)
@@ -129,9 +129,9 @@ fn draw_chart(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             .Readme => v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
                 let list: Vec<(str, str)> = [("Version", x.version.clone()), ("App version", x.app_version.clone()), ("Description", x.description.clone())]
                 if !x.home.is_empty() { list.push(("Home", x.home.clone())) }
-                facts(mut v, t, "facts", list, 120.0, look.REGULAR)
+                facts(mut v, t, "facts", list, PANEL - 33.0, 120.0, look.REGULAR)
                 gap(mut v, "g", 12.0)
-                if x.readme.trim().is_empty() { muted(mut v, t, "none", "The chart has no README.") } else { written(mut v, t, "readme", x.readme) }
+                if x.readme.trim().is_empty() { muted(mut v, t, "none", "The chart has no README.", 500.0) } else { written(mut v, t, "readme", x.readme, PANEL - 33.0) }
             }
             .Values => if x.values.trim().is_empty() { note(mut v, t, "The chart has no default values.", t.muted) } else { v.scope("text", { move m => .Chart { m: .Code { m: move m } } }) { mut v => code.draw(p.ed, c, mut v, "ed", "Default values", PANEL - 1.0, left) } }
             .Versions => v.scroll("versions", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>

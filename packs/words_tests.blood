@@ -90,3 +90,8 @@ test "a dry run counts for the same request only" {
 test "local clusters are known by their context's name" {
     for (name, want) in [("kind-nauvi-test", true), ("k3d-dev", true), ("minikube", true), ("prod-eu", false), ("mykind-cluster", false)] { assert looks_local(name) == want }
 }
+
+test "a mono text is broken at spaces, and inside a word only when it is too long" {
+    std.test.assert_eq("lines", base.join(fold_mono("one two three\n\n  - four five\nabcdefghijkl x", 9), "|"), "one two|three||  - four|five|abcdefghi|jkl x")
+    std.test.assert_eq("wide", base.join(fold_mono("日本語 日本", 6), "|"), "日本語|日本")
+}

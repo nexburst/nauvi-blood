@@ -161,3 +161,32 @@ fn Order.change(o: Order) -> str {
         .Addon { .. } => "Install the metrics add-on"
     }
 }
+
+/// The lines of a mono text in a place `cols` signs wide: broken at spaces, a longer word inside.
+fn fold_mono(s: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.split("\n") {
+        let line = ""
+        let word = ""
+        let (at, wide) = (0u64, 0u64)
+        for ch in l.chars() {
+            // Signs of East Asia and emoji are twice as wide.
+            let n: u64 = if ch >= '\u{2E80}' { 2 } else { 1 }
+            if ch == ' ' {
+                line = "$line$word "
+                at += wide + 1
+                word = ""
+                wide = 0
+                continue
+            }
+            if at + wide + n > cols {
+                if at > 0 { out.push(line.trim_end().clone()); line = ""; at = 0 }
+                if wide + n > cols { out.push(word); word = ""; wide = 0 }
+            }
+            word.push_char(ch)
+            wide += n
+        }
+        out.push("$line$word")
+    }
+    out
+}

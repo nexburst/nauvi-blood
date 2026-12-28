@@ -12,13 +12,20 @@ fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .F
 /// One line, cut at `w`.
 fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: f32) { v.text(key, look.cut(mut v, base.single_line(s), w, ui.Font.sized(size, face)), v.style(inked(size, face, color))) }
 
-/// Text that wraps in what is around it.
-fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(inked(size, face, color))) }
+/// Text that wraps, `w` wide.
+fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: f32) { v.text_box(key, look.fold(mut v, s, w, ui.Font.sized(size, face)), .Fill, .Hug, v.style(inked(size, face, color))) }
 
-fn muted(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str) { para(mut v, key, s, look.SM, look.REGULAR, t.muted) }
+/// How high a [[para]] is.
+fn tall(mut v: ui.View<Msg>, s: str, size: f32, w: f32) -> f32 {
+    let n: f32 = 0.0
+    for _ in look.fold(mut v, s, w, ui.Font.sized(size, look.REGULAR)).split("\n") { n += 1.0 }
+    n * line_of(size)
+}
+
+fn muted(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, w: f32) { para(mut v, key, s, look.SM, look.REGULAR, t.muted, w) }
 
 /// An error, said aloud when it appears.
-fn wrong(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, size: f32) { if !s.is_empty() { para(mut v, key, base.multi_line(s), size, look.REGULAR, t.error_text); v.describe_live_polite() } }
+fn wrong(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, size: f32, w: f32) { if !s.is_empty() { para(mut v, key, base.multi_line(s), size, look.REGULAR, t.error_text, w); v.describe_live_polite() } }
 
 /// The columns of a table: the least width and the share of the rest. Its least comes first; what does not fit is cut off.
 fn widths(cols: [(f32, f32)], w: f32) -> Vec<f32> {
@@ -81,27 +88,17 @@ fn select(mut v: ui.View<Msg>, s: State, c: front.Ctx, key: str, name: str, of: 
     let font = ui.Font.sized(look.BASE, look.REGULAR)
     let wide: f32 = 0.0
     for l in labels { wide = std.num.max(wide, v.measure_text(l, font)) }
-    let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(if disabled { t.border } else { t.border_strong }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), opacity: if disabled { look.faded(t, 0.45) } else { 1.0 }, ..ui.Style.plain() }
+    let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(if disabled { t.border } else { t.border_strong }), radius: 7.0, pad: ui.Insets { left: 11.0, right: 10.0 }, opacity: if disabled { look.faded(t, 0.45) } else { 1.0 }, ..ui.Style.plain() }
     v.row(key, ui.Box { w: .Fixed { pt: std.num.min(wide.ceil() + 40.0, 420.0) }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
         let now = if at < labels.len() { labels[at].clone() } else { "" }
         if !disabled {
             v.on_click(.Menu { of })
-            pick_keys(mut v, s, of)
+            v.on_key(.Down, ui.Mods {}, .Menu { of })
         }
         v.describe_click_label("$name: $now")
         v.text("t", look.cut(mut v, now, 380.0, font), v.style(inked(look.BASE, look.REGULAR, t.text)))
         look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
     }
-}
-
-/// Down opens the choices of the control before this; then the arrows step, Enter takes one and Escape shuts them.
-fn pick_keys(mut v: ui.View<Msg>, s: State, of: Pick) {
-    let .Some(m) = s.menu else { v.on_key(.Down, ui.Mods {}, .Menu { of }); return }
-    if m.of != of { return }
-    v.on_key(.Down, ui.Mods {}, .Step { by: 1 })
-    v.on_key(.Up, ui.Mods {}, .Step { by: -1 })
-    v.on_key(.Enter, ui.Mods {}, .Choose { i: m.lit })
-    v.on_key(.Escape, ui.Mods {}, .Shut)
 }
 
 fn draw_menu(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
@@ -112,7 +109,7 @@ fn draw_menu(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let all = s.choices(m.of, c)
     let items: Vec<look.Item> = []
     for i in 0..all.len() { items.push(look.Item { label: all[i].clone(), checked: i == now && (m.of != .Ns || all[i] == s.dep.ns.value) }) }
-    look.menu(mut v, c.theme, "choices", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, items, .Some(m.lit), .Shut, { i => .Choose { i } })
+    look.menu_keyed(mut v, c.theme, "choices", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, items, m.lit, .Shut, { i => .Choose { i } }, { by => .Step { by } })
 }
 
 /// The `·` of a name that opens something: a link in the accent, underlined under the pointer.
@@ -127,29 +124,38 @@ fn link(mut v: ui.View<Msg>, key: str, label: str, face: u8, color: ui.Color, w:
 }
 
 /// A checkbox and its words, which press it too.
-fn check(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, on: bool, msg: Msg) {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 3.0 } }) { mut v =>
+fn check(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, size: f32, on: bool, msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
         look.check(mut v, t, "box", label, on, false, msg.clone())
         v.row("words", ui.Box { w: .Hug, h: .Hug }) { mut v =>
             v.on_click(msg.clone())
             v.decorative()
-            v.text("t", label, v.style(inked(look.BASE, look.REGULAR, t.text)))
+            v.text("t", label, v.style(inked(size, look.REGULAR, t.text)))
         }
     }
 }
 
+/// The word before the control of a panel's bar, 6 from it.
+fn bar_label(mut v: ui.View<Msg>, t: look.Theme, s: str) { v.text("label", s, v.style(inked(look.SM, look.REGULAR, t.text))) }
+
 /// Mono text as it was written, as high as the original's lines, in a box: notes and a README.
-fn written(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str) {
-    let st = ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(11.0, 9.0), font: ui.Font { line_height: 14.0, trim_line_height: false, ..ui.Font.sized(look.SM, look.MONO) }, color: .Some(t.text), ..ui.Style.plain() }
-    v.text_box(key, base.multi_line(s.trim_end()), .Fill, .Hug, v.style(st))
+fn written(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, w: f32) {
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets.xy(11.0, 9.0), style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        let font = ui.Font.sized(look.SM, look.MONO)
+        // Line by line: a text box keeps the font's own pitch.
+        let rows = written_lines(mut v, s, w)
+        for i in 0..rows.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: 14.0 }, align: .Center }) { mut v => if !rows[i].is_empty() { v.text("t", rows[i], v.style(ui.Style { font, color: .Some(t.text), ..ui.Style.plain() })) } } }
+    }
 }
 
+fn written_lines(mut v: ui.View<Msg>, s: str, w: f32) -> Vec<str> { fold_mono(base.multi_line(s.trim_end()), std.num.max((w - 22.0) / v.measure_text("0", ui.Font.sized(look.SM, look.MONO)), 8.0f32).to_u64()) }
+
 /// Names and what they are, one below the other.
-fn facts(mut v: ui.View<Msg>, t: look.Theme, key: str, list: Vec<(str, str)>, name_w: f32, face: u8) {
+fn facts(mut v: ui.View<Msg>, t: look.Theme, key: str, list: Vec<(str, str)>, w: f32, name_w: f32, face: u8) {
     v.col(key, ui.Box { h: .Hug, gap: if face == look.MONO { 2.0 } else { 4.0 } }) { mut v =>
         for x in list { v.row(x.0, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
             v.row("k", ui.Box { w: .Fixed { pt: name_w }, h: .Hug }) { mut v => v.text("t", x.0, v.style(inked(look.BASE, look.REGULAR, t.muted))) }
-            if x.0 == "Status" { status_line(mut v, t, x.1) } else { para(mut v, "v", base.multi_line(x.1), look.BASE, if face == look.MONO && x.0 == "Installs" { look.REGULAR } else { face }, t.text) }
+            if x.0 == "Status" { status_line(mut v, t, x.1) } else { para(mut v, "v", base.multi_line(x.1), look.BASE, if face == look.MONO && x.0 == "Installs" { look.REGULAR } else { face }, t.text, w - name_w - 12.0) }
         } }
     }
 }
@@ -158,19 +164,22 @@ fn status_line(mut v: ui.View<Msg>, t: look.Theme, status: str) { v.text("v", st
 
 const PANEL: f32 = 560.0
 
+/// What the header, the bar and the tabs leave of the panel, which is higher than the view: it begins under the window's header.
+fn panel_room(c: front.Ctx) -> f32 { (if c.rect(main_id()) is .Some(r) { r.h } else { c.room.h + 54.0 }) - 43.0 - 45.0 - 34.0 }
+
 /// The panel beside a table: what it shows, a way to close it, a bar of controls and its tabs.
 fn panel(mut v: ui.View<Msg>, t: look.Theme, key: str, kind: str, name: str, close: Msg, body: (mut ui.View<Msg>) -> ()) {
     v.row(key, ui.Box { w: .Fixed { pt: PANEL }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.bg_raised)) }) { mut v =>
         look.rule(mut v, "edge", t.border, false)
         v.col("in", ui.Box { h: .Fill }) { mut v =>
-            v.row("header", ui.Box { h: .Fixed { pt: 42.0 }, align: .Center, gap: 5.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.row("header", ui.Box { h: .Fixed { pt: 42.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                 v.text("kind", kind, v.style(inked(look.BASE, look.SEMIBOLD, t.muted)))
                 v.row("name", ui.Box { h: .Hug }) { mut v => line(mut v, "t", name, look.BASE, look.SEMIBOLD, t.text, PANEL - 180.0); v.describe_heading() }
                 v.row("close", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
                     v.on_click(close.clone())
                     v.describe_click_label("Close details")
                     look.tip(mut v, "Close (Esc)")
-                    look.icon(mut v, "x", .Close, 14.0, t.muted)
+                    v.text("x", "✕", v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.MD, look.REGULAR, t.muted) }))
                 }
             }
             look.rule(mut v, "rule", t.border, true)
@@ -187,7 +196,7 @@ fn tabs(mut v: ui.View<Msg>, t: look.Theme, list: Vec<(str, bool, Msg)>) {
                 v.on_click(msg)
                 v.describe_radio(on)
                 v.describe_click_label(label)
-                v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, right: 10.0, top: 1.0 } }) { mut v => v.text("t", label, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..inked(look.BASE, look.REGULAR, if on { t.text } else { t.muted }) })) }
+                v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 1.0 } }) { mut v => v.text("t", label, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..inked(look.BASE, look.REGULAR, if on { t.text } else { t.muted }) })) }
                 look.rule(mut v, "under", if on { t.accent } else { ui.Color.clear() }, true)
                 look.rule(mut v, "under2", if on { t.accent } else { ui.Color.clear() }, true)
             }
@@ -197,7 +206,7 @@ fn tabs(mut v: ui.View<Msg>, t: look.Theme, list: Vec<(str, bool, Msg)>) {
 }
 
 /// A line with room around it where a tab has nothing else.
-fn note(mut v: ui.View<Msg>, t: look.Theme, s: str, color: ui.Color) { v.col("note", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 13.0) }) { mut v => para(mut v, "t", base.multi_line(s), look.BASE, look.REGULAR, color); v.describe_live_polite() } }
+fn note(mut v: ui.View<Msg>, t: look.Theme, s: str, color: ui.Color) { v.col("note", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 13.0) }) { mut v => para(mut v, "t", base.multi_line(s), look.BASE, look.REGULAR, color, PANEL - 33.0); v.describe_live_polite() } }
 
 // ---- Dialogs ----
 
@@ -238,8 +247,8 @@ fn field(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, f: ui.TextFiel
 struct Press { key: str, label: str, kind: look.Kind = .Plain, disabled: bool = false, tip: str = "", msg: Msg }
 
 /// The buttons at the end of a dialog. Left and Right go from one to the next.
-fn buttons(mut v: ui.View<Msg>, t: look.Theme, list: Vec<Press>) {
-    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+fn buttons(mut v: ui.View<Msg>, t: look.Theme, top: f32, list: Vec<Press>) {
+    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top } }) { mut v =>
         let row = v.scope_id()
         let on: Vec<u64> = []
         for i in 0..list.len() { if !list[i].disabled { on.push(i) } }

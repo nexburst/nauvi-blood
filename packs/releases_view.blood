@@ -20,17 +20,17 @@ const RELEASE_HEAD: [str; 7] = ["Name", "Namespace", "Revision", "Chart", "App v
 const RELEASE_COLUMNS: [(f32, f32); 7] = [(140.0, 2.0), (100.0, 1.0), (80.0, 0.0), (140.0, 1.5), (110.0, 0.0), (120.0, 0.0), (80.0, 0.0)]
 
 /// A line above a table.
-fn above(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color) { v.col(key, ui.Box { h: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v => para(mut v, "t", base.multi_line(s), look.SM, look.REGULAR, color); v.describe_live_polite() } }
+fn above(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color, w: f32) { v.col(key, ui.Box { h: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v => para(mut v, "t", base.multi_line(s), look.SM, look.REGULAR, color, w); v.describe_live_polite() } }
 
 fn waiting(mut v: ui.View<Msg>, t: look.Theme, top: f32, s: str) { v.row("waiting", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top } }) { mut v => v.text("t", s, v.style(inked(look.MD, look.REGULAR, t.muted))) } }
 
 fn draw_releases(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let l = s.list
-    let wide = widths(RELEASE_COLUMNS, c.room.w - 32.0 - if s.rel.on { PANEL } else { 0.0f32 })
+    let wide = widths(RELEASE_COLUMNS, c.room.w - 32.0)
     v.col("releases", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
-        if !l.error.is_empty() { above(mut v, "error", "Could not list Helm releases: ${l.error}", t.error_text) }
-        for i in 0..l.warnings.len() { above(mut v, "warning$i", l.warnings[i], t.amber) }
+        if !l.error.is_empty() { above(mut v, "error", "Could not list Helm releases: ${l.error}", t.error_text, c.room.w - 32.0) }
+        for i in 0..l.warnings.len() { above(mut v, "warning$i", l.warnings[i], t.amber, c.room.w - 32.0) }
         table_head(mut v, t, RELEASE_HEAD, [2, 6], wide)
         if !l.loaded { waiting(mut v, t, 20.0, "Loading…"); return }
         if l.shown.is_empty() {
@@ -63,24 +63,6 @@ fn no_releases(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 
 // ---- The panel ----
 
-/// How high a text is that wraps in `w`.
-fn tall(mut v: ui.View<Msg>, s: str, size: f32, w: f32) -> f32 {
-    let font = ui.Font.sized(size, look.REGULAR)
-    let n: u64 = 0
-    for l in s.split("\n") {
-        n += 1
-        let x: f32 = 0.0
-        for word in l.split(" ") {
-            let wide = v.measure_text("$word ", font)
-            if x > 0.0 && x + wide > w { n += 1; x = 0.0 }
-            // A word longer than a line is broken inside.
-            while x + wide > w { n += 1; wide = wide - w }
-            x += wide
-        }
-    }
-    n.to_f32() * line_of(size)
-}
-
 fn draw_release(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let p = s.rel
@@ -88,21 +70,23 @@ fn draw_release(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let any = p.now.is_some()
     let loose = if p.now is .Some(x) { !p.is_newest() } else { false }
     // The header, the bar and the tabs.
-    let left = c.room.h - 43.0 - 45.0 - 34.0
+    let left = panel_room(c)
     if no_helm { left -= tall(mut v, s.missing, look.SM, PANEL - 33.0) + 8.0 }
     panel(mut v, t, "release", "Helm release", release_key(p.ns, p.name), .Rel { m: .Close }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed { pt: 45.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-            v.text("label", "Revision", v.style(inked(look.SM, look.REGULAR, t.text)))
+        v.row("bar", ui.Box { h: .Fixed { pt: 45.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            bar_label(mut v, t, "Revision")
             select(mut v, s, c, "pick", "Revision", .Revision, !any)
             v.rect("push", ui.Box { h: .Fixed { pt: 1.0 } })
-            look.button(mut v, t, "rollback", if loose { "Roll back to ${if p.now is .Some(x) { x.revision } else { 0u32 }}…" } else { "Rollback…" }, "", look.ButtonSpec { disabled: no_helm || !p.can_roll_back(), h: BTN_H }, .Rel { m: .Rollback { to: 0 } })
-            look.tip(mut v, if no_helm { s.missing.clone() } else if p.can_roll_back() { "Roll back with helm" } else { "There is no other revision to roll back to" })
-            look.button(mut v, t, "upgrade", "Upgrade…", "", look.ButtonSpec { disabled: no_helm || !any, h: BTN_H }, .Rel { m: .Upgrade })
-            look.tip(mut v, if no_helm { s.missing.clone() } else { "Upgrade with edited values or another chart version (dry run first)" })
-            look.button(mut v, t, "uninstall", "Uninstall…", "", look.ButtonSpec { kind: .Danger, disabled: no_helm || !any, h: BTN_H }, .Rel { m: .Uninstall })
-            look.tip(mut v, if no_helm { s.missing.clone() } else { "Uninstall with helm" })
+            v.row("do", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                look.button(mut v, t, "rollback", if loose { "Roll back to ${if p.now is .Some(x) { x.revision } else { 0u32 }}…" } else { "Rollback…" }, "", look.ButtonSpec { disabled: no_helm || !p.can_roll_back(), h: BTN_H }, .Rel { m: .Rollback { to: 0 } })
+                look.tip(mut v, if no_helm { s.missing.clone() } else if p.can_roll_back() { "Roll back with helm" } else { "There is no other revision to roll back to" })
+                look.button(mut v, t, "upgrade", "Upgrade…", "", look.ButtonSpec { disabled: no_helm || !any, h: BTN_H }, .Rel { m: .Upgrade })
+                look.tip(mut v, if no_helm { s.missing.clone() } else { "Upgrade with edited values or another chart version (dry run first)" })
+                look.button(mut v, t, "uninstall", "Uninstall…", "", look.ButtonSpec { kind: .Danger, disabled: no_helm || !any, h: BTN_H }, .Rel { m: .Uninstall })
+                look.tip(mut v, if no_helm { s.missing.clone() } else { "Uninstall with helm" })
+            }
         }
-        if no_helm { v.col("missing", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 8.0 } }) { mut v => muted(mut v, t, "t", s.missing) } }
+        if no_helm { v.col("missing", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 8.0 } }) { mut v => muted(mut v, t, "t", s.missing, PANEL - 33.0) } }
         let list: Vec<(str, bool, Msg)> = []
         for (tab, label) in REL_TABS { list.push((label.clone(), p.tab == tab, .Rel { m: .Tab { tab } })) }
         tabs(mut v, t, list)
@@ -111,7 +95,7 @@ fn draw_release(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         match p.tab {
             .Overview => release_overview(p, x, t, mut v)
             .Values => {
-                v.row("toolbar", ui.Box { h: .Fixed { pt: 35.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => check(mut v, t, "all", "Include chart defaults", p.all, .Rel { m: .All }) }
+                v.row("toolbar", ui.Box { h: .Fixed { pt: 35.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => check(mut v, t, "all", "Include chart defaults", look.SM, p.all, .Rel { m: .All }) }
                 if p.text().is_empty() { note(mut v, t, "No user-supplied values: the release uses the chart defaults.", t.muted) } else { release_text(p, "Values", c, mut v, left - 35.0) }
             }
             .Manifest => {
@@ -137,19 +121,19 @@ fn release_overview(p: Rel, x: helm.HelmRelease, t: look.Theme, mut v: ui.View<M
         facts(mut v, t, "facts", [
             ("Status", x.status.clone()), ("Revision", "${x.revision}${if p.is_newest() { "" } else { " (newest is ${p.newest()})" }}"), ("Chart", chart_label(x.chart, x.chart_version)), ("App version", x.app_version.clone())
             ("Description", x.description.clone()), ("First deployed", x.first_deployed.clone()), ("Last deployed", x.last_deployed.clone()), ("Storage", x.storage.objects())
-        ], 120.0, look.REGULAR)
+        ], PANEL - 33.0, 120.0, look.REGULAR)
         gap(mut v, "g1", 16.0)
         v.text("title", "Notes", v.style(inked(look.BASE, look.BOLD, t.text)))
         v.describe_heading()
         gap(mut v, "g2", 8.0)
-        if x.notes.trim().is_empty() { muted(mut v, t, "none", "The chart has no notes.") } else { written(mut v, t, "notes", x.notes) }
+        if x.notes.trim().is_empty() { muted(mut v, t, "none", "The chart has no notes.", 500.0) } else { written(mut v, t, "notes", x.notes, PANEL - 33.0) }
     }
 }
 
 fn release_history(s: State, x: helm.HelmRelease, c: front.Ctx, mut v: ui.View<Msg>, h: f32) {
     let t = c.theme
     let p = s.rel
-    let cols: [f32; 4] = [105.0, 163.0, 108.0, 183.0]
+    let cols: [f32; 4] = [106.0, 163.0, 108.0, 182.0]
     // The diff takes what the table leaves, 240 at least; the whole scrolls then.
     let rows_h: f32 = 28.5
     for r in x.history { rows_h += if r.revision == p.newest() { 31.0 } else { 37.0 } }
@@ -190,7 +174,7 @@ fn release_history(s: State, x: helm.HelmRelease, c: front.Ctx, mut v: ui.View<M
     }
     look.rule(mut v, "diff-rule", t.border, true)
     if !p.diff_error.is_empty() || p.same {
-        v.col("same", ui.Box { h: .Fixed { pt: diff_h }, pad: ui.Insets.xy(16.0, 10.0) }) { mut v => para(mut v, "t", if p.same { "No differences." } else { "Could not load the revisions: ${base.multi_line(p.diff_error)}" }, look.SM, look.REGULAR, if p.same { t.muted } else { t.error_text }); v.describe_live_polite() }
+        v.col("same", ui.Box { h: .Fixed { pt: diff_h }, pad: ui.Insets.xy(16.0, 10.0) }) { mut v => para(mut v, "t", if p.same { "No differences." } else { "Could not load the revisions: ${base.multi_line(p.diff_error)}" }, look.SM, look.REGULAR, if p.same { t.muted } else { t.error_text }, PANEL - 33.0); v.describe_live_polite() }
     } else if p.diff is .Some(d) { v.scope("diff", { move m => .Rel { m: .Diff { m: move m } } }) { mut v => code.draw_diff(d, c, mut v, "d", "Revision ${p.from} to ${p.to}", PANEL - 1.0, diff_h) } } else { v.rect("later", ui.Box { h: .Fixed { pt: diff_h } }) }
 }
 
@@ -198,7 +182,7 @@ fn release_resources(x: helm.HelmRelease, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     v.scroll("resources", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
         v.describe_pane_title("Resources")
-        if x.resources.is_empty() { para(mut v, "none", "The manifest has no objects.", look.BASE, look.REGULAR, t.muted) }
+        if x.resources.is_empty() { para(mut v, "none", "The manifest has no objects.", look.BASE, look.REGULAR, t.muted, 500.0) }
         for i in 0..x.resources.len() {
             let r = x.resources[i]
             v.row_ix(i, ui.Box { h: .Hug, align: .Baseline, gap: 8.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
@@ -221,12 +205,13 @@ fn release_resources(x: helm.HelmRelease, c: front.Ctx, mut v: ui.View<Msg>) {
 fn draw_ask(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let q = s.ask
-    let what = release_key(q.a.ns, q.a.name)
+    let w = std.num.min(460.0, c.w - 32.0) - 42.0
     frame(mut v, t, "ask", q.title(), std.num.min(460.0, c.w - 32.0), .Hug, 0.0, ui.Insets.xy(21.0, 19.0), .Ask { m: .Close }) { mut v =>
-        para(mut v, "title", q.title(), look.MD, look.BOLD, if q.a.uninstall { t.error_text } else { t.text })
+        para(mut v, "title", q.title(), look.MD, look.BOLD, if q.a.uninstall { t.error_text } else { t.text }, w)
         v.describe_heading()
         gap(mut v, "g1", 10.0)
-        para(mut v, "lead", if q.a.uninstall { "Helm deletes every object of $what and the release's history. This cannot be undone." } else { "Helm creates revision ${q.current + 1} of $what with the values and manifest of revision ${q.a.revision}, and applies it to the cluster." }, look.BASE, look.REGULAR, t.text)
+        let what = "`${base.single_line(release_key(q.a.ns, q.a.name))}`"
+        bits.code_text_even(mut v, "lead", if q.a.uninstall { "Helm deletes every object of $what and the release's history. This cannot be undone." } else { "Helm creates revision ${q.current + 1} of $what with the values and manifest of revision ${q.a.revision}, and applies it to the cluster." }, w, look.BASE, t.text, 16.0)
         gap(mut v, "g2", 12.0)
         if q.a.uninstall {
             v.col("typed", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
@@ -239,8 +224,8 @@ fn draw_ask(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             }
             gap(mut v, "g3", 12.0)
         }
-        for (key, e) in [("missing", s.missing.clone()), ("error", q.error.clone())] { if !e.is_empty() { wrong(mut v, t, key, e, look.BASE); gap(mut v, "g-$key", 12.0) } }
-        buttons(mut v, t, [
+        for (key, e) in [("missing", s.missing.clone()), ("error", q.error.clone())] { if !e.is_empty() { wrong(mut v, t, key, e, look.BASE, w); gap(mut v, "g-$key", 12.0) } }
+        buttons(mut v, t, 0.0, [
             Press { key: "cancel", label: "Cancel", disabled: q.busy, msg: .Ask { m: .Close } }
             Press { key: "confirm", label: if q.busy { "Working…" } else if q.a.uninstall { "Uninstall" } else { "Roll back" }, kind: if q.a.uninstall { .Danger } else { .Plain }, disabled: !can_confirm(s), msg: .Ask { m: .Go } }
         ])

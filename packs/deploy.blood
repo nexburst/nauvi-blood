@@ -253,7 +253,8 @@ fn ran(mut s: State, seq: u64, o: Order, r: Option<helm.HelmDeployResult>, error
         s.dep.notes = false
         s.dep.shown = code.State.of(x.manifest)
         s.dep.shown.read_only = true
-        s.dep.diff = if s.dep.way == .Upgrade { code.Diff.of(x.previous_manifest, x.manifest, false) } else { code.Diff {} }
+        // helm ends the two differently: that is no change.
+        s.dep.diff = if s.dep.way == .Upgrade { code.Diff.of("${x.previous_manifest.trim_end()}\n", "${x.manifest.trim_end()}\n", false) } else { code.Diff {} }
         out.focus = .Some(dialog_id("deploy").child("buttons").child("confirm"))
         return
     }

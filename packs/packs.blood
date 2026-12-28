@@ -227,9 +227,10 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         .Choose { i } => if s.menu is .Some(m) {
             let of = m.of
             shut_menu(mut s, mut out)
+            out.focus = .Some(pick_id(of))
             choose(mut s, of, i, c, mut out)
         }
-        .Shut => shut_menu(mut s, mut out)
+        .Shut => if s.menu is .Some(m) { shut_menu(mut s, mut out); out.focus = .Some(pick_id(m.of)) }
         .List { m } => on_list(mut s, move m, c, mut out)
         .Rel { m } => on_rel(mut s, move m, c, mut out)
         .Shelf { m } => on_shelf(mut s, move m, c, mut out)
@@ -282,7 +283,8 @@ fn enter(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     s.view = now
     s.rel = Rel {}
     s.chart = Chart {}
-    shut_menu(mut s, mut out)
+    s.menu = .None
+    follow(s, mut out)
     if s.view.is_empty() { return }
     look(mut s, mut out)
     load(mut s, c, mut out)
@@ -337,7 +339,9 @@ fn say_done(mut out: front.Out<Msg, Job>, level: front.Level, text: str) { out.w
 
 // ---- Choices ----
 
-fn side_id() -> ui.Id { front.root().child("page").child("main").child("part").child("packs") }
+fn main_id() -> ui.Id { front.root().child("page").child("main") }
+
+fn side_id() -> ui.Id { main_id().child("part").child("packs") }
 
 fn dialog_id(key: str) -> ui.Id { front.root().child("part").child("packs").child(key).child("place").child("dialog") }
 
@@ -386,14 +390,21 @@ fn open_menu(mut s: State, of: Pick, c: front.Ctx, mut out: front.Out<Msg, Job>)
     let same = s.menu is .Some(m) && m.of == of
     if same || s.choices(of, c).is_empty() { shut_menu(mut s, mut out); return }
     s.menu = .Some(Menu { of, lit: s.chosen(of, c) })
-    out.want(.Watch { part: "packs", ids: [pick_id(of)] })
+    follow(s, mut out)
     out.focus = .Some(pick_id(of))
 }
 
 fn shut_menu(mut s: State, mut out: front.Out<Msg, Job>) {
     if s.menu.is_none() { return }
     s.menu = .None
-    out.want(.Watch { part: "packs", ids: [] })
+    follow(s, mut out)
+}
+
+/// Asks where the panel's place is, as high as the panel, and the control whose choices are open.
+fn follow(s: State, mut out: front.Out<Msg, Job>) {
+    let ids: Vec<ui.Id> = if s.view.is_empty() { [] } else { [main_id()] }
+    if s.menu is .Some(m) { ids.push(pick_id(m.of)) }
+    out.want(.Watch { part: "packs", ids })
 }
 
 fn choose(mut s: State, of: Pick, i: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) {
