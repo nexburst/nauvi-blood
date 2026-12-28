@@ -405,7 +405,7 @@ def check(case):
         if "SHOW" in os.environ:
             print(f"--- {case.line}\n" + "\n".join(both[1]))
         case.diff = compare(case, both)
-        if not case.diff:
+        if not case.diff or "bug" in case.opts:
             break
         case.first = case.diff
         time.sleep(attempt)
@@ -441,6 +441,11 @@ def main():
         list(pool.map(lambda chain: [check(c) for c in chain], sorted(chains.values(), key=len, reverse=True)))
     if node:
         check_node(node)
+    # A bug of the original fixed here: the outputs must differ, or the entry in BUGS.md is out of date.
+    fixed = [c for c in cases if "bug" in c.opts and c.diff]
+    for c in cases:
+        if "bug" in c.opts:
+            c.diff = None if c.diff else f"  the same as the original, but BUGS.md says number {c.opts['bug']} is fixed"
     bad = [c for c in cases if c.diff]
     for c in bad:
         print(f"DIFFERENT (line {c.n}): {c.line}\n{c.diff}")
@@ -454,6 +459,8 @@ def main():
         for c in sorted(cases, key=lambda c: -c.took)[:12]:
             print(f"{c.took:5.1f}s {c.line}")
         print(f"setup {ready - started:.0f}s, cases {time.time() - ready:.0f}s")
+    if fixed:
+        print("differ on purpose, see BUGS.md: " + ", ".join(f"line {c.n} (bug {c.opts['bug']})" for c in fixed))
     print(f"{len(cases)} cases, {len(bad)} differences")
     return 1 if bad else 0
 

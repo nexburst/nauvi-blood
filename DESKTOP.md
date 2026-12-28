@@ -2,39 +2,62 @@
 
 Source: `desktop/src` (Tauri backend) and `desktop/ui-src/src` (Svelte UI) of nauvi v0.5.0. Here: one native program in Blood, no
 web view. The bar is **1 to 1**: every view, dialog, menu, shortcut, text, colour, size and rule of the original, at 1280x800 in both
-themes. Read `PORTING.md` first (commands, run rules, Blood gotchas); all of it holds here too.
+themes. Read `PORTING.md` first (commands, run rules, Blood gotchas, bugs of the original); all of it holds here too.
 
 ## Packages
 
 | Package | What |
 |---|---|
-| `look` | theme tokens, icons, controls, long lists. `gallery` shows them |
-| `front` | the contract: `Ctx` (what a view reads), `Out` and `Want` (what it asks) |
-| `desk` | the backend: `Desk`, shared by all threads. The commands of `desktop/src/commands/*` are functions on it |
-| `sheet`, ... | one package per area of the UI, each with the four parts below |
-| `win` | the window: loop, threads, top bar, sidebar, dock, footer, how the areas are wired |
+| `look` | theme tokens, icons, controls, tips, menus, dialogs, long lists. `gallery` shows them |
+| `front` | the contract: `Ctx` (what a part reads), `Event`, `Out` and `Want` (what it asks), the keymap, names and icons of views, error texts |
+| `desk` | the backend: `Desk`, shared by all threads: settings, contexts, sessions, approvals, proxies, memory |
+| `rail` | header, hotbar, berths, sidebar with the cluster tree, footer |
+| `sheet` | the table of a kind, its toolbar, row menu |
+| `act` | the dialogs of actions (delete, scale, drain, create...) and their side panels |
+| `panel` | the detail panel of an object |
+| `dock` | logs and terminals |
+| `fwd` | port-forwards |
+| `home` | overview, workloads, applications, welcome |
+| `packs` | Helm releases and charts |
+| `fleet` | cluster catalog and cluster settings |
+| `vulns` | image security, registry tags |
+| `prefs` | settings, command palette, help, notifications, Ask AI, updates, diagnostics |
+| `win` | the windows: loop, threads, navigation, history, protected clusters, layout, tips |
 
-## A view
+Which slots a part has and in what order they lie over each other: `win/frame.blood`. `win/parts.blood` is generated (`scripts/wire.py`).
+
+## A part
 
 ```blood
-pub struct State { .. }                      // what it remembers
-pub enum Msg { .. }                          // what can happen
+pub struct State { .. }                      // what it remembers; every field has a default
+pub enum Msg { .. }                          // what can happen; must be clonable (no connections or handles in it)
 pub enum Job { .. }                          // work off the UI thread
-pub fn run(move job: Job, d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online }
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks }
 pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
-pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>)     // in its place
-pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>)     // its dialogs and menus, drawn at the root over everything
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>)              // something changed around it
+pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: ..) -> bool             // a shortcut; true: taken
+pub fn draw / banner / side / over / toolbar ... (s: State, c: front.Ctx, mut v: ui.View<Msg>)     // its slots
 ```
 
-- `on` and `draw` never wait: no network, no files. Ask with `out.run(job)`, or `out.stream("name", job)` for something that
-  goes on. Starting a stream ends the old one of that name and its late messages are dropped; `out.stop("name")` ends it.
-  Ending a stream cancels its thread: network waits stop at once, so clean up with `defer`.
+- `on`, `tell`, `key` and the slots never wait: no network, no files. Ask with `out.run(job)`, or `out.stream("name", job)` for
+  something that goes on. Starting a stream ends the old one of that name and its late messages are dropped; `out.stop("name")` ends it.
 - `run` runs on its own thread and may `say` as often as it likes. A Tauri command is a job that says one `Msg`; a Tauri channel or
-  event is a job that says many. `std.sys.Env` is there as a snapshot.
+  event is a job that says many. Get a connection with `d.client(at.place)?` (a request) or `d.watching(at.place)?` (a stream), and
+  `close()` it in a `defer`. A cancelled job sees its network waits end at once; wait with `std.tasks.sleep` (never `std.time.sleep`)
+  and stop when it fails.
+- **A job works on the cluster shown when it was asked for.** When the window shows another one, the window ends all of them and sends
+  `Event.Cluster`: forget everything about the old one. What goes on in the background (a port-forward, a terminal, a drain) is
+  `out.keep(Started { job, stream, cluster: .Some(id) })`.
+- **Everything that changes the cluster** goes through `out.change("Delete pod demo/web", job, refused)`, so a protected cluster asks for its
+  name first, and the job itself calls `d.allow(at.place, .Change, at.confirm)?` before the first request (see `desk.Gate` for the others).
 - Ask the window for the rest with `out.want(..)`: open an object, change view, copy, notice, open a page. `out.after(ms, msg)` is
-  `setTimeout`, `out.focus` moves the keyboard focus. If a `Want` is missing, add it at the end of the enum in `front` and handle it in `win`.
+  `setTimeout`, `out.focus` moves the keyboard focus. If a `Want`, an `Event` or a field of `Ctx` is missing, add it at the end of its list
+  in `front`, handle it in `win`, and commit that alone, at once.
+- What must outlive the app: a setting (`Want.Settings`), or `Want.Remember` under a key of your own (`"sheet.columns"`), read from `c.memory`.
+- `c.now_ms` for ages; it moves once a second, and so does `Event.Tick`.
 - Pure logic (the `lib/*.ts` files) goes in its own file with its `*.test.ts` cases ported as tables.
-- Nothing knows what the pointer is over except the renderer: use `hover_bg`, `hover_color`, `hover_border` and `v.is_hovered(id)`.
+- Nothing knows what the pointer is over except the renderer: use `hover_bg`, `hover_color`, `hover_border` and `v.is_hovered(id)`. A `title`
+  of the original is `look.tip(mut v, text)` right after the control.
 
 ## Blood's UI, what we learned
 
@@ -52,17 +75,36 @@ pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>)     // its dialogs and 
 - Fonts: `look.REGULAR/MEDIUM/SEMIBOLD/BOLD` (system) and `look.MONO*` (IBM Plex Mono). `tabular_digits: true` for numbers that change.
 - More: `~/.blood/bin/blood guide ui`, `blood-src/pkg/ui/README.md`, and `apps/bterm` there as a big example (terminal panes, editor).
 
+## Build while others write in the same folder
+
+Several people write parts here at once. `scripts/mine rail -- check rail` builds the last commit plus **your own folders as they are now**
+(`scripts/mine rail,front -- test rail`), so nobody's half-written code stops you. The app:
+
+    scripts/mine rail -- build win --release -o "$PWD/target/bin/rail"
+
+Commit often, only your own paths: `git add rail && git commit -m ... -- rail`. If git says the index is locked, try again. Never
+`git add -A`, never stash, never change another part's folder: tell its owner in your report.
+
 ## Look at it
 
-`target/win --kubeconfig .100x/kind.kubeconfig --play script.txt` runs the real app with no window on screen and does what the script says
-(steps at the top of `win/play.blood`: `quiet`, `click X Y`, `tap root/sheet/head`, `key cmd+k`, `text`, `wheel`, `shot out.png`). Always with
-a scratch `HOME`. Compare the shots with `docs/user/src/img/*.png` of the original and, for views without a picture there, with the
-Svelte file's markup and CSS. **Open every shot and look at it**, dark and light, empty and error states too.
+`target/bin/rail --kubeconfig .100x/kind.kubeconfig --config-dir DIR --play script.txt` runs the real app with no window on screen and does
+what the script says (steps at the top of `win/play.blood`: `quiet`, `click X Y`, `tap root/page/main/...`, `key cmd+k`, `text`, `wheel`,
+`shot out.png`). Always with a scratch `HOME` and a scratch `--config-dir` (its `settings.json` sets theme, view, `"welcomed": true`).
+
+**The original to compare with** runs too: `scripts/ref.mjs` takes pictures of the Svelte app on its fake backend in a headless Chrome,
+drives it with Playwright, and prints the rectangles, fonts, colours and paddings of any selector (`REF_UI` is in your brief):
+
+    node scripts/ref.mjs out.png --light --view Pods --steps steps.mjs --boxes '[data-testid=row-menu] *'
+
+Its fake cluster has other objects than kind; compare layout, sizes, colours and words. Put pictures side by side with `ffmpeg ... hstack`.
+**Open every picture and look at it**, dark and light, empty and error states too. Small differences of the text renderer are fine;
+different sizes, positions over 1 px, colours, words or missing states are not.
 
 ## Done
 
-1. Every component, store and command of your list is ported with its behaviour, texts, keys and tests; what is not, is in your report with
-   the reason. No stubs, no `TODO`.
-2. `scripts/blood check PKG`, `scripts/blood test PKG` clean, and a script in `play/<area>.txt` that walks through the area.
-3. You looked at the shots in both themes.
-4. Committed with only your own folders, plus the lines you added in `front`/`win`.
+1. Every component, store, lib file and command of your list is ported with its behaviour, texts, keys and tests; what is not, is in your
+   report with the reason. No stubs, no `TODO`.
+2. `check` and `test` of your packages are clean, and a script in `play/<area>.txt` walks through the area.
+3. You looked at your pictures next to the original's in both themes, and fixed what differed.
+4. Bugs of the original are fixed and written down in `BUGS.md`.
+5. Committed with only your own folders, plus the lines you added in `front`/`win`.

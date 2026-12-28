@@ -113,7 +113,7 @@ test "exec: a session that ends without a status, and one that breaks" { provide
         ""
     }) { mut c => if (try exec_command(mut c, "n", "p", "c", ["x"])) is .Ok(r) { got = "${r.stdout}|${r.exit_code}|${r.error}" } }?
     assert closing.contains("&container=c&command=x")
-    std.test.assert_eq("closed", got, "|0|")
+    std.test.assert_eq("closed", got, "x\u{fffd}|0|")
     let _ = session_with("v4.channel.k8s.io", { fd, mut _ => "" }) { mut c =>
         if (try exec_command(mut c, "n", "p", "", ["x"])) is .Ok(r) { got = "${r.exit_code}|${r.error}" }
     }?

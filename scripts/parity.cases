@@ -14,6 +14,7 @@
 #   @seq=NAME       a write: these cases run in order, in a namespace of each binary's own; `node`
 #                   runs last, one binary after the other
 #   @after=ARGS     compares what kubectl prints for ARGS afterwards too
+#   @bug=N          a bug of the original that is fixed here (number N of BUGS.md): the outputs must differ
 # $NS is the case's namespace, $DIR the folder of files, $NODE a node, $KC the kind kubeconfig.
 
 # --- Help, version, completions -------------------------------------------------------------
@@ -594,7 +595,7 @@ exec duo -n $NS -c side -- sh -c 'kill -9 $$'
 @tty exec duo -n $NS -c side -- sh -c 'printf out; exit 7'
 exec duo -n $NS -c nope -- ls
 exec duo -n $NS -c side -- nope
-exec duo -n $NS -c side -- printf '\377\n'
+@bug=2 exec duo -n $NS -c side -- printf '\377\n'
 exec duo -n $NS -c side -- seq 1 20000
 @lines=1 exec duo -n $NS -c side -- seq 1 20000
 exec nothere -n $NS -- ls
