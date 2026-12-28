@@ -212,9 +212,9 @@ fn switcher(c: front.Ctx, less: f32, mut v: ui.View<Msg>) {
     let t = c.theme
     let full = switch_w(c, mut v)
     let w = std.num.max(std.num.min(full, 110.0f32), full - less)
-    // With nothing to choose its place stays empty.
+    // With nothing to choose its place stays empty, and goes first in a narrow window.
     if listed(c).len() <= 1 {
-        v.rect("switch", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 29.0 } })
+        v.rect("switch", ui.Box { w: .Fixed { pt: std.num.max(0.0f32, full - less) }, h: .Fixed { pt: 29.0 } })
         return
     }
     v.row("switch", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 29.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets { left: 11.0, right: 9.0 }, ..ui.Style.plain() }) }) { mut v =>

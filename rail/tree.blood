@@ -9,12 +9,12 @@ fn lens_id(c: front.Ctx) -> ui.Id {
     at.child("column").child("head").child("find").child("lens")
 }
 
-/// The kinds over the sheet, beside the berths. ponytail: down to the footer, so over an open dock too; the original ends at the
-/// dock, whose height only the dock knows.
+/// The kinds over the sheet, beside the berths, down to the dock.
 fn summoned(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let left = BERTH_W + 1.0 + if hotbar_items(c).is_empty() { 0.0 } else { 48.0 }
-    v.row("float", ui.Box { h: .Fill, pad: ui.Insets { left, top: 40.0, bottom: 27.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
+    let bottom = match c.rect(front.root().child("page").child("main")) { .Some(r) => c.h - r.y - r.h, .None => 27.0 }
+    v.row("float", ui.Box { h: .Fill, pad: ui.Insets { left, top: 40.0, bottom }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Summon { on: false })
         v.col("column", ui.Box { w: .Fixed { pt: 319.0 }, h: .Fill, style: v.style(ui.Style { blocks_input: true, bg: .Some(t.bg_sunken), shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, fade_enter: true, ..ui.Style.plain() }) }) { mut v => sidebar(s, c, mut v) }
         look.rule(mut v, "edge", t.border_strong, false)

@@ -161,7 +161,10 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         .Summon { on: open } => {
             s.lens.set("")
             s.summoned = open
-            if open { out.focus = .Some(lens_id(c)) }
+            if open {
+                out.focus = .Some(lens_id(c))
+                out.want(.Watch { part: "rail", ids: [front.root().child("page").child("main")] })
+            }
         }
         .Column { on: open } => {
             s.lens.set("")

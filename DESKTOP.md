@@ -76,6 +76,11 @@ pub fn draw / banner / side / over / toolbar ... (s: State, c: front.Ctx, mut v:
   the messages of a part into yours; `out.adopt(move part, ..)` does it for what it asked.
 - Fonts: `look.REGULAR/MEDIUM/SEMIBOLD/BOLD` (system) and `look.MONO*` (IBM Plex Mono). `tabular_digits: true` for numbers that change.
 - More: `~/.blood/bin/blood guide ui`, `blood-src/pkg/ui/README.md`, and `apps/bterm` there as a big example (terminal panes, editor).
+- `on_input` belongs to the node that was closed last: write it after the container's `}`, never first inside it (it does nothing
+  there, and nothing tells you). `on_click`, `on_drag` and `look.tip` may come first inside.
+- Only the topmost node with an `on_input` gets the wheel: a row that has one sends `.Wheel` on. `dy` is positive downwards.
+- A release comes only to the node whose `on_input` answered the press with `.Take` or `.Send`.
+- Only `look.tip` shows a tip; `describe_click_label` is for screen readers.
 
 ## Build while others write in the same folder
 
