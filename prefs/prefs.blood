@@ -15,6 +15,7 @@ pub struct State {
     page: Option<Page> = .None
     /// The programs Ask AI can start, once looked for.
     ai: Option<AiSetup> = .None
+    ask: Option<Ask> = .None
     /// The first tick has asked for what every run starts with.
     started: bool = false
 }
@@ -37,6 +38,9 @@ pub enum Msg {
     Page { m: PageMsg }
     FindAi
     AiIs { a: AiSetup }
+    Ask { m: AskMsg }
+    /// About the objects collected.
+    AskList
 }
 
 pub enum Job {
@@ -123,6 +127,7 @@ fn State.close_all(mut s: State) {
     s.palette = .None
     s.help = false
     s.page = .None
+    s.ask = .None
 }
 
 fn patch(mut out: front.Out<Msg, Job>, move p: desk.SettingsPatch) { out.want(.Settings { patch: p }) }
@@ -159,7 +164,16 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         .Settings { section } => preferences(mut s, section, c, mut out)
         .Page { m: x } => s.on_page(move x, c, mut out)
         .FindAi => s.look_for_ai(mut out)
-        .AiIs { a } => s.ai = .Some(a)
+        .AiIs { a } => {
+            out.want(.AiFound { on: !a.found.is_empty() })
+            s.ai = .Some(a)
+            s.ready_ask(c, mut out)
+        }
+        .Ask { m: x } => s.on_ask(move x, c, mut out)
+        .AskList => {
+            out.want(.AiOpen { on: false })
+            out.want(.AskAiAbout { list: c.ai_list() })
+        }
     }
 }
 
@@ -170,6 +184,7 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
             if !s.started {
                 s.started = true
                 out.keep(front.Started { cluster: .Some(""), job: .Start { main: c.main } })
+                s.look_for_ai(mut out)
                 if c.main && c.settings.tips_left > 0 {
                     s.tips = true
                     patch(mut out, move desk.SettingsPatch { tips_left: .Some(c.settings.tips_left - 1) })
@@ -179,12 +194,18 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
         }
         .Wake => s.tick_updates(c, true, mut out)
         // The palette is about the cluster it was opened on.
-        .Cluster => s.palette = .None
+        .Cluster => { s.palette = .None; s.ask = .None }
         .View => if c.kind() is .Some(k) { s.last_kind = k.id.clone() }
         .Namespaces => s.rebuild(c)
         .Rows => {
             s.rebuild(c)
             s.check_palette(c, mut out)
+        }
+        .Pasted { .. } => if s.ask is .Some(a) {
+            let b = a.clone()
+            code.tell(mut b.prompt, e, c)
+            b.edited = b.edited || b.prompt.rev != a.prompt.rev
+            s.ask = .Some(b)
         }
         _ => ()
     }
@@ -211,8 +232,6 @@ pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut out: fron
 
 pub fn palette(mut s: State, query: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { s.open_palette(query, c, mut out) }
 
-pub fn ask_ai(mut _s: State, _target: Option<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
-
 pub fn help(mut s: State, item: front.HelpItem, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match item {
         .Documentation => out.want(.Browse { url: docs_url(desk.VERSION, "") })
@@ -234,6 +253,8 @@ pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     if c.bell { draw_notes(c, mut v) }
     if s.page is .Some(p) { draw_settings(s, p, c, mut v) }
+    if c.ai_open { draw_ai_list(c, mut v) }
+    if s.ask is .Some(a) { draw_ask(s, a, c, mut v) }
     if s.help { draw_help(s, c, mut v) }
     if s.palette is .Some(p) { draw_palette(p, c, mut v) }
 }

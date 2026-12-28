@@ -158,16 +158,9 @@ fn draw_ctl(mut v: ui.View<Msg>, t: look.Theme, p: Page, ctl: Ctl) {
             }
         }
         .Pick { key, name, list, at } => {
-            let wide: f32 = 0.0
-            for o in list { wide = std.num.max(wide, v.measure_text(o.label, ui.Font.sized(look.BASE, look.REGULAR))) }
-            let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
-            v.row(key, ui.Box { w: .Fixed { pt: wide.ceil() + 40.0 }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
-                v.on_click(page(.Pick { key: key.clone() }))
-                let now = if at < list.len() { list[at].label.clone() } else { "" }
-                v.describe_click_label("$name: $now")
-                v.text("t", now, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
-                look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
-            }
+            let labels: Vec<str> = []
+            for o in list { labels.push(o.label.clone()) }
+            select_box(mut v, t, key, name, labels, at, page(.Pick { key: key.clone() }))
         }
     }
 }
@@ -178,37 +171,9 @@ fn draw_pick(p: Page, sets: Vec<Fieldset>, c: front.Ctx, mut v: ui.View<Msg>) {
             let .Pick { key, list, at, .. } = sets[i].rows[n].ctl() else { continue }
             if key != p.pick { continue }
             let .Some(r) = c.rect(pane_id(p).child("all").child("set$i").child("r$n").child(key)) else { return }
-            // Its own menu: the keys must be inside what covers the window.
-            let t = c.theme
-            let w = std.num.max(r.w, 160.0f32)
-            let h = list.len().to_f32() * 28.0 + 10.0
-            let y = if r.y + r.h + 4.0 + h > c.h - 8.0 { r.y - h - 4.0 } else { r.y + r.h + 4.0 }
-            v.stack("choices", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
-                v.key(.Escape, ui.Mods {}, page(.PickClose))
-                v.key(.Tab, ui.Mods {}, page(.PickClose))
-                v.key(.Down, ui.Mods {}, page(.PickStep { by: 1 }))
-                v.key(.Up, ui.Mods {}, page(.PickStep { by: -1 }))
-                v.key(.Enter, ui.Mods {}, page(.PickAt { i: p.lit }))
-                v.key(.Space, ui.Mods {}, page(.PickAt { i: p.lit }))
-                v.rect("beside", ui.Box { h: .Fill })
-                v.on_click(page(.PickClose))
-                v.decorative()
-                v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: r.x + r.w - w, top: y } }) { mut v =>
-                    let frame = ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, ..ui.Style.plain() }
-                    v.col("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(frame) }) { mut v =>
-                        for k in 0..list.len() {
-                            let off = list[k].off
-                            let st = ui.Style { bg: if k == p.lit && !off { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 5.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
-                            v.row_ix(k, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
-                                if !off { v.on_click(page(.PickAt { i: k })) }
-                                v.describe_radio(k == at)
-                                v.text("t", list[k].label, v.style(look.ink(look.BASE, look.REGULAR, if off { t.muted } else { t.text })))
-                                if k == at { look.icon(mut v, "on", .Check, 14.0, t.accent) }
-                            }
-                        }
-                    }
-                }
-            }
+            let labels: Vec<(str, bool)> = []
+            for o in list { labels.push((o.label.clone(), o.off)) }
+            choices(c, mut v, r, labels, at, p.lit, { m => page(match m { .Step { by } => .PickStep { by }, .At { i } => .PickAt { i }, .Close => .PickClose }) })
             return
         }
     }
@@ -323,5 +288,54 @@ fn code_box(mut v: ui.View<Msg>, t: look.Theme, key: str, text: str, size: f32, 
     v.col(key, ui.Box { h: .Hug, style: v.style(st) }) { mut v =>
         let n: u64 = 0
         for l in text.lines() { v.text_box("l$n", if l.is_empty() { " " } else { l }, .Fill, .Hug, ink); n = n + 1 }
+    }
+}
+
+/// The choices of a select at `r`: `(label, cannot be chosen)`, the one it has and the one the keys are on.
+fn choices(c: front.Ctx, mut v: ui.View<Msg>, r: ui.Rect, list: Vec<(str, bool)>, at: u64, lit: u64, send: PickMsg -> Msg) {
+    // Its own menu: the keys must be inside what covers the window.
+    let t = c.theme
+    let w = std.num.max(r.w, 140.0f32)
+    let h = list.len().to_f32() * 28.0 + 10.0
+    let y = if r.y + r.h + 4.0 + h > c.h - 8.0 { r.y - h - 4.0 } else { r.y + r.h + 4.0 }
+    v.stack("choices", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, send(.Close))
+        v.key(.Tab, ui.Mods {}, send(.Close))
+        v.key(.Down, ui.Mods {}, send(.Step { by: 1 }))
+        v.key(.Up, ui.Mods {}, send(.Step { by: -1 }))
+        v.key(.Enter, ui.Mods {}, send(.At { i: lit }))
+        v.key(.Space, ui.Mods {}, send(.At { i: lit }))
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(send(.Close))
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: r.x + r.w - w, top: y } }) { mut v =>
+            let frame = ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, ..ui.Style.plain() }
+            v.col("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(frame) }) { mut v =>
+                for k in 0..list.len() {
+                    let off = list[k].1
+                    let st = ui.Style { bg: if k == lit && !off { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 5.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+                    v.row_ix(k, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+                        if !off { v.on_click(send(.At { i: k })) }
+                        v.describe_radio(k == at)
+                        v.text("t", list[k].0, v.style(look.ink(look.BASE, look.REGULAR, if off { t.muted } else { t.text })))
+                        if k == at { look.icon(mut v, "on", .Check, 14.0, t.accent) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A select, as wide as its longest choice; `open` shows them.
+fn select_box(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, labels: Vec<str>, at: u64, open: Msg) {
+    let wide: f32 = 0.0
+    for l in labels { wide = std.num.max(wide, v.measure_text(l, ui.Font.sized(look.BASE, look.REGULAR))) }
+    let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+    v.row(key, ui.Box { w: .Fixed { pt: wide.ceil() + 40.0 }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+        v.on_click(open.clone())
+        let now = if at < labels.len() { labels[at].clone() } else { "" }
+        v.describe_click_label("$name: $now")
+        v.text("t", now, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
     }
 }

@@ -1,0 +1,320 @@
+/// The Ask AI dialog: pick the program, edit the prompt, start it in a tab of the dock. And the list of objects to ask about.
+namespace prefs
+
+pub struct Ask {
+    scope: Scope
+    /// Where the terminal's kubectl points.
+    ns: str
+    cli: str = ""
+    /// The user chose the program, or wrote in the prompt: a newer look at `PATH` leaves both.
+    picked: bool = false
+    edited: bool = false
+    prompt: code.State
+    more: bool = false
+    menu: bool = false
+    lit: u64 = 0
+}
+
+pub enum AskMsg {
+    Close
+    Menu
+    Pick { m: PickMsg }
+    Prompt { m: code.Msg }
+    More
+    Docs
+    Settings
+    Start
+}
+
+/// What the keys and the pointer do in the choices of a select.
+pub enum PickMsg { Step { by: i64 }, At { i: u64 }, Close }
+
+const ASK_W: f32 = 600.0
+
+fn ask(move m: AskMsg) -> Msg { .Ask { m: move m } }
+
+fn ask_body() -> ui.Id { overlay_id("ask").child("all").child("in") }
+
+/// About the target; about the objects of [[front.Ctx.ai_about]]; else about the one namespace selected, or the cluster.
+fn ask_scope(target: Option<front.Target>, c: front.Ctx) -> Scope {
+    if target is .Some(t) { return Scope { cluster: c.cluster.clone(), ns: t.ns.clone(), kind: t.kind.kind.clone(), name: t.name.clone() } }
+    let list = c.ai_about.clone()
+    if list.is_empty() { return Scope { cluster: c.cluster.clone(), ns: if c.selected.len() == 1 { c.selected[0].clone() } else { "" } } }
+    let from_list = list == c.ai_list()
+    if list.len() == 1 && !from_list {
+        let o = list[0].clone()
+        return Scope { cluster: c.cluster.clone(), ns: o.target.ns.clone(), kind: o.target.kind.kind.clone(), name: o.target.name.clone(), issue: o.issue.clone(), how: o.how.clone() }
+    }
+    let ns = ""
+    for o in list {
+        if o.target.ns.is_empty() || o.target.ns == ns { continue }
+        if !ns.is_empty() { ns = ""; break }
+        ns = o.target.ns.clone()
+    }
+    Scope { cluster: c.cluster.clone(), ns, objects: list, from_list }
+}
+
+pub fn ask_ai(mut s: State, target: Option<front.Target>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.close_all()
+    let scope = ask_scope(target, c)
+    let prompt = code.State.of("")
+    prompt.plain = true
+    prompt.wrap(70)
+    s.ask = .Some(Ask { ns: if scope.ns.is_empty() { c.ns() } else { scope.ns.clone() }, scope: move scope, prompt: move prompt })
+    s.ready_ask(c, mut out)
+    s.look_for_ai(mut out)
+    out.want(.Watch { part: "prefs", ids: [ask_body().child("cli").child("pick")] })
+}
+
+/// The program and the prompt once it is known what is there, and the keyboard where it belongs.
+fn State.ready_ask(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(a) = s.ask.clone() else { return }
+    let buttons = ask_body().child("buttons")
+    if !start_blocked(c.mode(), a.scope.cluster).is_empty() { out.focus = .Some(buttons.child("close")); return }
+    let .Some(found) = s.ai.clone() else { return }
+    if found.found.is_empty() { out.focus = .Some(buttons.child("close")); return }
+    let first = a.cli.is_empty()
+    if !a.picked || !found.found.any({ x => x.id == a.cli }) { a.cli = found.chosen.clone() }
+    if !a.edited {
+        a.prompt.set(a.scope.prompt(found.nauvi))
+        let _ = a.prompt.run(.Go { by: .Doc, ahead: true, extend: false }, 0)
+    }
+    if first { out.focus = .Some(ask_body().child("prompt").child("ed").child("box").child("text")) }
+    s.ask = .Some(a)
+}
+
+fn Ask.can_start(a: Ask, c: front.Ctx, ai: Option<AiSetup>) -> bool {
+    start_blocked(c.mode(), a.scope.cluster).is_empty() && ai is .Some(x) && x.found.any({ p => p.id == a.cli }) && !a.prompt.text().trim().is_empty()
+}
+
+fn State.on_ask(mut s: State, move m: AskMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(a) = s.ask.clone() else { return }
+    let found: Vec<AiProgram> = if s.ai is .Some(x) { x.found.clone() } else { [] }
+    match move m {
+        .Close => {
+            s.ask = .None
+            out.focus = .Some(ui.Id.none())
+            return
+        }
+        .Menu => {
+            a.menu = !a.menu
+            for i in 0..found.len() { if found[i].id == a.cli { a.lit = i } }
+        }
+        .Pick { m: x } => match x {
+            .Step { by } => {
+                let i = a.lit.to_i64() + by
+                if i >= 0 && i < found.len().to_i64() { a.lit = i.to_u64() }
+            }
+            .At { i } => {
+                if i < found.len() { a.cli = found[i].id.clone(); a.picked = true }
+                a.menu = false
+            }
+            .Close => a.menu = false
+        }
+        .Prompt { m: x } => {
+            let rev = a.prompt.rev
+            let o: front.Out<code.Msg, code.Job> = front.Out {}
+            code.on(mut a.prompt, move x, c, mut o)
+            out.adopt("ask", move o, { move x => ask(.Prompt { m: move x }) }, { move _j => .FindAi })
+            if a.prompt.rev != rev { a.edited = true }
+        }
+        .More => a.more = !a.more
+        .Docs => out.want(.Browse { url: docs_url(desk.VERSION, AI_DOCS) })
+        .Settings => {
+            preferences(mut s, "", c, mut out)
+            return
+        }
+        .Start => {
+            if !a.can_start(c, s.ai) { return }
+            if c.settings.ask_ai_cli != a.cli { patch(mut out, desk.SettingsPatch { ask_ai_cli: .Some(a.cli.clone()) }) }
+            out.want(.Dock { pane: .AskAi { ns: a.ns.clone(), cli: a.cli.clone(), prompt: a.prompt.text(), title: a.scope.tab() } })
+            // A cancelled dialog keeps the list.
+            if a.scope.from_list { out.want(.AiList { list: [] }) }
+            s.ask = .None
+            return
+        }
+    }
+    s.ask = .Some(a)
+}
+
+fn draw_ask(s: State, a: Ask, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(ASK_W, c.w - 32.0)
+    let inner = w - 42.0
+    overlay(mut v, t, "ask", w, .Hug, .None, "Ask AI", ask(.Close)) { mut v =>
+        v.key(.Enter, if front.on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }, ask(.Start))
+        v.col("all", ui.Box { h: .Hug, max_h: c.h - 50.0, style: v.style(ui.Style { pad: ui.Insets.xy(21.0, 19.0), ..ui.Style.plain() }) }) { mut v =>
+            v.col("in", ui.Box { h: .Hug }) { mut v =>
+                v.text("title", look.cut(mut v, "Ask AI about ${a.scope.title()}", inner, ui.Font.sized(look.MD, look.BOLD)), v.style(look.ink(look.MD, look.BOLD, t.text)))
+                v.describe_heading()
+                room(mut v, "g0", 2.0)
+                if !a.scope.cluster.is_empty() {
+                    v.row("on", ui.Box { h: .Fixed { pt: 17.4 }, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("t", "on", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                        bits.cluster_label(c, mut v, "cluster", a.scope.cluster, "", look.ink(look.SM, look.REGULAR, t.muted))
+                    }
+                    room(mut v, "g1", 12.0)
+                }
+                let blocked = start_blocked(c.mode(), a.scope.cluster)
+                if !blocked.is_empty() {
+                    warning(mut v, t, "blocked", blocked, inner, "")
+                    v.row("buttons", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v => look.button(mut v, t, "close", "Close", "", look.ButtonSpec { h: 24.0 }, ask(.Close)) }
+                } else if s.ai is .Some(found) {
+                    if found.found.is_empty() { ask_none(mut v, t, found, inner) } else { ask_form(s, a, found, c, mut v, inner) }
+                } else { say(mut v, "looking", "Looking for AI CLIs on PATH…", look.BASE, t.muted) }
+            }
+        }
+    }
+    if a.menu && s.ai is .Some(found) && c.rect(ask_body().child("cli").child("pick")) is .Some(r) {
+        let list: Vec<(str, bool)> = []
+        let at: u64 = 0
+        for i in 0..found.found.len() {
+            list.push((found.found[i].label.clone(), false))
+            if found.found[i].id == a.cli { at = i }
+        }
+        choices(c, mut v, r, list, at, a.lit, { m => ask(.Pick { m: m.clone() }) })
+    }
+}
+
+/// A text in an amber frame, 8 points before what follows; `docs` is a link to the docs at its end.
+fn warning(mut v: ui.View<Msg>, t: look.Theme, key: str, text: str, w: f32, docs: str) {
+    v.col(key, ui.Box { h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), ..ui.Style.plain() }) }) { mut v => bits.code_text_link(mut v, "t", text, w - 18.0, look.BASE, t.text, 19.0, false, docs, { mut v => bits.inline_link(mut v, docs, look.BASE, t.accent, ask(.Docs)) }) }
+    room(mut v, "after-$key", 8.0)
+}
+
+fn told(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, ink: ui.Color) {
+    bits.code_text(mut v, key, text, w, size, ink, if size == look.BASE { 19.0 } else { 17.4 }, false)
+    room(mut v, "after-$key", if size == look.BASE { 8.0 } else { 6.0 })
+}
+
+fn ask_none(mut v: ui.View<Msg>, t: look.Theme, found: AiSetup, w: f32) {
+    told(mut v, "none", "No AI CLI was found on PATH. Ask AI starts one you already have, signed in with your own account; nauvi installs nothing.", w, look.BASE, t.text)
+    told(mut v, "install", "Install one of these, then open Ask AI again:", w, look.BASE, t.muted)
+    for m in found.missing {
+        v.row(m.id, ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 5.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+            v.text_box("dot", "•", .Fixed { pt: 9.0 }, .Hug, v.style(look.ink(look.LG, look.REGULAR, t.text)))
+            v.text("label", m.label, v.style(look.ink(look.BASE, look.BOLD, t.text)))
+            v.text("install", m.install, v.style(look.ink(look.SM, look.MONO, t.text)))
+        }
+    }
+    room(mut v, "g2", 8.0)
+    if !found.custom_error.is_empty() { warning(mut v, t, "custom", found.custom_error, w, "") }
+    told(mut v, "own", "Or set your own command in Settings, AI.", w, look.BASE, t.muted)
+    v.row("buttons", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        room(mut v, "in", 3.0)
+        link(mut v, t, "docs", "AI assistants and nauvi", look.SM, false, ask(.Docs))
+        v.space()
+        look.button(mut v, t, "settings", "Settings…", "", look.ButtonSpec { h: 24.0 }, ask(.Settings))
+        look.button(mut v, t, "close", "Close", "", look.ButtonSpec { h: 24.0, kind: .Primary }, ask(.Close))
+    }
+}
+
+/// The prompt shows at least 8 lines, and grows with its text up to 12; past that it scrolls.
+fn prompt_h(a: Ask, c: front.Ctx) -> f32 { std.num.max(8u64, std.num.min(12u64, a.prompt.row_count())).to_f32() * c.settings.editor_font_size.to_f32() * 1.5 + 9.0 }
+
+fn ask_form(_s: State, a: Ask, found: AiSetup, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let small = v.style(look.ink(look.SM, look.REGULAR, t.muted))
+    let labels: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..found.found.len() {
+        labels.push(found.found[i].label.clone())
+        if found.found[i].id == a.cli { at = i }
+    }
+    let it = found.found[at].clone()
+    v.row("cli", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("t", "CLI", .Fixed { pt: 32.0 }, .Hug, small)
+        select_box(mut v, t, "pick", "AI CLI", labels, at, ask(.Menu))
+        v.text("path", look.cut(mut v, it.path, w - 208.0, ui.Font.sized(look.XS, look.MONO)), v.style(look.ink(look.XS, look.MONO, t.muted)))
+        look.tip(mut v, it.path)
+    }
+    room(mut v, "g2", 10.0)
+    v.text("about", "Prompt (you can edit it; it is sent when the CLI starts)", small)
+    room(mut v, "g3", 4.0)
+    v.col("prompt", ui.Box { h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(if a.prompt.focused { t.accent } else { t.border }), radius: 6.0, pad: ui.Insets.all(1.0), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        // On the ground of a field, not of an editor.
+        let c = front.Ctx { theme: look.Theme { code_bg: t.bg_raised, ..t }, ..c.clone() }
+        v.scope("ed", { move m => ask(.Prompt { m: move m }) }) { mut v => code.draw(a.prompt, c, mut v, "box", "Prompt", w - 2.0, prompt_h(a, c)) }
+    }
+    room(mut v, "g4", 10.0)
+    let (note, bad) = found.note(a.cli)
+    if !note.is_empty() { if bad { warning(mut v, t, "note", note, w, "") } else { told(mut v, "note", note, w, look.BASE, t.muted) } }
+    if !found.nauvi {
+        warning(mut v, t, "no-nauvi", "The nauvi CLI is not on PATH, so the assistant can use kubectl but not `nauvi problems`, `nauvi logs` or `nauvi yaml`.", w, "How to install the nauvi CLI")
+    }
+    bits.code_text_link(mut v, "caveat", "Runs ${it.label} in a local terminal with this cluster's kubeconfig; your CLI asks before it runs commands.", w, look.SM, t.muted, 17.4, false, if a.more { "" } else { "Details" }, { mut v => bits.inline_link(mut v, "Details", look.SM, t.accent, ask(.More)) })
+    if a.more {
+        room(mut v, "g5", 6.0)
+        told(mut v, "more1", "The CLI gets a shell with this cluster's kubeconfig, and no MCP server. What it runs there (`kubectl`, `nauvi`, `helm`…) is allowed or refused by your CLI's own approval prompts, not by nauvi, as in a local terminal: the skill is not read-only.", w, look.SM, t.muted)
+        told(mut v, "more2", "Your CLI and its provider decide what leaves this machine, as in any terminal. When the CLI exits, the tab is your shell.", w, look.SM, t.muted)
+    } else { room(mut v, "g5", 8.0) }
+    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 12.0 } }) { mut v =>
+        look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 24.0 }, ask(.Close))
+        look.button(mut v, t, "start", "Start ${it.label}", "", look.ButtonSpec { h: 24.0, kind: .Primary, disabled: a.prompt.text().trim().is_empty() }, ask(.Start))
+        look.tip(mut v, "Start (${if front.on_mac() { "Cmd" } else { "Ctrl" }}+Enter)")
+    }
+}
+
+const AI_LIST_W: f32 = 380.0
+
+/// The objects collected for Ask AI, under the header's button.
+fn draw_ai_list(c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let list = c.ai_list()
+    let gap: f32 = if c.w <= 1180.0 { 8.0 } else { 12.0 }
+    v.stack("ai-list", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Want { w: .AiOpen { on: false } })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(.Want { w: .AiOpen { on: false } })
+        v.decorative()
+        // Three square buttons are right of the one it belongs to.
+        v.col("place", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 39.5, right: 12.0 + 3.0 * (26.0 + gap) } }) { mut v =>
+            let frame = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 6.0, pad: ui.Insets { left: 13.0, top: 11.0, right: 13.0, bottom: 13.0 }, shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, fade_enter: true, ..ui.Style.plain() })
+            v.col("card", ui.Box { w: .Fixed { pt: AI_LIST_W }, h: .Hug, gap: 8.0, style: frame }) { mut v =>
+                v.describe_dialog()
+                v.describe_pane_title("Ask AI list")
+                v.row("head", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("t", "Ask AI list", v.style(look.ink(look.BASE, look.BOLD, t.text)))
+                    v.describe_heading()
+                    v.text("n", "${list.len()} of ${front.AI_LIST_MAX}", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                }
+                say(mut v, "note", "Names and reasons only: the AI looks up the rest itself.", look.XS, t.muted)
+                let tall: f32 = 2.0
+                for i in 0..list.len() { tall += ai_row_h(list[i]) + if i > 0 { 1.0 } else { 0.0 } }
+                v.scroll("items", ui.Box { h: .Fixed { pt: std.num.min(320.0f32, tall) }, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.all(1.0), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                    for i in 0..list.len() {
+                        if i > 0 { look.rule(mut v, "line$i", t.border, true) }
+                        ai_row(c, list, i, mut v)
+                    }
+                }
+                v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                    look.button(mut v, t, "clear", "Clear", "", look.ButtonSpec { h: 24.0 }, .Want { w: .AiList { list: [] } })
+                    look.button(mut v, t, "ask", "Ask AI about ${if list.len() == 1 { "it" } else { "these ${list.len()}" }}", "", look.ButtonSpec { h: 24.0, kind: .Ai, icon: .Some(.Sparkles) }, .AskList)
+                }
+            }
+        }
+    }
+}
+
+fn ai_row_h(o: front.AiObject) -> f32 { if o.issue.is_empty() { 30.0 } else { 36.0 } }
+
+fn ai_row(c: front.Ctx, list: Vec<front.AiObject>, i: u64, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let o = list[i].clone()
+    let name = subject_of(o)
+    v.row_ix(i, ui.Box { h: .Fixed { pt: ai_row_h(o) }, align: .Center, gap: 6.0, pad: ui.Insets { left: 8.0, right: 4.0 } }) { mut v =>
+        v.col("what", ui.Box { h: .Hug }) { mut v =>
+            v.text("name", look.cut(mut v, name, 308.0, ui.Font.sized(look.SM, look.REGULAR)), v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            look.tip(mut v, name)
+            if !o.issue.is_empty() { v.text("why", issue_short(o.issue, o.how), v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+        }
+        let rest: Vec<front.AiObject> = []
+        for k in 0..list.len() { if k != i { rest.push(list[k].clone()) } }
+        v.row("x", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(.Want { w: .AiList { list: rest } })
+            v.describe_click_label("Remove $name from the list")
+            look.tip(mut v, "Remove from the list")
+            look.icon(mut v, "icon", .Close, 13.0, t.muted)
+        }
+    }
+}
