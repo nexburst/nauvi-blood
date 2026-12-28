@@ -25,8 +25,8 @@ pub fn Desk.update(d: Desk, patch: SettingsPatch) -> Settings {
 /// Changes with every change of the settings, by any window.
 pub fn Desk.revision(d: Desk) -> u64 { d.settings.with { mut k => k.changes } }
 
-/// Something is not in the files yet; a write is due [[SAVE_DELAY_MS]] after the last change.
-pub fn Desk.unsaved(d: Desk) -> bool { d.settings.with { mut k => k.changes != k.saved || k.memory_changed } }
+/// Something is not in the files yet, or in the log; a write is due [[SAVE_DELAY_MS]] after the last change.
+pub fn Desk.unsaved(d: Desk) -> bool { !d.lines.with { mut all => all.is_empty() } || d.settings.with { mut k => k.changes != k.saved || k.memory_changed } }
 
 /// What was remembered under each key.
 pub fn Desk.memory(d: Desk) -> std.Map<str, str> { d.settings.with { mut k => k.memory.items.clone() } }

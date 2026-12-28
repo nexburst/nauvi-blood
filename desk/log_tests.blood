@@ -1,0 +1,92 @@
+namespace desk
+
+test "credentials are masked, prose stays" {
+    let cases: Vec<(str, str)> = [
+        ("Authorization: Bearer abc.def-123", "Authorization: Bearer [redacted]")
+        ("basic dXNlcjpwYXNz", "basic [redacted]")
+        ("token=s3cr3t-value", "token=[redacted]")
+        ("password: hunter2", "password: [redacted]")
+        ("{\"client-key-data\":\"LS0tLS1CRUdJTg==\"}", "{\"client-key-data\":\"[redacted]\"}")
+        ("--token abcdef", "--token [redacted]")
+        ("proxy https://me:pw@proxy.example:3128/x", "proxy https://[redacted]@proxy.example:3128/x")
+        ("AWS_SECRET_ACCESS_KEY=xyz", "AWS_SECRET_ACCESS_KEY=[redacted]")
+        ("access_token: ya29.abc", "access_token: [redacted]")
+        ("api-key=k1", "api-key=[redacted]")
+        ("the secret token=abc", "the secret token=[redacted]")
+        ("got eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl back", "got [redacted] back")
+        ("key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabcd\n-----END RSA PRIVATE KEY-----\ndone", "key:\n[redacted]\ndone")
+        // Cut off before its END line: the rest goes too.
+        ("x -----BEGIN CERTIFICATE-----\nMIIB", "x [redacted]")
+    ]
+    for t in ["the token expired", "Secret demo/db was deleted", "could not refresh the token for context kind", "window main reloaded; its session starts over", "nauvi 0.1.0 (abc1234) on Linux", "Secrets are listed without their values", "WARN nauvi::exec_credentials: the plugin exited"] { cases.push((t.clone(), t.clone())) }
+    for (raw, want) in cases {
+        let got = redact(raw)
+        assert got == want
+        assert redact(got) == got
+    }
+}
+
+test "an event is one line" {
+    // A cluster's message with a line break cannot forge a line.
+    let line = event_line("WARN nauvi: watch failed: boom\n2026-11-16T10:00:01Z  INFO nauvi: forged\r\n")
+    assert line == "WARN nauvi: watch failed: boom 2026-11-16T10:00:01Z  INFO nauvi: forged\n"
+    assert event_line("a\u{202E}b\u{2066}c\u{2069}d\u{2028}e\u{2029}f\u{85}g\n") == "a b c d e f g\n"
+    assert !event_line("key -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- done\n").contains("abc")
+    let long = event_line("é".repeat(LOG_LINE_MAX))
+    assert long.len() <= LOG_LINE_MAX && long.ends_with("…\n")
+    // A token split by a character that draws nothing.
+    let split = event_line("auth failed: Bearer\u{200B}abcdefgh12345678 rejected\n")
+    assert !split.contains("abcdefgh12345678") && split.contains("rejected")
+    assert !event_line("token\u{200B}= s3cr3tvalue\n").contains("s3cr3tvalue")
+}
+
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.mode & 0o777, .Err(_) => 0 } }
+
+test "the log is rotated at its size, keeps two and is private" { provide { std.sys.Host } {
+    let base = scratch_dir()
+    let dir = std.path.join(base, "logs")
+    defer { let _ = try std.sys.Fs.remove_tree(base) }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(log_path(dir, 0), std.bytes.of_str("old\n"))?
+    let st = LogState {}
+    let line = "x".repeat(1024 * 1024)
+    for _ in 0..9 { append_log(dir, [line.clone()], mut st)? }
+    assert std.sys.Fs.list(dir)?.len() == LOG_KEEP + 1
+    for n in 0..LOG_KEEP + 1 {
+        assert std.sys.Fs.stat(log_path(dir, n))?.len <= LOG_MAX
+        assert mode_of(log_path(dir, n)) == 0o600
+    }
+    assert mode_of(dir) == 0o700
+    append_log(dir, ["y".repeat(LOG_MAX + 10)], mut st)?
+    assert std.sys.Fs.stat(log_path(dir, 0))?.len == LOG_MAX
+} }
+
+test "a log that cannot be rotated stops at the hard size and goes on after" { provide { std.sys.Host } {
+    let dir = scratch_dir()
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let st = LogState {}
+    // Folders with something in them stand where the older logs go.
+    for n in 1..LOG_KEEP + 1 {
+        std.sys.Fs.make_dir_all(log_path(dir, n))?
+        std.sys.Fs.write("${log_path(dir, n)}/keep", std.bytes.of_str("x"))?
+    }
+    for _ in 0..20 { append_log(dir, ["x".repeat(300 * 1024), "x".repeat(300 * 1024)], mut st)? }
+    let len = std.sys.Fs.stat(log_path(dir, 0))?.len
+    assert len > LOG_MAX && len <= LOG_HARD_MAX
+    assert std.text.split(std.sys.Fs.read_text(log_path(dir, 0))?, "lines are dropped").len() == 2
+    for n in 1..LOG_KEEP + 1 { std.sys.Fs.remove_tree(log_path(dir, n))? }
+    append_log(dir, ["after\n"], mut st)?
+    assert std.sys.Fs.read_text(log_path(dir, 0))? == "after\n"
+} }
+
+test "what is said is written, masked" { provide { std.sys.Host } {
+    let dir = scratch_dir()
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let d = Desk.open(dir, .None)
+    defer d.close()
+    d.log(.Warn, "it said token=abc")
+    assert d.unsaved()
+    d.write_log()
+    assert !d.unsaved()
+    assert std.sys.Fs.read_text(std.path.join(dir, "logs/nauvi.log"))?.ends_with("  WARN nauvi: it said token=[redacted]\n")
+} }
