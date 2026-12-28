@@ -1,21 +1,21 @@
 """Layer 2, port-forwards: the memory and the time of many connections through one `port-forward`.
 
-    forwards.py RUST_NAUVI BLOOD_NAUVI KIND_KUBECONFIG [OUT.json]     (ROUNDS=5, CONNECTIONS=100, BYTES=2000)
+    forwards.py RUST_NAUVI BLOOD_NAUVI KIND_KUBECONFIG [OUT.json]     (ROUNDS=5, CONNECTIONS=100, BYTES="2000 200000")
 
 `off` opens one upgrade per connection, as a server without multiplexing makes both do; `auto` puts all on one. Each
 connection sends BYTES to an echo in a pod, reads them back and stays open; then the memory of the program is read.
 It makes the namespace nb-forwards and deletes it."""
-import json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
+import itertools, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
 import measure
 from backend import footprint
 
 ROUNDS, MANY = int(os.environ.get("ROUNDS", 5)), int(os.environ.get("CONNECTIONS", 100))
-BYTES = int(os.environ.get("BYTES", 2000))
+SIZES = [int(n) for n in os.environ.get("BYTES", "2000 200000").split()]
 POD = """{apiVersion: v1, kind: Pod, metadata: {name: echo, namespace: nb-forwards}, spec: {terminationGracePeriodSeconds: 0, containers: [
 {name: echo, image: "busybox:1.36", command: [tcpsvd, -b, "300", -c, "300", 0.0.0.0, "7000", cat], ports: [{containerPort: 7000}]}]}}"""
 
 
-def run(program, kube, home, mode):
+def run(program, kube, home, mode, size):
     env = {**({"MallocStackLogging": "1"} if "malloc_history" in os.environ.get("LOOK", "") else {}), "HOME": home, "PATH": "/usr/bin:/bin", "KUBECONFIG": kube, "NAUVI_PORT_FORWARD_MULTIPLEX": mode}
     p = subprocess.Popen([program, "port-forward", "-n", "nb-forwards", "echo", "0:7000"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     port = 0
@@ -23,7 +23,7 @@ def run(program, kube, home, mode):
         port = port or int(re.match(r"Forwarding from 127.0.0.1:(\d+)", line).group(1))
         if "served by" in line:
             break
-    said, open_, bad = os.urandom(BYTES), [], []
+    said, open_, bad = os.urandom(size), [], []
 
     def one():
         try:
@@ -71,17 +71,17 @@ def main(rust, blood, kube, out=None):
         k("apply", "-f", "-", input=POD)
         k("-n", "nb-forwards", "wait", "pod/echo", "--for=condition=Ready", "--timeout=60s")
         with tempfile.TemporaryDirectory() as home:
-            for mode in os.environ.get("MODES", "off auto").split():
-                got = measure.turns(ROUNDS, list(programs), lambda p: run(programs[p], kube, home, "" if mode == "auto" else mode))
+            for size, mode in itertools.product(SIZES, os.environ.get("MODES", "off auto").split()):
+                got = measure.turns(ROUNDS, list(programs), lambda p: run(programs[p], kube, home, "" if mode == "auto" else mode, size))
                 if len(programs) == 1:
                     print(mode, {f: round(sorted(r[f] for r in next(iter(got.values())))[ROUNDS // 2], 1) for f in ("wall", "held", "peak", "cpu")})
                     continue
                 row = {"case": mode, "connections": MANY, "rounds": ROUNDS, **{f: measure.summary(got, f) for f in ("wall", "held", "peak", "cpu")},
-                       "bytes": BYTES, "failed": {p: sum(r["failed"] for r in got[p]) for p in got}}
+                       "bytes": size, "failed": {p: sum(r["failed"] for r in got[p]) for p in got}}
                 rows.append(row)
                 for f, unit in (("wall", "ms"), ("cpu", "ms"), ("held", "MB"), ("peak", "MB")):
                     r = row[f]
-                    print(f"{mode:<5}{f:<5} rust {r['rust']:8.1f}  blood {r['blood']:8.1f} {unit}  blood/rust {r['ratio']:.2f} [{r['low']:.2f}, {r['high']:.2f}]  rust/rust {r['control']:.2f}", flush=True)
+                    print(f"{size:<7}{mode:<5}{f:<5} rust {r['rust']:8.1f}  blood {r['blood']:8.1f} {unit}  blood/rust {r['ratio']:.2f} [{r['low']:.2f}, {r['high']:.2f}]  rust/rust {r['control']:.2f}", flush=True)
     finally:
         k("delete", "ns", "nb-forwards", "--wait=false")
     if out:

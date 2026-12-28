@@ -41,6 +41,14 @@ def main():
         out += ["## 2. Command line", "", f"Whole runs, from start to exit. The binary is {s['rust'] / 1e6:.1f} MB in Rust and {s['blood'] / 1e6:.1f} MB in Blood. \"kind\" is a real cluster on this machine, the rest a server with recorded answers.", ""]
         for f, title, unit in (("wall", "Time", "ms"), ("cpu", "CPU", "ms"), ("rss", "Peak memory", "MB")):
             out += [f"{title}:", "", HEAD, *(line(f"`{r['case']}`", r[f], unit) for r in cli["rows"]), ""]
+    if forwards := load("forwards"):
+        out += ["### 100 port-forwards at once", "",
+                "One `nauvi port-forward` with 100 connections open, each of which has sent a text through an echo in a pod of the kind cluster and read it back. "
+                "\"One each\" is a server that takes one connection per upgrade (or multiplexing turned off), \"shared\" puts them all on one.", "", HEAD]
+        for r in forwards:
+            where = f"{r['bytes']:,} bytes, {'one each' if r['case'] == 'off' else 'shared'}"
+            out += [line(f"{where}: {label}", r[f], unit) for f, label, unit in (("wall", "time", "ms"), ("cpu", "CPU", "ms"), ("held", "memory with all open", "MB"), ("peak", "peak memory", "MB"))]
+        out += [""]
     if backend := load("backend"):
         out += ["## 3. Backend of the app", "", "Without its window. The original writes each batch of rows as JSON for its web view, and that is in its time; the port has no second process to write for.", "", HEAD]
         for r in backend:
@@ -51,7 +59,7 @@ def main():
         out += [""]
     if app := load("app"):
         s = app["size"]
-        out += ["## 4. The whole app with its window", "", f"The bundle is {s['rust'] / 1e6:.0f} MB in Rust and {s['blood'] / 1e6:.0f} MB in Blood. Memory and CPU count WebKit's processes for the app that started them.", "", HEAD]
+        out += ["## 4. The whole app with its window", "", f"The bundle is {s['rust'] / 1e6:.0f} MB in Rust and {s['blood'] / 1e6:.0f} MB in Blood. Memory and CPU count WebKit's processes for the app that started them. The CPU at rest is taken over 3 seconds; the port draws its window again only every 15 seconds while nothing on it moves (about 15 ms of CPU), which those 3 seconds may miss.", "", HEAD]
         out += [line(f"{r['case'].split()[1]} pods: {label}", r[f], unit) for r in app["rows"] for f, label, unit in APP]
         out += [""]
     open(f"{HERE}/README.md", "w").write("\n".join(out))
