@@ -1,0 +1,8 @@
+/// How nauvi looks: the colours of both themes, the type scale, the icon set and the small controls every view uses.
+Package {
+    name: "look"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

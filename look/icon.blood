@@ -1,0 +1,34 @@
+/// Draws one icon of the set: round strokes on a 24x24 grid, like `Icon.svelte`.
+namespace look
+
+/// `size` is 14, 16 or 20 in nauvi; the stroke is 1.8 units of the grid.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, i: Icon, size: f32, color: ui.Color) {
+    icon_turned(mut v, key, i, size, color, false)
+}
+
+/// `quarter` turns it 90 degrees clockwise (the chevron of an open row).
+pub fn icon_turned<Msg>(mut v: ui.View<Msg>, key: str, i: Icon, size: f32, color: ui.Color, quarter: bool) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => icon_paint(mut c, i, 0.0, 0.0, size, color, quarter) }
+}
+
+/// Paints into a canvas that is already open, with its top left at `x`, `y`.
+pub fn icon_paint(mut c: ui.canvas.Ctx, i: Icon, x: f32, y: f32, size: f32, color: ui.Color, quarter: bool) {
+    let k = size / 24.0
+    let st = ui.canvas.StrokeStyle { width: 1.8 * k, ink: color, caps: ui.CAP_ROUND }
+    let (at, end) = i.span()
+    while at < end {
+        if ICON_DATA[at.to_u64()] == 0.0 {
+            c.line(icon_pt(at + 1, x, y, k, quarter), icon_pt(at + 3, x, y, k, quarter), st)
+            at += 5
+        } else {
+            c.quad_bezier(icon_pt(at + 1, x, y, k, quarter), icon_pt(at + 3, x, y, k, quarter), icon_pt(at + 5, x, y, k, quarter), st)
+            at += 7
+        }
+    }
+}
+
+priv fn icon_pt(at: u32, x: f32, y: f32, k: f32, quarter: bool) -> ui.canvas.Pt {
+    let px = ICON_DATA[at.to_u64()]
+    let py = ICON_DATA[at.to_u64() + 1]
+    if quarter { ui.canvas.Pt.new(x + (24.0 - py) * k, y + px * k) } else { ui.canvas.Pt.new(x + px * k, y + py * k) }
+}
