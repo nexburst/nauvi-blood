@@ -23,9 +23,9 @@ CASES = [
     ("kind: get pods", "kind", ["get", "pods", "-A"], True),
     ("kind: describe pod", "kind", ["describe", "pod", "multi", "-n", "demo"], True),
     ("kind: yaml deployment", "kind", ["yaml", "deployment/web", "-n", "demo"], True),
-    ("kind: logs", "kind", ["logs", "multi", "-n", "demo", "--tail", "100"], True),
-    ("kind: top pods", "kind", ["top", "pods", "-A"], True),
-    ("kind: exec", "kind", ["exec", "multi", "-n", "demo", "--", "true"], True),
+    ("kind: logs", "kind", ["logs", "multi", "-n", "demo", "-c", "app", "--tail", "100"], True),
+    ("kind: top pods", "kind", ["top", "pods"], True),
+    ("kind: exec", "kind", ["exec", "multi", "-n", "demo", "-c", "app", "--", "true"], True),
 ]
 
 
