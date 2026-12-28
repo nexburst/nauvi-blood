@@ -1,0 +1,101 @@
+/// The live table of one kind.
+namespace sheet
+
+const ROW_H: f32 = 28.0
+
+pub struct State {
+    kind: str = ""
+    rows: Map<str, res.ResourceRow> = Map.new()
+    /// The keys of the rows, as shown.
+    shown: Vec<str> = []
+    live: bool = false
+    error: str = ""
+    roll: look.Roll = look.Roll {}
+    picked: str = ""
+}
+
+pub enum Msg {
+    Open { kind: str }
+    Got { out: res.Output<res.ResourceRow> }
+    Failed { error: str }
+    Rolled { by: look.Rolled }
+    Pick { key: str }
+}
+
+pub enum Job { Watch { kind: res.ResourceKind, ns: str } }
+
+
+
+/// Does a job on a thread of its own.
+pub fn run(move job: Job, d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online } {
+    match move job {
+        .Watch { kind, ns } => {
+            match move (try d.client()) {
+                .Ok(c) => {
+                    let prober = kube.Prober.for_server(c.twin(), "")
+                    if (try res.watch_resource(c, prober, kind, ns, { o => say(.Got { out: o.clone() }) })) is .Err(e) { say(.Failed { error: kube.Error.Net { error: e.clone() }.message() }) }
+                    prober.release()
+                    c.close()
+                }
+                .Err(e) => say(.Failed { error: e.message() })
+            }
+        }
+    }
+}
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Open { kind } => {
+            s = State { kind: kind.clone() }
+            if c.kinds.find_index({ k => k.id == kind }) is .Some(i) { out.stream("table", .Watch { kind: c.kinds[i].clone(), ns: "" }) }
+        }
+        .Got { out: .Batch { batch } } => {
+            let res.Batch { snapshot, applied, deleted } = batch
+            if snapshot { s.rows.clear() }
+            for r in move applied { s.rows.insert(r.key.clone(), r) }
+            for k in deleted { let _ = s.rows.remove(k) }
+            s.shown = s.rows.keys()
+            s.shown.sort()
+        }
+        .Got { out: .State { state } } => s.live = state is .Live
+        .Failed { error } => s.error = move error
+        .Rolled { by } => { let _ = s.roll.on(by, s.shown.len(), ROW_H) }
+        .Pick { key } => s.picked = move key
+    }
+}
+
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let at = c.kinds.find_index({ k => k.id == s.kind })
+    v.col("sheet", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        if at is .Some(i) { table(s, c, c.kinds[i], mut v) }
+        if !s.error.is_empty() { v.text("error", s.error, v.style(look.ink(look.BASE, look.REGULAR, t.error_text))) }
+    }
+}
+
+fn table(s: State, c: front.Ctx, kind: res.ResourceKind, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let n = kind.columns.len()
+    let w = 1000.0 / n.to_f32()
+    let head = v.style(look.ink(look.SM, look.MEDIUM, t.muted))
+    let body = look.ink(look.BASE, look.REGULAR, t.text)
+    let line = v.style(ui.Style.plain().with_bg(t.border))
+    v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+        for i in 0..n { v.text_box("h$i", kind.columns[i].label, .Fixed { pt: w }, .Hug, head) }
+    }
+    v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+    look.rows(mut v, "rows", s.roll, s.shown.len(), ROW_H, c.h, { by => .Rolled { by } }) { mut v, i =>
+        let key = s.shown[i]
+        if s.rows.get_view(key) is .Some(row) {
+            let on = key == s.picked
+            v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, style: v.style(ui.Style { bg: if on { .Some(t.accent_soft) } else { .None }, hover_bg: .Some(t.bg_hover), ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.Pick { key: key.clone() })
+                for k in 0..n {
+                    if k < row.cells.len() {
+                        v.text_box("c$k", look.cut(mut v, row.cells[k], w - 16.0, body.font), .Fixed { pt: w }, .Hug, v.style(body))
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+/// The app's shared state. Jobs of any thread use it at once.
+namespace desk
+
+pub struct Desk {
+    kubeconfig: Option<str>
+    context: Option<str>
+    priv base: std.sync.Mutex<Vec<kube.Client>>
+}
+
+pub fn Desk.new(kubeconfig: Option<str>, context: Option<str>) -> Desk {
+    Desk { kubeconfig: kubeconfig.clone(), context: context.clone(), base: std.sync.Mutex.new<Vec<kube.Client>>([]) }
+}
+
+/// A client of the caller's own on the shared login.
+pub fn Desk.client(d: Desk) -> kube.Client needs { kube.Online } fails { kube.Error } {
+    d.base.with { mut have =>
+        if have.is_empty() {
+            let logins = kube.Logins.new()
+            defer logins.release()
+            have.push(kube.connect(kube.ConnectOptions { kubeconfig: d.kubeconfig.clone(), context: d.context.clone() }, logins)?)
+        }
+        have[0].twin()
+    }
+}
+
+pub fn Desk.close(move d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Desk { kubeconfig: _, context: _, base } = d
+    for c in move (base.into_inner()) { c.close() }
+}

@@ -1,0 +1,62 @@
+namespace gallery
+
+@derive(Copy, Eq)
+pub enum Msg { None, N { i: u64 } }
+
+pub struct State { dark: bool = true, menu: bool = true, dialog: bool = false, field: ui.TextField = ui.TextField {} }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = look.Theme.of(s.dark)
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style.plain().with_bg(t.bg)) }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                look.button(mut v, t, "a", "Columns", "", look.ButtonSpec { icon: .Some(.Sliders) }, .None)
+                look.button(mut v, t, "b", "Active", "", look.ButtonSpec { kind: .Accent }, .None)
+                look.button(mut v, t, "c", "Apply", "", look.ButtonSpec { kind: .Primary }, .None)
+                look.button(mut v, t, "d", "Delete 2…", "", look.ButtonSpec { kind: .Danger }, .None)
+                look.button(mut v, t, "e", "Delete", "", look.ButtonSpec { kind: .DangerFill }, .None)
+                look.button(mut v, t, "f", "Logs", "", look.ButtonSpec { kind: .Ghost, icon: .Some(.Logs) }, .None)
+                look.button(mut v, t, "g", "Ask AI", "", look.ButtonSpec { kind: .Ai, icon: .Some(.Sparkles) }, .None)
+                look.button(mut v, t, "h", "Disabled", "", look.ButtonSpec { kind: .Primary, disabled: true }, .None)
+                look.icon_button(mut v, t, "i", .Settings, "Settings", false, .None)
+                look.icon_button(mut v, t, "j", .Bell, "Notifications", true, .None)
+                look.check(mut v, t, "k", "Pick", true, false, .None)
+                look.check(mut v, t, "l", "Pick", false, true, .None)
+                look.check(mut v, t, "m", "Pick", false, false, .None)
+                look.pill(mut v, t, "n", "12", t.red)
+                look.pill(mut v, t, "o", "Live", t.green)
+                look.kbd(mut v, t, "p", "Ctrl+K")
+            }
+            look.input(mut v, t, "in", "Filter", s.field, .Fixed { pt: 260.0 }, 30.0, { move _x => .None })
+            look.section(mut v, t, "sec", "Problem groups", "3")
+            look.card(mut v, t, "card") { mut v =>
+                for i in 0..3u64 {
+                    if i > 0 { look.rule(mut v, "r$i", t.border, true) }
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 40.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("t", "Row $i", v.style(look.ink(look.BASE, look.REGULAR, t.text))) }
+                }
+            }
+        }
+        if s.menu {
+            look.menu(mut v, t, "menu", look.Spot { x: 700.0, y: 120.0 }, ui.Size { w: 1280.0, h: 800.0 }, [
+                look.Item { label: "Open", hint: "Enter", icon: .Some(.File) }, look.Item { label: "Logs", hint: "L", icon: .Some(.Logs), checked: true },
+                look.Item { label: "Restart", denied: "not allowed" }, look.Item { label: "Delete…", danger: true, apart: true },
+            ], .Some(1), .None, { i => .N { i } })
+        }
+        if s.dialog {
+            look.dialog(mut v, t, "dlg", "Delete pod web-1?", 420.0, .None) { mut v =>
+                v.text("b", "This cannot be undone.", v.style(look.ink(look.BASE, look.REGULAR, t.muted)))
+                v.row("act", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    look.button(mut v, t, "no", "Cancel", "", look.ButtonSpec {}, .None)
+                    look.button(mut v, t, "yes", "Delete", "", look.ButtonSpec { kind: .DangerFill }, .None)
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let light = std.os.args().contains("--light")
+        ui.app.run("gallery", 1280.0, 420.0, State { dark: !light, dialog: std.os.args().contains("--dialog") }, draw, { (mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) -> () => {} })
+    }
+}

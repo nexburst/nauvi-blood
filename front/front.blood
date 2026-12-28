@@ -1,0 +1,93 @@
+/// The contract between the window (`win`) and its views. A view is a package with four things:
+///
+/// - `State`, what it remembers, and `Msg`, what can happen in it;
+/// - `Job`, work off the UI thread, and `run(job, desk, say)`, which does it and says any number of `Msg`;
+/// - `on(mut s, msg, c, mut out)`, which changes the state and asks for more through `out`;
+/// - `draw(s, c, mut v)`, which shows it. It runs on the UI thread and never waits.
+namespace front
+
+/// What the views read about the window they are in.
+pub struct Ctx {
+    theme: look.Theme = look.Theme.night()
+    /// Milliseconds since 1970, once per second: ages are counted from it.
+    now_ms: i64 = 0
+    /// The cluster shown: its catalog id, and its context's name.
+    cluster: str = ""
+    cluster_name: str = ""
+    kinds: Vec<res.ResourceKind> = []
+    /// The namespaces to show; none selected means all.
+    namespaces: Vec<str> = []
+    selected: Vec<str> = []
+    /// The size of the window in points.
+    w: f32 = 1280.0
+    h: f32 = 800.0
+}
+
+/// An object of the cluster shown.
+@derive(Eq)
+pub struct Target { kind: res.ResourceRef, ns: str, name: str }
+
+/// What a view asks of the window around it.
+pub enum Want {
+    /// Show another view: a kind's id, or the name of a view of its own.
+    Go { view: str }
+    /// Open an object's panel, on this tab (`""` for the first).
+    Open { target: Target, tab: str }
+    ClosePanel
+    /// Show only these namespaces.
+    Namespaces { list: Vec<str> }
+    /// Put text on the clipboard and say so.
+    Copy { text: str, what: str }
+    /// A line at the top of the view that goes away by itself; `bad` for an error.
+    Notice { text: str, bad: bool }
+    /// Open a web page or a file with the system's app.
+    Browse { url: str }
+}
+
+/// What a view asks for while it handles a message.
+pub struct Out<Msg, Job> {
+    jobs: Vec<Started<Job>> = []
+    stops: Vec<str> = []
+    wants: Vec<Want> = []
+    later: Vec<Later<Msg>> = []
+    focus: Option<ui.Id> = .None
+}
+
+/// A job, and the name of the stream it belongs to (`""`: none).
+pub struct Started<Job> { stream: str, job: Job }
+
+/// A message to send after `ms`.
+pub struct Later<Msg> { ms: u64, msg: Msg }
+
+pub fn Out.new<Msg, Job>() -> Out<Msg, Job> { Out {} }
+
+/// Run a job off the UI thread. It ends by itself.
+pub fn Out.run<Msg, Job>(mut o: Out<Msg, Job>, move job: Job) { o.jobs.push(Started { stream: "", job: move job }) }
+
+/// Run a job that goes on (a watch, a log) under a name. Starting a stream ends the one that had
+/// the name, and nothing it still says arrives.
+pub fn Out.stream<Msg, Job>(mut o: Out<Msg, Job>, name: str, move job: Job) { o.jobs.push(Started { stream: name.clone(), job: move job }) }
+
+/// End a stream.
+pub fn Out.stop<Msg, Job>(mut o: Out<Msg, Job>, name: str) { o.stops.push(name.clone()) }
+
+pub fn Out.want<Msg, Job>(mut o: Out<Msg, Job>, move w: Want) { o.wants.push(move w) }
+
+/// Send yourself a message after `ms`.
+pub fn Out.after<Msg, Job>(mut o: Out<Msg, Job>, ms: u64, move msg: Msg) { o.later.push(Later { ms, msg: move msg }) }
+
+/// Hands what a part asked for to the `Out` of what is around it, in the outer types.
+pub fn Out.adopt<Msg, Job, M, J>(mut o: Out<Msg, Job>, move part: Out<M, J>, msg: (move M) -> Msg, job: (move J) -> Job) {
+    let Out { jobs, stops, wants, later, focus } = part
+    for x in move jobs {
+        let Started { stream, job: j } = x
+        o.jobs.push(Started { stream: move stream, job: job(move j) })
+    }
+    for x in move stops { o.stops.push(move x) }
+    for x in move wants { o.wants.push(move x) }
+    for x in move later {
+        let Later { ms, msg: m } = x
+        o.later.push(Later { ms, msg: msg(move m) })
+    }
+    if focus is .Some(id) { o.focus = .Some(id) }
+}

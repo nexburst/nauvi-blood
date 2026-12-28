@@ -1,0 +1,147 @@
+/// Plays a script against the real app with no window on screen: `--play FILE`. It posts the same events the
+/// system would, so it tests what a person does. One step per line:
+///
+///     quiet                     wait until nothing has happened for 400 ms (at most 15 s)
+///     wait 250                  wait that many ms
+///     size 1280 800
+///     move X Y | click X Y | right X Y | double X Y | drag X Y X2 Y2 | wheel X Y DY
+///     tap root/sheet/head       click the middle of a node, by its path of keys
+///     key cmd+k                 cmd, shift, opt, ctrl; a letter or enter, escape, tab, up, down, left, right, ...
+///     text hello
+///     shot out.png
+namespace win
+
+struct Player {
+    steps: Vec<str>
+    at: u64 = 0
+    /// Not before this time; `quiet` pushes it on.
+    until: u64 = 0
+    quiet_since: u64 = 0
+    give_up: u64 = 0
+}
+
+
+const QUIET_NS: u64 = 400_000_000
+const QUIET_MOST_NS: u64 = 15_000_000_000
+
+fn Player.new(text: str) -> Player {
+    let steps: Vec<str> = []
+    for l in text.lines() { if !l.trim().is_empty() && !l.starts_with("#") { steps.push(l.trim().clone()) } }
+    Player { steps }
+}
+
+/// Does the next step if its time has come. `false`: the script is over, or a step failed (said on stderr).
+fn Player.turn(mut p: Player, mut r: ui.app.Runner<ui.app.Main, Msg>, busy: bool) -> Option<u8> needs { ui.WindowHost, WakePost, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if busy || p.quiet_since == 0 { p.quiet_since = now }
+    if now < p.until { return .None }
+    if p.at >= p.steps.len() { return .Some(0) }
+    let step = p.steps[p.at].clone()
+    let w = words(step, " ")
+    let host = r.window_handle(ui.app.MAIN)
+    match w[0] {
+        "quiet" => {
+            if p.give_up == 0 { p.give_up = now + QUIET_MOST_NS }
+            if now - p.quiet_since < QUIET_NS && now < p.give_up { return .None }
+            p.give_up = 0
+        }
+        "wait" => p.until = now + num(w, 1).to_u64() * 1_000_000
+        "size" => post(host, ui.engine.EV_RESIZE, 0, num(w, 1), num(w, 2))
+        "move" => post(host, ui.engine.EV_MOVE, 0, num(w, 1), num(w, 2))
+        "click" => press(host, 0, num(w, 1), num(w, 2))
+        "right" => press(host, 1 << ui.engine.BUTTON_SHIFT, num(w, 1), num(w, 2))
+        "double" => { press(host, 0, num(w, 1), num(w, 2)); press(host, 0, num(w, 1), num(w, 2)) }
+        "drag" => {
+            post(host, ui.engine.EV_MOVE, 0, num(w, 1), num(w, 2))
+            post(host, ui.engine.EV_DOWN, 0, num(w, 1), num(w, 2))
+            post(host, ui.engine.EV_MOVE, 0, (num(w, 1) + num(w, 3)) / 2.0, (num(w, 2) + num(w, 4)) / 2.0)
+            post(host, ui.engine.EV_MOVE, 0, num(w, 3), num(w, 4))
+            post(host, ui.engine.EV_UP, 0, num(w, 3), num(w, 4))
+        }
+        "wheel" => {
+            post(host, ui.engine.EV_MOVE, 0, num(w, 1), num(w, 2))
+            post(host, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0.0, num(w, 3))
+        }
+        "tap" => {
+            let keys = words(w[1], "/")
+            let id = ui.key(keys[0])
+            for k in 1..keys.len() { id = id.child(keys[k]) }
+            let .Some(at) = spot(mut r, id) else {
+                std.sys.Stdio.eprintln("play: nothing at ${w[1]}")
+                return .Some(1)
+            }
+            press(host, 0, at.0, at.1)
+        }
+        "key" => key(host, w[1])
+        "text" => for ch in step[5..].chars() { let _ = WakePost.post(host, ui.engine.EV_TEXT.to_u64(), 0, 0, ch.to_i64()) }
+        "shot" => {
+            let ok = false
+            let _ = r.with_window(ui.app.MAIN) { mut sh => ok = sh.screenshot(w[1]) }
+            if !ok { std.sys.Stdio.eprintln("play: cannot write ${w[1]}"); return .Some(1) }
+        }
+        _ => { std.sys.Stdio.eprintln("play: what is '$step'?"); return .Some(2) }
+    }
+    p.at = p.at + 1
+    // Let a frame show the step's effect before the next one.
+    let soon = std.sys.Clock.now() + 30_000_000
+    if p.until < soon { p.until = soon }
+    p.quiet_since = std.sys.Clock.now()
+    .None
+}
+
+fn num(w: Vec<str>, i: u64) -> f32 { if i < w.len() { std.num.parse_f32(w[i]) ?? 0.0 } else { 0.0 } }
+
+/// Points are sixteenths in events.
+fn post(host: u64, kind: u32, mods: u32, x: f32, y: f32) needs { WakePost } {
+    let _ = WakePost.post(host, kind.to_u64(), mods.to_u64(), (x * 16.0).to_i64(), (y * 16.0).to_i64())
+}
+
+fn press(host: u64, mods: u32, x: f32, y: f32) needs { WakePost } {
+    post(host, ui.engine.EV_MOVE, 0, x, y)
+    post(host, ui.engine.EV_DOWN, mods, x, y)
+    post(host, ui.engine.EV_UP, mods, x, y)
+}
+
+fn spot(mut r: ui.app.Runner<ui.app.Main, Msg>, id: ui.Id) -> Option<(f32, f32)> {
+    let slot = r.find_slot(ui.app.MAIN)?
+    let w = r.take_slot(slot)?
+    let at = w.session.scene.rect_of(id)
+    r.restore_slot(slot, move w)
+    match at { .Some(b) => .Some((b.x + b.w / 2.0, b.y + b.h / 2.0)), .None => .None }
+}
+
+fn key(host: u64, what: str) needs { WakePost } {
+    let parts = words(what, "+")
+    let mods: u64 = 0
+    for m in parts {
+        if m == "cmd" { mods = mods | 1 }
+        if m == "shift" { mods = mods | 2 }
+        if m == "opt" { mods = mods | 4 }
+        if m == "ctrl" { mods = mods | 8 }
+    }
+    let name = parts[parts.len() - 1]
+    let code: i64 = match name {
+        "tab" => 9
+        "enter" => 13
+        "escape" => 27
+        "space" => 32
+        "backspace" => 127
+        "up" => 63232
+        "down" => 63233
+        "left" => 63234
+        "right" => 63235
+        "delete" => 63272
+        "home" => 63273
+        "end" => 63275
+        "pageup" => 63276
+        "pagedown" => 63277
+        _ => if name.is_empty() { 43 } else { name.byte(0).to_i64() }
+    }
+    let _ = WakePost.post(host, ui.engine.EV_KEY.to_u64(), mods, code, 0)
+}
+
+fn words(s: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(by) { out.push(w.clone()) }
+    out
+}

@@ -1,0 +1,109 @@
+/// The loop: the window on this thread, every job on one of its own. What a job says goes through a queue,
+/// and a posted event wakes the window up for it.
+namespace win
+
+// The window's own service is for the UI thread only; this one call may come from any thread.
+priv shareable extern service WakePost {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// An event kind of ours: it means nothing, it only ends the wait.
+const EV_SAID: u64 = 0x4003
+
+/// What a job said, and which one.
+struct Said { task: u64, msg: Msg }
+
+struct Work { task: u64, job: Job }
+
+struct Running { task: u64, stream: str, handle: std.tasks.Task<(), std.tasks.NoError> }
+
+fn Running.join(move r: Running) needs { std.tasks.Tasks } { let Running { task: _, stream: _, handle } = r; handle.join_ok() }
+
+fn Running.cancel(move r: Running) needs { std.tasks.Tasks } { let Running { task: _, stream: _, handle } = r; handle.cancel() }
+
+/// Messages of jobs handled per turn, so a flood of log lines cannot freeze the window.
+const PER_TURN: u64 = 256
+
+/// `script`: play it without a window ([[Player]]).
+pub fn run_window(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { ui.WindowHost, kube.Online, std.tasks.Tasks, WakePost, std.sys.Stdio } {
+    let rc: u8 = 0
+    let player = Player.new(script ?? "")
+    let r = if script is .Some(_) { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    if script is .Some(_) { r.set_idle_wait_ms(4) }
+    set_fonts(mut r)
+    let news = std.sync.Channel.unbounded<Said>()
+    let work = std.sync.Channel.unbounded<Work>()
+    // The window's handle for the jobs' wake-ups; 0 until it is open.
+    let host = std.sync.Atomic.new(0u64)
+    app.out.jobs.push(front.Started { stream: "", job: .Start })
+    provide { std.sys.Env.Snapshot } { scope {
+        let tasks: Vec<Running> = []
+        let count: u64 = 0
+        while r.next(mut app, shell, draw, on) {
+            host.store(r.window_handle(ui.app.MAIN), .Release)
+            let said = false
+            for _ in 0..PER_TURN {
+                match move news.try_recv() {
+                    .Ok(news_of) => {
+                        let Said { task, msg } = news_of
+                        said = true
+                        // What a stopped stream still says does not arrive.
+                        if tasks.any({ t => t.task == task }) {
+                            if msg is .Ended { .. } {
+                                if tasks.find_index({ t => t.task == task }) is .Some(i) {
+                                    match move (try tasks.swap_remove(i)) { .Ok(t) => t.join(), .Err(_) => () }
+                                }
+                            } else { let _ = r.send(mut app, ui.app.MAIN, move msg, on) }
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            if news.len() > 0 { r.wake_now() }
+            if script is .Some(_) {
+                if player.turn(mut r, said) is .Some(end) { rc = end; break }
+                std.time.sleep(std.time.millis(2))
+            }
+            let out = std.mem.replace(mut app.out, front.Out {})
+            let front.Out { jobs, stops, wants, later: _, focus: _ } = out
+            for w in move wants { app.wanted(move w) }
+            for s in stops { stop(mut tasks, s) }
+            for j in move jobs {
+                let front.Started { stream, job } = j
+                if !stream.is_empty() { stop(mut tasks, stream) }
+                count = count + 1
+                let _ = work.send(Work { task: count, job: move job })
+                tasks.push(Running { task: count, stream: move stream, handle: fork { work_one(work, news, host, d) } })
+            }
+        }
+        for t in move tasks { t.cancel() }
+    } }
+    work.release()
+    news.release()
+    rc
+}
+
+fn stop(mut tasks: Vec<Running>, stream: str) needs { std.tasks.Tasks } {
+    if tasks.find_index({ t => t.stream == stream }) is .Some(i) {
+        match move (try tasks.swap_remove(i)) { .Ok(t) => t.cancel(), .Err(_) => () }
+    }
+}
+
+fn work_one(work: std.sync.Channel<Work>, news: std.sync.Channel<Said>, host: std.sync.Atomic<u64>, d: desk.Desk) needs { kube.Online, WakePost, std.tasks.Tasks } {
+    match move work.try_recv() {
+        .Ok(w) => {
+            let Work { task, job } = w
+            run_job(move job, d, { move msg => tell(news, host, Said { task, msg: move msg }) })
+            tell(news, host, Said { task, msg: .Ended })
+        }
+        .Err(_) => ()
+    }
+}
+
+fn tell(news: std.sync.Channel<Said>, host: std.sync.Atomic<u64>, move said: Said) needs { WakePost } {
+    let first = news.len() == 0
+    let _ = news.send(move said)
+    // One wake-up is enough for everything that is waiting.
+    if first { let _ = WakePost.post(host.load(.Acquire), EV_SAID, 0, 0, 0) }
+}

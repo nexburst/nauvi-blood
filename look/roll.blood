@@ -1,0 +1,75 @@
+/// Long lists of rows of one height: only the rows in sight are built.
+namespace look
+
+/// How far a list is scrolled. Keep one in the view's state per list.
+@derive(Copy)
+pub struct Roll {
+    /// Points scrolled away at the top.
+    y: f32 = 0.0
+    /// The list's height, known from the first pointer or wheel event over it.
+    view: f32 = 0.0
+}
+
+/// What the pointer did over a list: feed it to [[Roll.on]].
+@derive(Copy)
+pub struct Rolled { dy: f32, view: f32 }
+
+/// `true` when it moved.
+pub fn Roll.on(mut r: Roll, e: Rolled, count: u64, row_h: f32) -> bool {
+    r.view = e.view
+    r.to(r.y - e.dy, count, row_h)
+}
+
+/// Scroll to `y`, kept inside the list.
+pub fn Roll.to(mut r: Roll, y: f32, count: u64, row_h: f32) -> bool {
+    let most = count.to_f32() * row_h - r.view
+    let next = if y > most { most } else { y }
+    let was = r.y
+    r.y = if next > 0.0 { next } else { 0.0 }
+    r.y != was
+}
+
+/// Scroll just enough to show row `i` whole.
+pub fn Roll.show(mut r: Roll, i: u64, count: u64, row_h: f32) -> bool {
+    let top = i.to_f32() * row_h
+    if top < r.y { return r.to(top, count, row_h) }
+    if r.view > 0.0 && top + row_h > r.y + r.view { return r.to(top + row_h - r.view, count, row_h) }
+    false
+}
+
+/// The rows to build, given at most `h` points of height.
+pub fn Roll.at(r: Roll, count: u64, row_h: f32, h: f32) -> ui.ListAt {
+    let y = if r.y < count.to_f32() * row_h { r.y } else { 0.0 }
+    let first = (y / row_h).to_u64()
+    let end = ((y + h) / row_h).to_u64() + 1
+    ui.ListAt { first, end: if end < count { end } else { count }, anchor: first, top: first.to_f32() * row_h - y, sticky: .None, count }
+}
+
+/// The list itself, as high as what is around it lets it be: `row(v, i)` builds row `i`, `roll` tells the
+/// view about the wheel.
+pub fn rows<Msg>(mut v: ui.View<Msg>, key: str, r: Roll, count: u64, row_h: f32, h: f32, roll: Rolled -> Msg, row: (mut ui.View<Msg>, u64) -> ()) {
+    let at = r.at(count, row_h, h)
+    v.list(key, ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }, at) { mut v =>
+        v.on_input({ move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(roll(Rolled { dy, view: e.rect.h }))
+                _ => .Pass
+            }
+        })
+        for i in at.first..at.end { row(mut v, i) }
+    }
+}
+
+/// `s` cut with an ellipsis so that it is at most `w` points wide.
+pub fn cut<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
+    if v.measure_text(s, font) <= w { return s.clone() }
+    let ends: Vec<u64> = []
+    for (i, _) in s.char_indices() { ends.push(i) }
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if v.measure_text("${s[0..ends[mid]]}…", font) <= w { lo = mid } else { hi = mid }
+    }
+    if ends.is_empty() { "" } else { "${s[0..ends[lo]]}…" }
+}
