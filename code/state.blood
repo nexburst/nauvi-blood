@@ -58,8 +58,11 @@ pub struct State {
     unit: u64 = 2
     read_only: bool = false
     /// A box for any text: no line numbers, colours, folds, pairs or search.
-    /// ponytail: a long line scrolls sideways where a textarea wraps it; wrapping needs rows that are parts of a line.
+    /// A long line scrolls sideways, or goes on in the next row after [[State.wrap]].
     plain: bool = false
+    /// Where each row starts when long lines wrap, at `cols` columns; 0: they do not.
+    starts: Vec<u64> = []
+    cols: u64 = 0
     /// Where the line marked as wrong starts.
     error: Option<u64> = .None
     /// Text an input method has not finished yet: shown at the caret, not in the text.
@@ -296,6 +299,7 @@ fn sels_tidy(move x: Sels) -> Sels {
 
 fn State.lay_rows(mut s: State) {
     s.rows = []
+    if s.cols > 0 { s.lay_wrapped(); return }
     if s.folds.is_empty() { return }
     let rows: Vec<u64> = []
     let line: u64 = 0
@@ -310,12 +314,51 @@ fn State.lay_rows(mut s: State) {
     s.rows = rows
 }
 
-pub fn State.row_count(s: State) -> u64 { if s.rows.is_empty() { s.text.lines() } else { s.rows.len() } }
+/// Lines longer than so many columns go on in the next row: for a plain box. Later the box keeps to its own width.
+pub fn State.wrap(mut s: State, cols: u64) {
+    if s.cols == cols { return }
+    s.cols = cols
+    s.lay_rows()
+}
+
+/// Rows end after a space where they can.
+fn State.lay_wrapped(mut s: State) {
+    s.starts = []
+    for l in 0..s.text.lines() {
+        let (at, end) = (s.text.from(l), s.text.to(l))
+        s.starts.push(at)
+        while columns(s.text.s, at, end, 0, s.unit) > s.cols {
+            let cut = at_column(s.text.s, at, end, s.cols.to_f32(), s.unit)
+            // A space at the end hangs over the edge.
+            let i = if cut < end { cut + 1 } else { cut }
+            while i > at && s.text.s.byte(i - 1) != ' ' { i -= 1 }
+            let next = if i > at { i } else if cut > at { cut } else { s.text.s.cluster_in(at, end).end }
+            if next >= end { break }
+            s.starts.push(next)
+            at = next
+        }
+    }
+}
+
+/// The row a position is on.
+fn State.row_at(s: State, pos: u64) -> u64 {
+    if s.starts.is_empty() { return s.row_of(s.text.line_at(pos)) }
+    let lo: u64 = 0
+    let hi = s.starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn State.row_count(s: State) -> u64 { if !s.starts.is_empty() { s.starts.len() } else if s.rows.is_empty() { s.text.lines() } else { s.rows.len() } }
 
 /// The first line of a row.
-fn State.row_line(s: State, row: u64) -> u64 { if s.rows.is_empty() { row } else { s.rows[row] } }
+fn State.row_line(s: State, row: u64) -> u64 { if !s.starts.is_empty() { s.text.line_at(s.starts[row]) } else if s.rows.is_empty() { row } else { s.rows[row] } }
 
 fn State.row_of(s: State, line: u64) -> u64 {
+    if !s.starts.is_empty() { return s.row_at(s.text.from(line)) }
     if s.rows.is_empty() { return line }
     let lo: u64 = 0
     let hi = s.rows.len()
@@ -328,6 +371,11 @@ fn State.row_of(s: State, line: u64) -> u64 {
 
 /// The parts of a row that show, with a fold between each two.
 fn State.row_parts(s: State, row: u64) -> Vec<(u64, u64)> {
+    if !s.starts.is_empty() {
+        let (at, end) = (s.starts[row], if row + 1 < s.starts.len() { s.starts[row + 1] } else { s.text.s.len() })
+        // Without the end of the line, or the space it broke at.
+        return [(at, if end > at && row + 1 < s.starts.len() && s.text.s.byte(end - 1) <= ' ' { end - 1 } else { end })]
+    }
     let line = s.row_line(row)
     let out: Vec<(u64, u64)> = []
     let at = s.text.from(line)
@@ -348,7 +396,8 @@ const FOLD_MARK: u64 = 2
 
 /// The column of a position in its row.
 fn State.column(s: State, pos: u64) -> u64 {
-    let row = s.row_of(s.text.line_at(pos))
+    let row = s.row_at(pos)
+    if !s.starts.is_empty() { return columns(s.text.s, s.starts[row], pos, 0, s.unit) }
     if s.folds.is_empty() { return columns(s.text.s, s.text.from(row), pos, 0, s.unit) }
     let col: u64 = 0
     for (a, b) in s.row_parts(row) {
@@ -403,7 +452,7 @@ fn State.hold(mut s: State) {
     if s.y > most { s.y = most }
     if s.y < 0.0 { s.y = 0.0 }
     if s.x > 0.0 {
-        let wide = s.widest().to_f32() * s.geo.cw + 8.0 + s.gutter() - s.geo.w
+        let wide = if s.cols > 0 { 0.0 } else { s.widest().to_f32() * s.geo.cw + 8.0 + s.gutter() - s.geo.w }
         if s.x > wide { s.x = wide }
         if s.x < 0.0 { s.x = 0.0 }
     }
@@ -414,12 +463,12 @@ fn State.reveal(mut s: State) {
     let g = s.geo
     if g.h <= 0.0 { return }
     let p = s.head()
-    let top = s.row_of(s.text.line_at(p)).to_f32() * g.lh + 4.0
+    let top = s.row_at(p).to_f32() * g.lh + 4.0
     if top - 5.0 < s.y { s.y = top - 5.0 }
     if top + g.lh + 5.0 > s.y + g.h { s.y = top + g.lh + 5.0 - g.h }
     let room = g.w - s.gutter()
     let x = 6.0 + s.column(p).to_f32() * g.cw
-    if x + g.cw + 5.0 <= room { s.x = 0.0 }
+    if s.cols > 0 || x + g.cw + 5.0 <= room { s.x = 0.0 }
     else if x - 5.0 < s.x { s.x = x - 5.0 }
     else if x + 5.0 > s.x + room { s.x = x + 5.0 - room }
     s.hold()

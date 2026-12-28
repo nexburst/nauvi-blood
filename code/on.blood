@@ -33,6 +33,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
     match move m {
         .In { e, geo } => {
             s.geo = geo
+            if s.cols > 0 && geo.cw > 0.0 { s.wrap(std.num.max((geo.w - s.gutter() - 14.0) / geo.cw, 8.0f32).to_u64()) }
             s.hold()
             s.took(e, ns, mut out)
         }

@@ -335,23 +335,22 @@ fn State.moved(s: State, x: Sel, by: Move, ahead: bool, extend: bool) -> Sel {
     if !extend && !x.empty() && by is .Char | .Group | .Row | .Page { return Sel.at(if ahead { x.to() } else { x.from() }) }
     let goal: Option<f32> = .None
     let p = x.head
-    let line = s.text.line_at(p)
     let to = match by {
         .Char => s.text.step(p, ahead)
         .Group => s.text.group(p, ahead)
         .Doc => if ahead { s.text.s.len() } else { 0 }
         .Line | .Edge => {
-            let row = s.row_of(line)
+            let row = s.row_at(p)
             let parts = s.row_parts(row)
             if ahead { parts[parts.len() - 1].1 } else {
                 let from = parts[0].0
-                let ind = s.text.indent(s.row_line(row))
+                let ind = if s.starts.is_empty() { s.text.indent(s.row_line(row)) } else { from }
                 // To the first word, then to the very start.
                 if by is .Edge && ind > from && p != ind { ind } else { from }
             }
         }
         .Row | .Page => {
-            let row = s.row_of(line)
+            let row = s.row_at(p)
             let col = x.goal ?? s.column(p).to_f32()
             goal = .Some(col)
             let step = if by is .Row { 1 } else { let n = (s.page() / s.geo.lh + 0.5).to_u64(); if n == 0 { 1 } else { n } }
