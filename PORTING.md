@@ -72,3 +72,11 @@ write what you need privately, or say so in your report.
    `RUST=target/rust/nauvi` (official v0.5.0 build).
 5. Committed: `git add PKG && git commit` with only your own folders (others work in the same tree; never `git add -A`, never stash,
    never reset). End messages with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`. Never push.
+
+## Rules every program run follows
+
+- Give every run an explicit `--kubeconfig .100x/kind.kubeconfig` **and** a scratch `HOME` (`HOME=$(mktemp -d)`), so nothing can fall back to
+  `~/.kube/config`. This happened once with a throwaway program that ignored its flag (`std.os.args()` has no program name).
+- `needs { kube.Online }` inside `fork`: wrap the scope in `provide { std.sys.Env.Snapshot } { .. }`. `main` provides `std.sys.Host` and
+  `std.tasks.PoolTasks`.
+- Slow commands: split independent parts (tests of several packages, builds) and run them at the same time in one call. No reduced coverage.

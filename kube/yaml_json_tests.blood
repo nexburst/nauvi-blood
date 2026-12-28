@@ -1,0 +1,17 @@
+namespace kube
+
+test "plain yaml scalars get the types serde_yaml gives them" {
+    let rows: Vec<(str, str)> = [
+        ("0755", "\"0755\""), ("00", "\"00\""), ("-01", "\"-01\""), ("0", "0"), ("0b11", "3"), ("0x1f", "31"),
+        ("1e400", "\"1e400\""), ("1.5", "1.5"), ("18446744073709551615", "18446744073709551615"), ("\"7\"", "\"7\""),
+        ("true", "true"), ("yes", "\"yes\""), ("~", "null"), ("", "null"),
+    ]
+    for r in rows { std.test.assert_eq(r.0, value_at(yaml_to_json("a: ${r.0}")?, "a").encode(), r.1) }
+}
+
+test "numbers that do not fit and alias bombs are refused" {
+    assert (try yaml_to_json("a: 18446744073709551616")).is_err()
+    let bomb = "a0: &a0 [x,x,x,x,x,x,x,x,x,x]\n"
+    for i in 1..9 { bomb.push("a$i: &a$i [*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1}]\n") }
+    assert (try yaml_to_json(bomb)).is_err()
+}

@@ -1,11 +1,15 @@
 /// YAML text as JSON values, the one tree the rest of the port works on.
 namespace kube
 
+/// Aliases can repeat a big part many times over: more values than this is an attack, not a manifest.
+priv const MAX_YAML_NODES: u64 = 2_000_000
+
 /// The first document of `text`; `Null` when it is empty.
 pub fn yaml_to_json(text: str) -> std.json.Value fails { yaml.Error } {
     let doc = yaml.parse(text)?
+    let left = MAX_YAML_NODES
     match doc.root_id() {
-        .Some(id) => node_to_json(doc, id)
+        .Some(id) => node_to_json(doc, id, mut left)?
         .None => .Null
     }
 }
@@ -14,16 +18,21 @@ pub fn yaml_to_json(text: str) -> std.json.Value fails { yaml.Error } {
 pub fn yaml_docs_to_json(text: str) -> Vec<std.json.Value> fails { yaml.Error } {
     let doc = yaml.parse_all(text)?
     let out: Vec<std.json.Value> = []
+    let left = MAX_YAML_NODES
     for i in 0..doc.doc_count() {
         if doc.doc_root(i) is .Some(id) {
-            let v = node_to_json(doc, id)
+            let v = node_to_json(doc, id, mut left)?
             if !v.is_null() { out.push(v) }
         }
     }
     out
 }
 
-fn node_to_json(doc: yaml.Doc, at: yaml.NodeId) -> std.json.Value {
+fn yaml_refused(kind: yaml.ErrorKind, msg: str) -> yaml.Error { yaml.Error { kind, line: 0, col: 0, offset: 0, msg: msg.clone() } }
+
+fn node_to_json(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> std.json.Value fails { yaml.Error } {
+    if left == 0 { fail yaml_refused(.AliasLimit, "too many values, aliases included") }
+    left = left - 1
     let id = doc.resolve(at) ?? at
     match doc.kind(id) {
         .Map => {
@@ -35,7 +44,7 @@ fn node_to_json(doc: yaml.Doc, at: yaml.NodeId) -> std.json.Value {
                 match key {
                     .None => key = .Some(c)
                     .Some(k) => {
-                        o.push(doc.as_str(doc.resolve(k) ?? k) ?? "", node_to_json(doc, c))
+                        o.push(doc.as_str(doc.resolve(k) ?? k) ?? "", node_to_json(doc, c, mut left)?)
                         key = .None
                     }
                 }
@@ -47,23 +56,43 @@ fn node_to_json(doc: yaml.Doc, at: yaml.NodeId) -> std.json.Value {
             let items: buf<std.json.Value> = std.buf.new()
             let cur = doc.first_child(id)
             while cur is .Some(c) {
-                items.push(node_to_json(doc, c))
+                items.push(node_to_json(doc, c, mut left)?)
                 cur = doc.next_child(id, c)
             }
             .List { items }
         }
-        _ => scalar_to_json(doc, id)
+        _ => scalar_to_json(doc, id)?
     }
 }
 
-fn scalar_to_json(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value {
+fn scalar_to_json(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails { yaml.Error } {
+    let text = doc.as_str(id) ?? ""
     // Only plain scalars have a type; a quoted "1" stays text.
     if doc.scalar_style(id) == .Plain {
         if doc.is_null(id) { return .Null }
         if doc.as_bool(id) is .Some(value) { return .Bool { value } }
+        // Numbers as serde_yaml reads them: 0755 is text, 0b11 is 3, and what does not fit an f64 is text.
+        let negative = text.starts_with("-")
+        let from: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+        let digits: view str = text[from..text.len()]
+        if digits.len() > 1 && digits.starts_with("0") && yaml_all_digits(digits) { return .Str { value: text } }
+        if digits.starts_with("0b") {
+            let n: Option<u64> = try std.num.parse_u64_radix(digits[2..digits.len()], 2)
+            if n is .Some(n) {
+                if !negative { return std.json.Value.from_u64(n) }
+                if n < 1u64 << 63 { return std.json.Value.from_i64(0 - n.to_i64()) }
+            }
+        }
         if doc.as_i64(id) is .Some(n) { return std.json.Value.from_i64(n) }
         if doc.as_u64(id) is .Some(n) { return std.json.Value.from_u64(n) }
-        if doc.as_f64(id) is .Some(n) { return std.json.Value.from_f64(n) }
+        // Sending it as a float would store another number: refuse the document, as the original does.
+        if !digits.is_empty() && yaml_all_digits(digits) { fail yaml_refused(.Syntax, "the number $text does not fit in 64 bits") }
+        if doc.as_f64(id) is .Some(n) { if digits.starts_with(".") || !n.is_infinite() { return std.json.Value.from_f64(n) } }
     }
-    .Str { value: doc.as_str(id) ?? "" }
+    .Str { value: text }
+}
+
+fn yaml_all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
 }

@@ -15,7 +15,8 @@ pub trait Keyed {
 }
 
 /// The state of a watch.
-@derive(Eq)
+@derive(Eq, std.Json)
+@std.Json(tag: "state", rename_all: "lowercase")
 pub enum WatchState {
     Connecting
     Live
