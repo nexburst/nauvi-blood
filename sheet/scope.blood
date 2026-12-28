@@ -1,0 +1,119 @@
+/// The namespaces of a table, and what its watches say together: one watch per namespace shown, or one for all.
+namespace sheet
+
+/// More namespaces than this are cheaper to watch all at once.
+pub const MAX_NAMESPACES: u64 = 10
+
+/// Adds `ns` to the namespaces shown or takes it out.
+fn toggle_ns(selected: Vec<str>, ns: str) -> Vec<str> {
+    if selected.contains(ns) { return selected.filter({ s => s != ns }) }
+    let out = selected.clone()
+    if out.len() < MAX_NAMESPACES { out.push(ns.clone()) }
+    out
+}
+
+/// What the button of the picker says.
+fn namespaces_label(selected: Vec<str>) -> str {
+    if selected.is_empty() { "All namespaces" } else if selected.len() == 1 { base.single_line(selected[0]) } else { "${selected.len()} namespaces" }
+}
+
+fn filter_namespaces(options: Vec<str>, query: str) -> Vec<str> {
+    let q = std.text.lower(query.trim())
+    options.filter({ ns => q.is_empty() || std.text.lower(ns).contains(q) })
+}
+
+@derive(Eq)
+pub enum Watched {
+    Connecting
+    Live
+    /// A kind that cannot be watched is listed every so many seconds.
+    Polling { secs: u64 }
+    Reconnecting { error: str }
+    Forbidden { error: str }
+    /// It could not start, or was given up; `status` is for the top bar.
+    Failed { error: str, status: str }
+}
+
+/// One watch of a table: its namespace, `""` for all of them.
+pub struct Watch {
+    ns: str
+    state: Watched = .Connecting
+    /// Failed starts, for the growing wait between them.
+    tries: u64 = 0
+    /// Since when it keeps reconnecting, 0 if it does not.
+    since: i64 = 0
+    /// Bumped with every start and stop: what an older run says is dropped.
+    run: u64 = 0
+}
+
+@derive(Eq)
+struct Said { ok: Option<bool>, text: str, error: Option<str> }
+
+fn names_of(ws: Vec<Watch>, is: Watched -> bool) -> str { front.join_names(ws.filter({ w => is(w.state) }).map({ w => w.ns.clone() })) }
+
+/// One status and banner for all watches of a table: live only when every one is, and which are not. No `error`: the banner stays.
+fn combine(ws: Vec<Watch>, label: str, namespaced: bool) -> Said {
+    if ws.is_empty() { return Said { ok: .None, text: "Connecting…", error: .None } }
+    if ws.len() == 1 { return alone(ws[0], label, namespaced) }
+    // Those that lost the same connection say it once, with their namespaces.
+    let lost: Vec<(str, Vec<str>)> = []
+    for w in ws {
+        if w.state is .Reconnecting { error } {
+            if lost.find_index({ l => { let (e, _) = l; e == error } }) is .Some(i) {
+                let (e, names) = lost[i].clone()
+                names.push(w.ns.clone())
+                lost[i] = (move e, move names)
+            } else { lost.push((error.clone(), [w.ns.clone()])) }
+        }
+    }
+    let messages: Vec<str> = lost.map({ l => { let (e, names) = l; "${front.join_names(names)}: $e" } })
+    let connecting = false
+    let polling: Option<u64> = .None
+    let failed: Option<str> = .None
+    for w in ws {
+        match w.state {
+            .Forbidden { error } => messages.push("You can't list $label in namespace ${w.ns}. ($error)")
+            .Failed { error, status } => { messages.push("${w.ns}: $error"); if failed.is_none() { failed = .Some(status.clone()) } }
+            .Connecting => connecting = true
+            .Polling { secs } => if polling.is_none() { polling = .Some(secs) }
+            _ => ()
+        }
+    }
+    let error = if !messages.is_empty() { Option<str>.Some(base.join(messages, "\n")) } else if connecting { Option<str>.None } else { Option<str>.Some("") }
+    if failed is .Some(s) { return Said { ok: .Some(false), text: "$s (${names_of(ws, { x => x is .Failed { .. } })})", error } }
+    if !lost.is_empty() { return Said { ok: .Some(false), text: "Reconnecting… (${names_of(ws, { x => x is .Reconnecting { .. } })})", error } }
+    let forbidden = ws.filter({ w => w.state is .Forbidden { .. } }).len()
+    if forbidden == ws.len() { return Said { ok: .Some(false), text: "Not allowed", error } }
+    if forbidden > 0 { return Said { ok: .Some(false), text: "Not allowed in ${names_of(ws, { x => x is .Forbidden { .. } })}", error } }
+    if connecting { return Said { ok: .None, text: "Connecting…", error } }
+    if polling is .Some(secs) { return Said { ok: .None, text: polling_text(secs), error } }
+    Said { ok: .Some(true), text: "Live", error }
+}
+
+fn polling_text(secs: u64) -> str { "Not live: refreshed every $secs s" }
+
+fn alone(w: Watch, label: str, namespaced: bool) -> Said {
+    match w.state {
+        .Live => Said { ok: .Some(true), text: "Live", error: .Some("") }
+        .Polling { secs } => Said { ok: .None, text: polling_text(secs), error: .Some("") }
+        .Reconnecting { error } => Said { ok: .Some(false), text: "Reconnecting…", error: .Some(error.clone()) }
+        .Forbidden { error } => {
+            let place = if !namespaced { "" } else if w.ns.is_empty() { " across all namespaces. Pick a namespace you have access to" } else { " in namespace ${w.ns}" }
+            Said { ok: .Some(false), text: "Not allowed", error: .Some("You can't list $label$place. ($error)") }
+        }
+        .Failed { error, status } => Said { ok: .Some(false), text: status.clone(), error: .Some(error.clone()) }
+        .Connecting => Said { ok: .None, text: "Connecting…", error: .None }
+    }
+}
+
+/// The words after the count of a badge.
+fn scope_text(namespaced: bool, namespaces: Vec<str>) -> str {
+    if !namespaced { "" } else if namespaces.is_empty() { "across all namespaces" } else { "in ${base.join(namespaces, ", ")}" }
+}
+
+/// The distinct namespaces of some rows, in order.
+fn namespaces_of(targets: Vec<front.Target>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in targets { if !out.contains(t.ns) { out.push(t.ns.clone()) } }
+    out
+}

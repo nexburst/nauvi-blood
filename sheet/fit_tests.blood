@@ -1,0 +1,94 @@
+namespace sheet
+
+const NAME: Fit = Fit { min: 168, max: 640, grow: 2, give: 3, middle: true }
+const NS: Fit = Fit { min: 96, max: 320, grow: 1, give: 2, middle: true }
+const TEXT: Fit = Fit { min: 72, max: 360, give: 1 }
+const SHORT: Fit = Fit { min: 48, max: 120 }
+
+fn col(fit: Fit, natural: i64) -> Want { Want { fit, natural } }
+fn sized(fit: Fit, natural: i64, user: i64) -> Want { Want { fit, natural, user } }
+
+fn fits(cols: Vec<Want>, avail: i64, want: Vec<i64>) { assert fit_widths(cols, avail) == want }
+
+test "columns get their content's width, the spare goes to Name, a shortfall is taken from other text first" {
+    fits([col(NAME, 200), col(NS, 110), col(SHORT, 60), col(SHORT, 70)], 800, [560, 110, 60, 70])
+    fits([col(SHORT, 30), col(SHORT, 500)], 0, [30, 120])
+    fits([col(NAME, 90), col(NS, 150)], 220, [90, 130])
+    fits([sized(NAME, 200, 250), col(NS, 110), col(NS, 120), col(SHORT, 60)], 800, [250, 240, 250, 60])
+    fits([col(NAME, 300), col(NS, 200), col(TEXT, 200), col(SHORT, 60)], 660, [300, 200, 100, 60])
+    fits([col(NAME, 300), col(NS, 200), col(TEXT, 200), col(SHORT, 60)], 560, [300, 128, 72, 60])
+    fits([col(NAME, 300), col(NS, 200), col(TEXT, 200), col(SHORT, 60)], 300, [168, 96, 72, 60])
+    fits([col(NAME, 168), col(NS, 300), col(NS, 120)], 488, [168, 200, 120])
+    fits([col(NAME, 168), col(NS, 300), col(NS, 200)], 468, [168, 150, 150])
+    fits([col(NAME, 300), sized(TEXT, 200, 250)], 300, [168, 250])
+    fits([sized(NAME, 300, 300), col(SHORT, 60)], 800, [300, 60])
+    fits([col(Fit { floor: 120, ..NAME }, 300), col(SHORT, 48)], 180, [132, 48])
+    fits([col(Fit { floor: 120, ..NAME }, 300), col(SHORT, 48)], 100, [120, 48])
+    let two: Vec<Want> = [col(Fit { floor: 120, ..NAME }, 300), col(SHORT, 48)]
+    assert floor_total(two) == 168 && min_total(two) == 216
+}
+
+fn mono(s: str) -> f32 { base.chars_len(s).to_f32() * 7.0 }
+
+test "a cut name keeps its generated end" {
+    assert middle_cut("web-1", 100.0, mono) == "web-1"
+    let a = middle_cut("payments-worker-canary-7d9f8b6c5-x7k2p", 140.0, mono)
+    assert mono(a) <= 140.0 && a.starts_with("payments") && a.ends_with("-x7k2p") && a.contains("…")
+    let b = middle_cut("payments-worker-7d9f8b6c5-q2w3e", 140.0, mono)
+    assert b.ends_with("-q2w3e") && a != b
+    assert middle_cut("payments-worker-canary-7d9f8b6c5-x7k2p", 210.0, mono) == "payments-worker-canary-…-x7k2p"
+    let c = middle_cut("abcdefghijklmnopqrstuvwxyz", 70.0, mono)
+    assert base.chars_len(c) == 10 && c.starts_with("abcde") && c.ends_with("wxyz")
+    assert middle_cut("abcdef", 0.0, mono) == "…"
+}
+
+test "a width that narrows a little is kept, and rows are told apart whatever their order" {
+    assert settled([100, 100, 100], [92, 120, 60]) == [100, 120, 60]
+    assert settled([], [1, 2]) == [1, 2]
+    assert rows_mark(["a/x", "a/y"]) == rows_mark(["a/y", "a/x"])
+    assert rows_mark(["a/x", "a/y"]) != rows_mark(["a/x"])
+    assert rows_mark(["a/x", "a/y"]) != rows_mark(["a/x", "a/z"])
+}
+
+fn hid(l: Vec<bool>) -> str {
+    let out = ""
+    for i in 0..l.len() { if l[i] { out.push("$i") } }
+    out
+}
+
+fn five(name: Fit, qos: Want) -> Vec<Want> { [col(name, 300), qos, col(Fit { hide: 4, ..NS }, 200), col(SHORT, 48), col(Fit { hide: 6, ..SHORT }, 60)] }
+
+test "columns go for lack of room, the lowest rank first, Node before a whole Name is cut" {
+    let qos = col(Fit { hide: 1, ..TEXT }, 90)
+    for (avail, want) in [(500i64, ""), (0, ""), (440, "1"), (300, "12"), (250, "124"), (10, "124")] { assert hid(hidden_for_room(five(NAME, qos), avail)) == want }
+    for (avail, want) in [(600i64, ""), (510, "1"), (420, "12"), (380, "12"), (250, "124")] { assert hid(hidden_for_room(five(Fit { whole: true, ..NAME }, qos), avail)) == want }
+    assert hid(hidden_for_room(five(NAME, sized(Fit { hide: 1, ..TEXT }, 90, 90)), 440)) == "2"
+}
+
+fn four(status: i64) -> Vec<Want> { [col(Fit { whole: true, floor: 120, ..NAME }, 300), col(Fit { min: 48, max: 200 }, status), col(Fit { hide: 4, ..NS }, 200), col(SHORT, 48)] }
+
+test "a hidden column comes back only with room to spare" {
+    let avail: i64 = 526
+    let h = keep_hidden(four(72), avail, [])
+    assert hid(h) == ""
+    for w in [110i64, 72, 110, 72] { h = keep_hidden(four(w), avail, h); assert hid(h) == "2" }
+    assert hid(hidden_for_room(four(72), avail)) == ""
+    assert hid(keep_hidden(four(72), avail + UNHIDE, h)) == ""
+}
+
+fn ordered(own: Vec<str>, order: Vec<str>, want: str) { assert base.join(in_order(own, order).map({ i => own[i].clone() }), "") == want }
+
+test "columns in the user's order" {
+    ordered(["a", "b", "c"], [], "abc")
+    ordered(["a", "b", "c"], ["c", "a", "b"], "cab")
+    // One the order does not name stays after the one it follows; a new first one is first.
+    ordered(["a", "b", "c", "d"], ["c", "a", "b"], "cdab")
+    ordered(["z", "a", "b"], ["b", "a"], "zba")
+    ordered(["a", "b"], ["gone", "b", "a", "b"], "ba")
+    let abc: Vec<str> = ["a", "b", "c"]
+    for (k, by, want) in [("a", 1i64, "bac"), ("c", -1, "acb"), ("a", -1, "abc"), ("c", 5, "abc"), ("x", 1, "abc")] { assert base.join(move_key(abc, k, by), "") == want }
+    assert base.join(move_to(abc, "c", 0), "") == "cab"
+    assert base.join(move_to(abc, "a", 2), "") == "bca"
+    assert !order_changed(["a", "b"], []) && !order_changed(["a", "b"], ["a", "b"]) && !order_changed(["a", "b"], ["b"])
+    assert order_changed(["a", "b"], ["b", "a"])
+}

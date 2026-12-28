@@ -1,0 +1,40 @@
+/// Cells that lead somewhere: a namespace shows the same kind there, a node and an owner open.
+namespace sheet
+
+@derive(Eq)
+pub enum Link { Namespace { ns: str }, Object { target: front.Target } }
+
+/// The object a "Controlled by" cell names: `Kind/name`, or `Kind.group/name` outside the built-in controllers' groups. An owner
+/// is in the namespace of what it owns, or of the cluster.
+pub fn owner_target(kinds: Vec<res.ResourceKind>, cell: str, ns: str) -> Option<front.Target> {
+    let slash = (try cell.find("/")).ok()?
+    if slash == 0 || slash == cell.len() - 1 { return .None }
+    let head = cell[..slash].clone()
+    let name = cell[slash + 1..].clone()
+    let groups: Vec<str> = ["", "apps", "batch"]
+    let kind = head.clone()
+    if (try head.find(".")) is .Ok(dot) {
+        if dot == 0 || dot == head.len() - 1 { return .None }
+        groups = [head[dot + 1..].clone()]
+        kind = head[..dot].clone()
+    }
+    for g in groups {
+        if kinds.find_index({ k => k.resource.is(g, kind) }) is .Some(i) {
+            let r = kinds[i].resource.clone()
+            return .Some(front.Target { ns: if r.namespaced { ns.clone() } else { "" }, name, kind: r })
+        }
+    }
+    .None
+}
+
+/// Where a cell leads, and its tip.
+fn cell_link(kinds: Vec<res.ResourceKind>, kind: res.ResourceKind, c: Column, text: str, ns: str) -> Option<(Link, str)> {
+    if text.is_empty() { return .None }
+    if c.kind == .Owner { return .Some((Link.Object { target: owner_target(kinds, text, ns)? }, "Open $text")) }
+    if c.key == "namespace" && kind.resource.namespaced { return .Some((Link.Namespace { ns: text.clone() }, "Show ${kind.label} in namespace $text")) }
+    if c.key == "node" {
+        let i = kinds.find_index({ k => k.resource.is("", "Node") })?
+        return .Some((Link.Object { target: front.Target { kind: kinds[i].resource.clone(), ns: "", name: text.clone() } }, "Open node $text"))
+    }
+    .None
+}

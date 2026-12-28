@@ -1,0 +1,290 @@
+/// The columns of a kind: what a cell says, what it sorts by, how wide it may be. Which columns there are comes with the kind.
+namespace sheet
+
+/// The icon before a status and its gap; a sparkline and its gap; what a badge takes beside its text.
+const STATUS_ICON: i64 = 20
+const SPARK: i64 = 38
+const BADGE: i64 = 16
+
+@derive(Eq)
+pub struct Column {
+    key: str
+    label: str
+    /// Its place in the kind's columns, and in a row's cells.
+    ix: u64
+    kind: res.ColumnKind
+    fit: Fit
+    default_hidden: bool = false
+    /// A number, right-aligned with its header.
+    end: bool = false
+    /// The Ready cell of a node: coloured like a status.
+    ready: bool = false
+}
+
+/// What cells depend on besides their row.
+pub struct Data {
+    now_ms: i64 = 0
+    pods: Map<str, insight.PodUsage> = Map.new()
+    nodes: Map<str, insight.NodeUsage> = Map.new()
+    /// The last samples, by pod key or node name.
+    sparks: Map<str, insight.Spark> = Map.new()
+    disks: Map<str, insight.NodeDisk> = Map.new()
+    /// Metrics are hidden for the cluster: their columns are gone.
+    hidden: bool = false
+    /// What checks for newer tags found, by [[bits.tag_key]].
+    tags: Map<str, tags.TagCheckResult> = Map.new()
+    /// The image security listing; `None` while it is off or not read.
+    found: Option<bits.Findings> = .None
+    /// Image security is on for the cluster.
+    security: bool = false
+}
+
+@derive(Eq, Ord)
+pub enum Worth { Num { n: f64 }, Text { s: str } }
+
+fn is_custom(key: str) -> bool { key.starts_with("custom:") }
+
+/// Counts and ratios ("12", "1/1"): never cut, right-aligned.
+fn number_like(d: res.ColumnDef) -> bool { d.kind == .Number || d.key == "ready" || d.key == "restarts" }
+
+/// "Controlled By" as "Controlled by". A word with a capital after its first letter (CPU, QoS) is kept; a label in capitals only
+/// (a CRD's "LAST SEEN") is lowered first.
+fn header_label(label: str) -> str {
+    let small = false
+    let space = false
+    let run: u64 = 0
+    let longest: u64 = 0
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        small = small || std.text.is_ascii_lower(b)
+        space = space || std.text.is_ascii_space(b)
+        run = if std.text.is_ascii_upper(b) { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let text = if !small && (space || longest >= 4) { std.text.lower(label) } else { label.clone() }
+    let out: Vec<str> = []
+    for w in text.split(" ") {
+        if out.is_empty() { out.push("${std.text.upper(first_char(w))}${after_first(w)}") }
+        else if after_first(w) == std.text.lower(after_first(w)) { out.push(std.text.lower(w)) }
+        else { out.push(w.clone()) }
+    }
+    base.join(out, " ")
+}
+
+fn first_len(s: str) -> u64 {
+    for (i, _) in s.char_indices() { if i > 0 { return i } }
+    s.len()
+}
+
+fn first_char(s: str) -> str { s[..first_len(s)].clone() }
+
+fn after_first(s: str) -> str { s[first_len(s)..].clone() }
+
+fn base_fit(d: res.ColumnDef) -> Fit {
+    match d.kind {
+        .Age => return Fit { min: 56, max: 120, age: true }
+        .PodCpu | .PodMemory => return Fit { min: 64, max: 140 }
+        .NodeCpu => return Fit { min: 140, max: 220 }
+        .NodeMemory => return Fit { min: 160, max: 240 }
+        .NodeDisk => return Fit { min: 170, max: 240 }
+        _ => ()
+    }
+    match d.key {
+        // Name takes the spare width and gives way last. Below its minimum only once the columns that may go have gone.
+        "name" => return Fit { min: 232, max: 640, grow: 2, give: 3, middle: true, floor: 136, whole: true }
+        "namespace" | "node" | "nominated" => return Fit { min: 84, max: 320, grow: 1, give: 2, middle: true }
+        "message" => return Fit { min: 240, max: 100_000, grow: 3, give: 1 }
+        _ => ()
+    }
+    if number_like(d) { return Fit { min: 48, max: 120 } }
+    match d.kind {
+        .Owner => Fit { min: 180, max: 360, give: 1, middle: true }
+        .Containers => Fit { min: 72, max: 260, give: 1 }
+        .Rollout => Fit { min: 96, max: 220 }
+        .Vulns => Fit { min: 72, max: 160 }
+        .Image => Fit { min: 120, max: 280, give: 1 }
+        .Status => Fit { min: 80, max: 240 }
+        // Other text gives way first, but a value of about 15 characters ("Burstable", "10.244.0.5") is never cut.
+        _ => Fit { min: 120, max: 360, give: 1 }
+    }
+}
+
+/// Which columns go when there is no room left even with the long ones cut, the lowest first: other text, images, owners and
+/// containers, the nodes, the metrics, Namespace last. Name, Status, the numbers and Age stay.
+fn hide_rank(d: res.ColumnDef) -> u8 {
+    match d.kind {
+        .PodMemory | .NodeMemory | .NodeDisk => 5
+        .PodCpu | .NodeCpu => 6
+        .Image | .Owner | .Containers | .Vulns => 2
+        .Text => match d.key { "node" => 4, "nominated" => 3, "namespace" => 7, "name" | "message" => 0, _ => if number_like(d) { 0 } else { 1 } }
+        _ => 0
+    }
+}
+
+/// With badges the Image column is as wide as its widest name and badge, and never cut below them.
+const IMAGE_BADGE_FIT: Fit = Fit { min: 120, max: 360 }
+
+/// The columns of `kind`, in its own order.
+pub fn columns_of(kind: res.ResourceKind) -> Vec<Column> {
+    let node = kind.resource.is("", "Node")
+    let out: Vec<Column> = []
+    for i in 0..kind.columns.len() {
+        let d = kind.columns[i].clone()
+        let custom = is_custom(d.key)
+        let ready = node && d.key == "ready"
+        let fit = if ready { Fit { min: 80, max: 260 } } else { base_fit(d) }
+        // A column the user turned on stays: the table scrolls sideways for it rather than hide what was just asked for.
+        if !custom && !d.default_hidden { fit.hide = hide_rank(d) }
+        out.push(Column { label: if custom { d.label.clone() } else { header_label(d.label) }, ix: i, kind: d.kind, fit, default_hidden: d.default_hidden, end: d.kind == .Age || number_like(d) && !ready, ready, key: d.key })
+    }
+    out
+}
+
+/// Whether the user has the column on.
+fn column_on(k: desk.KindSettings, c: Column) -> bool { if c.default_hidden { k.shown.contains(c.key) } else { !k.hidden.contains(c.key) } }
+
+/// Whether there is something to show in it at all.
+fn Column.has_data(c: Column, d: Data) -> bool {
+    match c.kind {
+        .PodCpu | .PodMemory | .NodeCpu | .NodeMemory => !d.hidden
+        .NodeDisk => !d.hidden && !d.disks.is_empty()
+        .Vulns => d.security
+        _ => true
+    }
+}
+
+/// The columns to draw, in the user's order.
+pub fn shown_columns(cols: Vec<Column>, k: desk.KindSettings, d: Data) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for i in in_order(cols.map({ c => c.key.clone() }), k.order) { if column_on(k, cols[i]) && cols[i].has_data(d) { out.push(cols[i].clone()) } }
+    out
+}
+
+fn disk_percent(d: insight.NodeDisk) -> i64 { if d.size_bytes > 0 { std.f64.round(d.used_bytes.to_f64() / d.size_bytes.to_f64() * 100.0).to_i64() } else { 0 } }
+
+/// The full references of an Image cell, one per container: its lines after the first, which is what it shows.
+pub fn image_refs(cell: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = true
+    for l in cell.split("\n") {
+        if !first && !l.is_empty() { out.push(l.clone()) }
+        first = false
+    }
+    out
+}
+
+fn first_line(cell: str) -> str { cell[..cell.find("\n") ?? cell.len()].clone() }
+
+fn Column.cell(c: Column, r: res.ResourceRow) -> str { if c.ix < r.cells.len() { r.cells[c.ix].clone() } else { "" } }
+
+fn Column.vulns(c: Column, r: res.ResourceRow, d: Data, kind: res.ResourceKind) -> bits.VulnsCell {
+    if d.found is .Some(f) {
+        let owner = ""
+        if kind.columns.find_index({ x => x.kind == .Owner }) is .Some(i) { if i < r.cells.len() { owner = r.cells[i].clone() } }
+        return f.cell(f.of_row(kind.resource.kind, r.ns, r.name, owner))
+    }
+    bits.VulnsCell {}
+}
+
+/// The badge of newer tags of an Image cell.
+fn Column.badge(c: Column, r: res.ResourceRow, d: Data) -> Option<bits.TagBadge> {
+    if c.kind != .Image || d.tags.is_empty() { return .None }
+    bits.tag_badge(image_refs(c.cell(r)), d.tags)
+}
+
+/// What a cell says.
+pub fn Column.text(c: Column, r: res.ResourceRow, d: Data, kind: res.ResourceKind) -> str {
+    match c.kind {
+        .Age => bits.age(r.created, d.now_ms)
+        .PodCpu => match d.pods.get_view(r.key) { .Some(m) => bits.cpu(m.cpu_millicores), .None => "—" }
+        .PodMemory => match d.pods.get_view(r.key) { .Some(m) => bits.memory(m.memory_bytes), .None => "—" }
+        .NodeCpu => match d.nodes.get_view(r.name) {
+            .Some(m) => "${bits.cpu(m.cpu_millicores)}${if m.cpu_capacity_millicores > 0 { " / ${bits.cpu(m.cpu_capacity_millicores)}" } else { "" }}"
+            .None => "—"
+        }
+        .NodeMemory => match d.nodes.get_view(r.name) {
+            .Some(m) => "${bits.memory(m.memory_bytes)}${if m.memory_capacity_bytes > 0 { " / ${bits.memory(m.memory_capacity_bytes)}" } else { "" }}"
+            .None => "—"
+        }
+        .NodeDisk => match d.disks.lookup(r.name) {
+            .Some(x) => "${disk_percent(x)}% · ${bits.memory(x.used_bytes)} / ${bits.memory(x.size_bytes)}"
+            .None => "—"
+        }
+        .Vulns => c.vulns(r, d, kind).text
+        .Image => match c.badge(r, d) { .Some(b) => "${first_line(c.cell(r))} ${b.text}", .None => first_line(c.cell(r)) }
+        _ => c.cell(r)
+    }
+}
+
+/// The number a text starts with, -1 for none ("3", the 1 of "1/2").
+fn leading_number(s: str) -> f64 {
+    let from = 0u64
+    while from < s.len() && s.byte(from) == ' ' { from = from + 1 }
+    let i = from
+    if i < s.len() && s.byte(i) == '-' { i = i + 1 }
+    while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '.') { i = i + 1 }
+    std.num.parse_f64(s[from..i].clone()) ?? -1.0
+}
+
+/// What a cell sorts by.
+pub fn Column.worth(c: Column, r: res.ResourceRow, d: Data, kind: res.ResourceKind) -> Worth {
+    match c.kind {
+        .Age => Worth.Num { n: r.created.to_f64() }
+        .PodCpu => Worth.Num { n: match d.pods.get_view(r.key) { .Some(m) => m.cpu_millicores.to_f64(), .None => -1.0 } }
+        .PodMemory => Worth.Num { n: match d.pods.get_view(r.key) { .Some(m) => m.memory_bytes.to_f64(), .None => -1.0 } }
+        .NodeCpu => Worth.Num { n: match d.nodes.get_view(r.name) { .Some(m) => m.cpu_millicores.to_f64(), .None => -1.0 } }
+        .NodeMemory => Worth.Num { n: match d.nodes.get_view(r.name) { .Some(m) => m.memory_bytes.to_f64(), .None => -1.0 } }
+        .NodeDisk => Worth.Num { n: match d.disks.lookup(r.name) { .Some(x) => disk_percent(x).to_f64(), .None => -1.0 } }
+        .Number => Worth.Num { n: leading_number(c.cell(r)) }
+        .Containers => Worth.Num { n: bits.squares_rank(bits.squares(c.cell(r))).to_f64() }
+        .Rollout => Worth.Num { n: bits.rollout_rank(c.cell(r)).to_f64() }
+        .Vulns => Worth.Num { n: c.vulns(r, d, kind).rank }
+        .Image => Worth.Text { s: first_line(c.cell(r)) }
+        _ => Worth.Text { s: c.cell(r) }
+    }
+}
+
+/// The tip of a cell: its text, or more than it.
+fn Column.tip(c: Column, r: res.ResourceRow, d: Data, kind: res.ResourceKind, ctx: front.Ctx) -> str {
+    match c.kind {
+        .Age => bits.created_at(ctx, r.created)
+        .PodCpu => match d.pods.get_view(r.key) { .Some(m) => "${bits.cpu(m.cpu_millicores)} (${bits.cores(m.cpu_millicores)})", .None => "" }
+        .NodeCpu => match d.nodes.get_view(r.name) {
+            .Some(m) => "${bits.cores(m.cpu_millicores)}${if m.cpu_capacity_millicores > 0 { " of ${bits.cores(m.cpu_capacity_millicores)}" } else { "" }}"
+            .None => ""
+        }
+        .Containers => bits.squares_summary(bits.squares(c.cell(r)))
+        .Rollout => bits.rollout_title(c.cell(r), r.problem)
+        .Vulns => c.vulns(r, d, kind).tip
+        .Image => match c.badge(r, d) {
+            .Some(b) => "${c.text(r, d, kind)}\n${base.join(image_refs(c.cell(r)), "\n")}\n\n${b.tip}"
+            .None => c.cell(r)
+        }
+        _ => c.text(r, d, kind)
+    }
+}
+
+/// The samples behind a metric, oldest first.
+fn Column.spark(c: Column, r: res.ResourceRow, d: Data) -> Vec<f64> {
+    let s = match c.kind {
+        .PodCpu | .PodMemory => d.sparks.lookup(r.key)
+        .NodeCpu | .NodeMemory => d.sparks.lookup(r.name)
+        _ => Option<insight.Spark>.None
+    }
+    if s is .Some(x) { return (if c.kind == .PodCpu || c.kind == .NodeCpu { x.cpu } else { x.memory }).map({ n => n.to_f64() }) }
+    []
+}
+
+/// Whether an icon in the colour of the status leads the text.
+fn Column.leads(c: Column) -> bool { c.kind == .Status || c.kind == .Rollout || c.ready }
+
+/// The word the cell is coloured by.
+fn Column.phase(c: Column, r: res.ResourceRow) -> str { if c.ready { bits.node_phase(c.cell(r)) } else { c.cell(r) } }
+
+/// The points a cell showing `text` takes, its padding included.
+fn Column.wide(c: Column, text: str, badge: bool, measure: str -> f32) -> i64 {
+    if c.kind == .Containers { return CELL_PAD + bits.squares(text).len().to_i64() * 13 }
+    let w = if text.is_empty() { 0i64 } else { std.f32.ceil(measure(text)).to_i64() }
+    let spark = match c.kind { .PodCpu | .PodMemory | .NodeCpu | .NodeMemory => text != "—", _ => false }
+    CELL_PAD + w + if c.leads() { STATUS_ICON } else { 0 } + if spark { SPARK } else { 0 } + if badge { BADGE } else { 0 }
+}

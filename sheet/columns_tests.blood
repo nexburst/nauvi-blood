@@ -1,0 +1,117 @@
+namespace sheet
+
+/// A kind with these columns, as `[["key","kind"],..]`; labels are the keys in capitals.
+fn kind_of(name: str, group: str, cols: Vec<(str, str)>) -> res.ResourceKind {
+    let defs: Vec<str> = cols.map({ c => { let (k, t) = c; let off = k.starts_with("-"); let key = if off { k[1..].clone() } else { k.clone() }; "{\"key\":\"$key\",\"label\":\"${std.text.upper(key)}\",\"kind\":\"$t\",\"default_hidden\":$off}" } })
+    let columns = std.json.decode<Vec<res.ColumnDef>>("[${base.join(defs, ",")}]") ?? []
+    res.ResourceKind {
+        resource: res.ResourceRef { group: group.clone(), version: "v1", kind: name.clone(), plural: "${std.text.lower(name)}s", namespaced: name != "Node" }
+        id: "v1/${std.text.lower(name)}s", label: "${name}s", category: .Workloads, crd: false, verbs: [], short_names: [], columns, actions: []
+    }
+}
+
+fn row_of(ns: str, name: str, cells: Vec<str>) -> res.ResourceRow {
+    res.ResourceRow { key: if ns.is_empty() { name.clone() } else { "$ns/$name" }, name: name.clone(), ns: ns.clone(), created: 0, cells: cells.clone(), status: "", problem: "" }
+}
+
+fn some_data() -> Data {
+    let d = Data {}
+    d.pods.insert("demo/web-1", insight.PodUsage { ns: "demo", name: "web-1", cpu_millicores: 250, memory_bytes: 67_108_864, containers: [] })
+    d.nodes.insert("node-1", insight.NodeUsage { name: "node-1", cpu_millicores: 1500, cpu_capacity_millicores: 4000, memory_bytes: 1_073_741_824, memory_capacity_bytes: 0 })
+    d.sparks.insert("demo/web-1", insight.Spark { cpu: [100, 250], memory: [1, 2] })
+    d.sparks.insert("node-1", insight.Spark { cpu: [900, 1500], memory: [3, 4] })
+    d
+}
+
+fn labels(cs: Vec<Column>) -> str { base.join(cs.map({ c => c.key.clone() }), " ") }
+
+test "headers in sentence case, acronyms kept" {
+    for (l, want) in [("Controlled By", "Controlled by"), ("Nominated Node", "Nominated node"), ("Up-to-date", "Up-to-date"), ("Name", "Name"), ("CPU", "CPU"), ("QoS", "QoS"), ("External IP", "External IP"), ("NAME", "Name"), ("LAST SEEN", "Last seen"), ("ready", "Ready")] { assert header_label(l) == want }
+}
+
+test "how columns fit: the message grows before Name, Name before Namespace, short values never give way" {
+    let k = kind_of("Pod", "", [("name", "text"), ("namespace", "text"), ("ready", "text"), ("uptodate", "number"), ("status", "rollout"), ("age", "age"), ("message", "text"), ("x", "text")])
+    let c = columns_of(k)
+    let f = c.map({ x => x.fit })
+    assert f[6].grow > f[0].grow && f[0].grow > f[1].grow
+    for i in [2u64, 3, 4, 5, 7] { assert f[i].grow == 0 }
+    for i in [2u64, 3, 4, 5] { assert f[i].give == 0 }
+    assert f[0].give > f[1].give && f[1].give > f[7].give
+    assert f[0].middle && f[1].middle && !f[7].middle && f[5].age
+}
+
+fn seven(s: str) -> f32 { base.chars_len(s).to_f32() * 7.0 }
+
+test "a cell's width counts what is drawn in it" {
+    let c = columns_of(kind_of("Pod", "", [("name", "text"), ("status", "status"), ("containers", "containers"), ("image", "image")]))
+    assert c[0].wide("web-1", false, seven) == 51
+    assert c[1].wide("Running", false, seven) == 85
+    assert c[2].wide("app=running sidecar=waiting", false, seven) == 42
+    assert c[3].wide("busybox:1.36 ↑1.38", true, seven) == 16 + 126 + BADGE
+    assert c[3].wide("busybox:1.36 +1", false, seven) == 16 + 105
+}
+
+fn num(w: Worth) -> f64 { match w { .Num { n } => n, _ => -99.0 } }
+
+test "cells: numbers by their first number, ages, metrics" {
+    let k = kind_of("Pod", "", [("ready", "number"), ("age", "age"), ("cpu", "podCpu"), ("memory", "podMemory")])
+    let c = columns_of(k)
+    let d = some_data()
+    for (s, want) in [("1/2", 1.0f64), ("12", 12.0), ("<none>", -1.0), ("", -1.0)] { assert num(c[0].worth(row_of("demo", "web-1", [s.clone()]), d, k)) == want }
+    let r = row_of("demo", "web-1", ["", "", "", ""])
+    r.created = 100
+    d.now_ms = 160_000
+    assert c[1].text(r, d, k) == "60s"
+    d.now_ms = 290_000
+    assert c[1].text(r, d, k) == "3m10s"
+    assert num(c[1].worth(r, d, k)) == 100.0
+    assert c[2].text(r, d, k) == "250m" && c[3].text(r, d, k) == "64 MiB"
+    assert c[2].tip(r, d, k, front.Ctx {}) == "250m (0.25 cores)"
+    assert c[2].spark(r, d) == [100.0, 250.0] && c[3].spark(r, d) == [1.0, 2.0]
+    let other = row_of("demo", "other", ["", "", "", ""])
+    assert c[2].text(other, d, k) == "—" && num(c[2].worth(other, d, k)) == -1.0 && c[2].spark(other, d).is_empty()
+}
+
+test "nodes: metrics with their capacity, disks once Prometheus has them, nothing while metrics are hidden" {
+    let k = kind_of("Node", "", [("name", "text"), ("cpu", "nodeCpu"), ("memory", "nodeMemory"), ("disk", "nodeDisk")])
+    let c = columns_of(k)
+    let d = some_data()
+    let r = row_of("", "node-1", ["node-1", "", "", ""])
+    assert c[1].text(r, d, k) == "1.5 / 4" && c[2].text(r, d, k) == "1 GiB"
+    assert c[1].tip(r, d, k, front.Ctx {}) == "1.5 cores of 4 cores"
+    assert c[1].spark(r, d) == [900.0, 1500.0]
+    assert labels(shown_columns(c, desk.KindSettings {}, d)) == "name cpu memory"
+    d.disks.insert("node-1", insight.NodeDisk { name: "node-1", mountpoint: "/", used_bytes: 10_737_418_240, size_bytes: 42_949_672_960 })
+    assert labels(shown_columns(c, desk.KindSettings {}, d)) == "name cpu memory disk"
+    assert labels(shown_columns(c, desk.KindSettings { hidden: ["disk"] }, d)) == "name cpu memory"
+    assert c[3].text(r, d, k) == "25% · 10 GiB / 40 GiB" && num(c[3].worth(r, d, k)) == 25.0
+    let x = row_of("", "node-2", ["x", "", "", ""])
+    assert c[3].text(x, d, k) == "—" && num(c[3].worth(x, d, k)) == -1.0
+    d.hidden = true
+    assert labels(shown_columns(c, desk.KindSettings {}, d)) == "name"
+}
+
+test "columns off by default show once they are turned on" {
+    let c = columns_of(kind_of("Pod", "", [("name", "text"), ("-owner", "owner"), ("-qos", "text")]))
+    assert labels(shown_columns(c, desk.KindSettings {}, Data {})) == "name"
+    assert labels(shown_columns(c, desk.KindSettings { shown: ["qos"] }, Data {})) == "name qos"
+}
+
+test "a node's Ready is coloured, a pod's is a count" {
+    let n = columns_of(kind_of("Node", "", [("name", "text"), ("ready", "text")]))
+    assert n[1].leads() && n[1].phase(row_of("", "n1", ["n1", "True,SchedulingDisabled"])) == "Pending"
+    assert !columns_of(kind_of("Pod", "", [("name", "text"), ("ready", "text")]))[1].leads()
+}
+
+test "the Image column shows the first image and lists the rest in its tip" {
+    let k = kind_of("Pod", "", [("name", "text"), ("image", "image")])
+    let c = columns_of(k)
+    let cell = "web:1.4.2 +1\nghcr.io/shop/web:1.4.2@sha256:3f\ndocker.io/envoyproxy/envoy:v1.31.0"
+    assert image_refs(cell) == ["ghcr.io/shop/web:1.4.2@sha256:3f", "docker.io/envoyproxy/envoy:v1.31.0"]
+    assert image_refs("").is_empty()
+    let r = row_of("demo", "web-1", ["web-1", cell.clone()])
+    assert c[1].text(r, Data {}, k) == "web:1.4.2 +1"
+    assert c[1].worth(r, Data {}, k) == Worth.Text { s: "web:1.4.2 +1" }
+    assert c[1].tip(r, Data {}, k, front.Ctx {}) == cell
+    assert c[1].fit.give > 0 && IMAGE_BADGE_FIT.give == 0
+}

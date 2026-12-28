@@ -1,0 +1,83 @@
+namespace sheet
+
+fn w(ns: str, state: Watched) -> Watch { Watch { ns: ns.clone(), state: state.clone() } }
+
+test "namespaces picked" {
+    assert toggle_ns([], "demo") == ["demo"]
+    assert toggle_ns(["demo", "default"], "demo") == ["default"]
+    let ten: Vec<str> = []
+    for i in 0..10 { ten.push("ns-$i") }
+    assert toggle_ns(ten, "extra") == ten && toggle_ns(ten, "ns-0").len() == 9
+    for (l, want) in [(Vec<str>.new(), "All namespaces"), (["demo"], "demo"), (["demo", "default"], "2 namespaces")] { assert namespaces_label(l) == want }
+    assert filter_namespaces(["demo", "default", "kube-system"], " DE ") == ["demo", "default"]
+    assert filter_namespaces(["a"], "") == ["a"]
+}
+
+const LOST: str = "Lost the connection to the cluster (https://127.0.0.1:6443); retrying."
+
+fn says(ws: Vec<Watch>, ok: Option<bool>, text: str, error: Option<str>) { assert combine(ws, "Pods", true) == Said { ok, text: text.clone(), error: error.clone() } }
+
+test "what the watches of a table say together" {
+    says([w("", .Live)], .Some(true), "Live", .Some(""))
+    says([w("", .Reconnecting { error: "gone; retrying." })], .Some(false), "Reconnecting…", .Some("gone; retrying."))
+    says([w("", .Forbidden { error: "403" })], .Some(false), "Not allowed", .Some("You can't list Pods across all namespaces. Pick a namespace you have access to. (403)"))
+    says([w("team-b", .Forbidden { error: "403" })], .Some(false), "Not allowed", .Some("You can't list Pods in namespace team-b. (403)"))
+    says([w("", .Connecting)], .None, "Connecting…", .None)
+    says([w("a", .Live), w("b", .Live)], .Some(true), "Live", .Some(""))
+    says([w("a", .Live), w("b", .Connecting)], .None, "Connecting…", .None)
+    says([w("", .Polling { secs: 30 })], .None, "Not live: refreshed every 30 s", .Some(""))
+    says([w("a", .Polling { secs: 30 }), w("b", .Polling { secs: 30 })], .None, "Not live: refreshed every 30 s", .Some(""))
+    says([w("a", .Polling { secs: 30 }), w("b", .Connecting)], .None, "Connecting…", .None)
+    says([w("a", .Live), w("b", .Reconnecting { error: "reset; retrying." })], .Some(false), "Reconnecting… (b)", .Some("b: reset; retrying."))
+    says([w("a", .Reconnecting { error: LOST.clone() }), w("b", .Reconnecting { error: LOST.clone() })], .Some(false), "Reconnecting… (a and b)", .Some("a and b: $LOST"))
+    says([w("a", .Live), w("b", .Forbidden { error: "403" })], .Some(false), "Not allowed in b", .Some("You can't list Pods in namespace b. (403)"))
+    says([w("a", .Forbidden { error: "x" }), w("b", .Forbidden { error: "y" })], .Some(false), "Not allowed", .Some("You can't list Pods in namespace a. (x)\nYou can't list Pods in namespace b. (y)"))
+    says([w("a", .Failed { error: "refused", status: "Cluster unreachable" }), w("b", .Live)], .Some(false), "Cluster unreachable (a)", .Some("a: refused"))
+}
+
+fn t(ns: str) -> front.Target { front.Target { kind: kind_of("Pod", "", []).resource, ns: ns.clone(), name: "x" } }
+
+test "the scope of a count, and the namespaces of some rows" {
+    assert scope_text(true, []) == "across all namespaces"
+    assert scope_text(true, ["demo", "web"]) == "in demo, web"
+    assert scope_text(false, ["demo"]) == ""
+    assert namespaces_of([t("a"), t("b"), t("a")]) == ["a", "b"]
+    assert namespaces_of([t("")]) == [""]
+}
+
+test "csv fields: quoted when needed, never a formula" {
+    for (s, want) in [
+        ("web-1", "web-1"), ("", ""), ("1/2", "1/2"), ("a,b", "\"a,b\""), ("say \"hi\"", "\"say \"\"hi\"\"\""), ("one\ntwo", "\"one\ntwo\""), ("one\r\ntwo", "\"one\r\ntwo\"")
+        ("=1+1", "'=1+1"), ("+1", "'+1"), ("-1", "'-1"), ("@SUM(A1)", "'@SUM(A1)"), ("\t=1", "'\t=1"), ("\r=1", "\"'\r=1\""), ("=HYPERLINK(\"http://x\",\"y\")", "\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\"")
+        (" =1", "' =1"), ("  +1", "'  +1"), ("\n=cmd", "\"'\n=cmd\""), ("\t", "'\t"), ("a=1", "a=1"), (" a=1", " a=1")
+    ] { assert csv_field(s) == want }
+}
+
+test "csv of a table: its columns, in the order of the rows" {
+    let k = kind_of("Pod", "", [("name", "text"), ("namespace", "text"), ("status", "status")])
+    let c = columns_of(k).filter({ c => c.key != "namespace" })
+    assert table_csv(c, [row_of("ns", "b", ["b", "ns", "Running"]), row_of("ns", "a", ["a", "ns", "=cmd"])], Data {}, k) == "Name,Status\r\nb,Running\r\na,'=cmd\r\n"
+}
+
+test "names of the file, and what is said once it is saved" {
+    let at: i64 = 1_794_825_005_123
+    for (l, c, want) in [("Pods", "kind-nauvi-test", "pods_kind-nauvi-test_2026-11-16T10-30-05Z.csv"), ("HPAs", "arn:aws:eks:eu/prod", "hpas_arn-aws-eks-eu-prod_2026-11-16T10-30-05Z.csv"), ("Pods", "", "pods_2026-11-16T10-30-05Z.csv"), ("Pods", "../..", "pods_2026-11-16T10-30-05Z.csv")] { assert csv_name(l, c, at) == want }
+    for (n, p, want) in [(3u64, "/home/me/Downloads/pods.csv", "Saved 3 rows to Downloads/pods.csv"), (1, "C:\\Users\\me\\Desktop\\pods.csv", "Saved 1 row to Desktop/pods.csv"), (0, "pods.csv", "Saved 0 rows to pods.csv")] { assert saved_note(n, p) == want }
+}
+
+fn leads(i: u64, s: str) -> str {
+    let pods = kind_of("Pod", "", [("namespace", "text"), ("node", "text"), ("status", "status"), ("owner", "owner")])
+    let kinds: Vec<res.ResourceKind> = [kind_of("Node", "", []), pods.clone(), kind_of("ReplicaSet", "apps", []), kind_of("Rollout", "example.com", [])]
+    if cell_link(kinds, pods, columns_of(pods)[i], s, "demo") is .Some((link, tip)) {
+        return match link { .Namespace { ns } => "$ns ($tip)", .Object { target } => "${target.kind.kind} ${target.key()} ($tip)" }
+    }
+    ""
+}
+
+test "cells that lead somewhere" {
+    for (i, s, want) in [
+        (0u64, "demo", "demo (Show Pods in namespace demo)"), (1, "node-1", "Node node-1 (Open node node-1)")
+        (3, "ReplicaSet/web-5d8f", "ReplicaSet demo/web-5d8f (Open ReplicaSet/web-5d8f)"), (3, "Rollout.example.com/x", "Rollout demo/x (Open Rollout.example.com/x)")
+        (0, "", ""), (2, "Running", ""), (3, "Rollout.argoproj.io/x", ""), (3, "Rollout./x", ""), (3, "x", ""), (3, "/x", "")
+    ] { assert leads(i, s) == want }
+}

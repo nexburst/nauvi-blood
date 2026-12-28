@@ -1,0 +1,59 @@
+/// The rows and columns on screen as CSV (RFC 4180) that is safe to open in a spreadsheet.
+namespace sheet
+
+/// One field. Text a spreadsheet may take for a formula gets a `'` before it: names and labels come from whoever can write to the
+/// cluster, so `=HYPERLINK(..)` must stay text. Spreadsheets skip the space before a formula, and some drop a leading tab.
+fn csv_field(value: str) -> str {
+    let t = value.trim_start()
+    let formula = t.starts_with("=") || t.starts_with("+") || t.starts_with("-") || t.starts_with("@") || value.starts_with("\t") || value.starts_with("\r")
+    let text = if formula { "'$value" } else { value.clone() }
+    if text.contains("\"") || text.contains(",") || text.contains("\r") || text.contains("\n") { "\"${text.replace("\"", "\"\"")}\"" } else { text }
+}
+
+fn csv_line(mut out: str, fields: Vec<str>) {
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(csv_field(fields[i]))
+    }
+    out.push("\r\n")
+}
+
+/// The header and the rows shown, each cell as the table shows it.
+pub fn table_csv(cols: Vec<Column>, rows: Vec<res.ResourceRow>, d: Data, kind: res.ResourceKind) -> str {
+    let out = ""
+    csv_line(mut out, cols.map({ c => c.label.clone() }))
+    for r in rows { csv_line(mut out, cols.map({ c => c.text(r, d, kind) })) }
+    out
+}
+
+fn file_part(s: str) -> str {
+    let low = std.text.lower(s)
+    let out = ""
+    let dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' { out.push(low[i..i + 1]); dash = false }
+        else if !dash { out.push("-"); dash = true }
+    }
+    let a: u64 = 0
+    while a < out.len() && (out.byte(a) == '-' || out.byte(a) == '.') { a += 1 }
+    let z = out.len()
+    while z > a && out.byte(z - 1) == '-' { z -= 1 }
+    out[a..z].clone()
+}
+
+/// `pods_kind-dev_2026-11-16T10-30-00Z.csv`: what, where and when.
+pub fn csv_name(label: str, context: str, now_ms: i64) -> str {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: now_ms / 1000 * 1_000_000_000 }).replace(":", "-")
+    let parts: Vec<str> = []
+    for p in [file_part(label), file_part(context), stamp] { if !p.is_empty() { parts.push(p.clone()) } }
+    "${base.join(parts, "_")}.csv"
+}
+
+/// "Saved 3 rows to Downloads/pods.csv".
+fn saved_note(rows: u64, path: str) -> str {
+    let parts = path.replace("\\", "/").split("/").filter({ p => !p.is_empty() })
+    let n = parts.len()
+    let place = if n > 1 { "${parts[n - 2]}/${parts[n - 1]}" } else { path.clone() }
+    "Saved $rows ${if rows == 1 { "row" } else { "rows" }} to $place"
+}

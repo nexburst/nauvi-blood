@@ -1,0 +1,217 @@
+/// How wide the columns of a table are: each as wide as its widest value, the spare width to Name first, and the long texts give
+/// way when there is too little room, Name last. A width the user dragged wins over all of that. Widths are whole points with the
+/// cell's padding; the text is measured by the caller.
+namespace sheet
+
+/// The padding of a cell, both sides.
+pub const CELL_PAD: i64 = 16
+/// A column narrowing by less than this keeps its width, so a table does not jitter as its values change.
+const SETTLE: i64 = 16
+/// A column hidden for lack of room comes back once there is this much more than it needs.
+const UNHIDE: i64 = 48
+/// The ranks that go before a whole Name is cut: Node, IP, QoS. Metrics and Namespace only when even cut columns do not fit.
+const HIDE_EARLY: u8 = 4
+/// The longest last part of a name (`-x7k2p`) kept whole.
+const MAX_SUFFIX: u64 = 12
+
+@derive(Eq, Copy)
+pub struct Fit {
+    /// The narrowest it is cut to; a column of narrower values stays as narrow as they are.
+    min: i64
+    /// The widest its values make it. The spare width can go beyond.
+    max: i64
+    /// Takes the spare width: the highest takes all of it, 0 never.
+    grow: u8 = 0
+    /// Gives way when there is too little room, the lowest first. 0 never.
+    give: u8 = 0
+    /// A cut value keeps its end, where generated names differ.
+    middle: bool = false
+    /// Hidden when even cut columns do not fit, the lowest first. 0 never.
+    hide: u8 = 0
+    /// Below `min`, once the columns that may be hidden are. 0: none.
+    floor: i64 = 0
+    /// Kept whole before the early ranks are kept: Name.
+    whole: bool = false
+    /// As wide as an age of `9m59s` from the start, so it does not grow as values change.
+    age: bool = false
+}
+
+/// A column to fit: its widest value or header, and the width the user gave it (0: none).
+@derive(Eq, Copy)
+struct Want { fit: Fit, natural: i64, user: i64 = 0 }
+
+fn Want.wide(c: Want) -> i64 { if c.user > 0 { c.user } else { std.num.min(c.fit.max, c.natural) } }
+
+fn Want.narrow(c: Want) -> i64 { if c.user == 0 && c.fit.give > 0 { std.num.min(c.fit.min, c.wide()) } else { c.wide() } }
+
+fn Want.least(c: Want) -> i64 { if c.user == 0 && c.fit.floor > 0 { std.num.min(c.fit.floor, c.narrow()) } else { c.narrow() } }
+
+fn Want.hideable(c: Want) -> bool { c.fit.hide > 0 && c.user == 0 }
+
+/// The least width a table needs before it scrolls sideways.
+fn min_total(cols: Vec<Want>) -> i64 { cols.fold(0i64, { n, c => n + c.narrow() }) }
+
+fn floor_total(cols: Vec<Want>) -> i64 { cols.fold(0i64, { n, c => n + c.least() }) }
+
+/// The widths of `cols` in `avail` points.
+fn fit_widths(cols: Vec<Want>, avail: i64) -> Vec<i64> {
+    let w: Vec<i64> = cols.map({ c => c.wide() })
+    let spare = avail - w.fold(0i64, { n, x => n + x })
+    if spare > 0 {
+        let top: u8 = 0
+        for c in cols { if c.user == 0 { top = std.num.max(top, c.fit.grow) } }
+        if top == 0 { return w }
+        let takers: Vec<u64> = []
+        for i in 0..cols.len() { if cols[i].user == 0 && cols[i].fit.grow == top { takers.push(i) } }
+        let n = takers.len().to_i64()
+        for k in 0..takers.len() { w[takers[k]] = w[takers[k]] + spare / n + if k.to_i64() < spare % n { 1 } else { 0 } }
+        return w
+    }
+    for tier in 1u8..4u8 {
+        if spare >= 0 { return w }
+        let at: Vec<(u64, i64)> = []
+        for i in 0..cols.len() { if cols[i].user == 0 && cols[i].fit.give == tier { at.push((i, std.num.min(cols[i].fit.min, w[i]))) } }
+        spare = spare + narrow_widest(mut w, at, -spare)
+    }
+    if spare < 0 {
+        let at: Vec<(u64, i64)> = []
+        for i in 0..cols.len() { if cols[i].user == 0 && cols[i].fit.floor > 0 { at.push((i, std.num.min(cols[i].fit.floor, w[i]))) } }
+        let _ = narrow_widest(mut w, at, -spare)
+    }
+    w
+}
+
+/// Takes up to `need` from the columns `at`, the widest first down to one level, none below its floor. Returns what it took.
+fn narrow_widest(mut w: Vec<i64>, at: Vec<(u64, i64)>, need: i64) -> i64 {
+    if at.is_empty() || need <= 0 { return 0 }
+    let lo: i64 = 0
+    if room_above(w, at, 0) > need {
+        let hi: i64 = 0
+        for (i, _) in at { hi = std.num.max(hi, w[i]) }
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if room_above(w, at, mid) >= need { lo = mid } else { hi = mid }
+        }
+    }
+    let took: i64 = 0
+    for (i, floor) in at {
+        let to = std.num.max(floor, std.num.min(w[i], lo))
+        took = took + w[i] - to
+        w[i] = to
+    }
+    took
+}
+
+fn room_above(w: Vec<i64>, at: Vec<(u64, i64)>, level: i64) -> i64 {
+    let n: i64 = 0
+    for (i, floor) in at { n = n + std.num.max(0i64, w[i] - std.num.max(floor, level)) }
+    n
+}
+
+/// Which columns to hide in `avail` points: the early ranks while a whole Name would be cut, then any rank while the columns at their
+/// narrowest do not fit. None before the table's width is known.
+fn hidden_for_room(cols: Vec<Want>, avail: i64) -> Vec<bool> {
+    let out: Vec<bool> = cols.map({ _ => false })
+    if avail <= 0 { return out }
+    let early: i64 = 0
+    for c in cols { early = early + if c.fit.whole && c.user == 0 { c.wide() } else { c.narrow() } }
+    hide_until(cols, mut out, early, avail, HIDE_EARLY)
+    let left: i64 = 0
+    for i in 0..cols.len() { if !out[i] { left = left + cols[i].narrow() } }
+    hide_until(cols, mut out, left, avail, 255)
+    out
+}
+
+fn hide_until(cols: Vec<Want>, mut out: Vec<bool>, need: i64, avail: i64, last: u8) {
+    let total = need
+    for rank in 1u8..8u8 {
+        if rank > last { return }
+        for back in 0..cols.len() {
+            let i = cols.len() - 1 - back
+            if out[i] || !cols[i].hideable() || cols[i].fit.hide != rank { continue }
+            if total <= avail { return }
+            total = total - cols[i].narrow()
+            out[i] = true
+        }
+    }
+}
+
+/// [[hidden_for_room]] without blinking: one hidden before comes back only when it would with [[UNHIDE]] less room too.
+fn keep_hidden(cols: Vec<Want>, avail: i64, before: Vec<bool>) -> Vec<bool> {
+    let out = hidden_for_room(cols, avail)
+    if before.len() != cols.len() || avail <= 0 { return out }
+    let tight = hidden_for_room(cols, avail - UNHIDE)
+    for i in 0..cols.len() { if before[i] && cols[i].hideable() && tight[i] { out[i] = true } }
+    out
+}
+
+fn settled(before: Vec<i64>, now: Vec<i64>) -> Vec<i64> {
+    if before.len() != now.len() { return now.clone() }
+    let out = now.clone()
+    for i in 0..now.len() { if now[i] < before[i] && before[i] - now[i] < SETTLE { out[i] = before[i] } }
+    out
+}
+
+/// `text` cut to `width` points with the ellipsis in the middle: the end stays, whole after its last `-`, `.` or `/` when that is
+/// short (a pod's random suffix).
+fn middle_cut(text: str, width: f32, measure: str -> f32) -> str {
+    if measure(text) <= width { return text.clone() }
+    let ends: Vec<u64> = []
+    for (i, _) in text.char_indices() { ends.push(i) }
+    let n = ends.len()
+    ends.push(text.len())
+    let last: u64 = 0
+    for i in 0..n { if text.byte(ends[i]) == '-' || text.byte(ends[i]) == '.' || text.byte(ends[i]) == '/' { last = i } }
+    let suffix = if last > 0 { n - last } else { 0 }
+    let lo: u64 = 0
+    let hi = if n > 0 { n - 1 } else { 0 }
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if measure(cut_to(text, ends, mid, suffix)) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    cut_to(text, ends, lo, suffix)
+}
+
+/// `k` characters of `text` around an ellipsis.
+fn cut_to(text: str, ends: Vec<u64>, k: u64, suffix: u64) -> str {
+    let tail = if suffix > 0 && suffix <= MAX_SUFFIX && suffix + 4 <= k { suffix } else { k * 45 / 100 }
+    "${text[..ends[k - tail]]}…${text[ends[ends.len() - 1 - tail]..]}"
+}
+
+/// Which rows are shown, whatever their order: a new set of rows is fitted afresh, the same rows with new values are settled.
+fn rows_mark(keys: Vec<str>) -> u64 {
+    let sum: u64 = keys.len()
+    for k in keys { sum = sum.wrapping_add(std.hash.wyhash(std.bytes.of_str(k), 0)) }
+    sum
+}
+
+/// The columns in the user's order. One it does not name stays after the one it follows by itself; keys that are gone are ignored.
+fn in_order(own: Vec<str>, order: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for key in order { if own.find_index({ k => k == key }) is .Some(i) { if !out.contains(i) { out.push(i) } } }
+    for i in 0..own.len() {
+        if out.contains(i) { continue }
+        let at = if i > 0 { (out.index_of(i - 1) ?? 0) + 1 } else { 0 }
+        let _ = try out.insert(std.num.min(at, out.len()), i)
+    }
+    out
+}
+
+/// `keys` with `key` at index `to` of the list without it.
+fn move_to(keys: Vec<str>, key: str, to: u64) -> Vec<str> {
+    if !keys.contains(key) { return keys.clone() }
+    let out = keys.filter({ k => k != key })
+    let _ = try out.insert(std.num.min(to, out.len()), key.clone())
+    out
+}
+
+fn move_key(keys: Vec<str>, key: str, by: i64) -> Vec<str> {
+    if keys.find_index({ k => k == key }) is .Some(i) { return move_to(keys, key, std.num.max(0i64, i.to_i64() + by).to_u64()) }
+    keys.clone()
+}
+
+fn order_changed(own: Vec<str>, order: Vec<str>) -> bool {
+    let at = in_order(own, order)
+    for i in 0..at.len() { if at[i] != i { return true } }
+    false
+}

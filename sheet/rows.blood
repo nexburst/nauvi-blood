@@ -1,0 +1,232 @@
+/// The rows of a table: what the watches gave, and which of them show in which order. A small change moves only the rows it is
+/// about; a new filter, sort or a large batch orders them all again.
+namespace sheet
+
+/// More changed rows than this are ordered all at once.
+const FEW: u64 = 64
+
+struct Slot {
+    row: res.ResourceRow
+    /// The namespace of the watch that gave it, `""` for all.
+    from: str
+    /// What it shows, a field per line: the filter matches this.
+    hay: str
+    worth: Worth
+    shown: bool = false
+}
+
+pub struct Rows {
+    slots: Vec<Slot> = []
+    at: Map<str, u32> = Map.new()
+    /// The slots that show, in order.
+    order: Vec<u32> = []
+    problems: u64 = 0
+    /// When the newest of them was created: ages count seconds while it is young.
+    newest: i64 = 0
+}
+
+/// How the rows are shown.
+pub struct How {
+    kind: res.ResourceKind
+    /// The cells of the shown columns.
+    cells: Vec<u64> = []
+    by: Option<Column> = .None
+    desc: bool = false
+    /// Only rows of this status; [[NEEDS_ATTENTION]] for every problem.
+    only: str = ""
+    filter: bits.Filter = .All
+    /// The rows a regular expression matched: that is done off the window's thread.
+    matched: std.Set<str> = std.Set.new()
+}
+
+pub const NEEDS_ATTENTION: str = bits.NEEDS_ATTENTION
+
+fn How.hay(h: How, r: res.ResourceRow) -> str {
+    let out = "${r.name}\n${r.ns}"
+    for i in h.cells { if i < r.cells.len() && !r.cells[i].is_empty() { out.push("\n"); out.push(r.cells[i]) } }
+    out
+}
+
+fn How.worth(h: How, r: res.ResourceRow, d: Data) -> Worth { match h.by { .Some(c) => c.worth(r, d, h.kind), .None => .Num { n: 0.0 } } }
+
+fn How.shows(h: How, r: res.ResourceRow, hay: str) -> bool {
+    if h.only == NEEDS_ATTENTION { if r.problem.is_empty() { return false } } else if !h.only.is_empty() && r.status != h.only { return false }
+    match h.filter { .All => true, .Regex { .. } => h.matched.contains(r.key), f => f.hit(hay) }
+}
+
+/// Rows with the same worth are in the order of their keys, up or down.
+fn Rows.before(r: Rows, h: How, a: u32, b: u32) -> std.Ordering {
+    let x = r.slots[a.to_u64()]
+    let y = r.slots[b.to_u64()]
+    let c = x.worth.cmp(y.worth)
+    if c != .Equal { return if h.desc { if c == .Less { .Greater } else { .Less } } else { c } }
+    x.row.key.cmp(y.row.key)
+}
+
+/// Where the slot stands in the order, or would.
+fn Rows.place(r: Rows, h: How, slot: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = r.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.before(h, r.order[mid], slot) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Rows.leave(mut r: Rows, h: How, slot: u32) {
+    if !r.slots[slot.to_u64()].shown { return }
+    r.slots[slot.to_u64()].shown = false
+    let at = r.place(h, slot)
+    if at < r.order.len() && r.order[at] == slot { let _ = try r.order.remove_copy(at) }
+}
+
+fn Rows.enter(mut r: Rows, h: How, slot: u32) {
+    if !h.shows(r.slots[slot.to_u64()].row, r.slots[slot.to_u64()].hay) { return }
+    r.slots[slot.to_u64()].shown = true
+    let _ = try r.order.insert_copy(r.place(h, slot), slot)
+}
+
+fn Rows.count_in(mut r: Rows, row: res.ResourceRow) {
+    if !row.problem.is_empty() { r.problems += 1 }
+    r.newest = std.num.max(r.newest, row.created)
+}
+
+/// Takes the row out of the table. The last slot takes its place.
+fn Rows.drop(mut r: Rows, h: How, key: str, few: bool) {
+    let .Some(slot) = r.at.lookup(key) else { return }
+    if few { r.leave(h, slot) }
+    let last = (r.slots.len() - 1).to_u32()
+    if last != slot {
+        if few && r.slots[last.to_u64()].shown {
+            let at = r.place(h, last)
+            if at < r.order.len() { r.order[at] = slot }
+        }
+        r.at.insert(r.slots[last.to_u64()].row.key.clone(), slot)
+    }
+    let _ = r.at.remove(key)
+    if move (try r.slots.swap_remove(slot.to_u64())) is .Ok(s) { if !s.row.problem.is_empty() { r.problems -= 1 } }
+}
+
+/// One batch of the watch `from`: a snapshot replaces its rows, and only its. Returns the rows it had whose status changed.
+pub fn Rows.take(mut r: Rows, move b: res.Batch<res.ResourceRow>, from: str, h: How, d: Data, marks: Vec<Column>) -> Vec<str> {
+    let res.Batch { snapshot, applied, deleted } = b
+    let changed: Vec<str> = []
+    let gone = deleted
+    if snapshot {
+        let keep = std.Set.new<str>()
+        for x in applied { let _ = keep.insert(x.key.clone()) }
+        for s in r.slots { if s.from == from && !keep.contains(s.row.key) { gone.push(s.row.key.clone()) } }
+    }
+    let few = applied.len() + gone.len() <= FEW
+    for k in gone { r.drop(h, k, few) }
+    for x in move applied {
+        let hay = h.hay(x)
+        let worth = h.worth(x, d)
+        r.count_in(x)
+        if r.at.lookup(x.key) is .Some(slot) {
+            let i = slot.to_u64()
+            if few { r.leave(h, slot) }
+            if !r.slots[i].row.problem.is_empty() { r.problems -= 1 }
+            if status_mark(marks, r.slots[i].row) != status_mark(marks, x) { changed.push(x.key.clone()) }
+            r.slots[i].row = move x
+            r.slots[i].hay = move hay
+            r.slots[i].worth = move worth
+            r.slots[i].from = from.clone()
+            if few { r.enter(h, slot) }
+        } else {
+            let slot = r.slots.len().to_u32()
+            r.at.insert(x.key.clone(), slot)
+            r.slots.push(Slot { row: move x, from: from.clone(), hay: move hay, worth: move worth })
+            if few { r.enter(h, slot) }
+        }
+    }
+    if !few { r.sort(h) }
+    changed
+}
+
+/// A stopped watch: its rows go.
+pub fn Rows.forget(mut r: Rows, from: str, h: How) {
+    let gone: Vec<str> = []
+    for s in r.slots { if s.from == from { gone.push(s.row.key.clone()) } }
+    for k in gone { r.drop(h, k, false) }
+    r.sort(h)
+}
+
+/// Orders all of them, with what they show and sort by as it was read last.
+fn Rows.sort(mut r: Rows, h: How) {
+    let list: Vec<(Worth, str, u32)> = []
+    for i in 0..r.slots.len() {
+        let on = h.shows(r.slots[i].row, r.slots[i].hay)
+        r.slots[i].shown = on
+        if on { list.push((r.slots[i].worth.clone(), r.slots[i].row.key.clone(), i.to_u32())) }
+    }
+    let desc = h.desc
+    list.sort_unstable_by({ a, b =>
+        let (x, k, _) = a
+        let (y, l, _) = b
+        let c = x.cmp(y)
+        if c == .Equal { k.cmp(l) } else if desc { if c == .Less { .Greater } else { .Less } } else { c }
+    })
+    r.order = list.map({ x => { let (_, _, i) = x; i } })
+}
+
+/// Another filter, status, sort, set of columns, or new metrics to sort by.
+pub fn Rows.show(mut r: Rows, h: How, d: Data) {
+    for i in 0..r.slots.len() {
+        let hay = h.hay(r.slots[i].row)
+        let worth = h.worth(r.slots[i].row, d)
+        r.slots[i].hay = move hay
+        r.slots[i].worth = move worth
+    }
+    r.sort(h)
+}
+
+pub fn Rows.len(r: Rows) -> u64 { r.order.len() }
+
+pub fn Rows.row(r: Rows, i: u64) -> view res.ResourceRow from { r } { r.slots[r.order[i].to_u64()].row }
+
+pub fn Rows.key(r: Rows, i: u64) -> view str from { r } { r.slots[r.order[i].to_u64()].row.key }
+
+/// Where the row of `key` is shown.
+pub fn Rows.find(r: Rows, h: How, key: str) -> Option<u64> {
+    let slot = r.at.lookup(key)?
+    if !r.slots[slot.to_u64()].shown { return .None }
+    .Some(r.place(h, slot))
+}
+
+pub fn Rows.get(r: Rows, key: str) -> Option<res.ResourceRow> {
+    let slot = r.at.lookup(key)?
+    .Some(r.slots[slot.to_u64()].row.clone())
+}
+
+/// What a row's status is made of: its status and problem, and the cells coloured by a state. Not ages, metrics or numbers.
+fn status_mark(marks: Vec<Column>, r: res.ResourceRow) -> str {
+    let out = "${r.status}\n${r.problem}"
+    for c in marks { out.push("\n"); out.push(c.cell(r)) }
+    out
+}
+
+/// The keys from `anchor` to `to`, both ways; `to` alone when the anchor is gone.
+pub fn Rows.range(r: Rows, h: How, anchor: str, to: str) -> Vec<str> {
+    let .Some(b) = r.find(h, to) else { return [] }
+    let a = r.find(h, anchor) ?? b
+    let out: Vec<str> = []
+    for i in std.num.min(a, b)..=std.num.max(a, b) { out.push(r.key(i).to_owned()) }
+    out
+}
+
+/// A row flashes at most once in this long.
+const FLASH_EVERY: i64 = 5_000
+
+/// Which of the changed rows may flash now, with when each did last.
+pub fn flash_due(mut last: Map<str, i64>, changed: Vec<str>, now: i64) -> Vec<str> {
+    if last.len() > 256 { last = last.filter({ _, t => now - t < FLASH_EVERY }) }
+    let out: Vec<str> = []
+    for k in changed {
+        if last.lookup(k) is .Some(t) { if now - t < FLASH_EVERY { continue } }
+        last.insert(k.clone(), now)
+        out.push(k.clone())
+    }
+    out
+}
