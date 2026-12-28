@@ -1,0 +1,31 @@
+namespace res
+
+fn printed(pod: str) -> str { let j = js(pod); printed_pod_status(j, j.root()) }
+
+test "the status matches kubectl for real pods" {
+    let rows: Vec<(str, str)> = [
+        ("running", "Running"), ("crashed-backoff-error", "Error"), ("crashed-crashloop", "CrashLoopBackOff"), ("completed", "Completed")
+        ("not-ready", "NotReady"), ("killed", "Error"), ("bad-image", "ImagePullBackOff"), ("init-error", "Init:Error")
+        ("init-crashloop", "Init:CrashLoopBackOff"), ("init-waiting", "Init:1/2"), ("sidecar", "Running"), ("terminating", "Terminating")
+    ]
+    for r in rows { std.test.assert_eq(r.0, printed(pod_fixture(r.0)), r.1) }
+}
+
+test "a container that ended without a reason shows its signal or exit code" {
+    let rows: Vec<(str, str, str)> = [
+        ("crashed-backoff-error", "", "ExitCode:1"), ("crashed-backoff-error", "\"signal\":9,", "Signal:9")
+        ("init-error", "", "Init:ExitCode:3"), ("init-error", "\"signal\":15,", "Init:Signal:15")
+    ]
+    for r in rows { std.test.assert_eq("${r.0} ${r.1}", printed(pod_fixture(r.0).replace("\"reason\":\"Error\",", r.1)), r.2) }
+}
+
+test "deleted, evicted and gated pods" {
+    let done = pod_fixture("completed").replace("\"metadata\":{", "\"metadata\":{\"deletionTimestamp\":\"2026-11-16T10:00:00Z\",")
+    let lost = pod_fixture("running").replace("\"metadata\":{", "\"metadata\":{\"deletionTimestamp\":\"2026-11-16T10:00:00Z\",").replace("\"status\":{", "\"status\":{\"reason\":\"NodeLost\",")
+    let rows: Vec<(str, str)> = [
+        (done, "Completed"), (lost, "Unknown"), ("{}", "")
+        (r#"{"status": {"phase": "Failed", "reason": "Evicted"}}"#, "Evicted")
+        (r#"{"status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "SchedulingGated"}]}}"#, "SchedulingGated")
+    ]
+    for r in rows { std.test.assert_eq(r.0, printed(r.0), r.1) }
+}

@@ -1,0 +1,16 @@
+namespace res
+
+test "a pod belongs to its workload" {
+    let rs = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "NAME", "controller": true}"#
+    let rows: Vec<(str, str, str)> = [
+        // A ReplicaSet's pod belongs to its Deployment when the hash says so.
+        (rs.replace("NAME", "web-5d8f"), "5d8f", "Deployment/web"), (rs.replace("NAME", "web"), "", "ReplicaSet/web"), (rs.replace("NAME", "web"), "5d8f", "ReplicaSet/web")
+        (r#"{"kind": "ConfigMap", "name": "x", "controller": false}, {"kind": "StatefulSet", "name": "db", "controller": true}"#, "", "StatefulSet/db")
+        ("", "", "none")
+    ]
+    for r in rows {
+        let labels = if r.1.is_empty() { "{}" } else { "{\"pod-template-hash\": \"${r.1}\"}" }
+        let j = js("{\"metadata\": {\"name\": \"p\", \"labels\": $labels, \"ownerReferences\": [${r.0}]}}")
+        std.test.assert_eq("${r.0} ${r.1}", match pod_workload(j, j.root()) { .Some(w) => "${w.0}/${w.1}", .None => "none" }, r.2)
+    }
+}

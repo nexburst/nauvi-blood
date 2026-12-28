@@ -1,0 +1,18 @@
+namespace res
+
+test "each volume reads as its source" {
+    let rows: Vec<(str, str)> = [
+        (r#"{"secret": {"secretName": "db-creds"}}"#, "secret db-creds"), (r#"{"configMap": {"name": "app-cfg"}}"#, "configmap app-cfg")
+        (r#"{"persistentVolumeClaim": {"claimName": "data"}}"#, "pvc data"), (r#"{"emptyDir": {}}"#, "emptyDir")
+        (r#"{"emptyDir": {"medium": "Memory"}}"#, "emptyDir (memory)"), (r#"{"hostPath": {"path": "/var/log"}}"#, "hostPath /var/log")
+        (r#"{"downwardAPI": {"items": []}}"#, "downward API"), (r#"{"csi": {"driver": "secrets-store.csi.k8s.io"}}"#, "csi secrets-store.csi.k8s.io")
+        (r#"{"nfs": {"server": "10.0.0.2", "path": "/exports"}}"#, "nfs 10.0.0.2:/exports")
+        (r#"{"ephemeral": {"volumeClaimTemplate": {"spec": {}}}}"#, "ephemeral pvc"), (r#"{"image": {"reference": "quay.io/x/models:v1"}}"#, "image quay.io/x/models:v1")
+        (r#"{"iscsi": {"targetPortal": "t", "iqn": "i", "lun": 0}}"#, "iscsi")
+        (r#"{"projected": {"sources": [{"serviceAccountToken": {"expirationSeconds": 3607, "path": "token"}},
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}, {"downwardAPI": {"items": []}}]}}"#, "projected (service account token)")
+        (r#"{"projected": {"sources": [{"secret": {"name": "tls"}}, {"configMap": {"name": "cfg"}}]}}"#, "projected (secret tls, configmap cfg)")
+        (r#"{"projected": {"sources": []}}"#, "projected")
+    ]
+    for r in rows { let j = js(r.0); std.test.assert_eq(r.0, volume_source(j, j.root()), r.1) }
+}

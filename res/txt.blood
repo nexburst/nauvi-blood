@@ -1,0 +1,24 @@
+/// Small text helpers.
+namespace res
+
+/// The characters of `s` as code points.
+priv fn txt_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let n: u32 = c + 0
+        out.push(n)
+    }
+    out
+}
+
+priv fn txt_char(c: u32) -> str {
+    let out = ""
+    out.push_scalar(c)
+    out
+}
+
+/// `s` from byte `at` on.
+priv fn txt_from(s: str, at: u64) -> str { s[at..].clone() }
+
+/// The first `at` bytes of `s`.
+priv fn txt_to(s: str, at: u64) -> str { s[0..at].clone() }

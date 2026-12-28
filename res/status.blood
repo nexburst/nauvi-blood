@@ -1,0 +1,141 @@
+/// The status of workloads: the coarse one the filters and the overview count, and the words of
+/// the status column.
+namespace res
+
+@derive(Eq, Copy, std.Json)
+pub enum WorkloadStatus { Running, Pending, Error, Failed, Succeeded, Suspended, Scheduled, Unknown }
+
+pub fn WorkloadStatus.name(s: WorkloadStatus) -> str {
+    match s {
+        .Running => "Running", .Pending => "Pending", .Error => "Error", .Failed => "Failed", .Succeeded => "Succeeded"
+        .Suspended => "Suspended", .Scheduled => "Scheduled", .Unknown => "Unknown"
+    }
+}
+
+/// (group, kind) of the workloads, in the order the overview shows them.
+pub const WORKLOAD_KINDS: [(str, str); 7] = [
+    ("", "Pod"), ("apps", "Deployment"), ("apps", "DaemonSet"), ("apps", "StatefulSet"), ("apps", "ReplicaSet"), ("batch", "Job"), ("batch", "CronJob"),
+]
+
+/// The statuses objects of a kind can have.
+pub fn statuses_of(group: str, kind: str) -> Vec<WorkloadStatus> {
+    match "$group/$kind" {
+        "/Pod" => [.Running, .Pending, .Error, .Failed, .Succeeded, .Unknown]
+        "apps/Deployment" | "apps/StatefulSet" | "apps/DaemonSet" | "apps/ReplicaSet" => [.Running, .Pending, .Failed]
+        "batch/Job" => [.Running, .Failed, .Succeeded, .Suspended]
+        "batch/CronJob" => [.Scheduled, .Running, .Suspended]
+        _ => []
+    }
+}
+
+/// Waiting reasons of a container that is just starting.
+pub const STARTING: [str; 2] = ["ContainerCreating", "PodInitializing"]
+
+pub fn is_starting(reason: str) -> bool { reason == STARTING[0] || reason == STARTING[1] }
+
+/// `waiting`: the waiting reasons of its containers.
+pub fn pod_status_of(phase: str, waiting: [str]) -> WorkloadStatus {
+    if phase == "Succeeded" { return .Succeeded }
+    if phase == "Failed" { return .Failed }
+    for r in waiting { if !is_starting(r) { return .Error } }
+    if phase == "Running" { .Running } else if phase == "Pending" { .Pending } else { .Unknown }
+}
+
+/// The waiting reasons of the containers, init containers first.
+priv fn waiting_reasons(j: base.Json, n: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in ["initContainerStatuses", "containerStatuses"] {
+        for c in arr(j, n, ["status", list.clone()]) {
+            let r = j.at(c, ["state", "waiting", "reason"])
+            if j.kind(r) == .Text { out.push(j.str_of(r)) }
+        }
+    }
+    out
+}
+
+fn rollout_failed(j: base.Json, n: u32) -> bool {
+    has_condition(j, n, "Progressing", "False", "ProgressDeadlineExceeded") || has_condition(j, n, "ReplicaFailure", "True", "")
+}
+
+fn status_replicas(j: base.Json, n: u32, ready: i64, desired: i64) -> WorkloadStatus {
+    if rollout_failed(j, n) { .Failed } else if ready >= desired { .Running } else { .Pending }
+}
+
+/// The status of a workload, `None` for other kinds.
+pub fn classify(group: str, kind: str, j: base.Json, n: u32) -> Option<WorkloadStatus> {
+    let suspended = j.flag(n, ["spec", "suspend"])
+    match "$group/$kind" {
+        "/Pod" => .Some(pod_status_of(j.text(n, ["status", "phase"]), waiting_reasons(j, n)))
+        "apps/Deployment" | "apps/StatefulSet" | "apps/ReplicaSet" =>
+            .Some(status_replicas(j, n, j.int_or(n, ["status", "readyReplicas"], 0), j.int_or(n, ["spec", "replicas"], 1)))
+        "apps/DaemonSet" =>
+            .Some(status_replicas(j, n, j.int_or(n, ["status", "numberReady"], 0), j.int_or(n, ["status", "desiredNumberScheduled"], 0)))
+        "batch/Job" => .Some(if has_condition(j, n, "Failed", "True", "") || has_condition(j, n, "FailureTarget", "True", "") {
+            .Failed
+        } else if has_condition(j, n, "Complete", "True", "") || has_condition(j, n, "SuccessCriteriaMet", "True", "") {
+            .Succeeded
+        } else if suspended { .Suspended } else { .Running })
+        "batch/CronJob" => .Some(if suspended { .Suspended } else if arr(j, n, ["status", "active"]).is_empty() { .Scheduled } else { .Running })
+        _ => .None
+    }
+}
+
+/// Whether the controller has not seen the newest spec yet.
+fn spec_not_observed(j: base.Json, n: u32) -> bool {
+    match (j.int(n, ["metadata", "generation"]), j.int(n, ["status", "observedGeneration"])) {
+        (.Some(generation), .Some(observed)) => observed < generation
+        (.Some(_), .None) => !j.has(j.get(n, "status"))
+        _ => false
+    }
+}
+
+priv fn deployment_status(j: base.Json, n: u32) -> str {
+    if is_deleting(j, n) { return "Terminating" }
+    if rollout_failed(j, n) { return "Failed" }
+    if j.flag(n, ["spec", "paused"]) { return "Paused" }
+    let desired = j.int_or(n, ["spec", "replicas"], 1)
+    let replicas = j.int_or(n, ["status", "replicas"], 0)
+    let updated = j.int_or(n, ["status", "updatedReplicas"], 0)
+    let ready = j.int_or(n, ["status", "readyReplicas"], 0)
+    let available = j.int_or(n, ["status", "availableReplicas"], 0)
+    if spec_not_observed(j, n) || replicas > updated { return "Updating" }
+    if desired == 0 && replicas == 0 { return "Scaled down" }
+    if replicas != desired || ready < desired || available < desired { return "Scaling" }
+    "Running"
+}
+
+priv fn statefulset_status(j: base.Json, n: u32) -> str {
+    if is_deleting(j, n) { return "Terminating" }
+    if rollout_failed(j, n) { return "Failed" }
+    let desired = j.int_or(n, ["spec", "replicas"], 1)
+    let replicas = j.int_or(n, ["status", "replicas"], 0)
+    let updated = j.int_or(n, ["status", "updatedReplicas"], 0)
+    let ready = j.int_or(n, ["status", "readyReplicas"], 0)
+    let partition = std.num.max(j.int_or(n, ["spec", "updateStrategy", "rollingUpdate", "partition"], 0), 0)
+    let update = j.text(n, ["status", "updateRevision"])
+    let behind = false
+    if !j.is(j.at(n, ["spec", "updateStrategy", "type"]), "OnDelete") {
+        // With a partition only the pods above it move to the new revision.
+        behind = if partition > 0 {
+            updated < std.num.max(std.num.min(replicas, desired) - partition, 0)
+        } else { !update.is_empty() && j.text(n, ["status", "currentRevision"]) != update }
+    }
+    if spec_not_observed(j, n) || behind { return "Updating" }
+    if desired == 0 && replicas == 0 { return "Scaled down" }
+    if replicas != desired || ready < desired { return "Scaling" }
+    "Running"
+}
+
+priv fn daemonset_status(j: base.Json, n: u32) -> str {
+    if is_deleting(j, n) { return "Terminating" }
+    if rollout_failed(j, n) { return "Failed" }
+    let desired = j.int_or(n, ["status", "desiredNumberScheduled"], 0)
+    let current = j.int_or(n, ["status", "currentNumberScheduled"], 0)
+    let updated = j.int_or(n, ["status", "updatedNumberScheduled"], 0)
+    let rolling = !j.is(j.at(n, ["spec", "updateStrategy", "type"]), "OnDelete")
+    if spec_not_observed(j, n) || (rolling && updated < current) { return "Updating" }
+    if desired == 0 && current == 0 { return "No nodes" }
+    if current != desired || j.int_or(n, ["status", "numberMisscheduled"], 0) > 0 || j.int_or(n, ["status", "numberReady"], 0) < desired
+        || j.int_or(n, ["status", "numberAvailable"], 0) < desired { return "Scaling" }
+    "Running"
+}

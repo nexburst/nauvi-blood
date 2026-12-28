@@ -1,0 +1,123 @@
+/// Which actions the user may run on an object, asked from the API server and remembered for a
+/// minute.
+namespace res
+
+pub const ACCESS_TTL_MS: u64 = 60_000
+
+/// One question of `kubectl auth can-i`.
+@derive(Eq)
+pub struct Permission { verb: str, group: str, resource: str, subresource: str, ns: Option<str> }
+
+priv struct AccessAnswer { permission: Permission, allowed: bool, at: u64 }
+
+/// The answers of one connection. [[AccessCache.clear]] starts a new generation, so an answer
+/// asked before it is not stored.
+pub struct AccessCache { priv answers: Vec<AccessAnswer> = [], priv gen: u64 = 0 }
+
+pub fn AccessCache.new() -> AccessCache { AccessCache {} }
+
+pub fn AccessCache.clear(mut c: AccessCache) {
+    c.answers = []
+    c.gen = c.gen + 1
+}
+
+pub fn AccessCache.generation(c: AccessCache) -> u64 { c.gen }
+
+pub fn AccessCache.len(c: AccessCache) -> u64 { c.answers.len() }
+
+pub fn AccessCache.is_empty(c: AccessCache) -> bool { c.answers.is_empty() }
+
+/// `now`: monotonic milliseconds.
+pub fn AccessCache.get_at(c: AccessCache, p: Permission, now: u64) -> Option<bool> {
+    for a in c.answers { if a.permission == p { return if now < a.at + ACCESS_TTL_MS { .Some(a.allowed) } else { .None } } }
+    .None
+}
+
+/// Stores an answer asked in `generation`; false when it is too late for it.
+pub fn AccessCache.put_at(mut c: AccessCache, generation: u64, p: Permission, allowed: bool, now: u64) -> bool {
+    if c.gen != generation { return false }
+    c.answers.retain({ (a: AccessAnswer) -> bool => now < a.at + ACCESS_TTL_MS && a.permission != p })
+    c.answers.push(AccessAnswer { permission: p.clone(), allowed, at: now })
+    true
+}
+
+/// `create pods/exec in namespace shop`.
+pub fn Permission.describe(p: Permission) -> str {
+    let what = "${p.verb} ${p.resource}"
+    if !p.subresource.is_empty() { what.push("/${p.subresource}") }
+    if !p.group.is_empty() { what.push(".${p.group}") }
+    if p.ns is .Some(ns) { what.push(" in namespace $ns") }
+    what
+}
+
+@derive(Eq, std.Json)
+pub struct ActionAccess {
+    id: str
+    allowed: bool
+    /// Why not, else `""`.
+    reason: str
+}
+
+priv const NODE_SHELL_NAMESPACE: str = "kube-system"
+
+fn perm(verb: str, group: str, resource: str, sub: str, ns: Option<str>) -> Permission {
+    Permission { verb: verb.clone(), group: group.clone(), resource: resource.clone(), subresource: sub.clone(), ns: ns.clone() }
+}
+
+/// What the action `id` on an object needs; nothing for an unknown one.
+pub fn permissions_for(r: ResourceRef, namespace_: str, id: str) -> Vec<Permission> {
+    let ns: Option<str> = if r.namespaced && !namespace_.is_empty() { .Some(namespace_.clone()) } else { .None }
+    match id {
+        "logs" => if r.is("", "Pod") { [perm("get", "", "pods", "log", ns)] } else if mask_in(r.kind, ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"]) {
+            [perm("list", "", "pods", "", ns), perm("get", "", "pods", "log", ns)]
+        } else { [] }
+        "shell" => [perm("create", "", "pods", "exec", ns)]
+        "attach" => [perm("create", "", "pods", "attach", ns)]
+        "debug" => [perm("patch", "", "pods", "ephemeralcontainers", ns)]
+        "portForward" => [perm("create", "", "pods", "portforward", ns)]
+        "evict" => [perm("create", "", "pods", "eviction", ns)]
+        "edit" | "restart" | "cordon" | "uncordon" | "suspend" | "resume" => [perm("patch", r.group, r.plural, "", ns)]
+        "scale" => [perm("patch", r.group, r.plural, "scale", ns)]
+        "delete" | "forceDelete" => [perm("delete", r.group, r.plural, "", ns)]
+        "trigger" => [perm("create", "batch", "jobs", "", ns)]
+        "drain" => [perm("patch", "", "nodes", "", .None), perm("create", "", "pods", "eviction", .None)]
+        "nodeShell" => [perm("create", "", "pods", "", .Some(NODE_SHELL_NAMESPACE.clone())), perm("create", "", "pods", "exec", .Some(NODE_SHELL_NAMESPACE.clone()))]
+        _ => []
+    }
+}
+
+pub fn denied_reason(p: Permission) -> str { "Not allowed: you can't ${p.describe()}" }
+
+/// Whether the user may run each of the actions `ids`; yes when the API server does not say.
+pub fn check_actions(mut c: kube.Client, mut cache: AccessCache, r: ResourceRef, ns: str, ids: [str]) -> Vec<ActionAccess>
+    needs { kube.Online } {
+    let generation = cache.generation()
+    let answers: Vec<(Permission, bool)> = []
+    for id in ids {
+        for p in permissions_for(r, ns, id) {
+            if answers.any({ (a: (Permission, bool)) -> bool => a.0 == p }) { continue }
+            let now = std.sys.Clock.now() / 1_000_000
+            match cache.get_at(p, now) {
+                .Some(ok) => answers.push((p.clone(), ok))
+                .None => {
+                    let ok = can_i_answer(mut c, p.verb, p.group, p.resource, p.subresource, p.ns)
+                    if ok is .Some(known) { let _ = cache.put_at(generation, p, known, now) }
+                    answers.push((p.clone(), ok ?? true))
+                }
+            }
+        }
+    }
+    access_decide(r, ns, ids, answers)
+}
+
+priv fn access_decide(r: ResourceRef, ns: str, ids: [str], answers: [(Permission, bool)]) -> Vec<ActionAccess> {
+    let out: Vec<ActionAccess> = []
+    for id in ids {
+        let reason = ""
+        for p in permissions_for(r, ns, id) {
+            for a in answers { if a.0 == p && !a.1 && reason.is_empty() { reason = denied_reason(p) } }
+        }
+        out.push(ActionAccess { id: id.clone(), allowed: reason.is_empty(), reason })
+    }
+    out
+}

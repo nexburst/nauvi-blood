@@ -1,0 +1,75 @@
+/// Pods, namespaces and nodes as short records.
+namespace res
+
+@derive(Eq, std.Json)
+pub struct PodInfo {
+    created: i64
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    phase: str
+    node: str
+    age: str
+}
+
+@derive(Eq, std.Json)
+pub struct NamespaceInfo { created: i64, name: str, status: str, age: str }
+
+@derive(Eq, std.Json)
+pub struct NodeInfo { created: i64, name: str, ready: str, version: str, age: str }
+
+@derive(Eq, std.Json)
+pub struct LogContainer { name: str, init: bool }
+
+/// Unix seconds of the creation of an object.
+priv fn created_of(j: base.Json, n: u32) -> i64 { base.created_secs(j.text(n, ["metadata", "creationTimestamp"])) }
+
+pub fn pod_info(j: base.Json, n: u32) -> PodInfo needs { std.sys.Clock } {
+    let created = created_of(j, n)
+    PodInfo {
+        created, name: j.text(n, ["metadata", "name"]), ns: j.text(n, ["metadata", "namespace"]), phase: j.text(n, ["status", "phase"])
+        node: j.text(n, ["spec", "nodeName"]), age: base.age_of_secs(created)
+    }
+}
+
+pub fn namespace_info(j: base.Json, n: u32) -> NamespaceInfo needs { std.sys.Clock } {
+    let created = created_of(j, n)
+    NamespaceInfo { created, name: j.text(n, ["metadata", "name"]), status: j.text(n, ["status", "phase"]), age: base.age_of_secs(created) }
+}
+
+pub fn node_info(j: base.Json, n: u32) -> NodeInfo needs { std.sys.Clock } {
+    let created = created_of(j, n)
+    NodeInfo {
+        created, name: j.text(n, ["metadata", "name"])
+        ready: j.text(j.find(j.at(n, ["status", "conditions"]), "type", "Ready"), ["status"])
+        version: j.text(n, ["status", "nodeInfo", "kubeletVersion"]), age: base.age_of_secs(created)
+    }
+}
+
+/// The pods of one namespace or (`""`) all.
+pub fn get_pods(mut c: kube.Client, ns: str) -> Vec<PodInfo> needs { kube.Online } fails { kube.Error } {
+    let j = c.get(pod_ref().path(ns, ""))?
+    let out: Vec<PodInfo> = []
+    for n in arr(j, j.root(), ["items"]) { out.push(pod_info(j, n)) }
+    out
+}
+
+pub fn get_namespaces(mut c: kube.Client) -> Vec<NamespaceInfo> needs { kube.Online } fails { kube.Error } {
+    let j = c.get("/api/v1/namespaces")?
+    let out: Vec<NamespaceInfo> = []
+    for n in arr(j, j.root(), ["items"]) { out.push(namespace_info(j, n)) }
+    out
+}
+
+pub fn get_nodes(mut c: kube.Client) -> Vec<NodeInfo> needs { kube.Online } fails { kube.Error } {
+    let j = c.get("/api/v1/nodes")?
+    let out: Vec<NodeInfo> = []
+    for n in arr(j, j.root(), ["items"]) { out.push(node_info(j, n)) }
+    out
+}
+
+pub fn pod_ref() -> ResourceRef { ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true } }
+
+pub fn get_pod_yaml(mut c: kube.Client, ns: str, name: str) -> str needs { kube.Online } fails { kube.Error } {
+    get_resource_yaml(mut c, pod_ref(), ns, name, false)?
+}

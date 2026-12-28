@@ -1,0 +1,330 @@
+/// Objects as serde_json sees them in the original: fields in byte order of their names, its
+/// number texts, and small edits on `std.json.Value`.
+namespace res
+
+/// The field values of the object `n`, by field name.
+priv fn tree_fields(j: base.Json, n: u32) -> Vec<u32> {
+    if j.kind(n) != .Object { return [] }
+    let named: Vec<(str, u32)> = Vec.with_capacity(j.len(n))
+    let sorted = true
+    for x in j.items(n) {
+        let k = j.key(x)
+        if named.len() > 0 && named[named.len() - 1].0 >= k { sorted = false }
+        named.push((k, x))
+    }
+    if !sorted { named.sort_by({ (a: (str, u32), b: (str, u32)) -> std.Ordering => a.0.cmp(b.0) }) }
+    let out: Vec<u32> = Vec.with_capacity(named.len())
+    for i in 0..named.len() {
+        // Of a repeated field the last one counts.
+        if i + 1 < named.len() && named[i].0 == named[i + 1].0 { continue }
+        out.push(named[i].1)
+    }
+    out
+}
+
+/// The fields of the object `n` as (name, text), for labels and annotations; no other values.
+pub fn text_fields(j: base.Json, n: u32) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in tree_fields(j, n) { if j.kind(x) == .Text { out.push((j.key(x), j.str_of(x))) } }
+    out
+}
+
+priv fn tree_is_int(raw: [u8]) -> bool {
+    for c in raw { if c == 46 || c == 101 || c == 69 { return false } }
+    true
+}
+
+/// A JSON number as serde prints it: floats with a point, exponents as `1e+30` in JSON (`plus`)
+/// and `1e30` in YAML.
+priv fn tree_number(raw: [u8], plus: bool) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    if tree_is_int(raw) && text != "-0" {
+        let fits = (try { std.num.parse_i64(text)?; true } catch { _ => (try { std.num.parse_u64(text)?; true } catch { _ => false }) })
+        if fits { return text }
+    }
+    let f = tree_parse_float(raw)
+    if f == 0.0 { return if text.starts_with("-") { "-0.0" } else { "0.0" } }
+    tree_float(f, plus)
+}
+
+/// serde_json's fast reading of a float, which can be a last digit off: the texts must match its own.
+fn tree_parse_float(raw: [u8]) -> f64 {
+    let digits: u64 = 0
+    let exp: i64 = 0
+    let full = false
+    let point = false
+    let i: u64 = 0
+    while i < raw.len() && raw[i] != 101 && raw[i] != 69 {
+        let c = raw[i]
+        if c == 46 { point = true } else if c >= 48 && c <= 57 {
+            let d = c.to_u64() - 48
+            if digits > (std.u64.MAX - d) / 10 { full = true }
+            if !full {
+                digits = digits * 10 + d
+                if point { exp = exp - 1 }
+            } else if !point { exp = exp + 1 }
+        }
+        i = i + 1
+    }
+    if i < raw.len() {
+        let e = std.text.from_utf8_lossy(raw[i + 1..]).replace("+", "")
+        exp = exp + (std.num.parse_i64(e) ?? if e.starts_with("-") { 0 - 100_000 } else { 0 })
+    }
+    let f = digits.to_f64()
+    while exp < 0 - 308 && f != 0.0 {
+        f = f / 1e308
+        exp = exp + 308
+    }
+    let pow = std.num.parse_f64("1e${if exp < 0 { 0 - exp } else { exp }}") ?? 1.0
+    if f != 0.0 { f = if exp >= 0 { f * pow } else { f / pow } }
+    if raw[0] == 45 { 0.0 - f } else { f }
+}
+
+priv fn tree_float(f: f64, plus: bool) -> str {
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, f)
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exp: i64 = 0
+    let negative = false
+    let i: u64 = 0
+    while i < shortest.len() {
+        let c = shortest.byte(i)
+        if c == 45 { negative = true } else if c == 46 { seen_point = true } else if c == 101 || c == 69 {
+            let tail = shortest[i + 1..]
+            exp = std.num.parse_i64(if tail.starts_with("+") { txt_from(tail, 1) } else { tail.clone() }) ?? 0
+            break
+        } else if c >= 48 && c <= 57 {
+            if digits.is_empty() && c == 48 {
+                if seen_point { point = point - 1 }
+            } else {
+                digits.push_byte(c)
+                if !seen_point { point = point + 1 }
+            }
+        }
+        i = i + 1
+    }
+    while digits.ends_with("0") { digits = txt_to(digits, digits.len() - 1) }
+    // The value is 0.DIGITS * 10^kk.
+    let kk = point + exp
+    let len = digits.len().to_i64()
+    let out = if negative { "-" } else { "" }
+    if kk > 0 && kk <= 16 {
+        if len <= kk {
+            out.push(digits)
+            for _ in 0..(kk - len) { out.push("0") }
+            out.push(".0")
+        } else {
+            out.push(digits[0..kk.to_u64()])
+            out.push(".")
+            out.push(digits[kk.to_u64()..])
+        }
+    } else if kk > -5 && kk <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - kk) { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits[0..1])
+        if len > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        let e = kk - 1
+        out.push(if e >= 0 && plus { "e+" } else { "e" })
+        out.push("$e")
+    }
+    out
+}
+
+priv fn tree_push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 || c == 92 {
+            out.push_byte(92)
+            out.push_byte(c)
+        } else if c >= 32 {
+            out.push_byte(c)
+        } else if c == 10 { out.push_str("\\n") } else if c == 13 { out.push_str("\\r") } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 8 { out.push_str("\\b") } else if c == 12 { out.push_str("\\f") } else {
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn tree_push(mut out: std.bytes.Bytes, j: base.Json, n: u32, pretty: bool, depth: u64) {
+    match j.kind(n) {
+        .Missing | .Null => out.push_str("null")
+        .Bool => out.push_bytes(j.raw(n))
+        .Number => out.push_str(tree_number(j.raw(n), true))
+        .Text => if j.raw(n).len() > 0 { tree_push_text(mut out, j.str_of(n)) } else { out.push_str("\"\"") }
+        .List | .Object => {
+            let object = j.kind(n) == .Object
+            let items = if object { tree_fields(j, n) } else { j.items(n) }
+            out.push_byte(if object { 123 } else { 91 })
+            let first = true
+            for x in items {
+                if !first { out.push_byte(44) }
+                first = false
+                if pretty { tree_line(mut out, depth + 1) }
+                if object {
+                    tree_push_text(mut out, j.key(x))
+                    out.push_str(if pretty { ": " } else { ":" })
+                }
+                tree_push(mut out, j, x, pretty, depth + 1)
+            }
+            if pretty && !first { tree_line(mut out, depth) }
+            out.push_byte(if object { 125 } else { 93 })
+        }
+    }
+}
+
+priv fn tree_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte(10)
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+/// `serde_json::to_string` of the node.
+pub fn compact_json(j: base.Json, n: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    tree_push(mut out, j, n, false, 0)
+    out.into_str_lossy()
+}
+
+/// `serde_json::to_string_pretty` of the node.
+pub fn pretty_json(j: base.Json, n: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    tree_push(mut out, j, n, true, 0)
+    out.into_str_lossy()
+}
+
+/// Whether two nodes hold the same JSON value; the order of fields does not matter.
+priv fn tree_eq(a: base.Json, m: u32, b: base.Json, n: u32) -> bool {
+    if a.kind(m) != b.kind(n) { return false }
+    match a.kind(m) {
+        .Missing | .Null => true
+        .Bool => a.raw(m)[0] == b.raw(n)[0]
+        .Number => std.bytes.eq(a.raw(m), b.raw(n)) || tree_number(a.raw(m), true) == tree_number(b.raw(n), true)
+        .Text => b.is(n, a.str_of(m))
+        .List => {
+            if a.len(m) != b.len(n) { return false }
+            let ys = b.items(n)
+            let i: u64 = 0
+            for x in a.items(m) {
+                if !tree_eq(a, x, b, ys[i]) { return false }
+                i = i + 1
+            }
+            true
+        }
+        .Object => {
+            let xs = tree_fields(a, m)
+            let ys = tree_fields(b, n)
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if a.key(xs[i]) != b.key(ys[i]) || !tree_eq(a, xs[i], b, ys[i]) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Objects being changed.
+priv fn val_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    let x = base.Json.of(a)
+    let y = base.Json.of(b)
+    tree_eq(x, x.root(), y, y.root())
+}
+
+/// `v` with sorted fields and, of repeated ones, the last: what parsing into a map gives.
+priv fn val_sorted(v: std.json.Value) -> std.json.Value {
+    let j = base.Json.of(v)
+    std.json.Value.parse(compact_json(j, j.root())) ?? .Null
+}
+
+/// The value under `path`, null when there is none.
+priv fn val_at(v: std.json.Value, path: [str]) -> std.json.Value {
+    if path.len() == 0 { return v.clone() }
+    match v.get_view(path[0]) {
+        .Some(x) => val_at(x, path[1..])
+        .None => .Null
+    }
+}
+
+priv fn val_has(v: std.json.Value, path: [str]) -> bool {
+    if path.len() == 0 { return true }
+    match v.get_view(path[0]) {
+        .Some(x) => val_has(x, path[1..])
+        .None => false
+    }
+}
+
+priv fn val_text(v: std.json.Value, path: [str]) -> str { val_at(v, path).as_str() ?? "" }
+
+/// Sets the field at `path`; objects on the way are made when `make`, else nothing happens.
+priv fn val_put(mut v: std.json.Value, path: [str], x: std.json.Value, make: bool) {
+    if path.len() == 0 {
+        v = x.clone()
+        return
+    }
+    match std.mem.replace<std.json.Value>(mut v, .Null) {
+        .Object { keys, values } => {
+            let ks = keys
+            let vs = values
+            let at: Option<u64> = .None
+            for i in 0..ks.len() { if ks[i] == path[0] { at = .Some(i) } }
+            match at {
+                .Some(i) => val_put(mut vs[i], path[1..], x, make)
+                .None => if make || path.len() == 1 {
+                    let fresh: std.json.Value = if path.len() == 1 { .Null } else { std.json.object().finish() }
+                    val_put(mut fresh, path[1..], x, make)
+                    ks.push(path[0].clone())
+                    vs.push(fresh)
+                }
+            }
+            v = .Object { keys: ks, values: vs }
+        }
+        other => v = other
+    }
+}
+
+priv fn val_set(mut v: std.json.Value, path: [str], x: std.json.Value) { val_put(mut v, path, x, true) }
+
+/// Takes the field at `path` out and answers whether it was there.
+priv fn val_remove(mut v: std.json.Value, path: [str]) -> bool {
+    if path.len() == 0 { return false }
+    match std.mem.replace<std.json.Value>(mut v, .Null) {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            let gone = false
+            let vs = values
+            for i in 0..keys.len() {
+                if keys[i] == path[0] {
+                    if path.len() == 1 {
+                        gone = true
+                        continue
+                    }
+                    if val_remove(mut vs[i], path[1..]) { gone = true }
+                }
+                out.push(keys[i], std.mem.replace<std.json.Value>(mut vs[i], .Null))
+            }
+            v = out.finish()
+            gone
+        }
+        other => {
+            v = other
+            false
+        }
+    }
+}
+
+priv fn val_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn val_obj(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.0, f.1) }
+    o.finish()
+}

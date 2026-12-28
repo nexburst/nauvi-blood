@@ -1,0 +1,112 @@
+/// The actions of a kind, and what an API error means to the user.
+namespace res
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ActionId { Delete, ForceDelete, Scale, Restart, Cordon, Uncordon, Drain, Trigger, Suspend, Resume, PortForward, Debug, NodeShell, Attach, Evict }
+
+/// What the UI asks for before the action.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ActionInput { None, Replicas, Port, Debug }
+
+@derive(Eq, std.Json)
+pub struct ActionDef { id: ActionId, label: str, destructive: bool = false, type_to_confirm: bool = false, input: ActionInput = .None }
+
+/// The actions of a kind, in the order of the menu.
+pub fn actions_for(r: ResourceRef, verbs: [str]) -> Vec<ActionDef> {
+    let out: Vec<ActionDef> = []
+    let kind = "${r.group}/${r.kind}"
+    match kind {
+        "apps/Deployment" | "apps/StatefulSet" | "apps/ReplicaSet" => {
+            out.push(ActionDef { id: .Scale, label: "Scale…", input: .Replicas })
+            if r.kind != "ReplicaSet" { out.push(ActionDef { id: .Restart, label: "Rollout restart" }) }
+        }
+        "apps/DaemonSet" => out.push(ActionDef { id: .Restart, label: "Rollout restart" })
+        "/Node" => {
+            out.push(ActionDef { id: .NodeShell, label: "Shell" })
+            out.push(ActionDef { id: .Cordon, label: "Cordon" })
+            out.push(ActionDef { id: .Uncordon, label: "Uncordon" })
+            out.push(ActionDef { id: .Drain, label: "Drain…", destructive: true })
+        }
+        "batch/CronJob" => {
+            out.push(ActionDef { id: .Trigger, label: "Trigger now" })
+            out.push(ActionDef { id: .Suspend, label: "Suspend" })
+            out.push(ActionDef { id: .Resume, label: "Resume" })
+        }
+        _ => ()
+    }
+    match kind {
+        "/Pod" | "/Service" | "apps/Deployment" | "apps/StatefulSet" | "apps/ReplicaSet" | "apps/DaemonSet" =>
+            out.push(ActionDef { id: .PortForward, label: "Port forward…", input: .Port })
+        _ => ()
+    }
+    if kind == "/Pod" {
+        out.push(ActionDef { id: .Attach, label: "Attach" })
+        out.push(ActionDef { id: .Debug, label: "Debug…", input: .Debug })
+        out.push(ActionDef { id: .Evict, label: "Evict", destructive: true })
+    }
+    if mask_in("delete", verbs) {
+        out.push(ActionDef { id: .Delete, label: "Delete", destructive: true })
+        if kind == "/Pod" { out.push(ActionDef { id: .ForceDelete, label: "Force delete…", destructive: true, type_to_confirm: true }) }
+    }
+    out
+}
+
+/// Scaling to zero stops the workload.
+pub fn scale_is_destructive(replicas: i32) -> bool { replicas == 0 }
+
+/// The code and message of an API error. A refused eviction (429) says which budget in its causes.
+pub fn api_error(e: kube.Error) -> Option<(u16, str)> {
+    match e {
+        .Api { status } => {
+            // The body has the message without the context a caller put in front.
+            let j = base.Json.parse_text(status.body) ?? base.Json.empty()
+            let msg = first_of([j.text(j.root(), ["message"]), status.message.clone()])
+            if status.code == 429 {
+                for cause in arr(j, j.root(), ["details", "causes"]) {
+                    let text = j.text(cause, ["message"])
+                    if !text.is_empty() && !msg.contains(text) { msg = "${msg.trim_end()} $text".trim() }
+                }
+            }
+            .Some((status.code, msg))
+        }
+        _ => .None
+    }
+}
+
+/// An API error in the user's words.
+pub fn describe_status(code: u16, message: str) -> str {
+    let budget = std.text.lower(message).contains("disruption budget")
+    if code == 500 { if kube.typed_patch_problem(message) is .Some(p) { return "The cluster rejected the YAML: $p" } }
+    match code {
+        403 => "Not allowed: your account lacks permission for this action. $message"
+        401 => "Not signed in: the cluster rejected your credentials."
+        404 => "Already gone: the object no longer exists."
+        409 => "Conflict: the object changed while the action ran. Try again. $message"
+        422 => "The cluster rejected the request as invalid. $message"
+        429 => if budget { "Blocked by a PodDisruptionBudget: evicting would leave too few pods running. $message" } else {
+            "The cluster is asking clients to slow down (429). $message"
+        }
+        _ => if code == 500 && budget {
+            "Blocked by a PodDisruptionBudget (misconfigured, several budgets match the pod). $message"
+        } else if code >= 500 { "The API server failed ($code). $message" } else { message.clone() }
+    }
+}
+
+pub fn describe_error(e: kube.Error) -> str {
+    match api_error(e) {
+        .Some(x) => describe_status(x.0, x.1)
+        .None => e.message()
+    }
+}
+
+/// `e` with what was being done in front (anyhow's `context`); an API error keeps its code.
+priv fn with_context(what: str, e: kube.Error) -> kube.Error {
+    match e {
+        .Api { status } => .Api { status: kube.Status {
+            code: status.code, reason: status.reason.clone(), message: "$what: ${e.message()}", body: status.body.clone()
+        } }
+        _ => kube.said("$what: ${e.message()}")
+    }
+}

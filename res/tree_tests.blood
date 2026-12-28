@@ -1,0 +1,23 @@
+namespace res
+
+test "JSON is written like serde_json" {
+    let rows: Vec<(str, str)> = [
+        (r#"{"b": 1, "a": {"z": null, "é": "x\u0001\n\"é/"}, "b": 2}"#, "{\"a\":{\"z\":null,\"é\":\"x\\u0001\\n\\\"é/\"},\"b\":2}")
+        ("[1.0, 1e15, 1e16, 1e30, 5e-7, -0, -0.0, 0.00001, 18446744073709551615, 18446744073709551616]",
+         "[1.0,1000000000000000.0,1e+16,1e+30,5e-7,-0.0,-0.0,0.00001,18446744073709551615,1.8446744073709552e+19]")
+        ("[[], {}, true]", "[[],{},true]")
+    ]
+    for r in rows { let j = js(r.0); std.test.assert_eq(r.0, compact_json(j, j.root()), r.1) }
+    let j = js(r#"{"b": [1, {"c": []}], "a": {}}"#)
+    std.test.assert_eq("pretty", pretty_json(j, j.root()), "{\n  \"a\": {},\n  \"b\": [\n    1,\n    {\n      \"c\": []\n    }\n  ]\n}")
+}
+
+test "values are compared, set and removed by path" {
+    assert val_eq(js_value(r#"{"a": 1, "b": [true, null]}"#), js_value(r#"{"b": [true, null], "a": 1}"#))
+    assert !val_eq(js_value(r#"{"a": 1}"#), js_value(r#"{"a": 1, "b": null}"#)) && !val_eq(js_value("[1, 2]"), js_value("[2, 1]"))
+    let v = js_value(r#"{"a": {"b": 1}}"#)
+    val_set(mut v, ["a", "c", "d"], val_str("x"))
+    assert val_text(v, ["a", "c", "d"]) == "x" && val_has(v, ["a", "b"]) && !val_has(v, ["a", "x"])
+    assert val_remove(mut v, ["a", "b"]) && !val_remove(mut v, ["a", "b"])
+    std.test.assert_eq("left", v.encode(), r#"{"a":{"c":{"d":"x"}}}"#)
+}

@@ -1,0 +1,214 @@
+/// Finds every listable kind of the cluster, with its label, columns and actions, and asks what
+/// the user may do.
+namespace res
+
+/// The printer columns of CRDs by `group/plural/version`; `kinds` has every `group/plural`.
+priv struct CrdColumns { by_version: Map<str, Vec<PrinterColumn>>, kinds: Map<str, bool> }
+
+priv fn crd_columns(j: base.Json) -> CrdColumns {
+    let by_version: Map<str, Vec<PrinterColumn>> = Map.new()
+    let kinds: Map<str, bool> = Map.new()
+    for crd in arr(j, j.root(), ["items"]) {
+        let id = "${j.text(crd, ["spec", "group"])}/${j.text(crd, ["spec", "names", "plural"])}"
+        for v in arr(j, crd, ["spec", "versions"]) {
+            let cols: Vec<PrinterColumn> = []
+            for c in arr(j, v, ["additionalPrinterColumns"]) {
+                cols.push(PrinterColumn { name: j.text(c, ["name"]), kind: j.text(c, ["type"]), json_path: j.text(c, ["jsonPath"]), priority: j.int_or(c, ["priority"], 0) })
+            }
+            by_version.insert("$id/${j.text(v, ["name"])}", cols)
+            kinds.insert(id.clone(), true)
+        }
+    }
+    CrdColumns { by_version, kinds }
+}
+
+/// Every kind the cluster can list, built-in kinds first in the order of the sidebar. A group
+/// that does not answer is left out.
+pub fn discover(mut c: kube.Client) -> Vec<ResourceKind> needs { kube.Online } fails { kube.Error } {
+    let groups = c.get("/apis")?
+    let lists: Vec<base.Json> = []
+    for g in arr(groups, groups.root(), ["groups"]) {
+        let v = groups.text(g, ["preferredVersion", "groupVersion"])
+        if v.is_empty() { v = groups.text(groups.item(groups.get(g, "versions"), 0), ["groupVersion"]) }
+        if v.is_empty() || v.starts_with("events.k8s.io/") { continue }
+        if (try c.get("/apis/$v")) is .Ok(l) { lists.push(l.clone()) }
+    }
+    if (try c.get("/api/v1")) is .Ok(l) { lists.push(l.clone()) }
+    let crds: Option<CrdColumns> = match try c.get("/apis/apiextensions.k8s.io/v1/customresourcedefinitions") {
+        .Ok(j) => .Some(crd_columns(j))
+        .Err(_) => .None
+    }
+    kinds_from(lists, crds)
+}
+
+priv fn kinds_from(lists: [base.Json], crds: Option<CrdColumns>) -> Vec<ResourceKind> {
+    let specs = kind_specs()
+    let kinds: Vec<(u64, ResourceKind)> = []
+    let no_columns: Vec<PrinterColumn> = []
+    for j in lists {
+        let (group, version) = split_api_version(j.text(j.root(), ["groupVersion"]))
+        if group == "events.k8s.io" { continue }
+        for r in arr(j, j.root(), ["resources"]) {
+            let plural = j.text(r, ["name"])
+            let verbs = str_items(j, r, ["verbs"])
+            if plural.contains("/") || !verbs.contains("list") { continue }
+            let resource = ResourceRef { group: group.clone(), version: version.clone(), kind: j.text(r, ["kind"]), plural: plural.clone(), namespaced: j.flag(r, ["namespaced"]) }
+            let rank = specs.len()
+            for i in 0..specs.len() { if resource.is(specs[i].group, specs[i].kind) { rank = i } }
+            let crd = match crds {
+                .Some(all) => all.kinds.contains("$group/$plural")
+                // Without the list of CRDs, the name of the group has to tell.
+                .None => group.contains(".") && !group.ends_with(".k8s.io")
+            }
+            let printer = match crds {
+                .Some(all) => all.by_version.get("$group/$plural/$version") ?? no_columns.clone()
+                .None => no_columns.clone()
+            }
+            let columns = columns_for(resource, printer)
+            let actions = actions_for(resource, verbs)
+            kinds.push((rank, ResourceKind {
+                id: resource.id()
+                label: if rank < specs.len() { specs[rank].label.clone() } else { kind_label(resource.kind, plural) }
+                category: if rank < specs.len() { specs[rank].category } else if crd { .Custom } else { .Other }
+                crd
+                short_names: short_names_with_aliases(plural, str_items(j, r, ["shortNames"]))
+                verbs, columns, actions, resource
+            }))
+        }
+    }
+    kinds.sort_by({ (a: (u64, ResourceKind), b: (u64, ResourceKind)) -> std.Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1.resource.group != b.1.resource.group { a.1.resource.group.cmp(b.1.resource.group) } else {
+            if a.0 < specs.len() { std.Ordering.Equal } else { a.1.resource.kind.cmp(b.1.resource.kind) }
+        }
+    })
+    let out: Vec<ResourceKind> = []
+    for k in move kinds { out.push(k.1.clone()) }
+    disambiguate_labels(mut out)
+    out
+}
+
+/// The texts of a list.
+priv fn str_items(j: base.Json, n: u32, path: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in arr(j, n, path) { if j.kind(x) == .Text { out.push(j.str_of(x)) } }
+    out
+}
+
+fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+/// `NetworkPolicy`, `networkpolicies` as `Network Policies`.
+priv fn kind_label(kind: str, plural: str) -> str {
+    if kind.is_empty() { return plural.clone() }
+    let lower = std.text.lower(kind)
+    let common: u64 = 0
+    while common < lower.len() && common < plural.len() && lower.byte(common) == plural.byte(common) { common = common + 1 }
+    if is_ascii(kind) && is_ascii(plural) && lower.len() - common <= 1 && common > 0 {
+        "${split_words(txt_to(kind, common))}${txt_from(plural, common)}"
+    } else { split_words(kind) }
+}
+
+fn is_upper(c: u32) -> bool { let s = txt_char(c); std.text.lower(s) != s }
+
+fn is_lower(c: u32) -> bool { let s = txt_char(c); std.text.upper(s) != s }
+
+priv fn split_words(s: str) -> str {
+    let cs = txt_chars(s)
+    let out = ""
+    for i in 0..cs.len() {
+        if i > 0 && is_upper(cs[i]) {
+            let prev = cs[i - 1]
+            let next_lower = i + 1 < cs.len() && is_lower(cs[i + 1])
+            if is_lower(prev) || (prev >= 48 && prev <= 57) || (is_upper(prev) && next_lower) { out.push(" ") }
+        }
+        out.push(if i == 0 { std.text.upper(txt_char(cs[i])) } else { txt_char(cs[i]) })
+    }
+    out
+}
+
+/// Two kinds with the same label get their group behind the second one's.
+priv fn disambiguate_labels(mut kinds: Vec<ResourceKind>) {
+    let seen: Map<str, str> = Map.new()
+    for i in 0..kinds.len() {
+        let id = kinds[i].resource.id()
+        let label = kinds[i].label.clone()
+        if (try seen.get(label)) is .Ok(other) {
+            if other != id {
+                label = "$label (${first_of([kinds[i].resource.group.clone(), "core"])})"
+                kinds[i].label = label.clone()
+            }
+        }
+        if !seen.contains(label) { seen.insert(label, id) }
+    }
+}
+
+priv const ALIASES: [(str, str); 24] = [
+    ("po", "pods"), ("deploy", "deployments"), ("sts", "statefulsets"), ("ds", "daemonsets"), ("rs", "replicasets"), ("cj", "cronjobs")
+    ("svc", "services"), ("ing", "ingresses"), ("netpol", "networkpolicies"), ("cm", "configmaps"), ("hpa", "horizontalpodautoscalers")
+    ("quota", "resourcequotas"), ("pvc", "persistentvolumeclaims"), ("pv", "persistentvolumes"), ("sc", "storageclasses"), ("no", "nodes")
+    ("ns", "namespaces"), ("ev", "events"), ("ep", "endpoints"), ("sa", "serviceaccounts"), ("pdb", "poddisruptionbudgets")
+    ("pc", "priorityclasses"), ("crd", "customresourcedefinitions"), ("crds", "customresourcedefinitions"),
+]
+
+priv fn alias_of(name: str) -> str {
+    for a in ALIASES { if a.0 == name { return a.1.clone() } }
+    name.clone()
+}
+
+priv fn short_names_with_aliases(plural: str, short: Vec<str>) -> Vec<str> {
+    let out = short.clone()
+    for a in ALIASES { if a.1 == plural && !out.contains(a.0) { out.push(a.0.clone()) } }
+    out
+}
+
+/// The kind `name` means: plural, kind, short name or `plural.group`, any case.
+pub fn resolve_kind(kinds: [ResourceKind], name: str) -> Option<ResourceKind> {
+    let q = alias_of(std.text.lower(name))
+    for k in kinds {
+        let r = k.resource
+        if q == r.plural || q == std.text.lower(r.kind) || k.short_names.contains(q) || (!r.group.is_empty() && q == "${r.plural}.${r.group}") {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the user may list a resource, in one namespace or (`None`) all; yes when unsure.
+pub fn can_list(mut c: kube.Client, group: str, resource: str, ns: Option<str>) -> bool needs { kube.Online } {
+    can_i(mut c, "list", group, resource, "", ns)
+}
+
+pub fn can_i(mut c: kube.Client, verb: str, group: str, resource: str, subresource: str, ns: Option<str>) -> bool needs { kube.Online } {
+    can_i_answer(mut c, verb, group, resource, subresource, ns) ?? true
+}
+
+/// The API server's answer, `None` when it gave none.
+pub fn can_i_answer(mut c: kube.Client, verb: str, group: str, resource: str, subresource: str, ns: Option<str>) -> Option<bool>
+    needs { kube.Online } {
+    let what = std.json.object()
+    what.push("verb", val_str(verb))
+    what.push("group", val_str(group))
+    what.push("resource", val_str(resource))
+    if !subresource.is_empty() { what.push("subresource", val_str(subresource)) }
+    if ns is .Some(x) { what.push("namespace", val_str(x)) }
+    let review = val_obj([
+        ("apiVersion", val_str("authorization.k8s.io/v1")), ("kind", val_str("SelfSubjectAccessReview"))
+        ("metadata", std.json.object().finish()), ("spec", val_obj([("resourceAttributes", what.finish())])),
+    ])
+    match try api_create(mut c, "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", review) {
+        .Ok(j) => if j.has(j.get(j.root(), "status")) { .Some(j.flag(j.root(), ["status", "allowed"])) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Which of `kinds` the user may list.
+pub fn check_access(mut c: kube.Client, kinds: [ResourceRef], ns: Option<str>) -> Vec<AccessResult> needs { kube.Online } {
+    let out: Vec<AccessResult> = []
+    for r in kinds {
+        let scope: Option<str> = if r.namespaced { ns.clone() } else { .None }
+        out.push(AccessResult { id: r.id(), allowed: can_list(mut c, r.group, r.plural, scope) })
+    }
+    out
+}

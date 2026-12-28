@@ -1,0 +1,508 @@
+/// The columns of the built-in kinds and how their cells are read from an object.
+namespace res
+
+/// Where the text of a column comes from.
+priv enum Source {
+    /// The UI fills it in.
+    Ui
+    Path { segs: Vec<Seg> }
+    Func { f: CellFn }
+    Custom { pick: Pick }
+}
+
+/// The cells that need more than a path.
+@derive(Eq, Copy)
+priv enum CellFn {
+    PodReady, PodStatus, PodRestarts, ControlledBy, PodContainers, PodImages, TemplateImages, CronJobImages
+    DeploymentStatus, StatefulSetStatus, DaemonSetStatus, ReadyRatio, JobCompletions, ActiveJobs
+    ServiceExternalIp, ServicePorts, IngressHosts, IngressAddress, ClassParameters, ClassDefault
+    EndpointsAddrs, SlicePorts, SliceEndpoints, PodSelector, ConfigData, SecretData, HpaReference
+    MinAvailable, MaxUnavailable, GlobalDefault, Preemption, Webhooks, Validations, Mutations
+    Phase, Claim, NodeReady, EventType, EventObject, AccountSecrets, Rules, RoleRef, Subjects
+    DeviceSelectors, ClaimState, ReservedFor, TemplateRequests, SliceDevices, CrdVersions
+}
+
+priv fn cell_fn(f: CellFn, j: base.Json, n: u32) -> str {
+    match f {
+        .PodReady => {
+            let ready: u64 = 0
+            for c in arr(j, n, ["status", "containerStatuses"]) { if j.flag(c, ["ready"]) { ready = ready + 1 } }
+            "$ready/${arr(j, n, ["spec", "containers"]).len()}"
+        }
+        .PodStatus => printed_pod_status(j, n)
+        .PodRestarts => {
+            let sum: i64 = 0
+            for c in arr(j, n, ["status", "containerStatuses"]) { sum = sum + j.int_or(c, ["restartCount"], 0) }
+            "$sum"
+        }
+        .ControlledBy => controlled_by(j, n)
+        .PodContainers => pod_containers(j, n)
+        .PodImages => pod_images(j, n)
+        .TemplateImages => template_images(j, n, ["spec", "template"])
+        .CronJobImages => template_images(j, n, ["spec", "jobTemplate", "spec", "template"])
+        .DeploymentStatus => deployment_status(j, n)
+        .StatefulSetStatus => statefulset_status(j, n)
+        .DaemonSetStatus => daemonset_status(j, n)
+        .ReadyRatio => ratio(j, n, ["status", "readyReplicas"], ["spec", "replicas"])
+        .JobCompletions => ratio(j, n, ["status", "succeeded"], ["spec", "completions"])
+        .ActiveJobs => cell_count(j, n, ["status", "active"])
+        .ServiceExternalIp => {
+            let lb: Vec<str> = []
+            for i in arr(j, n, ["status", "loadBalancer", "ingress"]) { lb.push(first_of([cell_at(j, i, ["ip"]), cell_at(j, i, ["hostname"])])) }
+            if lb.is_empty() { cell_at(j, n, ["spec", "externalIPs"]) } else { base.join(lb, ",") }
+        }
+        .ServicePorts => service_ports(j, n)
+        .IngressHosts => {
+            let hosts: Vec<str> = []
+            for r in arr(j, n, ["spec", "rules"]) { if j.kind(j.get(r, "host")) == .Text { hosts.push(j.text(r, ["host"])) } }
+            base.join(hosts, ",")
+        }
+        .IngressAddress => {
+            let first = j.item(j.at(n, ["status", "loadBalancer", "ingress"]), 0)
+            first_of([cell_at(j, first, ["ip"]), cell_at(j, first, ["hostname"])])
+        }
+        .ClassParameters => {
+            let name = cell_at(j, n, ["spec", "parameters", "name"])
+            if name.is_empty() { "" } else { "${cell_at(j, n, ["spec", "parameters", "kind"])}/$name" }
+        }
+        .ClassDefault => yes_no(cell_at(j, n, ["metadata", "annotations", "ingressclass.kubernetes.io/is-default-class"]) == "true")
+        .EndpointsAddrs => {
+            let items: Vec<str> = []
+            for subset in arr(j, n, ["subsets"]) {
+                let ports = int_items(j, subset, ["ports"], "port")
+                for a in arr(j, subset, ["addresses"]) {
+                    let ip = cell_at(j, a, ["ip"])
+                    if ports.is_empty() { items.push(ip.clone()) }
+                    for p in ports { items.push("$ip:$p") }
+                }
+            }
+            abbreviate(items)
+        }
+        .SlicePorts => {
+            let out: Vec<str> = []
+            for p in int_items(j, n, ["ports"], "port") { out.push("$p") }
+            base.join(out, ",")
+        }
+        .SliceEndpoints => {
+            let out: Vec<str> = []
+            for e in arr(j, n, ["endpoints"]) {
+                let a = j.item(j.get(e, "addresses"), 0)
+                if j.kind(a) == .Text { out.push(j.str_of(a)) }
+            }
+            abbreviate(out)
+        }
+        .PodSelector => {
+            let labels = tree_fields(j, j.at(n, ["spec", "podSelector", "matchLabels"]))
+            if labels.is_empty() { "<all>" } else { labels_cell(j, labels) }
+        }
+        .ConfigData => "${count_keys(j, n, ["data"]) + count_keys(j, n, ["binaryData"])}"
+        .SecretData => "${count_keys(j, n, ["data"])}"
+        .HpaReference => "${cell_at(j, n, ["spec", "scaleTargetRef", "kind"])}/${cell_at(j, n, ["spec", "scaleTargetRef", "name"])}"
+        .MinAvailable => first_of([cell_at(j, n, ["spec", "minAvailable"]), "N/A"])
+        .MaxUnavailable => first_of([cell_at(j, n, ["spec", "maxUnavailable"]), "N/A"])
+        .GlobalDefault => yes_no(j.flag(n, ["globalDefault"]))
+        .Preemption => first_of([cell_at(j, n, ["preemptionPolicy"]), "PreemptLowerPriority"])
+        .Webhooks => {
+            let names: Vec<str> = []
+            for w in arr(j, n, ["webhooks"]) { names.push(cell_at(j, w, ["name"])) }
+            if names.is_empty() { "0" } else { "${names.len()} (${abbreviate(names)})" }
+        }
+        .Validations => cell_count(j, n, ["spec", "validations"])
+        .Mutations => cell_count(j, n, ["spec", "mutations"])
+        .Phase => cell_at(j, n, ["status", "phase"])
+        .Claim => {
+            let name = cell_at(j, n, ["spec", "claimRef", "name"])
+            if name.is_empty() { "" } else { "${cell_at(j, n, ["spec", "claimRef", "namespace"])}/$name" }
+        }
+        .NodeReady => {
+            let c = j.get(j.find(j.at(n, ["status", "conditions"]), "type", "Ready"), "status")
+            let ready = if j.kind(c) == .Text { j.str_of(c) } else { "Unknown" }
+            if j.flag(n, ["spec", "unschedulable"]) { "$ready,SchedulingDisabled" } else { ready }
+        }
+        .EventType => cell_at(j, n, ["type"])
+        .EventObject => "${cell_at(j, n, ["involvedObject", "kind"])}/${cell_at(j, n, ["involvedObject", "name"])}"
+        .AccountSecrets => cell_count(j, n, ["secrets"])
+        .Rules => cell_count(j, n, ["rules"])
+        .RoleRef => role_ref(j, n)
+        .Subjects => subjects_cell(j, n)
+        .DeviceSelectors => cell_count(j, n, ["spec", "selectors"])
+        .ClaimState => claim_state(j, n)
+        .ReservedFor => reserved_for(j, n)
+        .TemplateRequests => template_requests(j, n)
+        .SliceDevices => cell_count(j, n, ["spec", "devices"])
+        .CrdVersions => served_versions(j, n)
+    }
+}
+
+fn cell_count(j: base.Json, n: u32, path: [str]) -> str { "${arr(j, n, path).len()}" }
+
+fn yes_no(b: bool) -> str { if b { "Yes" } else { "No" } }
+
+/// `a=1,b=2` of label nodes.
+priv fn labels_cell(j: base.Json, labels: [u32]) -> str {
+    let out: Vec<str> = []
+    for x in labels { out.push("${j.key(x)}=${cell_text(j, x)}") }
+    base.join(out, ",")
+}
+
+/// The numbers under `key` of the items of a list.
+fn int_items(j: base.Json, n: u32, path: [str], key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in arr(j, n, path) { if j.int(x, [key.clone()]) is .Some(v) { out.push(v) } }
+    out
+}
+
+/// `80:30080/TCP,443/TCP`.
+priv fn service_ports(j: base.Json, n: u32) -> str {
+    let out: Vec<str> = []
+    for p in arr(j, n, ["spec", "ports"]) {
+        let proto = if j.kind(j.get(p, "protocol")) == .Text { j.text(p, ["protocol"]) } else { "TCP" }
+        let port = j.int_or(p, ["port"], 0)
+        out.push(match j.int(p, ["nodePort"]) { .Some(np) => "$port:$np/$proto", .None => "$port/$proto" })
+    }
+    base.join(out, ",")
+}
+
+/// Whether owners of an API group are shown without the group.
+priv fn plain_owner_group(group: str) -> bool { group.is_empty() || group == "apps" || group == "batch" }
+
+/// `ReplicaSet/web-1` or `Rollout.argoproj.io/web` of the controller, else of the first owner.
+priv fn controlled_by(j: base.Json, n: u32) -> str {
+    let o = pod_owner(j, n)
+    if o == base.NONE { return "" }
+    let api = cell_at(j, o, ["apiVersion"])
+    let group = if (try api.rfind("/")) is .Ok(i) { txt_to(api, i) } else { "" }
+    let kind = cell_at(j, o, ["kind"])
+    let name = cell_at(j, o, ["name"])
+    if plain_owner_group(group) { "$kind/$name" } else { "$kind.$group/$name" }
+}
+
+/// A built-in kind: its place in the sidebar and its columns.
+priv struct KindSpec { group: str, kind: str, label: str, category: Category }
+
+fn ks(group: str, kind: str, label: str, category: Category) -> KindSpec {
+    KindSpec { group: group.clone(), kind: kind.clone(), label: label.clone(), category }
+}
+
+/// Every built-in kind in the order of the sidebar.
+priv fn kind_specs() -> Vec<KindSpec> {
+    let adm = "admissionregistration.k8s.io"
+    let net = "networking.k8s.io"
+    let rbac = "rbac.authorization.k8s.io"
+    let dra = "resource.k8s.io"
+    [
+        ks("", "Pod", "Pods", .Workloads)
+        ks("apps", "Deployment", "Deployments", .Workloads)
+        ks("apps", "StatefulSet", "StatefulSets", .Workloads)
+        ks("apps", "DaemonSet", "DaemonSets", .Workloads)
+        ks("apps", "ReplicaSet", "ReplicaSets", .Workloads)
+        ks("batch", "Job", "Jobs", .Workloads)
+        ks("batch", "CronJob", "CronJobs", .Workloads)
+        ks("", "Service", "Services", .Network)
+        ks(net, "Ingress", "Ingresses", .Network)
+        ks(net, "IngressClass", "Ingress Classes", .Network)
+        ks("", "Endpoints", "Endpoints", .Network)
+        ks("discovery.k8s.io", "EndpointSlice", "Endpoint Slices", .Network)
+        ks(net, "NetworkPolicy", "Network Policies", .Network)
+        ks("", "ConfigMap", "Config Maps", .Config)
+        ks("", "Secret", "Secrets", .Config)
+        ks("autoscaling", "HorizontalPodAutoscaler", "HPAs", .Config)
+        ks("", "ResourceQuota", "Resource Quotas", .Config)
+        ks("", "LimitRange", "Limit Ranges", .Config)
+        ks("policy", "PodDisruptionBudget", "Pod Disruption Budgets", .Config)
+        ks("scheduling.k8s.io", "PriorityClass", "Priority Classes", .Config)
+        ks("node.k8s.io", "RuntimeClass", "Runtime Classes", .Config)
+        ks("coordination.k8s.io", "Lease", "Leases", .Config)
+        ks(adm, "MutatingWebhookConfiguration", "Mutating Webhook Configs", .Config)
+        ks(adm, "ValidatingWebhookConfiguration", "Validating Webhook Configs", .Config)
+        ks(adm, "ValidatingAdmissionPolicy", "Validating Admission Policies", .Config)
+        ks(adm, "ValidatingAdmissionPolicyBinding", "Validating Admission Policy Bindings", .Config)
+        ks(adm, "MutatingAdmissionPolicy", "Mutating Admission Policies", .Config)
+        ks(adm, "MutatingAdmissionPolicyBinding", "Mutating Admission Policy Bindings", .Config)
+        ks("", "PersistentVolumeClaim", "Persistent Volume Claims", .Storage)
+        ks("", "PersistentVolume", "Persistent Volumes", .Storage)
+        ks("storage.k8s.io", "StorageClass", "Storage Classes", .Storage)
+        ks("", "Node", "Nodes", .Cluster)
+        ks("", "Namespace", "Namespaces", .Cluster)
+        ks("", "Event", "Events", .Cluster)
+        ks("", "ServiceAccount", "Service Accounts", .Access)
+        ks(rbac, "ClusterRole", "Cluster Roles", .Access)
+        ks(rbac, "Role", "Roles", .Access)
+        ks(rbac, "ClusterRoleBinding", "Cluster Role Bindings", .Access)
+        ks(rbac, "RoleBinding", "Role Bindings", .Access)
+        ks(dra, "DeviceClass", "Device Classes", .Devices)
+        ks(dra, "ResourceClaim", "Resource Claims", .Devices)
+        ks(dra, "ResourceClaimTemplate", "Resource Claim Templates", .Devices)
+        ks(dra, "ResourceSlice", "Resource Slices", .Devices)
+        ks(dra, "DeviceTaintRule", "Device Taint Rules", .Devices)
+        ks("apiextensions.k8s.io", "CustomResourceDefinition", "Definitions", .Custom)
+    ]
+}
+
+fn col(key: str, label: str, kind: ColumnKind, move source: Source) -> ColumnDef {
+    ColumnDef { key: key.clone(), label: label.clone(), kind, source }
+}
+
+fn text(key: str, label: str, path: str) -> ColumnDef { col(key, label, .Text, .Path { segs: parse_path(path) }) }
+
+fn number(key: str, label: str, path: str) -> ColumnDef { col(key, label, .Number, .Path { segs: parse_path(path) }) }
+
+fn func(key: str, label: str, f: CellFn) -> ColumnDef { col(key, label, .Text, .Func { f }) }
+
+fn status(key: str, label: str, f: CellFn) -> ColumnDef { col(key, label, .Status, .Func { f }) }
+
+fn rollout(f: CellFn) -> ColumnDef { col("status", "Status", .Rollout, .Func { f }) }
+
+fn ui(key: str, label: str, kind: ColumnKind) -> ColumnDef { col(key, label, kind, .Ui) }
+
+fn off(move c: ColumnDef) -> ColumnDef {
+    c.default_hidden = true
+    c
+}
+
+fn image(f: CellFn) -> ColumnDef { off(col("image", "Image", .Image, .Func { f })) }
+
+fn vulns() -> ColumnDef { off(ui("vulns", "Vulns", .Vulns)) }
+
+fn name_col() -> ColumnDef { text("name", "Name", ".metadata.name") }
+
+fn ns_col() -> ColumnDef { text("namespace", "Namespace", ".metadata.namespace") }
+
+fn age_col() -> ColumnDef { ui("age", "Age", .Age) }
+
+/// The columns of a built-in kind between the name (and namespace) and the age, and those after
+/// the age; `None` for other kinds.
+fn kind_columns(group: str, kind: str) -> Option<(Vec<ColumnDef>, Vec<ColumnDef>)> {
+    let none: Vec<ColumnDef> = []
+    let more: Vec<ColumnDef> = []
+    let cols: Vec<ColumnDef> = match "$group/$kind" {
+        "/Pod" => {
+            more = [
+                ui("cpu", "CPU", .PodCpu), ui("memory", "Memory", .PodMemory)
+                off(col("owner", "Controlled By", .Owner, .Func { f: .ControlledBy }))
+                off(text("qos", "QoS", ".status.qosClass")), off(text("ip", "IP", ".status.podIP"))
+                off(text("nominated", "Nominated Node", ".status.nominatedNodeName"))
+                off(col("containers", "Containers", .Containers, .Func { f: .PodContainers }))
+                image(.PodImages), vulns()
+            ]
+            [
+                func("ready", "Ready", .PodReady), status("status", "Status", .PodStatus)
+                func("restarts", "Restarts", .PodRestarts), text("node", "Node", ".spec.nodeName")
+            ]
+        }
+        "apps/Deployment" => {
+            more = [image(.TemplateImages), vulns()]
+            [
+                rollout(.DeploymentStatus), func("ready", "Ready", .ReadyRatio)
+                number("uptodate", "Up-to-date", ".status.updatedReplicas"), number("available", "Available", ".status.availableReplicas")
+            ]
+        }
+        "apps/StatefulSet" => {
+            more = [image(.TemplateImages), vulns()]
+            [rollout(.StatefulSetStatus), func("ready", "Ready", .ReadyRatio)]
+        }
+        "apps/DaemonSet" => {
+            more = [image(.TemplateImages), vulns()]
+            [
+                rollout(.DaemonSetStatus), number("desired", "Desired", ".status.desiredNumberScheduled")
+                number("current", "Current", ".status.currentNumberScheduled"), number("ready", "Ready", ".status.numberReady")
+                number("uptodate", "Up-to-date", ".status.updatedNumberScheduled"), number("available", "Available", ".status.numberAvailable")
+            ]
+        }
+        "apps/ReplicaSet" => {
+            more = [image(.TemplateImages)]
+            [
+                number("desired", "Desired", ".spec.replicas"), number("current", "Current", ".status.replicas")
+                number("ready", "Ready", ".status.readyReplicas")
+            ]
+        }
+        "batch/Job" => {
+            more = [image(.TemplateImages), vulns()]
+            [func("completions", "Completions", .JobCompletions), number("active", "Active", ".status.active")]
+        }
+        "batch/CronJob" => {
+            more = [image(.CronJobImages), vulns()]
+            [
+                text("schedule", "Schedule", ".spec.schedule"), text("suspend", "Suspend", ".spec.suspend")
+                func("active", "Active", .ActiveJobs), text("last", "Last schedule", ".status.lastScheduleTime")
+            ]
+        }
+        "/Service" => [
+            text("type", "Type", ".spec.type"), text("clusterip", "Cluster IP", ".spec.clusterIP")
+            func("externalip", "External IP", .ServiceExternalIp), func("ports", "Ports", .ServicePorts)
+        ]
+        "networking.k8s.io/Ingress" => [
+            text("class", "Class", ".spec.ingressClassName"), func("hosts", "Hosts", .IngressHosts), func("address", "Address", .IngressAddress)
+        ]
+        "networking.k8s.io/IngressClass" => [
+            text("controller", "Controller", ".spec.controller"), func("parameters", "Parameters", .ClassParameters)
+            func("default", "Default", .ClassDefault)
+        ]
+        "/Endpoints" => [func("endpoints", "Endpoints", .EndpointsAddrs)]
+        "discovery.k8s.io/EndpointSlice" => [
+            text("addresstype", "Address type", ".addressType"), func("ports", "Ports", .SlicePorts), func("endpoints", "Endpoints", .SliceEndpoints)
+        ]
+        "networking.k8s.io/NetworkPolicy" => [func("podselector", "Pod selector", .PodSelector)]
+        "/ConfigMap" => [func("data", "Data", .ConfigData)]
+        "/Secret" => [text("type", "Type", ".type"), func("data", "Data", .SecretData)]
+        "autoscaling/HorizontalPodAutoscaler" => [
+            func("reference", "Reference", .HpaReference), number("min", "Min", ".spec.minReplicas")
+            number("max", "Max", ".spec.maxReplicas"), number("replicas", "Replicas", ".status.currentReplicas")
+        ]
+        "/ResourceQuota" | "/LimitRange" => none
+        "policy/PodDisruptionBudget" => [
+            func("minavailable", "Min Available", .MinAvailable), func("maxunavailable", "Max Unavailable", .MaxUnavailable)
+            number("allowed", "Allowed Disruptions", ".status.disruptionsAllowed")
+            number("current", "Current Healthy", ".status.currentHealthy"), number("desired", "Desired Healthy", ".status.desiredHealthy")
+        ]
+        "scheduling.k8s.io/PriorityClass" => [
+            number("value", "Value", ".value"), func("globaldefault", "Global Default", .GlobalDefault), func("preemption", "Preemption", .Preemption)
+        ]
+        "node.k8s.io/RuntimeClass" => [text("handler", "Handler", ".handler")]
+        "coordination.k8s.io/Lease" => [text("holder", "Holder", ".spec.holderIdentity"), text("renewed", "Renewed", ".spec.renewTime")]
+        "admissionregistration.k8s.io/MutatingWebhookConfiguration" | "admissionregistration.k8s.io/ValidatingWebhookConfiguration" =>
+            [func("webhooks", "Webhooks", .Webhooks)]
+        "admissionregistration.k8s.io/ValidatingAdmissionPolicy" =>
+            [func("validations", "Validations", .Validations), text("failure", "Failure Policy", ".spec.failurePolicy")]
+        "admissionregistration.k8s.io/ValidatingAdmissionPolicyBinding" =>
+            [text("policy", "Policy", ".spec.policyName"), text("actions", "Actions", ".spec.validationActions")]
+        "admissionregistration.k8s.io/MutatingAdmissionPolicy" =>
+            [func("mutations", "Mutations", .Mutations), text("failure", "Failure Policy", ".spec.failurePolicy")]
+        "admissionregistration.k8s.io/MutatingAdmissionPolicyBinding" => [text("policy", "Policy", ".spec.policyName")]
+        "/PersistentVolumeClaim" => [
+            status("status", "Status", .Phase), text("volume", "Volume", ".spec.volumeName")
+            text("capacity", "Capacity", ".status.capacity.storage"), text("modes", "Access modes", ".spec.accessModes")
+            text("class", "Storage class", ".spec.storageClassName")
+        ]
+        "/PersistentVolume" => [
+            text("capacity", "Capacity", ".spec.capacity.storage"), text("modes", "Access modes", ".spec.accessModes")
+            text("reclaim", "Reclaim policy", ".spec.persistentVolumeReclaimPolicy"), status("status", "Status", .Phase)
+            func("claim", "Claim", .Claim), text("class", "Storage class", ".spec.storageClassName")
+        ]
+        "storage.k8s.io/StorageClass" => [
+            text("provisioner", "Provisioner", ".provisioner"), text("reclaim", "Reclaim policy", ".reclaimPolicy")
+            text("binding", "Binding mode", ".volumeBindingMode")
+        ]
+        "/Node" => {
+            more = [ui("cpu", "CPU", .NodeCpu), ui("memory", "Memory", .NodeMemory), ui("disk", "Disk", .NodeDisk)]
+            [func("ready", "Ready", .NodeReady), text("version", "Version", ".status.nodeInfo.kubeletVersion")]
+        }
+        "/Namespace" => [status("status", "Status", .Phase)]
+        "/ServiceAccount" => [func("secrets", "Secrets", .AccountSecrets)]
+        "rbac.authorization.k8s.io/ClusterRole" | "rbac.authorization.k8s.io/Role" => [func("rules", "Rules", .Rules)]
+        "rbac.authorization.k8s.io/ClusterRoleBinding" | "rbac.authorization.k8s.io/RoleBinding" =>
+            [func("role", "Role", .RoleRef), func("subjects", "Subjects", .Subjects)]
+        "resource.k8s.io/DeviceClass" => [func("selectors", "Selectors", .DeviceSelectors)]
+        "resource.k8s.io/ResourceClaim" => [status("state", "State", .ClaimState), func("reserved", "Reserved For", .ReservedFor)]
+        "resource.k8s.io/ResourceClaimTemplate" => [func("requests", "Requests", .TemplateRequests)]
+        "resource.k8s.io/ResourceSlice" => [
+            text("node", "Node", ".spec.nodeName"), text("driver", "Driver", ".spec.driver"), text("pool", "Pool", ".spec.pool.name")
+            func("devices", "Devices", .SliceDevices)
+        ]
+        "resource.k8s.io/DeviceTaintRule" => [text("effect", "Effect", ".spec.taint.effect")]
+        "apiextensions.k8s.io/CustomResourceDefinition" => [
+            text("kind", "Kind", ".spec.names.kind"), text("group", "Group", ".spec.group"), func("version", "Version", .CrdVersions)
+            text("scope", "Scope", ".spec.scope")
+        ]
+        _ => return .None
+    }
+    .Some((cols, more))
+}
+
+/// Kinds without a namespace of their own.
+fn cluster_scoped_spec(group: str, kind: str) -> bool {
+    match "$group/$kind" {
+        "networking.k8s.io/IngressClass" | "scheduling.k8s.io/PriorityClass" | "node.k8s.io/RuntimeClass" | "/PersistentVolume"
+        | "storage.k8s.io/StorageClass" | "/Node" | "/Namespace" | "rbac.authorization.k8s.io/ClusterRole"
+        | "rbac.authorization.k8s.io/ClusterRoleBinding" | "resource.k8s.io/DeviceClass" | "resource.k8s.io/ResourceSlice"
+        | "resource.k8s.io/DeviceTaintRule" | "apiextensions.k8s.io/CustomResourceDefinition" => true
+        _ => group == "admissionregistration.k8s.io"
+    }
+}
+
+/// An `additionalPrinterColumns` entry of a CRD.
+priv struct PrinterColumn { name: str, kind: str, json_path: str, priority: i64 = 0 }
+
+priv fn columns_for(r: ResourceRef, printer: [PrinterColumn]) -> Vec<ColumnDef> {
+    if r.is("", "Event") {
+        let out: Vec<ColumnDef> = [
+            status("type", "Type", .EventType), text("reason", "Reason", ".reason"), func("object", "Object", .EventObject)
+            text("message", "Message", ".message"), number("count", "Count", ".count")
+        ]
+        if r.namespaced { out.push(ns_col()) }
+        out.push(age_col())
+        return out
+    }
+    let out: Vec<ColumnDef> = [name_col()]
+    match move kind_columns(r.group, r.kind) {
+        .Some(found) => {
+            let (cols, more) = found
+            if r.namespaced && !cluster_scoped_spec(r.group, r.kind) { out.push(ns_col()) }
+            out.append_move(move cols)
+            out.push(age_col())
+            out.append_move(move more)
+        }
+        .None => {
+            if r.namespaced { out.push(ns_col()) }
+            let has_age = false
+            let i: u64 = 0
+            for p in printer {
+                if p.priority != 0 { continue }
+                if p.json_path == ".metadata.creationTimestamp" {
+                    out.push(ui("age", p.name, .Age))
+                    has_age = true
+                } else {
+                    let kind: ColumnKind = if p.kind == "integer" || p.kind == "number" { .Number } else { .Text }
+                    out.push(col("pc$i", p.name, kind, .Path { segs: parse_path(p.json_path) }))
+                }
+                i = i + 1
+            }
+            if !has_age { out.push(age_col()) }
+        }
+    }
+    out
+}
+
+/// An RFC 3339 time as an age, other text as it is.
+priv fn age_text(t: str) -> str needs { std.sys.Clock } {
+    match try std.time.parse_rfc3339(t) {
+        .Ok(at) => base.human_duration((std.time.wall_ns() - at.ns) / 1_000_000)
+        .Err(_) => t.clone()
+    }
+}
+
+fn looks_like_timestamp(s: str) -> bool {
+    s.len() >= 20 && s.byte(4) == 45 && s.byte(10) == 84 && (try std.time.parse_rfc3339(s)).is_ok()
+}
+
+/// The row of an object in the list of its kind.
+pub fn make_row(r: ResourceRef, columns: [ColumnDef], j: base.Json, n: u32) -> ResourceRow needs { std.sys.Clock } {
+    let name = j.text(n, ["metadata", "name"])
+    let ns = j.text(n, ["metadata", "namespace"])
+    let cells: Vec<str> = Vec.with_capacity(columns.len())
+    for c in columns {
+        cells.push(match c.source {
+            .Ui => ""
+            .Func { f } => cell_fn(f, j, n)
+            .Custom { pick } => pick_text(pick, j, n)
+            .Path { segs } => {
+                let t = path_eval_str(j, n, segs)
+                if c.kind == .Text && looks_like_timestamp(t) { age_text(t) } else { t }
+            }
+        })
+    }
+    let created = base.created_secs(j.text(n, ["metadata", "creationTimestamp"]))
+    let status = match classify(r.group, r.kind, j, n) {
+        .Some(s) => s.name()
+        .None => if r.is("", "Event") || r.is("events.k8s.io", "Event") { j.text(n, ["type"]) } else { "" }
+    }
+    ResourceRow {
+        key: if ns.is_empty() { name.clone() } else { "$ns/$name" }
+        name
+        ns
+        created
+        cells
+        status
+        problem: row_problem(r, j, n, created, std.time.wall_ns() / 1_000_000_000)
+    }
+}

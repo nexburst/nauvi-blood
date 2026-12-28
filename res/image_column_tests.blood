@@ -1,0 +1,24 @@
+namespace res
+
+fn images_of(pod: str) -> str { let j = js(pod); pod_images(j, j.root()) }
+
+test "a pod cell shows the first image and lists all" {
+    let digest = "sha256:${"0f".repeat(32)}"
+    let pod = r#"{"spec": {"initContainers": [{"name": "init", "image": "busybox"}],
+        "containers": [{"name": "db", "image": "mongo:7.0.1"}, {"name": "exporter", "image": "ghcr.io/org/exporter:2"}]},
+      "status": {"containerStatuses": [{"name": "db", "imageID": "docker.io/library/mongo@DIGEST"}]}}"#.replace("DIGEST", digest)
+    std.test.assert_eq("pod", images_of(pod), "mongo:7.0.1 +1\ndocker.io/library/mongo:7.0.1@$digest\nghcr.io/org/exporter:2")
+    assert images_of(r#"{"spec": {}}"#) == ""
+    let evil = images_of("{\"spec\": {\"containers\": [{\"name\": \"a\", \"image\": \"evil\u{202e}\\n:1\\u001b[2J\"}]}}")
+    assert evil.split("\n").len() == 2 && !evil.contains("\u{202e}") && !evil.contains("\u{1b}")
+}
+
+test "workload cells read their templates" {
+    let j = js(r#"{"spec": {"template": {"spec": {"containers": [{"name": "web", "image": "nginx"}]}}}}"#)
+    std.test.assert_eq("deploy", cell_fn(.TemplateImages, j, j.root()), "nginx:latest\ndocker.io/library/nginx:latest")
+    let cron = js(r#"{"spec": {"jobTemplate": {"spec": {"template": {"spec": {
+        "containers": [{"name": "a", "image": "alpine:3"}, {"name": "b", "image": "alpine:3"}]}}}}}}"#)
+    std.test.assert_eq("cron", cell_fn(.CronJobImages, cron, cron.root()), "alpine:3 +1\ndocker.io/library/alpine:3\ndocker.io/library/alpine:3")
+    let odd = js(r#"{"spec": {"template": {"spec": {"containers": [{"name": "web", "image": "Not An Image"}]}}}}"#)
+    std.test.assert_eq("odd", cell_fn(.TemplateImages, odd, odd.root()), "Not An Image\nNot An Image")
+}

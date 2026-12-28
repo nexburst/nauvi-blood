@@ -1,0 +1,148 @@
+/// Requests for one object or a list of them.
+namespace res
+
+priv const FIELD_MANAGER: str = "nauvi"
+
+fn api_json_headers(content: str) -> Vec<kube.Header> {
+    let out: Vec<kube.Header> = [kube.Header { name: "accept", value: "application/json" }]
+    if !content.is_empty() { out.push(kube.Header { name: "content-type", value: content.clone() }) }
+    out
+}
+
+/// A request with a JSON body.
+priv fn api_send(mut c: kube.Client, method: str, path: str, content: str, body: std.json.Value) -> base.Json
+    needs { kube.Online } fails { kube.Error } {
+    c.ask_json(kube.Request { method: method.clone(), path: path.clone(), headers: api_json_headers(content), body: std.bytes.of_str(body.encode()) })?
+}
+
+priv fn api_create(mut c: kube.Client, path: str, body: std.json.Value) -> base.Json needs { kube.Online } fails { kube.Error } {
+    api_send(mut c, "POST", path, "application/json", body)?
+}
+
+priv fn api_merge(mut c: kube.Client, path: str, body: std.json.Value) -> base.Json needs { kube.Online } fails { kube.Error } {
+    api_send(mut c, "PATCH", "$path?fieldManager=$FIELD_MANAGER", "application/merge-patch+json", body)?
+}
+
+/// Server-side apply.
+priv fn api_apply(mut c: kube.Client, path: str, body: std.json.Value, force: bool, dry_run: bool) -> base.Json
+    needs { kube.Online } fails { kube.Error } {
+    let query = "?fieldManager=$FIELD_MANAGER"
+    if dry_run { query.push("&dryRun=All") }
+    if force { query.push("&force=true") }
+    api_send(mut c, "PATCH", "$path$query", "application/apply-patch+yaml", body)?
+}
+
+priv fn api_delete(mut c: kube.Client, path: str, grace: Option<i64>) needs { kube.Online } fails { kube.Error } {
+    let o = std.json.object()
+    if grace is .Some(secs) { o.push("gracePeriodSeconds", std.json.Value.from_i64(secs)) }
+    let _ = c.ask(kube.Request { method: "DELETE", path: path.clone(), headers: api_json_headers("application/json"), body: std.bytes.of_str(o.finish().encode()) })?
+}
+
+/// Only the metadata of an object.
+priv fn api_metadata(mut c: kube.Client, path: str) -> base.Json needs { kube.Online } fails { kube.Error } {
+    let accept = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+    c.ask_json(kube.Request { path: path.clone(), headers: [kube.Header { name: "accept", value: accept }] })?
+}
+
+/// `?labelSelector=..&fieldSelector=..` of the ones given.
+pub fn list_query(selector: str, field_selector: str) -> str {
+    let out = ""
+    if !selector.is_empty() { out.push("&labelSelector=${kube.quote(selector)}") }
+    if !field_selector.is_empty() { out.push("&fieldSelector=${kube.quote(field_selector)}") }
+    if out.is_empty() { "" } else { "?${txt_from(out, 1)}" }
+}
+
+/// The path of an object; a namespaced one needs its namespace.
+pub fn object_path(r: ResourceRef, ns: str, name: str) -> str fails { kube.Error } {
+    if r.namespaced && ns.is_empty() { fail kube.said("${r.kind} is namespaced: a namespace is required") }
+    r.path(ns, name)
+}
+
+pub fn get_resource(mut c: kube.Client, r: ResourceRef, ns: str, name: str) -> base.Json needs { kube.Online } fails { kube.Error } {
+    c.get(object_path(r, ns, name)?)?
+}
+
+/// The rows of a kind, in one namespace or (`""`) all.
+pub fn list_resources(mut c: kube.Client, kind: ResourceKind, ns: str) -> Vec<ResourceRow> needs { kube.Online } fails { kube.Error } {
+    let j = c.get(kind.resource.path(ns, ""))?
+    let out: Vec<ResourceRow> = []
+    for n in arr(j, j.root(), ["items"]) { out.push(make_row(kind.resource, kind.columns, j, n)) }
+    out
+}
+
+pub fn delete_resource(mut c: kube.Client, r: ResourceRef, ns: str, name: str) needs { kube.Online } fails { kube.Error } {
+    api_delete(mut c, object_path(r, ns, name)?, .None)?
+}
+
+pub fn get_resource_yaml(mut c: kube.Client, r: ResourceRef, ns: str, name: str, reveal: bool) -> str
+    needs { kube.Online } fails { kube.Error } {
+    let j = get_resource(mut c, r, ns, name)?
+    to_yaml(object_value(r, j, j.root(), reveal))
+}
+
+priv fn is_secret(r: ResourceRef) -> bool { r.is("", "Secret") }
+
+priv const META_FIELDS: [str; 15] = [
+    "annotations", "creationTimestamp", "deletionGracePeriodSeconds", "deletionTimestamp", "finalizers", "generateName", "generation", "labels"
+    "name", "namespace", "ownerReferences", "resourceVersion", "selfLink", "uid", "managedFields",
+]
+
+priv const OWNER_FIELDS: [str; 6] = ["apiVersion", "blockOwnerDeletion", "controller", "kind", "name", "uid"]
+
+/// An object as the original's typed metadata writes it: without managedFields and nulls in the
+/// metadata, with its apiVersion and kind, and the values of a Secret hidden unless `reveal`.
+pub fn object_value(r: ResourceRef, j: base.Json, n: u32, reveal: bool) -> std.json.Value {
+    let o = std.json.object()
+    let seen: Vec<str> = []
+    for x in tree_fields(j, n) {
+        let k = j.key(x)
+        seen.push(k.clone())
+        o.push(k, if k == "metadata" { object_metadata(j, x) } else { j.value(x) })
+    }
+    if !seen.contains("apiVersion") { o.push("apiVersion", val_str(r.api_version())) }
+    if !seen.contains("kind") { o.push("kind", val_str(r.kind)) }
+    if !seen.contains("metadata") { o.push("metadata", std.json.object().finish()) }
+    let v = o.finish()
+    if is_secret(r) && !reveal { redact_secret(mut v, secret_copy_keys(j, n)) }
+    v
+}
+
+fn object_metadata(j: base.Json, meta: u32) -> std.json.Value {
+    let o = std.json.object()
+    for x in tree_fields(j, meta) {
+        let k = j.key(x)
+        if !j.has(x) || k == "managedFields" || !mask_in(k, META_FIELDS) { continue }
+        if k != "ownerReferences" {
+            o.push(k, j.value(x))
+            continue
+        }
+        let refs: buf<std.json.Value> = std.buf.new()
+        for owner in j.items(x) {
+            let one = std.json.object()
+            for f in tree_fields(j, owner) { if j.has(f) && mask_in(j.key(f), OWNER_FIELDS) { one.push(j.key(f), j.value(f)) } }
+            refs.push(one.finish())
+        }
+        o.push(k, .List { items: refs })
+    }
+    o.finish()
+}
+
+fn redact_secret(mut v: std.json.Value, copies: [str]) {
+    for k in copies { val_set(mut v, ["metadata", "annotations", k.clone()], val_str(REDACTED)) }
+    for field in ["data", "stringData"] {
+        let at = val_at(v, [field.clone()])
+        if !at.is_object() { continue }
+        let j = base.Json.of(at)
+        let o = std.json.object()
+        for x in tree_fields(j, j.root()) { o.push(j.key(x), val_str(REDACTED)) }
+        val_set(mut v, [field.clone()], o.finish())
+    }
+}
+
+/// Whether the text the user saves still has hidden values.
+priv fn contains_redaction(v: std.json.Value) -> bool {
+    let j = base.Json.of(v)
+    let paths: Vec<Vec<str>> = [["data"], ["stringData"], ["metadata", "annotations"]]
+    for p in paths { for x in tree_fields(j, j.at(j.root(), p)) { if j.is(x, REDACTED) { return true } } }
+    false
+}

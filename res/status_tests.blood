@@ -1,0 +1,131 @@
+namespace res
+
+fn status_name(group: str, kind: str, object: str) -> str {
+    let j = js(object)
+    match classify(group, kind, j, j.root()) { .Some(s) => s.name(), .None => "none" }
+}
+
+test "workload statuses" {
+    let rows: Vec<(str, str, str, str)> = [
+        ("", "Pod", r#"{"status": {"phase": "Running", "containerStatuses": [{"state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}}"#, "Error")
+        ("", "Pod", r#"{"status": {"phase": "Pending", "containerStatuses": [{"state": {"waiting": {"reason": "ContainerCreating"}}}]}}"#, "Pending")
+        ("", "Pod", r#"{"status": {"phase": "Pending", "initContainerStatuses": [{"state": {"waiting": {"reason": "ImagePullBackOff"}}}]}}"#, "Error")
+        ("", "Pod", r#"{"status": {"phase": "Failed", "reason": "Evicted"}}"#, "Failed")
+        ("", "Pod", r#"{"status": {"phase": "Succeeded"}}"#, "Succeeded")
+        ("", "Pod", r#"{"status": {"phase": "Running"}}"#, "Running")
+        ("", "Pod", "{}", "Unknown")
+        ("apps", "Deployment", r#"{"spec": {"replicas": 3}, "status": {"readyReplicas": 3}}"#, "Running")
+        ("apps", "Deployment", r#"{"spec": {"replicas": 3}, "status": {"readyReplicas": 1}}"#, "Pending")
+        ("apps", "StatefulSet", r#"{"spec": {"replicas": 0}, "status": {"readyReplicas": 0}}"#, "Running")
+        ("apps", "ReplicaSet", "{}", "Pending")
+        ("apps", "Deployment", r#"{"spec": {"replicas": 2}, "status": {"readyReplicas": 1,
+            "conditions": [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}]}}"#, "Failed")
+        ("apps", "ReplicaSet", r#"{"spec": {"replicas": 2}, "status": {"conditions": [{"type": "ReplicaFailure", "status": "True", "reason": "FailedCreate"}]}}"#, "Failed")
+        ("apps", "DaemonSet", r#"{"status": {"desiredNumberScheduled": 3, "numberReady": 2}}"#, "Pending")
+        ("batch", "Job", r#"{"status": {"conditions": [{"type": "Failed", "status": "True"}]}}"#, "Failed")
+        ("batch", "Job", r#"{"status": {"conditions": [{"type": "Complete", "status": "True"}]}}"#, "Succeeded")
+        ("batch", "Job", r#"{"status": {"active": 1}}"#, "Running")
+        ("batch", "Job", r#"{"spec": {"suspend": true}}"#, "Suspended")
+        ("batch", "CronJob", r#"{"spec": {"suspend": true}}"#, "Suspended")
+        ("batch", "CronJob", r#"{"status": {"active": [{"name": "x"}]}}"#, "Running")
+        ("batch", "CronJob", "{}", "Scheduled")
+        ("", "Service", "{}", "none")
+    ]
+    for r in rows { std.test.assert_eq("${r.1} ${r.2}", status_name(r.0, r.1, r.2), r.3) }
+}
+
+test "every status a kind yields is one it lists" {
+    assert statuses_of("", "Service").is_empty()
+    let j = js("{}")
+    for k in WORKLOAD_KINDS {
+        let s = classify(k.0, k.1, j, j.root()) ?? .Error
+        std.test.assert_eq(k.1, statuses_of(k.0, k.1).contains(s), true)
+    }
+}
+
+test "statuses agree with the row problems" {
+    let rows: Vec<(str, str, str)> = [
+        ("apps", "Deployment", r#"{"spec": {"replicas": 2}, "status": {"readyReplicas": 2}}"#)
+        ("apps", "Deployment", r#"{"spec": {"replicas": 2}, "status": {"readyReplicas": 1}}"#)
+        ("apps", "StatefulSet", r#"{"spec": {"replicas": 0}}"#)
+        ("apps", "ReplicaSet", "{}")
+        ("apps", "DaemonSet", r#"{"status": {"desiredNumberScheduled": 3, "numberReady": 2}}"#)
+        ("apps", "Deployment", r#"{"spec": {"replicas": 1}, "status": {"readyReplicas": 1,
+            "conditions": [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}]}}"#)
+        ("batch", "Job", r#"{"status": {"conditions": [{"type": "Failed", "status": "True"}]}}"#)
+        ("batch", "Job", r#"{"status": {"active": 1}}"#)
+    ]
+    for r in rows {
+        let j = js(r.2)
+        let s = status_name(r.0, r.1, r.2)
+        let problem = row_problem(test_ref(r.0, r.1, "x", true), j, j.root(), 0, 0)
+        std.test.assert_eq("${r.1} ${r.2} $s $problem", s == "Pending" || s == "Failed", !problem.is_empty())
+    }
+}
+
+/// generation, observed, desired, replicas, updated, ready, available; more spec, status and metadata fields.
+fn deploy_status(n: [i64; 7], spec: str, status: str, meta: str) -> str {
+    let j = js("{\"metadata\":{\"generation\":${n[0]}$meta},\"spec\":{\"replicas\":${n[2]}$spec},\"status\":{\"observedGeneration\":${n[1]},\"replicas\":${n[3]},\"updatedReplicas\":${n[4]},\"readyReplicas\":${n[5]},\"availableReplicas\":${n[6]}$status}}")
+    deployment_status(j, j.root())
+}
+
+test "deployment rollouts" {
+    let gone = r#","deletionTimestamp":"2026-11-20T10:00:00Z""#
+    let stuck = r#","conditions":[{"type":"Available","status":"False"},{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded"}]"#
+    let quota = r#","conditions":[{"type":"ReplicaFailure","status":"True","reason":"FailedCreate"}]"#
+    let other = r#","conditions":[{"type":"Progressing","status":"Unknown","reason":"DeploymentPaused"}]"#
+    let paused = r#","paused":true"#
+    let rows: Vec<([i64; 7], str, str, str, str)> = [
+        ([2, 2, 3, 3, 3, 3, 3], "", "", "", "Running"), ([2, 2, 3, 3, 3, 1, 1], "", "", "", "Scaling")
+        ([2, 2, 5, 3, 3, 3, 3], "", "", "", "Scaling"), ([2, 2, 2, 2, 2, 2, 1], "", "", "", "Scaling")
+        ([2, 2, 1, 3, 3, 3, 3], "", "", "", "Scaling"), ([2, 2, 3, 4, 1, 3, 3], "", "", "", "Updating")
+        ([2, 2, 3, 3, 2, 3, 3], "", "", "", "Updating"), ([2, 2, 3, 2, 2, 2, 2], "", "", "", "Scaling")
+        ([2, 2, 0, 0, 0, 0, 0], "", "", "", "Scaled down"), ([2, 2, 0, 2, 2, 2, 2], "", "", "", "Scaling")
+        ([3, 2, 3, 3, 3, 3, 3], "", "", "", "Updating")
+        ([2, 2, 1, 1, 1, 0, 0], "", stuck.clone(), "", "Failed"), ([2, 2, 2, 0, 0, 0, 0], "", quota, "", "Failed")
+        ([2, 2, 1, 1, 1, 1, 1], "", other, "", "Running"), ([2, 2, 3, 3, 1, 3, 3], paused.clone(), "", "", "Paused")
+        ([2, 2, 1, 1, 1, 0, 0], paused, stuck, "", "Failed"), ([2, 2, 3, 3, 3, 3, 3], "", "", gone, "Terminating")
+    ]
+    for r in rows { std.test.assert_eq("${r.0[2]} ${r.0[3]} ${r.0[4]} ${r.0[5]} ${r.0[6]} ${r.1} ${r.2} ${r.3}", deploy_status(r.0, r.1, r.2, r.3), r.4) }
+    for r in [
+        (r#"{"metadata": {"generation": 1}, "spec": {"replicas": 1}}"#, "Updating")
+        (r#"{"metadata": {"generation": 1}, "spec": {}, "status": {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
+            "readyReplicas": 1, "availableReplicas": 1}}"#, "Running")
+    ] {
+        let j = js(r.0)
+        std.test.assert_eq(r.0, deployment_status(j, j.root()), r.1)
+    }
+}
+
+test "statefulset rollouts" {
+    let part = r#","updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}"#
+    let gone = r#","deletionTimestamp":"2026-11-20T10:00:00Z""#
+    // generation, desired, replicas, updated, ready; the update revision; spec; metadata
+    let rows: Vec<([i64; 5], str, str, str, str)> = [
+        ([1, 3, 3, 3, 3], "a", "", "", "Running"), ([1, 3, 2, 2, 2], "a", "", "", "Scaling"), ([1, 3, 3, 3, 2], "a", "", "", "Scaling")
+        ([1, 3, 3, 1, 3], "b", "", "", "Updating"), ([1, 0, 0, 0, 0], "a", "", "", "Scaled down")
+        ([1, 3, 3, 1, 3], "b", part.clone(), "", "Running"), ([1, 3, 3, 0, 3], "b", part, "", "Updating")
+        ([1, 3, 3, 0, 3], "b", r#","updateStrategy":{"type":"OnDelete"}"#, "", "Running")
+        ([1, 3, 3, 3, 3], "a", "", gone, "Terminating"), ([2, 3, 3, 3, 3], "a", "", "", "Updating")
+    ]
+    for r in rows {
+        let n = r.0
+        let j = js("{\"metadata\":{\"generation\":${n[0]}${r.3}},\"spec\":{\"replicas\":${n[1]}${r.2}},\"status\":{\"observedGeneration\":1,\"replicas\":${n[2]},\"updatedReplicas\":${n[3]},\"readyReplicas\":${n[4]},\"currentRevision\":\"a\",\"updateRevision\":\"${r.1}\"}}")
+        std.test.assert_eq("${n[0]} ${n[1]} ${n[2]} ${n[3]} ${n[4]} ${r.1} ${r.2} ${r.3}", statefulset_status(j, j.root()), r.4)
+    }
+}
+
+test "daemonset rollouts" {
+    // desired, current, updated, ready, available, misscheduled
+    let rows: Vec<([i64; 6], str, str, str)> = [
+        ([3, 3, 3, 3, 3, 0], "", "", "Running"), ([3, 3, 3, 2, 2, 0], "", "", "Scaling"), ([3, 2, 2, 2, 2, 0], "", "", "Scaling")
+        ([3, 3, 1, 3, 3, 0], "", "", "Updating"), ([0, 0, 0, 0, 0, 0], "", "", "No nodes"), ([3, 3, 3, 3, 3, 1], "", "", "Scaling")
+        ([3, 3, 1, 3, 3, 0], r#""updateStrategy":{"type":"OnDelete"}"#, "", "Running")
+        ([3, 3, 3, 3, 3, 0], "", r#","deletionTimestamp":"2026-11-20T10:00:00Z""#, "Terminating")
+    ]
+    for r in rows {
+        let n = r.0
+        let j = js("{\"metadata\":{\"generation\":1${r.2}},\"spec\":{${r.1}},\"status\":{\"observedGeneration\":1,\"desiredNumberScheduled\":${n[0]},\"currentNumberScheduled\":${n[1]},\"updatedNumberScheduled\":${n[2]},\"numberReady\":${n[3]},\"numberAvailable\":${n[4]},\"numberMisscheduled\":${n[5]}}}")
+        std.test.assert_eq("${n[0]} ${n[1]} ${n[2]} ${n[3]} ${n[4]} ${r.1} ${r.2}", daemonset_status(j, j.root()), r.3)
+    }
+}

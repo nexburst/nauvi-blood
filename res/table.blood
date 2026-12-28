@@ -1,0 +1,54 @@
+/// Tables on a terminal, like kubectl's.
+namespace res
+
+/// The rows by name, under the header.
+pub fn render_table(kind: ResourceKind, rows: [ResourceRow]) -> str needs { std.sys.Clock } {
+    let order: Vec<u64> = []
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => rows[a].key.cmp(rows[b].key) })
+    let table: Vec<Vec<str>> = [table_header(kind)]
+    for i in order { table.push(table_cells(kind, rows[i])) }
+    align_columns(table)
+}
+
+/// Columns the UI fills in have nothing to show in a terminal.
+fn table_shows(c: ColumnDef) -> bool {
+    !c.default_hidden && c.kind != .PodCpu && c.kind != .PodMemory && c.kind != .NodeCpu && c.kind != .NodeMemory && c.kind != .NodeDisk
+}
+
+pub fn table_header(kind: ResourceKind) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in kind.columns { if table_shows(c) { out.push(std.text.upper(c.label)) } }
+    out
+}
+
+pub fn table_cells(kind: ResourceKind, row: ResourceRow) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    for i in 0..kind.columns.len() {
+        if !table_shows(kind.columns[i]) { continue }
+        out.push(if kind.columns[i].kind == .Age { base.age_of_secs(row.created) } else if i < row.cells.len() { row.cells[i].clone() } else { "" })
+    }
+    out
+}
+
+/// Columns two spaces apart, without spaces at the end of a line.
+pub fn align_columns(table: [Vec<str>]) -> str {
+    let widths: Vec<u64> = []
+    for r in table {
+        for i in 0..r.len() {
+            let w = base.chars_len(r[i])
+            if i == widths.len() { widths.push(w) } else if w > widths[i] { widths[i] = w }
+        }
+    }
+    let out = ""
+    for r in table {
+        let line = ""
+        for i in 0..r.len() {
+            if i > 0 { line.push("  ") }
+            line.push(base.pad(r[i], widths[i]))
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+    }
+    out
+}

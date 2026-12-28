@@ -1,0 +1,66 @@
+namespace res
+
+test "argument lists lose their secrets" {
+    // The arguments and what is left of them, separated by |.
+    let rows: Vec<(str, str)> = [
+        ("/app|--token=abc123|--client-secret=s3|--password|hunter2|--port=8080|--api-key='a b'", "/app|--token=••••|--client-secret=••••|--password|••••|--port=8080|--api-key='••••'")
+        ("--password|a b", "--password|••••")
+        ("--pass|p1|--pwd=p2|--db-pw|p3", "--pass|••••|--pwd=••••|--db-pw|••••")
+        ("--passthrough=yes|--bypass-cache=true|--pwdx=1", "--passthrough=yes|--bypass-cache=true|--pwdx=1")
+        ("mysql|-p|s3", "mysql|-p|••••"), ("mysql|-ps3cr3t", "mysql|-p••••")
+        ("curl|-u|admin:hunter2|http://x", "curl|-u|admin:••••|http://x")
+        ("curl|-H|Authorization: Bearer xyz.abc", "curl|-H|Authorization: Bearer ••••")
+        ("--tls-private-key-file=/etc/tls/key.pem|--token-auth-file=/etc/tokens.csv|--secrets-dir|/var/secrets|--token-path=/var/run/token|--secret-name=db-creds|--authorization-mode=Node",
+         "--tls-private-key-file=/etc/tls/key.pem|--token-auth-file=/etc/tokens.csv|--secrets-dir|/var/secrets|--token-path=/var/run/token|--secret-name=db-creds|--authorization-mode=Node")
+        ("sh|-c|while true; do echo \"$$(date -u +%FT%TZ) app: serving\"; sleep 1; done", "sh|-c|while true; do echo \"$$(date -u +%FT%TZ) app: serving\"; sleep 1; done")
+    ]
+    for r in rows {
+        let (got, hidden) = mask_args(r.0.split("|"))
+        std.test.assert_eq(r.0, base.join(got, "|"), r.1)
+        std.test.assert_eq("hidden in ${r.0}", hidden, r.0 != r.1)
+    }
+}
+
+test "texts lose their secrets" {
+    let rows: Vec<(str, str)> = [
+        ("run --pass p1 --pwd p2", "run --pass •••• --pwd ••••"), ("mysql -u root -ps3cr3t db", "mysql -u root -p•••• db")
+        ("mysql -p s3cr3t db", "mysql -p •••• db"), ("echo mysql -pqa-pw-1 > /work/init.log", "echo mysql -p•••• > /work/init.log")
+        ("mkdir -p /data && ssh -p 22 host && nc -p8080", ""), ("find . -print -prune -port 9", "")
+        ("curl --user admin:hunter2 --user=bob:pw x", "curl --user admin:•••• --user=bob:•••• x"), ("curl -u admin x", "")
+        ("curl -H \"Authorization: Bearer xyz\" http://x", "curl -H \"Authorization: Bearer ••••\" http://x")
+        ("curl -H 'authorization: bearer xyz'", "curl -H 'authorization: bearer ••••'")
+        ("aws --key AKIAIOSFODNN7EXAMPLE and x=ASIAABCDEFGHIJKLMNOP", "aws --key •••• and x=••••"), ("AKIASHORT XAKIAIOSFODNN7EXAMPLE", "")
+        (r#"{"password":"x""#, r#"{"password":"••••""#)
+        (r#"curl -d '{"user":"u","apiKey":"k","pin":1234}' x"#, r#"curl -d '{"user":"u","apiKey":"••••","pin":1234}' x"#)
+        (r#"{"dbPassword": "a b", "token": 42, "mode": "fast"}"#, r#"{"dbPassword": "••••", "token": ••••, "mode": "fast"}"#)
+        (r#"{"secret":"a\"b"}"#, r#"{"secret":"••••"}"#), (r#"{"secretName":"tls","password":"","token":null,"apiKey":{}}"#, "")
+        ("PGPASSWORD=s3cr3t psql postgres://app:pw@db:5432/app --password \"x y\" && run --token=t",
+         "PGPASSWORD=•••• psql postgres://app:••••@db:5432/app --password \"••••\" && run --token=••••")
+        ("curl https://user@host/x --token=", "")
+    ]
+    for r in rows {
+        let (got, hidden) = mask_text(r.0)
+        std.test.assert_eq(r.0, got, if r.1.is_empty() { r.0.clone() } else { r.1.clone() })
+        std.test.assert_eq("hidden in ${r.0}", hidden, !r.1.is_empty())
+    }
+}
+
+test "JSON documents lose their secrets" {
+    let rows: Vec<(str, str)> = [
+        (r#"{"kind":"Deployment","metadata":{"name":"api"},"spec":{"template":{"spec":{"containers":[{"args":["--token=s3cr3t","--port","8080"],"command":["sh","-c","psql postgres://u:hunter2@db/app"],"env":[{"name":"DB_PASSWORD","value":"hunter2"},{"name":"TOKEN_FILE","value":"/run/token"},{"name":"LOG_LEVEL","value":"debug"}],"image":"nginx:1.25","name":"api","volumeMounts":[{"mountPath":"/tls","name":"tls"}]}],"volumes":[{"name":"tls","secret":{"secretName":"web-tls"}}]}}}}"#,
+         r#"{"kind":"Deployment","metadata":{"name":"api"},"spec":{"template":{"spec":{"containers":[{"args":["--token=••••","--port","8080"],"command":["sh","-c","psql postgres://u:••••@db/app"],"env":[{"name":"DB_PASSWORD","value":"••••"},{"name":"TOKEN_FILE","value":"/run/token"},{"name":"LOG_LEVEL","value":"debug"}],"image":"nginx:1.25","name":"api","volumeMounts":[{"mountPath":"/tls","name":"tls"}]}],"volumes":[{"name":"tls","secret":{"secretName":"web-tls"}}]}}}}"#)
+        (r#"{"aws":"AKIAABCDEFGHIJKLMNOP","data":{"apiKey":"abc","dbPassword":"def","mode":"fast"},"httpHeaders":[{"name":"Authorization","value":"Bearer xyz"}],"tokens":["a","b"]}"#,
+         r#"{"aws":"••••","data":{"apiKey":"••••","dbPassword":"••••","mode":"fast"},"httpHeaders":[{"name":"Authorization","value":"Bearer ••••"}],"tokens":["••••","••••"]}"#)
+        (r#"{"kind":"Service","spec":{"ports":[{"port":80}]}}"#, r#"{"kind":"Service","spec":{"ports":[{"port":80}]}}"#)
+        // Not JSON: masked as text.
+        ("--password=abc and more", "--password=•••• and more")
+        (r#"{"kind":"ConfigMap","data":{"password":"hunter2","apiKey": "k1", "mode":"fast""#, r#"{"kind":"ConfigMap","data":{"password":"••••","apiKey": "••••", "mode":"fast""#)
+        (r#"{"password":"x""#, r#"{"password":"••••""#)
+    ]
+    for r in rows {
+        let (got, hidden) = mask_json(r.0)
+        let j = js(got)
+        std.test.assert_eq(r.0, if j.root() == base.NONE { got.clone() } else { compact_json(j, j.root()) }, r.1)
+        std.test.assert_eq("hidden in ${r.0}", hidden, r.0 != r.1)
+    }
+}

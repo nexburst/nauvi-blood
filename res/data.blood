@@ -1,0 +1,204 @@
+/// The key/value data of ConfigMaps and Secrets: read, reveal one value, edit.
+namespace res
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum DataField { Data, BinaryData }
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum DataEncoding { Text, Base64 }
+
+@derive(Eq, std.Json)
+pub struct DataEntry {
+    key: str
+    field: DataField
+    /// The size of the decoded value.
+    bytes: u32
+    binary: bool
+    /// The text; base64 when binary; empty when hidden.
+    value: str
+    hidden: bool
+}
+
+@derive(Eq, std.Json)
+pub struct DataEntries { resource_version: str, immutable: bool, entries: Vec<DataEntry> }
+
+@derive(Eq, std.Json)
+pub struct RevealedValue { value: str, binary: bool }
+
+@derive(Eq, std.Json)
+pub struct DataChange { key: str, field: DataField, delete: bool, value: str, encoding: DataEncoding }
+
+/// Whether `r` is a Secret; fails for kinds without data.
+fn data_is_secret(r: ResourceRef) -> bool fails { kube.Error } {
+    if !is_secret(r) && !r.is("", "ConfigMap") { fail kube.said("${r.kind} has no key/value data to edit") }
+    is_secret(r)
+}
+
+pub fn entries_of(secret: bool, j: base.Json, n: u32) -> DataEntries {
+    let entries: Vec<DataEntry> = []
+    for x in tree_fields(j, j.get(n, "data")) {
+        let s = j.str_of(x)
+        entries.push(if secret {
+            let decoded = b64_decode(s) ?? []
+            DataEntry { key: j.key(x), field: .Data, bytes: decoded.len().to_u32(), binary: (try std.bytes.to_str(decoded.view_of())).is_err(), value: "", hidden: true }
+        } else { DataEntry { key: j.key(x), field: .Data, bytes: s.len().to_u32(), binary: false, value: s, hidden: false } })
+    }
+    if !secret {
+        for x in tree_fields(j, j.get(n, "binaryData")) {
+            let s = j.str_of(x)
+            entries.push(DataEntry { key: j.key(x), field: .BinaryData, bytes: (b64_decode(s) ?? []).len().to_u32(), binary: true, value: s, hidden: false })
+        }
+        entries.sort_by({ (a: DataEntry, b: DataEntry) -> std.Ordering => a.key.cmp(b.key) })
+    }
+    DataEntries { resource_version: j.text(n, ["metadata", "resourceVersion"]), immutable: j.flag(n, ["immutable"]), entries }
+}
+
+pub fn get_data_entries(mut c: kube.Client, r: ResourceRef, ns: str, name: str) -> DataEntries needs { kube.Online } fails { kube.Error } {
+    let secret = data_is_secret(r)?
+    let j = get_resource(mut c, r, ns, name)?
+    entries_of(secret, j, j.root())
+}
+
+/// The value of one key of a Secret: its text, or base64 when it is binary.
+pub fn revealed_of(j: base.Json, n: u32, key: str) -> RevealedValue fails { kube.Error } {
+    let x = j.at(n, ["data", key.clone()])
+    if x == base.NONE { fail kube.said("the Secret has no key \"$key\" any more") }
+    let raw = j.str_of(x)
+    match b64_decode(raw) {
+        .None => fail kube.said("the value of \"$key\" is not valid base64")
+        .Some(bytes) => match try std.bytes.to_str(bytes.view_of()) {
+            .Ok(value) => RevealedValue { value: value.clone(), binary: false }
+            .Err(_) => RevealedValue { value: raw, binary: true }
+        }
+    }
+}
+
+pub fn reveal_data_value(mut c: kube.Client, r: ResourceRef, ns: str, name: str, key: str) -> RevealedValue
+    needs { kube.Online } fails { kube.Error } {
+    if !is_secret(r) { fail kube.said("only Secret values are hidden") }
+    let j = get_resource(mut c, r, ns, name)?
+    revealed_of(j, j.root(), key)?
+}
+
+fn data_check_key(key: str) fails { kube.Error } {
+    if key.is_empty() { fail kube.said("a key cannot be empty") }
+    if key.len() > 253 { fail kube.said("the key \"$key\" is longer than 253 characters") }
+    if key == "." || key == ".." { fail kube.said("\"$key\" is not a valid key") }
+    for c in txt_chars(key) {
+        if !custom_name_char(c) && c != 46 {
+            fail kube.said("the key \"$key\" has '${txt_char(c)}': only letters, digits, '-', '_' and '.' are allowed")
+        }
+    }
+}
+
+fn no_space(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if !std.text.is_whitespace(c) { out.push_scalar(c) } }
+    out
+}
+
+/// The merge patch of `changes`; with `resource_version` it only applies to that version.
+pub fn data_patch(secret: bool, changes: [DataChange], resource_version: str) -> std.json.Value fails { kube.Error } {
+    if changes.len() == 0 { fail kube.said("nothing to save") }
+    let data = std.json.object()
+    let binary = std.json.object()
+    let seen: Vec<str> = []
+    for c in changes {
+        data_check_key(c.key)?
+        let is_data = c.field == .Data
+        if !secret && is_data && c.encoding == .Base64 && !c.delete { fail kube.said("\"${c.key}\" is a text key: its value cannot be base64") }
+        if secret && !is_data { fail kube.said("a Secret has no binaryData") }
+        let value: std.json.Value = if c.delete { .Null } else if c.encoding == .Base64 {
+            let v = no_space(c.value)
+            if b64_decode(v).is_none() { fail kube.said("the value of \"${c.key}\" is not valid base64") }
+            val_str(v)
+        } else if secret { val_str(b64_text(c.value)) } else { val_str(c.value) }
+        let id = if is_data { "d/${c.key}" } else { "b/${c.key}" }
+        if seen.contains(id) { fail kube.said("\"${c.key}\" is changed twice") }
+        seen.push(id)
+        if is_data { data.push(c.key, value) } else { binary.push(c.key, value) }
+    }
+    let patch = std.json.object()
+    if !resource_version.is_empty() { patch.push("metadata", val_obj([("resourceVersion", val_str(resource_version))])) }
+    let data_value = data.finish()
+    let binary_value = binary.finish()
+    if data_value.len() > 0 { patch.push("data", data_value) }
+    if binary_value.len() > 0 { patch.push("binaryData", binary_value) }
+    patch.finish()
+}
+
+priv fn b64_text(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s).view_of(), .Standard) }
+
+/// `text` without the values of `changes` in any form a server may quote them.
+pub fn scrub(text: str, changes: [DataChange]) -> str {
+    let forms: Vec<str> = []
+    for c in changes {
+        if c.delete { continue }
+        let plain: Vec<str> = [c.value.clone()]
+        if c.encoding == .Base64 { if b64_decode(no_space(c.value)) is .Some(b) { plain.push(std.text.from_utf8_lossy(b.view_of())) } }
+        for v in plain {
+            for f in [b64_text(v), data_json_escaped(v), data_ascii_escaped(v), v.clone()] {
+                let t = f.trim()
+                if t.len() >= 3 { forms.push(t) }
+            }
+        }
+    }
+    // The longest first, so no part of a value is left.
+    forms.sort_by({ (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) })
+    let out = text.clone()
+    for f in forms { out = out.replace(f, "[hidden]") }
+    out
+}
+
+fn data_json_escaped(v: str) -> str {
+    let out = std.bytes.Bytes.new()
+    tree_push_text(mut out, v)
+    let quoted = out.into_str_lossy()
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// As Go writes JSON: also `<`, `>`, `&` and everything outside ASCII as `\u`.
+fn data_ascii_escaped(v: str) -> str {
+    let out = ""
+    for c in txt_chars(data_json_escaped(v)) {
+        if c < 128 && c != 60 && c != 62 && c != 38 {
+            out.push_scalar(c)
+        } else if c < 0x10000 {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, c.to_u64(), 4)
+        } else {
+            let x = (c - 0x10000).to_u64()
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, 0xd800 + (x >> 10), 4)
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, 0xdc00 + (x & 0x3ff), 4)
+        }
+    }
+    out
+}
+
+/// Saves `changes`. The error text never has the values in it.
+pub fn patch_data(mut c: kube.Client, r: ResourceRef, ns: str, name: str, changes: [DataChange], resource_version: str) -> ApplyOutcome
+    needs { kube.Online } fails { kube.Error } {
+    match move (try patch_data_now(mut c, r, ns, name, changes, resource_version)) {
+        .Ok(o) => o.clone()
+        .Err(e) => fail kube.said(scrub(describe_error(e), changes))
+    }
+}
+
+fn patch_data_now(mut c: kube.Client, r: ResourceRef, ns: str, name: str, changes: [DataChange], resource_version: str) -> ApplyOutcome
+    needs { kube.Online } fails { kube.Error } {
+    let secret = data_is_secret(r)?
+    let patch = data_patch(secret, changes, resource_version)?
+    let path = object_path(r, ns, name)?
+    match try api_merge(mut c, path, patch) {
+        .Ok(_) => .Applied { takeovers: [] }
+        .Err(e) => {
+            if e.code() != 409 || resource_version.is_empty() { fail e.clone() }
+            let now = api_metadata(mut c, path)?
+            .Conflict { resource_version: now.text(now.root(), ["metadata", "resourceVersion"]), fields: [], reason: "" }
+        }
+    }
+}

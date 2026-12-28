@@ -1,0 +1,57 @@
+namespace res
+
+fn problem_of(group: str, kind: str, object: str, age: i64) -> str {
+    let j = js(object)
+    row_problem(test_ref(group, kind, "x", true), j, j.root(), 1_800_000_000 - age, 1_800_000_000)
+}
+
+test "problems of pods" {
+    let ready = r#","conditions":[{"type":"Ready","status":"True"}]"#
+    let not_ready = r#","conditions":[{"type":"Ready","status":"False"}]"#
+    let waiting = r#","containerStatuses":[{"name":"app","ready":false,"restartCount":4,"state":{"waiting":{"reason":"WHY"}}}]"#
+    let exited = r#","conditions":[{"type":"Ready","status":"False"}],"containerStatuses":[{"name":"app","ready":false,"state":{"terminated":{"exitCode":1,"reason":"Error"}}}]"#
+    let rows: Vec<(str, str, i64, str)> = [
+        ("Running", ready, 600, ""), ("Running", not_ready.clone(), 600, "Not ready"), ("Running", exited, 600, "Error")
+        ("Running", waiting.replace("WHY", "CrashLoopBackOff"), 600, "CrashLoopBackOff")
+        ("Pending", waiting.replace("WHY", "ImagePullBackOff"), 600, "ImagePullBackOff")
+        ("Pending", waiting.replace("WHY", "ContainerCreating"), 10, "")
+        ("Pending", waiting.replace("WHY", "ContainerCreating"), 600, "Pending for 10m"), ("Pending", "", 600, "Pending for 10m")
+        ("Succeeded", "", 600, ""), ("Failed", "", 600, "Failed"), ("Failed", r#","reason":"Evicted""#, 600, "Evicted")
+    ]
+    for r in rows {
+        std.test.assert_eq("${r.0} ${r.1}", problem_of("", "Pod", "{\"spec\":{\"containers\":[{\"name\":\"app\"}]},\"status\":{\"phase\":\"${r.0}\"${r.1}}}", r.2), r.3)
+    }
+    assert problem_of("", "Pod", r#"{"metadata": {"deletionTimestamp": "2020-01-01T00:00:00Z"}, "status": {"phase": "Running"}}"#, 600) == ""
+}
+
+test "problems of workloads, nodes and claims" {
+    let node = r#"{"status": {"conditions": [{"type": "Ready", "status": "S"}]}}"#
+    let rows: Vec<(str, str, str, str)> = [
+        ("apps", "Deployment", r#"{"spec": {"replicas": 3}, "status": {"readyReplicas": 3}}"#, "")
+        ("apps", "Deployment", r#"{"spec": {"replicas": 3}, "status": {"readyReplicas": 1}}"#, "1 of 3 ready")
+        ("apps", "Deployment", r#"{"spec": {"replicas": 0}, "status": {}}"#, "")
+        ("apps", "Deployment", r#"{"spec": {}, "status": {}}"#, "0 of 1 ready")
+        ("apps", "Deployment", r#"{"spec": {"replicas": 1}, "status": {"readyReplicas": 1,
+            "conditions": [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}]}}"#, "Rollout stalled (ProgressDeadlineExceeded)")
+        ("apps", "DaemonSet", r#"{"status": {"desiredNumberScheduled": 2, "numberReady": 1}}"#, "1 of 2 ready")
+        ("batch", "Job", r#"{"status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}}"#, "Failed (BackoffLimitExceeded)")
+        ("batch", "Job", r#"{"status": {}}"#, "")
+        ("", "Node", node.replace("\"S\"", "\"True\""), ""), ("", "Node", node.replace("\"S\"", "\"False\""), "Not ready")
+        ("", "Node", node.replace("\"S\"", "\"Unknown\""), "Not ready (unknown)")
+        ("", "PersistentVolumeClaim", r#"{"status": {"phase": "Lost"}}"#, "Lost")
+        ("", "PersistentVolumeClaim", r#"{"status": {"phase": "Pending"}}"#, "")
+        ("", "ConfigMap", r#"{"status": {"phase": "Failed"}}"#, "")
+    ]
+    for r in rows { std.test.assert_eq("${r.1} ${r.2}", problem_of(r.0, r.1, r.2, 0), r.3) }
+}
+
+test "durations use two units and never minutes over an hour" {
+    let m: i64 = 60
+    let h = 60 * m
+    let d = 24 * h
+    let rows: Vec<(i64, str)> = [
+        (0 - 5, "0s"), (0, "0s"), (45, "45s"), (60, "1m"), (185, "3m 5s"), (4 * m + 59, "4m 59s"), (5 * m + 21, "5m"), (12 * m + 40, "12m")
+        (h, "1h"), (3 * h + 5 * m + 59, "3h 5m"), (12_382 * m, "8d 14h"), (2 * d, "2d"), (365 * d + 20 * d + 3 * h, "1y 20d")
+    ]
+    for r in rows { std.test.assert_eq("${r.0}s", duration_text(r.0), r.1) }
+}

@@ -1,0 +1,16 @@
+/// What saving an edited object can end in.
+namespace res
+
+/// Fields another manager owned that the save took over.
+@derive(Eq, std.Json)
+pub struct FieldTakeover { manager: str, fields: Vec<str> }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "outcome", rename_all: "camelCase")
+pub enum ApplyOutcome {
+    Applied { takeovers: Vec<FieldTakeover> }
+    /// The object changed on the server meanwhile.
+    Conflict { resource_version: str, fields: Vec<str>, reason: str }
+    /// The edit was moved onto the newest version; to be looked at before saving.
+    Rebased { yaml: str, latest: str, resource_version: str, changed: Vec<str> }
+}

@@ -1,0 +1,29 @@
+/// The namespace to start in when the user may not see all of them.
+namespace res
+
+pub fn is_forbidden(e: kube.Error) -> bool { e.code() == 403 }
+
+/// `None` when the user may not list namespaces.
+pub fn list_namespaces_if_allowed(mut c: kube.Client) -> Option<Vec<NamespaceInfo>> needs { kube.Online } fails { kube.Error } {
+    match try get_namespaces(mut c) {
+        .Ok(list) => .Some(list.clone())
+        .Err(e) => if is_forbidden(e) { .None } else { fail e.clone() }
+    }
+}
+
+priv const MAX_PROBED_NAMESPACES: u64 = 20
+
+/// `None`: all namespaces. Else the context's namespace, or the first one whose pods the user may
+/// list.
+pub fn default_namespace(mut c: kube.Client) -> Option<str> needs { kube.Online } {
+    if can_list(mut c, "", "pods", .None) { return .None }
+    let own = c.target.ns.clone()
+    if can_list(mut c, "", "pods", .Some(own.clone())) { return .Some(own) }
+    if (try list_namespaces_if_allowed(mut c)) is .Ok(found) {
+        let list = found ?? []
+        for i in 0..std.num.min(list.len(), MAX_PROBED_NAMESPACES) {
+            if can_list(mut c, "", "pods", .Some(list[i].name.clone())) { return .Some(list[i].name.clone()) }
+        }
+    }
+    .Some(own)
+}

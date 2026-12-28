@@ -1,0 +1,72 @@
+/// Why a row needs attention: the text next to it in the list.
+namespace res
+
+/// How long a pod may be pending before that is a problem.
+priv const PENDING_TOO_LONG_SECS: i64 = 300
+
+/// `created` and `now` are Unix seconds.
+pub fn row_problem(r: ResourceRef, j: base.Json, n: u32, created: i64, now: i64) -> str {
+    match "${r.group}/${r.kind}" {
+        "/Pod" => pod_problem(j, n, created, now)
+        "apps/Deployment" | "apps/StatefulSet" | "apps/ReplicaSet" => replicas_problem(j, n)
+        "apps/DaemonSet" => problem_ready(j.int_or(n, ["status", "numberReady"], 0), j.int_or(n, ["status", "desiredNumberScheduled"], 0))
+        "batch/Job" => {
+            let (status, reason) = problem_condition(j, n, "Failed")
+            if status != "True" { "" } else if reason.is_empty() { "Failed" } else { "Failed ($reason)" }
+        }
+        "/Node" => match problem_condition(j, n, "Ready").0 { "True" => "", "Unknown" => "Not ready (unknown)", _ => "Not ready" }
+        "/PersistentVolumeClaim" => if j.is(j.at(n, ["status", "phase"]), "Lost") { "Lost" } else { "" }
+        _ => ""
+    }
+}
+
+/// The status and reason of the first condition `kind`.
+fn problem_condition(j: base.Json, n: u32, kind: str) -> (str, str) {
+    let c = j.find(j.at(n, ["status", "conditions"]), "type", kind)
+    (j.text(c, ["status"]), j.text(c, ["reason"]))
+}
+
+fn pod_problem(j: base.Json, n: u32, created: i64, now: i64) -> str {
+    if is_deleting(j, n) { return "" }
+    let phase = j.text(n, ["status", "phase"])
+    if phase == "Succeeded" { return "" }
+    if phase == "Failed" { return first_of([j.text(n, ["status", "reason"]), "Failed"]) }
+    for r in waiting_reasons(j, n) { if !is_starting(r) { return r.clone() } }
+    if phase == "Running" && problem_condition(j, n, "Ready").0 != "True" { return not_ready_reason(printed_pod_status(j, n)) }
+    if phase == "Pending" && created > 0 && now - created > PENDING_TOO_LONG_SECS { return "Pending for ${duration_text(now - created)}" }
+    ""
+}
+
+/// What a running pod that is not ready is waiting for, from its printed status.
+pub fn not_ready_reason(status: str) -> str {
+    if status.is_empty() || status == "Running" { "Not ready" } else { status.clone() }
+}
+
+fn problem_ready(ready: i64, desired: i64) -> str {
+    if desired > 0 && ready < desired { "$ready of $desired ready" } else { "" }
+}
+
+fn replicas_problem(j: base.Json, n: u32) -> str {
+    let progress = problem_condition(j, n, "Progressing")
+    if progress.0 == "False" && progress.1 == "ProgressDeadlineExceeded" { return "Rollout stalled (ProgressDeadlineExceeded)" }
+    let failure = problem_condition(j, n, "ReplicaFailure")
+    if failure.0 == "True" { return "Replica failure (${failure.1})" }
+    problem_ready(j.int_or(n, ["status", "readyReplicas"], 0), j.int_or(n, ["spec", "replicas"], 1))
+}
+
+/// `3m 5s`: two units, without seconds from five minutes on.
+pub fn duration_text(secs: i64) -> str {
+    if secs <= 0 { return "0s" }
+    let units: [(i64, str); 5] = [(31_536_000, "y"), (86_400, "d"), (3600, "h"), (60, "m"), (1, "s")]
+    for i in 0..5u64 {
+        let (size, unit) = units[i]
+        if secs < size { continue }
+        let first = "${secs / size}$unit"
+        if i == 4 { return first }
+        let (next, next_unit) = units[i + 1]
+        let rest = (secs % size) / next
+        if (next == 1 && secs >= 300) || rest == 0 { return first }
+        return "$first $rest$next_unit"
+    }
+    "0s"
+}

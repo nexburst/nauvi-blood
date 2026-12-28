@@ -1,0 +1,13 @@
+namespace res
+
+test "paths read fields, indexes and filters" {
+    let v = js(r#"{"status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}, {"type": "Other", "status": "False"}],
+        "ports": [80, 443]}, "metadata": {"annotations": {"a.b/c": "x"}}}"#)
+    let rows: Vec<(str, str)> = [
+        (".status.phase", "Running"), ("$$.status.phase", "Running"), ("status.phase", "Running"), (".status.ports[1]", "443")
+        (".status.ports", "80,443"), (".status.ports[*]", "80,443"), (r#".status.conditions[?(@.type=="Ready")].status"#, "True")
+        (".status.conditions[?(@.type!='Ready')].status", "False"), (".metadata.annotations['a.b/c']", "x")
+        (r".metadata.annotations.a\.b/c", "x"), (".missing.deeper", ""), (".status.conditions[?(@.a==1 && @.b==2)]", "")
+    ]
+    for r in rows { std.test.assert_eq(r.0, path_str(v, v.root(), r.0), r.1) }
+}

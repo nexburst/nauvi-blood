@@ -1,0 +1,210 @@
+/// Columns the user adds: a label, an annotation or a field path. On Secrets nothing that could
+/// hold their data is shown.
+namespace res
+
+pub const MAX_CUSTOM_COLUMNS: u64 = 10
+pub const MAX_CUSTOM_VALUE: u64 = 200
+pub const MAX_CUSTOM_LABEL: u64 = 64
+priv const MAX_CUSTOM_SOURCE: u64 = 256
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CustomSource { Label, Annotation, Field }
+
+@derive(Eq, std.Json)
+pub struct CustomColumn {
+    id: str = ""
+    label: str = ""
+    source: CustomSource = .Label
+    value: str = ""
+    /// The cluster it is for; empty for all.
+    context: str = ""
+}
+
+/// The key of the column `id`.
+pub fn custom_key(id: str) -> str { "custom:$id" }
+
+priv enum Pick {
+    Label { key: str }
+    Annotation { key: str, secret: bool }
+    Path { segs: Vec<Seg>, secret: bool }
+}
+
+priv fn pick_text(p: Pick, j: base.Json, n: u32) -> str {
+    let raw = match p {
+        .Label { key } => custom_summary(j, j.at(n, ["metadata", "labels", key.clone()]))
+        .Annotation { key, secret } => custom_secret(custom_summary(j, j.at(n, ["metadata", "annotations", key.clone()])), secret)
+        .Path { segs, secret } => {
+            let parts: Vec<str> = []
+            for x in path_eval(j, n, segs) { parts.push(custom_summary(j, x)) }
+            custom_secret(base.join(parts, ","), secret)
+        }
+    }
+    base.one_line(raw, MAX_CUSTOM_VALUE)
+}
+
+/// Longer annotations of a Secret may be a copy of its data.
+pub const SECRET_ANNOTATION_MAX: u64 = 63
+pub const SECRET_ANNOTATION_HIDDEN: str = "(hidden: open the Secret)"
+
+fn custom_secret(raw: str, secret: bool) -> str {
+    if !secret { return raw.clone() }
+    let t = raw.trim()
+    if t.starts_with("{") || t.starts_with("[") {
+        if (try base.Json.parse_text(raw)) is .Ok(_) { return "{…}" }
+    }
+    if t.contains("\n") || t.contains("\r") || base.chars_len(t) > SECRET_ANNOTATION_MAX { return SECRET_ANNOTATION_HIDDEN.clone() }
+    raw.clone()
+}
+
+fn custom_summary(j: base.Json, n: u32) -> str {
+    match j.kind(n) {
+        .Missing | .Null => ""
+        .Text => j.str_of(n)
+        .Bool | .Number => compact_json(j, n)
+        .Object => if j.len(n) == 0 { "{}" } else { "{…}" }
+        .List => {
+            for x in j.items(n) {
+                if j.kind(x) == .Object || j.kind(x) == .List {
+                    return if j.len(n) == 1 { "[1 item]" } else { "[${j.len(n)} items]" }
+                }
+            }
+            let out = ""
+            let first = true
+            for x in j.items(n) {
+                if out.len() > MAX_CUSTOM_VALUE { break }
+                if !first { out.push(",") }
+                first = false
+                out.push(custom_summary(j, x))
+            }
+            out
+        }
+    }
+}
+
+/// Fails with what is wrong with a field path, for the user.
+pub fn check_field_path(path: str) fails { kube.Error } { let _ = custom_path(path)? }
+
+fn custom_path(path: str) -> Vec<Seg> fails { kube.Error } {
+    let p = path.trim()
+    if p.is_empty() { fail kube.said("Type a field path, for example .spec.priorityClassName.") }
+    if base.chars_len(p) > MAX_CUSTOM_SOURCE { fail kube.said("The path is too long: at most $MAX_CUSTOM_SOURCE characters.") }
+    if !p.starts_with(".") { fail kube.said("A field path starts with a dot, for example .status.podIP.") }
+    let cs = txt_chars(p)
+    let segs: Vec<Seg> = []
+    let i: u64 = 0
+    while i < cs.len() {
+        if cs[i] == 46 {
+            i = i + 1
+            let name = ""
+            while i < cs.len() && custom_name_char(cs[i]) {
+                name.push_scalar(cs[i])
+                i = i + 1
+            }
+            if name.is_empty() {
+                if i < cs.len() && cs[i] != 46 && cs[i] != 91 { fail kube.said(custom_bad_char(cs[i])) }
+                let after = ""
+                for k in 0..i - 1 { after.push_scalar(cs[k]) }
+                if after.is_empty() { fail kube.said("A field name must follow the first dot, for example .metadata.name.") }
+                fail kube.said("A field name is missing after \"$after.\".")
+            }
+            segs.push(.Field { name })
+        } else if cs[i] == 91 {
+            let end = i + 1
+            let inner = ""
+            while end < cs.len() && cs[end] != 93 {
+                inner.push_scalar(cs[end])
+                end = end + 1
+            }
+            if end == cs.len() { fail kube.said("A \"[\" is not closed with \"]\".") }
+            match path_index(inner.trim()) {
+                .Some(n) => segs.push(.Index { i: n })
+                .None => fail kube.said("Only numbers work in brackets, like [0]; \"[$inner]\" is not supported.")
+            }
+            i = end + 1
+        } else { fail kube.said(custom_bad_char(cs[i])) }
+    }
+    segs
+}
+
+priv fn custom_name_char(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+}
+
+priv fn txt_is_space(c: u32) -> bool { txt_char(c).trim().is_empty() }
+
+fn custom_bad_char(c: u32) -> str {
+    let shown = if txt_is_space(c) { "A space" } else { "\"${txt_char(c)}\"" }
+    "$shown cannot be in a field name. Field names have letters, digits, \"-\" and \"_\"; for a label or an annotation, pick Label or Annotation instead."
+}
+
+fn custom_check_key(what: str, key: str) fails { kube.Error } {
+    let k = key.trim()
+    if k.is_empty() { fail kube.said("Type the $what key, for example app.kubernetes.io/version.") }
+    if base.chars_len(k) > MAX_CUSTOM_SOURCE { fail kube.said("The $what key is too long: at most $MAX_CUSTOM_SOURCE characters.") }
+    for c in txt_chars(k) {
+        if txt_is_space(c) || c < 32 || (c >= 127 && c < 160) { fail kube.said("A $what key has no spaces.") }
+    }
+}
+
+pub fn check_custom_column(c: CustomColumn) fails { kube.Error } {
+    if c.id.is_empty() { fail kube.said("The column has no id.") }
+    let label = c.label.trim()
+    if label.is_empty() { fail kube.said("Give the column a name.") }
+    if base.chars_len(label) > MAX_CUSTOM_LABEL { fail kube.said("The name is too long: at most $MAX_CUSTOM_LABEL characters.") }
+    match c.source {
+        .Label => custom_check_key("label", c.value)?
+        .Annotation => custom_check_key("annotation", c.value)?
+        .Field => check_field_path(c.value)?
+    }
+}
+
+fn custom_check_for(r: ResourceRef, c: CustomColumn) fails { kube.Error } {
+    check_custom_column(c)?
+    if !r.is("", "Secret") { return }
+    let value = std.text.ascii_lower_str(c.value.trim())
+    let refused = match c.source {
+        .Label => false
+        .Annotation => value == "kubectl.kubernetes.io/last-applied-configuration" || value == "kapp.k14s.io/original"
+        .Field => {
+            let segs = custom_path(value)?
+            match segs[0] {
+                .Field { name } => name == "data" || name == "stringdata"
+                _ => false
+            }
+        }
+    }
+    if refused { fail kube.said("A column on Secrets cannot show their data: open the Secret and press Reveal to see it.") }
+}
+
+/// The columns of `custom` for `r`, or what is wrong with one of them.
+pub fn custom_column_defs(r: ResourceRef, custom: [CustomColumn]) -> Vec<ColumnDef> fails { kube.Error } {
+    if custom.len() > MAX_CUSTOM_COLUMNS { fail kube.said("A table can have at most $MAX_CUSTOM_COLUMNS custom columns.") }
+    let ids: Vec<str> = []
+    let out: Vec<ColumnDef> = []
+    let secret = r.is("", "Secret")
+    for c in custom {
+        try { custom_check_for(r, c)? } catch { e => fail kube.said("Column \"${c.label.trim()}\": ${e.message()}") }
+        if ids.contains(c.id) { fail kube.said("Two custom columns have the id \"${c.id}\".") }
+        ids.push(c.id.clone())
+        let pick: Pick = match c.source {
+            .Label => .Label { key: c.value.trim() }
+            .Annotation => .Annotation { key: c.value.trim(), secret }
+            .Field => {
+                let segs = custom_path(c.value)?
+                let hides = secret && custom_under_annotations(segs)
+                .Path { segs, secret: hides }
+            }
+        }
+        out.push(ColumnDef { key: custom_key(c.id), label: c.label.trim(), kind: .Text, source: .Custom { pick } })
+    }
+    out
+}
+
+fn custom_under_annotations(segs: [Seg]) -> bool {
+    if segs.len() < 2 { return false }
+    match (segs[0], segs[1]) {
+        (.Field { name: a }, .Field { name: b }) => a == "metadata" && b == "annotations"
+        _ => false
+    }
+}

@@ -1,0 +1,14 @@
+namespace res
+
+test "device claims, templates and classes" {
+    let rows: Vec<(CellFn, str, str)> = [
+        (.ClaimState, "{}", "Pending"), (.ClaimState, r#"{"status": {"allocation": {}}}"#, "Allocated")
+        (.ClaimState, r#"{"status": {"allocation": {}, "reservedFor": [{"resource": "pods", "name": "web-0", "uid": "1"}]}}"#, "Reserved")
+        (.ReservedFor, r#"{"status": {"allocation": {}, "reservedFor": [{"resource": "pods", "name": "web-0", "uid": "1"}]}}"#, "pods/web-0")
+        (.ClaimState, r#"{"metadata": {"deletionTimestamp": "x"}}"#, "Deleting"), (.ReservedFor, "{}", "")
+        (.TemplateRequests, r#"{"spec": {"spec": {"devices": {"requests": [{"name": "gpu", "exactly": {"deviceClassName": "gpu.example.com"}},
+            {"name": "nic", "deviceClassName": "nic.example.com"}, {"name": "any"}]}}}}"#, "gpu (gpu.example.com),nic (nic.example.com),any")
+        (.DeviceSelectors, r#"{"spec": {"selectors": [{"cel": {"expression": "true"}}]}}"#, "1"), (.DeviceSelectors, "{}", "0")
+    ]
+    for r in rows { let j = js(r.1); std.test.assert_eq(r.1, cell_fn(r.0, j, j.root()), r.2) }
+}

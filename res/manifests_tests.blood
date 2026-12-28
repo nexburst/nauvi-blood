@@ -1,0 +1,51 @@
+namespace res
+
+test "documents are split, lists expanded and lines kept" {
+    // The YAML; document, line and name of each object.
+    let rows: Vec<(str, str)> = [
+        ("---\n# only a comment\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n---   \n\n--- # c\napiVersion: v1\nkind: Secret\nmetadata:\n  name: b\n---\n", "1:4:a 2:11:b")
+        ("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: x\n", "1:1:x"), ("", ""), ("\n\n# nothing\n", "")
+        ("--- {apiVersion: v1, kind: ConfigMap, metadata: {name: c}}\n", "1:1:c"), ("a: |\n  ---x\n", "1:1:")
+        ("apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: ConfigMap\n  metadata: {name: a}\n- apiVersion: v1\n  kind: ConfigMap\n  metadata: {name: b}\n---\napiVersion: v1\nkind: ConfigMapList\nitems:\n- {apiVersion: v1, kind: ConfigMap, metadata: {name: c}}\n", "1:1:a 1:1:b 2:11:c")
+    ]
+    for r in rows {
+        let got: Vec<str> = []
+        for m in split_manifests(r.0) { got.push("${m.document}:${m.line}:${val_text(m.value, ["metadata", "name"])}${m.problem}") }
+        std.test.assert_eq(r.0, base.join(got, " "), r.1)
+    }
+}
+
+test "a broken document reports its line in the file" {
+    let ms = split_manifests("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n---\napiVersion: v1\nkind: [\n")
+    assert ms.len() == 2 && ms[0].problem.is_empty() && ms[1].line == 5
+    std.test.assert_eq(ms[1].problem, ms[1].problem.starts_with("invalid YAML at line 7"), true)
+    let scalar = split_manifests("just text\n")
+    assert scalar[0].problem.contains("must be")
+}
+
+test "namespaces come first, then CRDs" {
+    let rows: Vec<(str, str, i64)> = [("v1", "Namespace", 0), ("apiextensions.k8s.io/v1", "CustomResourceDefinition", 1), ("apps/v1", "Deployment", 2), ("example.com/v1", "Namespace", 2)]
+    for r in rows {
+        std.test.assert_eq("${r.0} ${r.1}", manifest_phase(r.0, r.1).to_i64(), r.2)
+    }
+}
+
+test "the namespace is filled in for namespaced kinds only" {
+    let rows: Vec<(str, bool, str, str, str)> = [
+        (r#"{"kind":"ConfigMap","metadata":{"name":"a"}}"#, true, "team", "team", r#"{"kind":"ConfigMap","metadata":{"name":"a","namespace":"team"}}"#)
+        (r#"{"metadata":{"name":"a","namespace":"mine"}}"#, true, "team", "mine", r#"{"metadata":{"name":"a","namespace":"mine"}}"#)
+        (r#"{"kind":"ConfigMap"}"#, true, "", "default", r#"{"kind":"ConfigMap","metadata":{"namespace":"default"}}"#)
+        (r#"{"metadata":{"name":"n","namespace":"x"}}"#, false, "team", "", r#"{"metadata":{"name":"n"}}"#)
+    ]
+    for r in rows {
+        let v = js_value(r.0)
+        std.test.assert_eq(r.0, set_namespace(mut v, r.1, r.2), r.3)
+        std.test.assert_eq(r.0, v.encode(), r.4)
+    }
+}
+
+test "what a CRD defines" {
+    let crd = js_value(r#"{"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "spec": {"group": "example.com", "names": {"kind": "Widget"}}}"#)
+    assert crd_defines(crd) is .Some(("example.com", "Widget"))
+    assert crd_defines(js_value(r#"{"apiVersion": "v1", "kind": "Pod"}"#)) is .None
+}

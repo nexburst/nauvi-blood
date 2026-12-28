@@ -1,0 +1,206 @@
+namespace res
+
+fn test_cells(group: str, kind: str, namespaced: bool, object: str) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let r = test_ref(group, kind, "x", namespaced)
+    let cols = columns_for(r, [])
+    let j = js(object)
+    let row = make_row(r, cols, j, j.root())
+    let out: Vec<(str, str)> = []
+    for i in 0..cols.len() { out.push((cols[i].key.clone(), row.cells[i].clone())) }
+    out
+}
+
+fn test_cell(cells: [(str, str)], key: str) -> str {
+    for c in cells { if c.0 == key { return c.1.clone() } }
+    "no column $key"
+}
+
+fn column_keys(cols: [ColumnDef]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cols { out.push(c.key.clone()) }
+    out
+}
+
+fn hidden_keys(cols: [ColumnDef]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cols { if c.default_hidden { out.push(c.key.clone()) } }
+    out
+}
+
+/// Every wanted cell of the objects, as `key=value`.
+test "cells of the built-in kinds" { provide { std.sys.Clock.Live } {
+    let rbac = "rbac.authorization.k8s.io"
+    let admission = "admissionregistration.k8s.io"
+    let rows: Vec<(str, str, bool, str, Vec<(str, str)>)> = [
+        ("", "Pod", true, r#"{"metadata": {"name": "web-1", "namespace": "demo", "ownerReferences": [
+            {"apiVersion": "v1", "kind": "ConfigMap", "name": "not-me"},
+            {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-7d9f", "controller": true}]},
+          "spec": {"containers": [{"name": "a"}]},
+          "status": {"phase": "Pending", "qosClass": "Burstable", "podIP": "10.244.0.7", "nominatedNodeName": "node-2"}}"#,
+            [("owner", "ReplicaSet/web-7d9f"), ("qos", "Burstable"), ("ip", "10.244.0.7"), ("nominated", "node-2"), ("containers", "a=unknown")])
+        ("", "Pod", true, r#"{"metadata": {"name": "p", "namespace": "demo"}}"#,
+            [("owner", ""), ("qos", ""), ("ip", ""), ("nominated", ""), ("containers", "")])
+        ("", "Pod", true, r#"{"spec": {"containers": [{"name": "a"}, {"name": "b"}]},
+          "status": {"phase": "Running", "containerStatuses": [{"ready": true, "restartCount": 1},
+            {"ready": false, "restartCount": 2, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}}"#,
+            [("ready", "1/2"), ("restarts", "3"), ("status", "CrashLoopBackOff")])
+        ("", "Pod", true, r#"{"status": {"phase": "Succeeded"}}"#, [("status", "Succeeded")])
+        ("", "Pod", true, r#"{"metadata": {"deletionTimestamp": "x"}, "status": {"phase": "Running"}}"#, [("status", "Terminating")])
+        ("apps", "Deployment", true, r#"{"metadata": {"name": "web", "namespace": "demo", "generation": 1}, "spec": {"replicas": 2},
+          "status": {"observedGeneration": 1, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2}}"#, [("status", "Running")])
+        ("apps", "Deployment", true, r#"{"metadata": {"name": "web", "namespace": "demo", "generation": 1}, "spec": {"replicas": 2},
+          "status": {"observedGeneration": 1, "replicas": 2, "updatedReplicas": 2,
+            "conditions": [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}]}}"#, [("status", "Failed")])
+        ("apps", "StatefulSet", true, r#"{"metadata": {"name": "db", "namespace": "demo"}, "spec": {"replicas": 0}, "status": {"replicas": 0}}"#,
+            [("status", "Scaled down")])
+        ("apps", "DaemonSet", true, r#"{"metadata": {"name": "agent", "namespace": "demo"}, "status": {"desiredNumberScheduled": 2,
+          "currentNumberScheduled": 2, "updatedNumberScheduled": 2, "numberReady": 1, "numberAvailable": 1}}"#, [("status", "Scaling")])
+        (rbac.clone(), "RoleBinding", true, r#"{"metadata": {"name": "read", "namespace": "demo"}, "roleRef": {"kind": "Role", "name": "reader"},
+          "subjects": [{"kind": "ServiceAccount", "name": "web"}, {"kind": "User", "name": "alice"}]}"#,
+            [("role", "Role/reader"), ("subjects", "ServiceAccount:demo/web,User:alice")])
+        (rbac.clone(), "ClusterRole", false, r#"{"metadata": {"name": "view"}, "rules": [{}, {}]}"#,
+            [("rules", "2"), ("namespace", "no column namespace")])
+        ("", "ServiceAccount", true, r#"{"metadata": {"name": "web", "namespace": "demo"}}"#, [("secrets", "0")])
+        ("policy", "PodDisruptionBudget", true, r#"{"metadata": {"name": "web", "namespace": "demo"}, "spec": {"minAvailable": "50%"},
+          "status": {"disruptionsAllowed": 1, "currentHealthy": 2, "desiredHealthy": 1}}"#,
+            [("minavailable", "50%"), ("maxunavailable", "N/A"), ("allowed", "1"), ("current", "2"), ("desired", "1")])
+        ("scheduling.k8s.io", "PriorityClass", false, r#"{"metadata": {"name": "high"}, "value": 1000, "globalDefault": true}"#,
+            [("value", "1000"), ("globaldefault", "Yes"), ("preemption", "PreemptLowerPriority")])
+        ("node.k8s.io", "RuntimeClass", false, r#"{"metadata": {"name": "gvisor"}, "handler": "runsc"}"#, [("handler", "runsc")])
+        ("coordination.k8s.io", "Lease", true, r#"{"metadata": {"name": "lock", "namespace": "demo"}, "spec": {"holderIdentity": "node-1"}}"#,
+            [("holder", "node-1"), ("renewed", "")])
+        (admission.clone(), "ValidatingWebhookConfiguration", false, r#"{"metadata": {"name": "policy"},
+          "webhooks": [{"name": "a.example.com"}, {"name": "b.example.com"}]}"#, [("webhooks", "2 (a.example.com,b.example.com)")])
+        ("networking.k8s.io", "IngressClass", false, r#"{"metadata": {"name": "nginx",
+            "annotations": {"ingressclass.kubernetes.io/is-default-class": "true"}},
+          "spec": {"controller": "k8s.io/ingress-nginx", "parameters": {"kind": "IngressParameters", "name": "p"}}}"#,
+            [("controller", "k8s.io/ingress-nginx"), ("parameters", "IngressParameters/p"), ("default", "Yes")])
+        ("apiextensions.k8s.io", "CustomResourceDefinition", false, r#"{"metadata": {"name": "widgets.example.com"},
+          "spec": {"group": "example.com", "scope": "Namespaced", "names": {"kind": "Widget"},
+            "versions": [{"name": "v1", "served": true}, {"name": "v1beta1", "served": true}]}}"#,
+            [("kind", "Widget"), ("group", "example.com"), ("version", "v1,v1beta1"), ("scope", "Namespaced")])
+        (admission.clone(), "ValidatingAdmissionPolicy", false, r#"{"metadata": {"name": "p"}, "spec": {"failurePolicy": "Fail",
+          "validations": [{"expression": "true"}, {"expression": "1 < 2"}]}}"#, [("validations", "2"), ("failure", "Fail")])
+        (admission.clone(), "ValidatingAdmissionPolicyBinding", false, r#"{"metadata": {"name": "b"},
+          "spec": {"policyName": "p", "validationActions": ["Deny", "Audit"]}}"#, [("policy", "p"), ("actions", "Deny,Audit")])
+        ("resource.k8s.io", "ResourceSlice", false, r#"{"metadata": {"name": "s"}, "spec": {"nodeName": "n1", "driver": "gpu.example.com",
+          "pool": {"name": "n1"}, "devices": [{"name": "gpu-0"}, {"name": "gpu-1"}]}}"#,
+            [("node", "n1"), ("driver", "gpu.example.com"), ("pool", "n1"), ("devices", "2")])
+        ("resource.k8s.io", "ResourceClaim", true, r#"{"metadata": {"name": "c", "namespace": "n"}}"#, [("state", "Pending")])
+    ]
+    for r in rows {
+        let cells = test_cells(r.0, r.1, r.2, r.3)
+        for want in r.4 { std.test.assert_eq("${r.1} ${want.0}", test_cell(cells, want.0), want.1) }
+    }
+    let lease = test_cells("coordination.k8s.io", "Lease", true, r#"{"metadata": {"name": "l"}, "spec": {"renewTime": "2020-01-01T00:00:00.000000Z"}}"#)
+    assert test_cell(lease, "renewed").ends_with("d")
+} }
+
+test "registry columns and namespace scope" {
+    let pods = columns_for(test_ref("", "Pod", "pods", true), [])
+    assert_texts("pod columns", column_keys(pods), ["name", "namespace", "ready", "status", "restarts", "node", "age", "cpu", "memory",
+        "owner", "qos", "ip", "nominated", "containers", "image", "vulns"])
+    assert_texts("off", hidden_keys(pods), ["owner", "qos", "ip", "nominated", "containers", "image", "vulns"])
+    let specs = kind_specs()
+    std.test.assert_eq("kinds", specs.len(), 45)
+    let seen: Vec<str> = []
+    for k in specs {
+        let id = "${k.group}/${k.kind}"
+        std.test.assert_eq("duplicate $id", seen.contains(id), false)
+        seen.push(id)
+        if k.kind == "Pod" { continue }
+        let cols = columns_for(test_ref(k.group, k.kind, "x", true), [])
+        for c in hidden_keys(cols) { std.test.assert_eq("${k.kind} $c", c == "image" || c == "vulns", true) }
+        if mask_in(k.kind, ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"]) {
+            let keys = column_keys(cols)
+            std.test.assert_eq("${k.kind} image", keys.contains("image"), true)
+            std.test.assert_eq("${k.kind} vulns", keys.contains("vulns"), k.kind != "ReplicaSet")
+        }
+        if k.kind == "CustomResourceDefinition" { assert k.category == .Custom }
+    }
+    assert !column_keys(columns_for(test_ref("", "Node", "nodes", false), [])).contains("namespace")
+    for kind in ["Deployment", "StatefulSet", "DaemonSet"] {
+        let cols = columns_for(test_ref("apps", kind, "x", true), [])
+        assert_texts(kind, column_keys(cols)[0..3], ["name", "namespace", "status"])
+        assert cols[2].kind == .Rollout && !cols[2].default_hidden
+    }
+}
+
+test "a custom resource uses its printer columns" { provide { std.sys.Clock.Live } {
+    let r = test_ref("example.com", "Widget", "widgets", true)
+    let cols = columns_for(r, [
+        PrinterColumn { name: "Size", kind: "integer", json_path: ".spec.size" }
+        PrinterColumn { name: "Wide", kind: "string", json_path: ".spec.wide", priority: 1 }
+        PrinterColumn { name: "Since", kind: "date", json_path: ".status.since" }
+        PrinterColumn { name: "Age", kind: "date", json_path: ".metadata.creationTimestamp" }
+    ])
+    let labels: Vec<str> = []
+    for c in cols { labels.push(c.label.clone()) }
+    assert_texts("labels", labels, ["Name", "Namespace", "Size", "Since", "Age"])
+    assert cols[2].kind == .Number && cols[4].kind == .Age
+    let j = js(r#"{"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "w", "namespace": "n"},
+        "spec": {"size": 3}, "status": {"since": "2020-01-01T00:00:00Z"}}"#)
+    let row = make_row(r, cols, j, j.root())
+    assert row.key == "n/w"
+    assert_texts("cells", row.cells[0..3], ["w", "n", "3"])
+    assert row.cells[3].ends_with("d") && row.cells[4] == ""
+    assert columns_for(r, []).len() == 3
+} }
+
+test "controlled by names the group outside the built-in controllers" {
+    let rows: Vec<(str, str)> = [
+        (r#"[{"apiVersion": "batch/v1", "kind": "Job", "name": "j", "controller": true}]"#, "Job/j")
+        (r#"[{"apiVersion": "v1", "kind": "Node", "name": "kind-control-plane", "controller": true}]"#, "Node/kind-control-plane")
+        (r#"[{"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "name": "web", "controller": true}]"#, "Rollout.argoproj.io/web")
+        (r#"[{"apiVersion": "v1", "kind": "ConfigMap", "name": "a"}, {"apiVersion": "v1", "kind": "Secret", "name": "b"}]"#, "ConfigMap/a")
+        ("[]", "")
+    ]
+    for r in rows {
+        let j = js(r#"{"metadata": {"ownerReferences": REFS}}"#.replace("REFS", r.0))
+        std.test.assert_eq(r.0, controlled_by(j, j.root()), r.1)
+    }
+}
+
+test "an event's status is its type" { provide { std.sys.Clock.Live } {
+    for r in [("", "Event", "Warning"), ("events.k8s.io", "Event", "Warning"), ("", "ConfigMap", "")] {
+        let k = test_ref(r.0, r.1, "x", true)
+        let j = js(r#"{"metadata": {"name": "e", "namespace": "demo"}, "type": "Warning"}"#)
+        std.test.assert_eq("${r.0} ${r.1}", make_row(k, columns_for(k, []), j, j.root()).status, r.2)
+    }
+} }
+
+test "a cordoned node shows in Ready" { provide { std.sys.Clock.Live } {
+    let rows: Vec<(str, str, str)> = [
+        ("", r#", {"type": "Ready", "status": "True"}"#, "True")
+        ("false", r#", {"type": "Ready", "status": "True"}"#, "True")
+        ("true", r#", {"type": "Ready", "status": "True"}"#, "True,SchedulingDisabled")
+        ("true", r#", {"type": "Ready", "status": "False"}"#, "False,SchedulingDisabled")
+        ("", "", "Unknown")
+    ]
+    for r in rows {
+        let spec = if r.0.is_empty() { "{}" } else { "{\"unschedulable\": ${r.0}}" }
+        let node = r#"{"metadata": {"name": "n1"}, "spec": SPEC, "status": {"conditions": [{"type": "MemoryPressure", "status": "False"}MORE]}}"#
+        std.test.assert_eq("${r.0} ${r.1}", test_cell(test_cells("", "Node", false, node.replace("SPEC", spec).replace("MORE", r.1)), "ready"), r.2)
+    }
+} }
+
+/// What the optional columns of a pod add to its row: the Rust test's limits, per pod.
+test "the optional pod columns stay small" { provide { std.sys.Clock.Live } {
+    let r = test_ref("", "Pod", "pods", true)
+    let pod = r#"{"metadata": {"name": "web-7d9f8b6c5d-00001", "namespace": "shop", "creationTimestamp": "2026-11-01T10:00:00Z",
+        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-7d9f8b6c5d", "controller": true}]},
+      "spec": {"nodeName": "worker-3", "initContainers": [{"name": "migrate"}],
+        "containers": [{"name": "app", "image": "ghcr.io/shop/web:1.4.2"}, {"name": "istio-proxy", "image": "docker.io/istio/proxyv2:1.22.0"}]},
+      "status": {"phase": "Running", "qosClass": "Burstable", "podIP": "10.244.10.249",
+        "initContainerStatuses": [{"name": "migrate", "ready": false, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+        "containerStatuses": [
+          {"name": "app", "ready": true, "restartCount": 0, "state": {"running": {}}, "imageID": "ghcr.io/shop/web@sha256:D1"},
+          {"name": "istio-proxy", "ready": true, "restartCount": 0, "state": {"running": {}}, "imageID": "docker.io/istio/proxyv2@sha256:D2"}]}}"#
+    let cells = test_cells("", "Pod", true, pod.replace("D1", "3f".repeat(32)).replace("D2", "a1".repeat(32)))
+    let extra: u64 = 0
+    for k in ["owner", "qos", "ip", "nominated"] { extra += test_cell(cells, k).len() + 3 }
+    assert extra < 100
+    assert test_cell(cells, "containers").len() + 3 < 60
+    assert test_cell(cells, "image").len() + 3 < 260
+    assert hidden_keys(columns_for(r, [])).len() == 7
+} }

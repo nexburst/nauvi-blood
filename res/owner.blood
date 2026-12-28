@@ -1,0 +1,22 @@
+/// Who created a pod.
+namespace res
+
+/// The owner reference of the controller, or the first one; `base.NONE` without owners.
+pub fn pod_owner(j: base.Json, pod: u32) -> u32 {
+    let refs = arr(j, pod, ["metadata", "ownerReferences"])
+    for o in refs { if j.flag(o, ["controller"]) { return o } }
+    if refs.is_empty() { base.NONE } else { refs[0] }
+}
+
+/// (kind, name) of the workload that owns a pod: the Deployment for a ReplicaSet named after it.
+pub fn pod_workload(j: base.Json, pod: u32) -> Option<(str, str)> {
+    let o = pod_owner(j, pod)
+    if o == base.NONE { return .None }
+    let kind = j.text(o, ["kind"])
+    let name = j.text(o, ["name"])
+    let hash = j.at(pod, ["metadata", "labels", "pod-template-hash"])
+    if kind == "ReplicaSet" && j.kind(hash) == .Text {
+        if (try name.strip_suffix("-${j.str_of(hash)}")) is .Ok(deploy) { if !deploy.is_empty() { return .Some(("Deployment", deploy.clone())) } }
+    }
+    .Some((kind, name))
+}

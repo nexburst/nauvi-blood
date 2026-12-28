@@ -1,0 +1,117 @@
+/// Splits a YAML text into the objects to apply, each with its place for messages.
+namespace res
+
+priv struct Manifest {
+    /// Its number among the documents with content, from 1.
+    document: u32
+    /// The line of the text where its document starts, from 1.
+    line: u32
+    value: std.json.Value = .Null
+    /// What is wrong with the document; empty when `value` is an object.
+    problem: str = ""
+}
+
+priv fn split_manifests(yaml: str) -> Vec<Manifest> {
+    let out: Vec<Manifest> = []
+    let document: u32 = 0
+    for part in manifest_documents(yaml) {
+        let (line, text) = part
+        let content = false
+        for l in text.lines() {
+            let t = l.trim()
+            if !t.is_empty() && !t.starts_with("#") { content = true }
+        }
+        if !content { continue }
+        document = document + 1
+        match try kube.yaml_to_json(text) {
+            .Err(e) => out.push(Manifest { document, line, problem: manifest_yaml_error(e, line) })
+            .Ok(v) => {
+                if v.is_null() {
+                    document = document - 1
+                    continue
+                }
+                if !v.is_object() {
+                    out.push(Manifest { document, line, problem: "the document must be a Kubernetes object" })
+                    continue
+                }
+                let sorted = val_sorted(v)
+                let items = val_at(sorted, ["items"])
+                if val_text(sorted, ["kind"]).ends_with("List") && items.is_array() {
+                    for i in 0..items.len() {
+                        let item = items.at(i) ?? .Null
+                        if item.is_object() { out.push(Manifest { document, line, value: item }) } else {
+                            out.push(Manifest { document, line, problem: "a List item must be a Kubernetes object" })
+                        }
+                    }
+                } else { out.push(Manifest { document, line, value: sorted }) }
+            }
+        }
+    }
+    out
+}
+
+fn manifest_yaml_error(e: yaml.Error, line: u32) -> str {
+    "invalid YAML at line ${line.to_u64() + std.num.max(e.line, 1) - 1} column ${e.col}: ${e.msg}"
+}
+
+/// (first line, text) of the documents between `---` lines. Text after the dashes belongs to the
+/// next document.
+fn manifest_documents(yaml: str) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let start: u32 = 1
+    let current = ""
+    let n: u32 = 0
+    for line in yaml.lines() {
+        n = n + 1
+        let after = line.strip_prefix("---") ?? "x"
+        if after.is_empty() || after.starts_with(" ") || after.starts_with("\t") {
+            out.push((start, current.clone()))
+            current = ""
+            let rest = after.trim()
+            if !rest.is_empty() && !rest.starts_with("#") {
+                start = n
+                current.push("$rest\n")
+            } else { start = n + 1 }
+        } else { current.push("$line\n") }
+    }
+    out.push((start, current))
+    out
+}
+
+/// (group, version).
+priv fn split_api_version(api: str) -> (str, str) {
+    match try api.find("/") {
+        .Ok(i) => (txt_to(api, i), txt_from(api, i + 1))
+        .Err(_) => ("", api.clone())
+    }
+}
+
+/// The order to apply in: namespaces, then definitions, then the rest.
+priv fn manifest_phase(api: str, kind: str) -> u8 {
+    let group = split_api_version(api).0
+    if group.is_empty() && kind == "Namespace" { 0 } else if group == "apiextensions.k8s.io" && kind == "CustomResourceDefinition" { 1 } else { 2 }
+}
+
+/// Gives an object its namespace: its own, else `default_ns`, else `default`; none when its kind
+/// has none. Answers it.
+priv fn set_namespace(mut v: std.json.Value, namespaced: bool, default_ns: str) -> str {
+    if !v.is_object() { return "" }
+    if !val_has(v, ["metadata"]) { val_set(mut v, ["metadata"], std.json.object().finish()) }
+    if !val_at(v, ["metadata"]).is_object() { return "" }
+    if !namespaced {
+        let _ = val_remove(mut v, ["metadata", "namespace"])
+        return ""
+    }
+    let ns = first_of([val_text(v, ["metadata", "namespace"]), default_ns.clone(), "default"])
+    val_set(mut v, ["metadata", "namespace"], val_str(ns))
+    ns
+}
+
+/// The (group, kind) a CustomResourceDefinition adds.
+priv fn crd_defines(v: std.json.Value) -> Option<(str, str)> {
+    if manifest_phase(val_text(v, ["apiVersion"]), val_text(v, ["kind"])) != 1 { return .None }
+    let group = val_at(v, ["spec", "group"])
+    let kind = val_at(v, ["spec", "names", "kind"])
+    if !group.is_str() || !kind.is_str() { return .None }
+    .Some((group.as_str() ?? "", kind.as_str() ?? ""))
+}

@@ -1,0 +1,44 @@
+/// The containers cell of a pod, for the UI's squares: `init:setup=done web=ready app=waiting:CrashLoopBackOff`.
+namespace res
+
+priv fn pod_containers(j: base.Json, n: u32) -> str {
+    let out = ""
+    for init in [true, false] {
+        let spec = if init { "initContainers" } else { "containers" }
+        let statuses = j.at(n, ["status", if init { "initContainerStatuses" } else { "containerStatuses" }])
+        for c in arr(j, n, ["spec", spec]) {
+            if j.kind(j.get(c, "name")) != .Text { continue }
+            let name = j.text(c, ["name"])
+            if !out.is_empty() { out.push(" ") }
+            if init { out.push("init:") }
+            out.push(squares_clean(name, 63))
+            out.push("=")
+            out.push(squares_state(j, j.find(statuses, "name", name)))
+        }
+    }
+    out
+}
+
+fn squares_state(j: base.Json, st: u32) -> str {
+    if j.at(st, ["state", "running"]) != base.NONE { return if j.flag(st, ["ready"]) { "ready" } else { "running" } }
+    if j.at(st, ["state", "waiting"]) != base.NONE {
+        let r = squares_clean(j.text(st, ["state", "waiting", "reason"]), 48)
+        return if r.is_empty() { "waiting" } else { "waiting:$r" }
+    }
+    let t = j.at(st, ["state", "terminated"])
+    if t == base.NONE { return "unknown" }
+    let r = squares_clean(j.text(t, ["reason"]), 48)
+    let code = j.int_or(t, ["exitCode"], 0)
+    if code != 0 || r == "OOMKilled" { return "failed:$r:$code" }
+    if r.is_empty() || r == "Completed" { "done" } else { "done:$r" }
+}
+
+/// Only characters the cell's format does not use.
+fn squares_clean(s: str, max: u64) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if out.len() < max && c < 128 && (custom_name_char(c.to_u32()) || c == 46) { out.push_byte(c) }
+    }
+    out
+}

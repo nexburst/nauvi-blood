@@ -1,0 +1,253 @@
+/// The image column: the short name of the first image and how many more, then each whole
+/// reference on a line of its own for the UI. The reference parser is a copy of what it needs of
+/// the `tags` package, which is above this one.
+namespace res
+
+priv const IMAGE_MAX_REF: u64 = 300
+
+fn image_shown(r: Result<ImageRef, kube.Error>, raw: str) -> (str, str) {
+    match r {
+        .Ok(x) => (x.short(), x.full())
+        .Err(_) => (raw.trim(), raw.trim())
+    }
+}
+
+fn image_cell(refs: Vec<(str, str)>) -> str {
+    if refs.is_empty() { return "" }
+    let out = base.one_line(refs[0].0, IMAGE_MAX_REF)
+    if refs.len() > 1 { out.push(" +${refs.len() - 1}") }
+    for r in refs { out.push("\n${base.one_line(r.1, IMAGE_MAX_REF)}") }
+    out
+}
+
+/// The images of a pod, with the digest it runs when its status says so.
+priv fn pod_images(j: base.Json, n: u32) -> str {
+    let refs: Vec<(str, str)> = []
+    let statuses = j.at(n, ["status", "containerStatuses"])
+    for c in arr(j, n, ["spec", "containers"]) {
+        if j.kind(j.get(c, "image")) != .Text { continue }
+        let image = j.text(c, ["image"])
+        let parsed = try ImageRef.parse(image)
+        if parsed is .Ok(r) {
+            if r.digest.is_empty() {
+                let id = j.text(j.find(statuses, "name", j.text(c, ["name"])), ["imageID"])
+                if running_digest(r, id) is .Some(digest) {
+                    refs.push(image_shown(.Ok(ImageRef { registry: r.registry.clone(), repository: r.repository.clone(), tag: r.tag.clone(), digest: digest.clone() }), image))
+                    continue
+                }
+            }
+        }
+        refs.push(image_shown(parsed, image))
+    }
+    image_cell(refs)
+}
+
+/// The images of the pod template under `path`.
+priv fn template_images(j: base.Json, n: u32, path: [str]) -> str {
+    let refs: Vec<(str, str)> = []
+    for c in arr(j, j.at(n, path), ["spec", "containers"]) {
+        if j.kind(j.get(c, "image")) != .Text { continue }
+        let image = j.text(c, ["image"])
+        refs.push(image_shown(try ImageRef.parse(image), image))
+    }
+    image_cell(refs)
+}
+
+/// Docker Hub, as an image name says it (`mongo`, `docker.io/library/mongo`).
+priv const DOCKER_HUB: str = "docker.io"
+
+/// The longest image reference accepted.
+priv const MAX_REFERENCE: u64 = 512
+
+/// One image reference, normalised.
+@derive(Eq)
+priv struct ImageRef {
+    /// `docker.io` for Docker Hub, else the host and port as written, lower-case.
+    registry: str
+    /// The repository path, `library/mongo` for an official image.
+    repository: str
+    /// The tag (`latest` when the reference names neither a tag nor a digest; `""` when it only
+    /// has a digest).
+    tag: str
+    /// The digest pinned in the reference (`sha256:…`), or `""`.
+    digest: str
+}
+
+/// `s` in two at the first `sep`.
+priv fn cut_once(s: str, sep: str) -> Option<(str, str)> {
+    match try s.find(sep) {
+        .Ok(i) => .Some((s[0..i].clone(), s[i + sep.len()..].clone()))
+        .Err(_) => .None
+    }
+}
+
+/// Parses `image` like Docker does. Refuses what is not a valid reference, saying what is wrong.
+priv fn ImageRef.parse(image: str) -> ImageRef fails { kube.Error } {
+    let text = image.trim()
+    if text.is_empty() { fail kube.said("No image given.") }
+    if text.len() > MAX_REFERENCE { fail kube.said("The image name is too long to be an image reference.") }
+    let shown = reference_shown(text)
+    let rest = text.clone()
+    let digest = ""
+    if cut_once(text, "@") is .Some(p) {
+        if !is_digest(p.1) { fail kube.said("$shown has a digest that is not sha256:<64 hex digits>.") }
+        rest = p.0.clone()
+        digest = p.1.clone()
+    }
+    // The tag is after the last `:` that follows the last `/`.
+    let slash: u64 = match try rest.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 }
+    let name = rest.clone()
+    let tag = ""
+    if (try rest.rfind(":")) is .Ok(i) {
+        if i >= slash {
+            name = rest[0..i].clone()
+            tag = rest[i + 1..].clone()
+        }
+    }
+    if !tag.is_empty() && !is_tag(tag) { fail kube.said("$shown has a tag that is not valid.") }
+    let registry = DOCKER_HUB.clone()
+    let path = name.clone()
+    if cut_once(name, "/") is .Some(p) {
+        if p.0.contains(".") || p.0.contains(":") || p.0 == "localhost" {
+            registry = std.text.ascii_lower_str(p.0)
+            path = p.1.clone()
+        }
+    }
+    if registry == "index.docker.io" || registry == "registry-1.docker.io" { registry = DOCKER_HUB.clone() }
+    if registry != DOCKER_HUB {
+        if (try split_host(registry)) is .Err(e) { fail kube.said("$shown: ${e.message()}") }
+    }
+    let repository = if registry == DOCKER_HUB && !path.contains("/") { "library/$path" } else { path }
+    if !is_repository(repository) { fail kube.said("$shown has a repository name that is not valid.") }
+    if tag.is_empty() && digest.is_empty() { tag = "latest" }
+    ImageRef { registry, repository, tag, digest }
+}
+
+/// What a table cell shows: the last part of the repository and the tag (`mongo:7.0.1`), or the
+/// start of the digest without a tag (`app@sha256:4f3c2b1a0d9e`).
+priv fn ImageRef.short(r: ImageRef) -> str {
+    let from: u64 = match try r.repository.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 }
+    let last = r.repository[from..].clone()
+    if r.tag.is_empty() { "$last@${r.digest[0..std.num.min(r.digest.len(), 19)]}" } else { "$last:${r.tag}" }
+}
+
+/// The whole reference, registry included (`docker.io/library/mongo:7.0.1@sha256:…`).
+priv fn ImageRef.full(r: ImageRef) -> str {
+    let out = "${r.registry}/${r.repository}"
+    if !r.tag.is_empty() { out.push(":${r.tag}") }
+    if !r.digest.is_empty() { out.push("@${r.digest}") }
+    out
+}
+
+/// The digest an `imageID` from a pod's status says the container runs, if it names the same
+/// repository as `image`. `None` for a bare image id (`sha256:…`, the local config digest) or one
+/// of another repository (`kind load` imports): those cannot be compared with the registry.
+priv fn running_digest(image: ImageRef, image_id: str) -> Option<str> {
+    let id = image_id.trim()
+    let bare = id.strip_prefix("docker-pullable://") ?? id
+    if cut_once(bare, "@") is .Some(p) {
+        if !is_digest(p.1) { return .None }
+        if (try ImageRef.parse("${p.0}@${p.1}")) is .Ok(of) {
+            if of.registry == image.registry && of.repository == image.repository { return .Some(p.1.clone()) }
+        }
+    }
+    .None
+}
+
+/// `sha256:` and 64 lower-case hex digits.
+priv fn is_digest(s: str) -> bool {
+    if !s.starts_with("sha256:") || s.len() != 71 { return false }
+    for i in 7..s.len() { if !std.enc.is_lower_hex_byte(s.byte(i)) { return false } }
+    true
+}
+
+/// A tag as the distribution spec allows: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
+priv fn is_tag(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = std.text.is_ascii_alnum(c) || c == 95 || (i > 0 && (c == 46 || c == 45))
+        if !ok { return false }
+    }
+    true
+}
+
+/// A repository path: components of `[a-z0-9]` joined by `.`, `_`, `__` or `-`, separated by `/`.
+/// Nothing that could leave the URL path (`..`, `%`, `?`).
+priv fn is_repository(s: str) -> bool {
+    if s.len() > 255 { return false }
+    for c in s.split("/") {
+        if c.is_empty() || c.contains("..") { return false }
+        let last = c.len() - 1
+        for i in 0..c.len() {
+            let x = c.byte(i)
+            let word = std.text.is_ascii_lower(x) || std.text.is_ascii_digit(x)
+            let joiner = x == 46 || x == 95 || x == 45
+            if !word && !(joiner && i > 0 && i < last) { return false }
+        }
+    }
+    true
+}
+
+/// A reference as shown in a message: control characters dropped.
+priv fn reference_shown(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { continue }
+        if n == 120 { break }
+        out.push_scalar(c)
+        n = n + 1
+    }
+    out
+}
+
+/// `host[:port]` split.
+@derive(Eq)
+priv struct HostPort { host: str, port: Option<u16> }
+
+priv fn parse_ip(host: str) -> Option<std.sys.IpAddr> { (try std.sys.IpAddr.parse(host)).ok() }
+
+/// `host[:port]` split, the host checked to be a name or an IP literal (`[::1]:5000` for IPv6).
+priv fn split_host(authority: str) -> HostPort fails { kube.Error } {
+    let bad = kube.said("${reference_shown(authority)} is not a registry host name.")
+    let host = authority.clone()
+    let port_text: Option<str> = .None
+    let bracketed = authority.starts_with("[")
+    if bracketed {
+        let close = authority.find("]") ?? 0
+        if close == 0 { fail bad }
+        host = authority[1..close].clone()
+        let after = authority[close + 1..].clone()
+        if !after.is_empty() {
+            if !after.starts_with(":") { fail bad }
+            port_text = .Some(after[1..].clone())
+        }
+    } else if cut_once(authority, ":") is .Some(p) {
+        host = p.0.clone()
+        port_text = .Some(p.1.clone())
+    }
+    let port: Option<u16> = .None
+    if port_text is .Some(p) {
+        let n = if all_digits(p) { std.num.parse_u16(p) ?? 0 } else { 0 }
+        if n == 0 { fail bad }
+        port = .Some(n)
+    }
+    if parse_ip(host).is_none() && (bracketed || !is_host_name(host)) { fail bad }
+    HostPort { host: std.text.ascii_lower_str(host), port }
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+priv fn is_host_name(h: str) -> bool {
+    if h.len() > 253 { return false }
+    for l in h.split(".") {
+        if l.is_empty() || l.len() > 63 || l.starts_with("-") || l.ends_with("-") { return false }
+        for i in 0..l.len() { if !std.text.is_ascii_alnum(l.byte(i)) && l.byte(i) != 45 { return false } }
+    }
+    true
+}
+

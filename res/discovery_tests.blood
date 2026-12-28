@@ -1,0 +1,41 @@
+namespace res
+
+test "kinds are found by plural, kind, alias and group" {
+    let kinds = [test_kind("apps", "Deployment", "deployments", ["deploy"]), test_kind("example.com", "Widget", "widgets", ["wg"])]
+    for r in [("deployments", "Deployment"), ("Deployment", "Deployment"), ("deploy", "Deployment"), ("DEPLOY", "Deployment"), ("wg", "Widget")
+        ("widgets.example.com", "Widget"), ("nope", "")] {
+        std.test.assert_eq(r.0, match resolve_kind(kinds, r.0) { .Some(k) => k.resource.kind, .None => "" }, r.1)
+    }
+}
+
+test "labels come from the kind with the plural ending" {
+    for r in [
+        ("ComponentStatus", "componentstatuses", "Component Statuses"), ("PodTemplate", "podtemplates", "Pod Templates")
+        ("ReplicationController", "replicationcontrollers", "Replication Controllers")
+        ("MutatingAdmissionPolicy", "mutatingadmissionpolicies", "Mutating Admission Policies")
+        ("MutatingAdmissionPolicyBinding", "mutatingadmissionpolicybindings", "Mutating Admission Policy Bindings")
+        ("PriorityLevelConfiguration", "prioritylevelconfigurations", "Priority Level Configurations")
+        ("VolumeAttributesClass", "volumeattributesclasses", "Volume Attributes Classes"), ("CSIStorageCapacity", "csistoragecapacities", "CSI Storage Capacities")
+        ("CSINode", "csinodes", "CSI Nodes"), ("IPAddress", "ipaddresses", "IP Addresses"), ("APIService", "apiservices", "API Services")
+        ("ServiceCIDR", "servicecidrs", "Service CIDRs"), ("NodeMetrics", "nodes", "Node Metrics"), ("PodMetrics", "pods", "Pod Metrics")
+        ("Endpoints", "endpoints", "Endpoints"), ("Gadget", "gadgets", "Gadgets"), ("Leaf", "leaves", "Leaves"), ("Foo", "bars", "Foo"), ("widget", "widgets", "Widgets")
+    ] { std.test.assert_eq("${r.0}/${r.1}", kind_label(r.0, r.1), r.2) }
+}
+
+test "same labels get the group but the same resource does not" {
+    let kinds: Vec<ResourceKind> = [test_kind("", "Pod", "pods", []), test_kind("example.com", "Pod", "pods", []), test_kind("other.io", "Widget", "widgets", [])]
+    kinds[0].label = "Pods"
+    kinds[1].label = "Pods"
+    kinds[2].label = "Widgets"
+    disambiguate_labels(mut kinds)
+    assert_texts("labels", [kinds[0].label.clone(), kinds[1].label.clone(), kinds[2].label.clone()], ["Pods", "Pods (example.com)", "Widgets"])
+}
+
+test "short names gain the kubectl aliases once" {
+    assert_texts("deploy", short_names_with_aliases("deployments", ["deploy"]), ["deploy"])
+    assert_texts("netpol", short_names_with_aliases("networkpolicies", []), ["netpol"])
+    assert short_names_with_aliases("widgets", []).is_empty()
+    for r in [("svc", "services"), ("crds", "customresourcedefinitions"), ("sa", "serviceaccounts"), ("widgets", "widgets")] {
+        std.test.assert_eq(r.0, alias_of(r.0), r.1)
+    }
+}

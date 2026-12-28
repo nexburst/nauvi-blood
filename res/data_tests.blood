@@ -1,0 +1,65 @@
+namespace res
+
+fn data_change(key: str, value: str, encoding: DataEncoding) -> DataChange {
+    DataChange { key: key.clone(), field: .Data, delete: false, value: value.clone(), encoding }
+}
+
+test "entries of a Secret have no values, those of a ConfigMap do" {
+    let j = js(r#"{"metadata": {"resourceVersion": "12"}, "data": {"password": "aHVudGVyMg==", "blob": "/w==", "a": ""}}"#)
+    let s = entries_of(true, j, j.root())
+    assert s.resource_version == "12" && !s.immutable
+    let shown: Vec<str> = []
+    for e in s.entries { shown.push("${e.key}:${e.bytes}:${e.binary}:${e.hidden}:${e.value}") }
+    assert_texts("secret", shown, ["a:0:false:true:", "blob:1:true:true:", "password:7:false:true:"])
+    assert !std.json.encode(s).contains("aHVudGVy")
+    let c = js(r#"{"immutable": true, "data": {"conf": "a=1"}, "binaryData": {"bin": "AAEC"}}"#)
+    let m = entries_of(false, c, c.root())
+    assert m.immutable && m.entries[0].key == "bin" && m.entries[0].field == .BinaryData && m.entries[0].bytes == 3 && m.entries[0].binary
+    assert m.entries[1].value == "a=1" && !m.entries[1].hidden
+}
+
+test "revealing decodes text and keeps binary as base64" {
+    let j = js(r#"{"data": {"p": "aHVudGVyMg==", "b": "/w=="}}"#)
+    assert revealed_of(j, j.root(), "p")?.value == "hunter2"
+    let b = revealed_of(j, j.root(), "b")?
+    assert b.binary && b.value == "/w=="
+    assert error_of(try revealed_of(j, j.root(), "x")).contains("no key \"x\"")
+}
+
+test "a patch has only the changed keys" {
+    let gone = data_change("old", "", .Text)
+    gone.delete = true
+    let p = data_patch(true, [data_change("password", "hunter2", .Text), data_change("blob", "/w ==", .Base64), gone], "7")?
+    assert val_eq(p, js_value(r#"{"metadata": {"resourceVersion": "7"}, "data": {"password": "aHVudGVyMg==", "blob": "/w==", "old": null}}"#))
+    assert val_eq(data_patch(false, [data_change("conf", "a=1", .Text)], "")?, js_value(r#"{"data": {"conf": "a=1"}}"#))
+    let bin = data_change("bin", "AAEC", .Base64)
+    bin.field = .BinaryData
+    assert val_eq(data_patch(false, [bin], "")?, js_value(r#"{"binaryData": {"bin": "AAEC"}}"#))
+}
+
+test "a patch refuses bad input" {
+    let rows: Vec<(bool, DataChange, str)> = [
+        (true, data_change("a b", "x", .Text), "has ' '"), (true, data_change("", "x", .Text), "empty")
+        (true, data_change("k", "not base64!", .Base64), "base64"), (false, data_change("k", "AA==", .Base64), "text key")
+    ]
+    for r in rows { std.test.assert_eq(r.2, error_of(try data_patch(r.0, [data_change(r.1.key, r.1.value, r.1.encoding)], "")).contains(r.2), true) }
+    assert (try data_patch(true, [], "")).is_err()
+    assert (try data_patch(true, [data_change("k", "1", .Text), data_change("k", "2", .Text)], "")).is_err()
+}
+
+test "values are taken out of error texts" {
+    let special = "pa\"ss\nwörd<1>"
+    let gone = data_change("a", "hunter2", .Text)
+    gone.delete = true
+    let tls = b64_text("s3cr3t\tvalue")
+    let rows: Vec<(DataChange, str, str)> = [
+        (data_change("password", "hunter2", .Text), "invalid value \"hunter2\" (aHVudGVyMg==) for password", "invalid value \"[hidden]\" ([hidden]) for password")
+        (data_change("password", special, .Text), "Invalid value: \"pa\\\"ss\\nwörd<1>\" / \"pa\\\"ss\\nw\\u00f6rd\\u003c1\\u003e\"", "Invalid value: \"[hidden]\" / \"[hidden]\"")
+        (data_change("password", special, .Text), "raw $special b64 ${b64_text(special)}", "raw [hidden] b64 [hidden]")
+        (data_change("k", "key🔑x", .Text), "bad \"key\\ud83d\\udd11x\"", "bad \"[hidden]\"")
+        (data_change("tls.key", tls, .Base64), "bad $tls: s3cr3t\tvalue / s3cr3t\\tvalue", "bad [hidden]: [hidden] / [hidden]")
+        (data_change("b", "ab", .Text), "hunter2 ab", "hunter2 ab")
+    ]
+    for r in rows { std.test.assert_eq(r.1, scrub(r.1, [data_change(r.0.key, r.0.value, r.0.encoding)]), r.2) }
+    assert scrub("hunter2 ab", [gone]) == "hunter2 ab"
+}

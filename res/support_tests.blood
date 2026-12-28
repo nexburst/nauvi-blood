@@ -1,0 +1,22 @@
+namespace res
+
+/// The parsed text of a test's object, empty when it is not JSON.
+fn js(text: str) -> base.Json { base.Json.parse_text(text) ?? base.Json.empty() }
+
+fn js_value(text: str) -> std.json.Value { let j = js(text); j.value(j.root()) }
+
+fn test_ref(group: str, kind: str, plural: str, namespaced: bool) -> ResourceRef {
+    ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: plural.clone(), namespaced }
+}
+
+fn test_kind(group: str, kind: str, plural: str, short: [str]) -> ResourceKind {
+    let resource = test_ref(group, kind, plural, true)
+    let names: Vec<str> = []
+    for s in short { names.push(s.clone()) }
+    ResourceKind { id: resource.id(), resource, label: "", category: .Other, crd: false, verbs: [], short_names: names, columns: [], actions: [] }
+}
+
+/// The message of a failed call, `""` when it did not fail.
+fn error_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn assert_texts(what: str, got: [str], want: [str]) needs { std.test.Asserts } { std.test.assert_eq(what, base.join(got, "|"), base.join(want, "|")) }

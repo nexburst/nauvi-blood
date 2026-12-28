@@ -1,0 +1,71 @@
+/// The status of a pod as `kubectl get pods` prints it (its `printPod`).
+namespace res
+
+/// Whether the condition `kind` has `status` (and `reason`, when not empty).
+priv fn has_condition(j: base.Json, n: u32, kind: str, status: str, reason: str) -> bool {
+    for c in arr(j, n, ["status", "conditions"]) {
+        if j.is(j.get(c, "type"), kind) && j.is(j.get(c, "status"), status)
+            && (reason.is_empty() || j.is(j.get(c, "reason"), reason)) { return true }
+    }
+    false
+}
+
+fn printer_exit(j: base.Json, t: u32) -> str {
+    let signal = j.int_or(t, ["signal"], 0)
+    if signal != 0 { "Signal:$signal" } else { "ExitCode:${j.int_or(t, ["exitCode"], 0)}" }
+}
+
+pub fn printed_pod_status(j: base.Json, n: u32) -> str {
+    let phase = j.text(n, ["status", "phase"])
+    let reason = j.text(n, ["status", "reason"])
+    if reason.is_empty() { reason = phase.clone() }
+    for c in arr(j, n, ["status", "conditions"]) {
+        if j.is(j.get(c, "type"), "PodScheduled") && j.is(j.get(c, "reason"), "SchedulingGated") { reason = "SchedulingGated" }
+    }
+    let inits = arr(j, n, ["spec", "initContainers"])
+    let initializing = false
+    let i: u64 = 0
+    for c in arr(j, n, ["status", "initContainerStatuses"]) {
+        let at = i
+        i = i + 1
+        let terminated = j.at(c, ["state", "terminated"])
+        if terminated != base.NONE && j.int_or(terminated, ["exitCode"], 0) == 0 { continue }
+        if j.flag(c, ["started"]) {
+            let name = j.text(c, ["name"])
+            let sidecar = false
+            for s in inits { if j.text(s, ["name"]) == name && j.is(j.get(s, "restartPolicy"), "Always") { sidecar = true } }
+            if sidecar { continue }
+        }
+        let waiting = j.text(c, ["state", "waiting", "reason"])
+        reason = if terminated != base.NONE {
+            let r = j.text(terminated, ["reason"])
+            if r.is_empty() { "Init:${printer_exit(j, terminated)}" } else { "Init:$r" }
+        } else if !waiting.is_empty() && waiting != "PodInitializing" { "Init:$waiting" } else { "Init:$at/${inits.len()}" }
+        initializing = true
+        break
+    }
+    if !initializing || has_condition(j, n, "Initialized", "True", "") {
+        let running = false
+        let containers = arr(j, n, ["status", "containerStatuses"])
+        containers.reverse()
+        for c in containers {
+            let waiting = j.text(c, ["state", "waiting", "reason"])
+            let terminated = j.at(c, ["state", "terminated"])
+            if !waiting.is_empty() { reason = waiting } else if terminated != base.NONE {
+                reason = j.text(terminated, ["reason"])
+                if reason.is_empty() { reason = printer_exit(j, terminated) }
+            } else if j.flag(c, ["ready"]) && j.at(c, ["state", "running"]) != base.NONE { running = true }
+        }
+        if reason == "Completed" && running {
+            reason = if has_condition(j, n, "Ready", "True", "") { "Running" } else { "NotReady" }
+        }
+    }
+    if is_deleting(j, n) {
+        if j.is(j.at(n, ["status", "reason"]), "NodeLost") { reason = "Unknown" } else if phase != "Succeeded" && phase != "Failed" {
+            reason = "Terminating"
+        }
+    }
+    reason
+}
+
+priv fn is_deleting(j: base.Json, n: u32) -> bool { j.has(j.at(n, ["metadata", "deletionTimestamp"])) }

@@ -1,0 +1,54 @@
+namespace res
+
+/// The input: every string that could be read as something else, breaks, odd keys and numbers.
+const YAML_INPUT: [str; 16] = [
+    "{\"spec\": {\"keys\": {\"\": 0, \"a\": 1, \"true\": 2, \"1\": 3, \"a b\": 4, \"a: b\": 5, \"# x\": 6, \"\\u00e9\": 7, \"\\n\": 8, \"a\\nb\": 9, \"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\": 10, \"-\": 11, \"~\": 12}, \"nested\": [[], {}, [[1, [2, {\"a\": [{\"b\": \"c\"}]}]]], {\"a\": {\"b\": {\"c"
+    "\": \"x\\ny\\n\"}}, \"l\": [[\"a\\n\"], {\"k\": \"v\\nw\"}]}], \"nums\": [0, -1, 9007199254740992, -9223372036854775808, 1.5, 0.1, 1e-05, 1.5e-07, 1e+21, 1.7976931348623157e+308, 5e-324, "
+    "123456789.125, 4.061427688753708e-11, 191992.12501180574], \"text\": [\"\", \"~\", \"null\", \"Null\", \"NULL\", \"nULL\", \"true\", \"True\", \"TRUE\", \"tRue\", \"yes\", \"no\", \"on\", \"off\", \"y\""
+    ", \"n\", \"0\", \"-0\", \"+1\", \"1_000\", \"0x1F\", \"0xZZ\", \"0o17\", \"0O17\", \"0b101\", \"0b2\", \"-0x1\", \"+0x1\", \"1.\", \"1.5\", \".5\", \"-.5\", \"+.5\", \"1e3\", \"1E+3\", \"1e\", \"e3\", \".inf\", \".Inf"
+    "\", \"-.INF\", \"+.inf\", \".nan\", \".NaN\", \"-.nan\", \"inf\", \"nan\", \"infinity\", \"NaN\", \"1:30\", \"12:30:45\", \"2020-01-01\", \"2020-01-01T00:00:00Z\", \"007\", \"08\", \"0777\", \"-\", \". \", \""
+    "..\", \"--\", \"---\", \"--- a\", \"...\", \"... x\", \"-a\", \"- a\", \"?\", \"? a\", \"?a\", \":\", \": a\", \":a\", \"a:\", \"a: b\", \"a:b\", \"a #b\", \"a# b\", \"#a\", \"@a\", \"`a\", \"!a\", \"!!str\", \"&a\", \"*"
+    "a\", \"%a\", \"|\", \"|a\", \">\", \"{\", \"}\", \"{a\", \"a}\", \"[\", \"]\", \"a,b\", \",\", \"'\", \"''\", \"'a'\", \"\\\"\", \"\\\"a\\\"\", \"a'b\", \"a\\\"b\", \"\\\\\", \"a\\\\b\", \" a\", \"a \", \" \", \"  \", \"\\t\", \"a\\tb\", \""
+    "\\ta\", \"\\n\", \"\\n\\n\", \"a\\n\", \"a\\n\\n\", \"a\\nb\", \"a\\nb\\n\", \"\\na\", \"\\n a\", \"  a\\nb\", \" a\\n\", \"a\\n \", \"a \\nb\", \"a\\n b\\n\\n\", \"a\\n\\nb\", \"a\\r\\nb\", \"\\r\", \"a\\rb\", \"\\u0085\", \"a\\u2028b"
+    "\", \"\\u2029\", \"\\u00e9\", \"\\u00fcn\\u00ef\", \"\\u65e5\\u672c\\u8a9e\", \"\\ud83d\\ude00\", \"\\ufeff\", \"\\ufeffa\", \"a\\ufeff\", \"\\u0001\", \"a\\u007f\", \"\\u009f\", \"\\u00a0\", \"\\u200b\", \"\\ufffd\","
+    " \"\\ue000\", \"=\", \"<<\", \"= a\", \"18446744073709551615\", \"18446744073709551616\", \"340282366920938463463374607431768211455\", \"340282366920938463463374607431768211456\", \"-17014"
+    "1183460469231731687303715884105728\", \"-170141183460469231731687303715884105729\", \"99999999999999999999999999999999999999999999\", \"1e400\", \"-1e400\", \"0.1e-400\", \"0x\", \"0o\""
+    ", \"0b\", \"-\", \"+\", \"+-1\", \"--1\", \"-+1\", \"1-\", \"1 \", \"1a\", \"a1\", \"0.0\", \"00\", \"00.1\", \"0.\", \"-0.0\", \"+0\", \"-00\", \"01.5\", \"1..2\", \"1.2.3\", \"._1\", \"_1\", \"1_\", \"0x_1\", \"5 5\", "
+    "\"tru\", \"nul\", \"\\\\n\", \"$${a}\", \"$$(a)\", \"a: |\", \"key: value\\nother: 1\\n\", \"- a\\n- b\", \"#!/bin/sh\\necho hi\\n\", \"\\t\\tx\\n\", \"x\\n\\t\", \"x\\n\\n\\n\", \"\\n\\n\\n\", \"\\n\\nx\", \"wwwwwwwwwwww"
+    "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\", \"line\\nx x x x x x x x x x x x x x x x x x x x x x x x x x"
+    " x x x x x x x x x x x x x x x x x x x x x x x x \"], \"z\": null}}"
+]
+
+/// What the Rust program (serde_yaml) printed for it.
+const YAML_OUTPUT: [str; 21] = [
+    "spec:\n  keys:\n    '': 0\n    ? |2+\n\n    : 8\n    '# x': 6\n    '-': 11\n    '1': 3\n    a: 1\n    ? |-\n      a\n      b\n    : 9\n    a b: 4\n    'a: b': 5\n"
+    "    ? kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\n    : 10\n    'true': 2\n"
+    "    '~': 12\n    é: 7\n  nested:\n  - []\n  - {}\n  - - - 1\n      - - 2\n        - a:\n          - b: c\n  - a:\n      b:\n        c: |\n          x\n          y\n    l:\n    - - |\n"
+    "        a\n    - k: |-\n        v\n        w\n  nums:\n  - 0\n  - -1\n  - 9007199254740992\n  - -9223372036854775808\n  - 1.5\n  - 0.1\n  - 0.00001\n  - 1.5e-7\n  - 1e21\n"
+    "  - 1.7976931348623157e308\n  - 5e-324\n  - 123456789.125\n  - 4.0614276887537076e-11\n  - 191992.12501180577\n  text:\n  - ''\n  - '~'\n  - 'null'\n  - 'Null'\n  - 'NULL'\n"
+    "  - nULL\n  - 'true'\n  - 'True'\n  - 'TRUE'\n  - tRue\n  - yes\n  - no\n  - on\n  - off\n  - y\n  - n\n  - '0'\n  - '-0'\n  - '+1'\n  - 1_000\n  - '0x1F'\n  - 0xZZ\n  - '0o17'\n  - 0O17\n"
+    "  - '0b101'\n  - 0b2\n  - '-0x1'\n  - '+0x1'\n  - '1.'\n  - '1.5'\n  - '.5'\n  - '-.5'\n  - '+.5'\n  - '1e3'\n  - '1E+3'\n  - 1e\n  - e3\n  - '.inf'\n  - '.Inf'\n  - '-.INF'\n"
+    "  - '+.inf'\n  - '.nan'\n  - '.NaN'\n  - -.nan\n  - inf\n  - nan\n  - infinity\n  - NaN\n  - 1:30\n  - 12:30:45\n  - 2020-01-01\n  - 2020-01-01T00:00:00Z\n  - '007'\n  - '08'\n"
+    "  - '0777'\n  - '-'\n  - '. '\n  - ..\n  - --\n  - '---'\n  - '--- a'\n  - '...'\n  - '... x'\n  - -a\n  - '- a'\n  - '?'\n  - '? a'\n  - ?a\n  - ':'\n  - ': a'\n  - :a\n  - 'a:'\n"
+    "  - 'a: b'\n  - a:b\n  - 'a #b'\n  - a# b\n  - '#a'\n  - '@a'\n  - '`a'\n  - '!a'\n  - '!!str'\n  - '&a'\n  - '*a'\n  - '%a'\n  - '|'\n  - '|a'\n  - '>'\n  - '{'\n  - '}'\n  - '{a'\n"
+    "  - a}\n  - '['\n  - ']'\n  - a,b\n  - ','\n  - ''''\n  - ''''''\n  - '''a'''\n  - '\"'\n  - '\"a\"'\n  - a'b\n  - a\"b\n  - \\\n  - a\\b\n  - ' a'\n  - 'a '\n  - ' '\n  - '  '\n  - \"\\t\"\n"
+    "  - \"a\\tb\"\n  - \"\\ta\"\n  - |2+\n\n  - |2+\n\n\n  - |\n    a\n  - |+\n    a\n\n  - |-\n    a\n    b\n  - |\n    a\n    b\n  - |2-\n\n    a\n  - |2-\n\n     a\n  - |2-\n      a\n    b\n  - |2\n     a\n"
+    "  - \"a\\n \"\n  - \"a \\nb\"\n  - |+\n    a\n     b\n\n  - |-\n    a\n\n    b\n  - \"a\\r\\nb\"\n  - \"\\r\"\n  - \"a\\rb\"\n  - \"\\N\"\n  - 'a\u{2028}    b'\n  - '\u{2029}    '\n  - é\n  - ünï\n  - 日本語\n  - 😀\n"
+    "  - \"\\uFEFF\"\n  - \"\\uFEFFa\"\n  - \"a\\uFEFF\"\n  - \"\\x01\"\n  - \"a\\x7F\"\n  - \"\\x9F\"\n  - \u{a0}\n  - \u{200b}\n  - \u{fffd}\n  - \u{e000}\n  - =\n  - <<\n  - = a\n  - '18446744073709551615'\n"
+    "  - '18446744073709551616'\n  - '340282366920938463463374607431768211455'\n  - '340282366920938463463374607431768211456'\n  - '-170141183460469231731687303715884105728'\n"
+    "  - '-170141183460469231731687303715884105729'\n  - '99999999999999999999999999999999999999999999'\n  - 1e400\n  - -1e400\n  - '0.1e-400'\n  - 0x\n  - 0o\n  - 0b\n  - '-'\n  - +\n"
+    "  - +-1\n  - --1\n  - -+1\n  - 1-\n  - '1 '\n  - 1a\n  - a1\n  - '0.0'\n  - '00'\n  - '00.1'\n  - '0.'\n  - '-0.0'\n  - '+0'\n  - '-00'\n  - '01.5'\n  - 1..2\n  - 1.2.3\n  - ._1\n  - _1\n"
+    "  - 1_\n  - 0x_1\n  - 5 5\n  - tru\n  - nul\n  - \\n\n  - $${a}\n  - $$(a)\n  - 'a: |'\n  - |\n    key: value\n    other: 1\n  - |-\n    - a\n    - b\n  - |\n    #!/bin/sh\n    echo hi\n"
+    "  - \"\\t\\tx\\n\"\n  - \"x\\n\\t\"\n  - |+\n    x\n\n\n  - |2+\n\n\n\n  - |2-\n\n\n    x\n"
+    "  - wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n"
+    "  - \"line\\nx x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x \"\n  z: null\n"
+]
+
+test "YAML is written like serde_yaml" {
+    let j = js(base.join(YAML_INPUT, ""))
+    let got = yaml_of(j, j.root(), false).split("\n")
+    let want = base.join(YAML_OUTPUT, "").split("\n")
+    for i in 0..want.len() { std.test.assert_eq("line ${i + 1}", got[i], want[i]) }
+    assert got.len() == want.len()
+}

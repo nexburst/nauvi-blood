@@ -1,0 +1,72 @@
+/// The detail of any object: metadata, owners, conditions, events, and the containers of a pod.
+namespace res
+
+pub fn get_resource_detail(mut c: kube.Client, r: ResourceRef, ns: str, name: str) -> ResourceDetail needs { kube.Online } fails { kube.Error } {
+    let j = get_resource(mut c, r, ns, name)?
+    let events = related_events(mut c, ns, j.text(j.root(), ["metadata", "uid"]))
+    detail_of(r, j, j.root(), events)
+}
+
+pub fn detail_of(r: ResourceRef, j: base.Json, n: u32, move events: Vec<RelatedEvent>) -> ResourceDetail needs { std.sys.Clock } {
+    let created = created_of(j, n)
+    let hidden = if is_secret(r) { secret_copy_keys(j, n) } else { [] }
+    let annotations: Vec<(str, str)> = []
+    for a in text_fields(j, j.at(n, ["metadata", "annotations"])) {
+        let value = if hidden.contains(a.0) { REDACTED.clone() } else if !is_secret(r) && a.0 == LAST_APPLIED { mask_json(a.1).0 } else { a.1.clone() }
+        annotations.push((a.0.clone(), value))
+    }
+    let owners: Vec<OwnerLink> = []
+    for o in arr(j, n, ["metadata", "ownerReferences"]) {
+        owners.push(OwnerLink { api_version: j.text(o, ["apiVersion"]), kind: j.text(o, ["kind"]), name: j.text(o, ["name"]), controller: j.flag(o, ["controller"]) })
+    }
+    let conditions: Vec<ConditionInfo> = []
+    for x in arr(j, n, ["status", "conditions"]) {
+        if j.get(x, "type") == base.NONE { continue }
+        let when = first_of([cell_at(j, x, ["lastTransitionTime"]), cell_at(j, x, ["lastUpdateTime"])])
+        conditions.push(ConditionInfo {
+            kind: cell_at(j, x, ["type"]), status: cell_at(j, x, ["status"]), reason: cell_at(j, x, ["reason"]), message: cell_at(j, x, ["message"])
+            age: if when.is_empty() { "" } else { age_text(when) }
+        })
+    }
+    let secret_keys: Vec<SecretKey> = []
+    if is_secret(r) {
+        for x in tree_fields(j, j.get(n, "data")) {
+            let v = j.str_of(x)
+            let len = v.len()
+            while len > 0 && v.byte(len - 1) == 61 { len = len - 1 }
+            secret_keys.push(SecretKey { key: j.key(x), bytes: (len * 3 / 4).to_u32() })
+        }
+    }
+    ResourceDetail {
+        name: j.text(n, ["metadata", "name"]), ns: j.text(n, ["metadata", "namespace"]), uid: j.text(n, ["metadata", "uid"])
+        api_version: r.api_version(), kind: r.kind.clone(), created, age: base.age_of_secs(created)
+        labels: Pairs { items: text_fields(j, j.at(n, ["metadata", "labels"])) }, annotations: Pairs { items: annotations }
+        finalizers: str_items(j, n, ["metadata", "finalizers"]), owners, conditions, secret_keys, events
+        pod: if r.is("", "Pod") { pod_extras(j, n) } else { PodExtras {} }
+    }
+}
+
+/// The events about the object `uid`; none when they cannot be read.
+fn related_events(mut c: kube.Client, ns: str, uid: str) -> Vec<RelatedEvent> needs { kube.Online } {
+    if uid.is_empty() { return [] }
+    let events = ResourceRef { group: "", version: "v1", kind: "Event", plural: "events", namespaced: true }
+    match try c.get("${events.path(ns, "")}${list_query("", "involvedObject.uid=$uid")}") {
+        .Ok(j) => summarize_events(j, arr(j, j.root(), ["items"]))
+        .Err(_) => []
+    }
+}
+
+/// The newest 50 of the Event objects `items`, newest first.
+pub fn summarize_events(j: base.Json, items: [u32]) -> Vec<RelatedEvent> needs { std.sys.Clock } {
+    let out: Vec<RelatedEvent> = []
+    for e in items {
+        let time = base.created_secs(first_of([j.text(e, ["lastTimestamp"]), j.text(e, ["eventTime"]), j.text(e, ["metadata", "creationTimestamp"])]))
+        out.push(RelatedEvent {
+            kind: j.text(e, ["type"]), reason: j.text(e, ["reason"]), message: j.text(e, ["message"]), count: j.int_or(e, ["count"], 1)
+            age: base.age_of_secs(time), time
+        })
+    }
+    out.sort_by({ (a: RelatedEvent, b: RelatedEvent) -> std.Ordering => b.time.cmp(a.time) })
+    out.truncate(50)
+    out
+}

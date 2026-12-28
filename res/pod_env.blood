@@ -1,0 +1,277 @@
+/// The environment of a container with the values its ConfigMaps give; Secret values and values
+/// that look like one stay hidden until revealed.
+namespace res
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum EnvSourceKind { Literal, ConfigMap, Secret, Field, Resource, Unknown }
+
+@derive(Eq, std.Json)
+pub struct EnvValue {
+    name: str
+    kind: EnvSourceKind
+    /// The ConfigMap or Secret.
+    object: str = ""
+    /// Its key, or the field or resource path.
+    key: str = ""
+    value: str = ""
+    hidden: bool = false
+    error: str = ""
+    /// A later variable of the same name wins.
+    overridden: bool = false
+}
+
+/// The variables of one `envFrom` entry.
+@derive(Eq, std.Json)
+pub struct EnvFromGroup { kind: EnvSourceKind, object: str, prefix: str, optional: bool, error: str, rows: Vec<EnvValue> }
+
+@derive(Eq, std.Json)
+pub struct ContainerEnv { container: str, from: Vec<EnvFromGroup>, env: Vec<EnvValue> }
+
+/// What reading a ConfigMap or Secret gave. `Found`: its keys, with the values of a ConfigMap.
+@derive(Eq)
+pub enum EnvSource { Found { keys: Vec<(str, Option<str>)> }, NotFound, Failed { why: str } }
+
+@derive(Eq)
+pub struct SourceId { kind: EnvSourceKind, name: str }
+
+fn env_kind_text(k: EnvSourceKind) -> str { match k { .ConfigMap => "ConfigMap", .Secret => "Secret", _ => "source" } }
+
+/// The container `name` of a pod, of any kind.
+fn env_container(j: base.Json, pod: u32, name: str) -> u32 {
+    for list in ["containers", "initContainers", "ephemeralContainers"] {
+        let c = j.find(j.at(pod, ["spec", list.clone()]), "name", name)
+        if c != base.NONE { return c }
+    }
+    base.NONE
+}
+
+/// (kind, object, optional) of an `envFrom` entry.
+fn env_from_source(j: base.Json, f: u32) -> (EnvSourceKind, str, bool) {
+    if j.has(j.get(f, "secretRef")) { return (.Secret, j.text(f, ["secretRef", "name"]), j.flag(f, ["secretRef", "optional"])) }
+    if j.has(j.get(f, "configMapRef")) { return (.ConfigMap, j.text(f, ["configMapRef", "name"]), j.flag(f, ["configMapRef", "optional"])) }
+    (.Unknown, "", false)
+}
+
+fn env_add(mut to: Vec<SourceId>, move id: SourceId) { if !to.contains(id) { to.push(id) } }
+
+/// The ConfigMaps and Secrets a container reads, sorted, each once.
+pub fn env_sources(j: base.Json, pod: u32, container: str) -> Vec<SourceId> {
+    let out: Vec<SourceId> = []
+    let c = env_container(j, pod, container)
+    for f in arr(j, c, ["envFrom"]) {
+        let (kind, name, _) = env_from_source(j, f)
+        if kind != .Unknown { env_add(mut out, SourceId { kind, name }) }
+    }
+    for e in arr(j, c, ["env"]) {
+        let secret = j.at(e, ["valueFrom", "secretKeyRef"])
+        let config = j.at(e, ["valueFrom", "configMapKeyRef"])
+        if j.has(secret) { env_add(mut out, SourceId { kind: .Secret, name: j.text(secret, ["name"]) }) } else if j.has(config) {
+            env_add(mut out, SourceId { kind: .ConfigMap, name: j.text(config, ["name"]) })
+        }
+    }
+    out.sort_by({ (a: SourceId, b: SourceId) -> std.Ordering =>
+        if a.kind == b.kind { a.name.cmp(b.name) } else if a.kind == .ConfigMap { std.Ordering.Less } else { std.Ordering.Greater }
+    })
+    out
+}
+
+/// The value of a downward API field, `None` for one that is not known.
+pub fn field_value(j: base.Json, pod: u32, path: str) -> Option<str> {
+    let list: str = match path { "status.podIPs" => "podIPs", "status.hostIPs" => "hostIPs", _ => "" }
+    if !list.is_empty() {
+        if j.kind(j.at(pod, ["status", list.clone()])) != .List { return .None }
+        let ips: Vec<str> = []
+        for i in arr(j, pod, ["status", list.clone()]) { ips.push(j.text(i, ["ip"])) }
+        return .Some(base.join(ips, ","))
+    }
+    match path {
+        "metadata.name" | "metadata.namespace" | "metadata.uid" | "spec.nodeName" | "spec.serviceAccountName" | "status.podIP" | "status.hostIP" => {
+            let v = j.at(pod, path.split("."))
+            return if j.kind(v) == .Text { .Some(j.str_of(v)) } else { .None }
+        }
+        _ => ()
+    }
+    for map in ["labels", "annotations"] {
+        let prefix = "metadata.$map['"
+        if path.starts_with(prefix) && path.ends_with("']") && path.len() >= prefix.len() + 2 {
+            return .Some(j.text(pod, ["metadata", map.clone(), path[prefix.len()..path.len() - 2].clone()]))
+        }
+    }
+    .None
+}
+
+fn env_set(mut r: EnvValue, value: str) {
+    if !value.is_empty() && mask_args(["${r.name}=$value"]).1 { r.hidden = true } else { r.value = value.clone() }
+}
+
+/// The environment of a container; `sources` is what its [[env_sources]] gave.
+pub fn resolve_env(j: base.Json, pod: u32, container: str, sources: [(SourceId, EnvSource)]) -> ContainerEnv fails { kube.Error } {
+    let c = env_container(j, pod, container)
+    if c == base.NONE { fail kube.said("the pod has no container $container") }
+    let from: Vec<EnvFromGroup> = []
+    for f in arr(j, c, ["envFrom"]) {
+        let (kind, object, optional) = env_from_source(j, f)
+        let prefix = j.text(f, ["prefix"])
+        let g = EnvFromGroup { kind, object: object.clone(), prefix: prefix.clone(), optional, error: "", rows: [] }
+        if kind == .Unknown { g.error = "neither a ConfigMap nor a Secret" } else {
+            match env_source_of(sources, kind, object) {
+                .Found { keys } => for k in keys {
+                    let r = EnvValue { name: "$prefix${k.0}", kind, object: object.clone(), key: k.0.clone() }
+                    match k.1 {
+                        .Some(v) if kind == .ConfigMap => env_set(mut r, v)
+                        _ => r.hidden = kind == .Secret
+                    }
+                    g.rows.push(r)
+                }
+                .NotFound => g.error = "${env_kind_text(kind)} $object not found${if optional { " (optional: nothing set)" } else { "" }}"
+                .Failed { why } => g.error = why.clone()
+            }
+        }
+        from.push(g)
+    }
+    let env: Vec<EnvValue> = []
+    for e in arr(j, c, ["env"]) {
+        let name = j.text(e, ["name"])
+        let v = j.get(e, "valueFrom")
+        let secret = j.get(v, "secretKeyRef")
+        let config = j.get(v, "configMapKeyRef")
+        if !j.has(v) {
+            let r = EnvValue { name, kind: .Literal }
+            env_set(mut r, j.text(e, ["value"]))
+            env.push(r)
+        } else if j.has(secret) || j.has(config) {
+            let ref = if j.has(secret) { secret } else { config }
+            env.push(env_keyed(j, name, if j.has(secret) { .Secret } else { .ConfigMap }, ref, sources))
+        } else if j.has(j.get(v, "fieldRef")) {
+            let path = j.text(v, ["fieldRef", "fieldPath"])
+            let r = EnvValue { name, kind: .Field, key: path.clone() }
+            env_set(mut r, field_value(j, pod, path) ?? "")
+            env.push(r)
+        } else if j.has(j.get(v, "resourceFieldRef")) {
+            env.push(EnvValue { name, kind: .Resource, key: j.text(v, ["resourceFieldRef", "resource"]) })
+        } else { env.push(EnvValue { name, kind: .Unknown }) }
+    }
+    // The last one of a name counts: `env` after `envFrom`.
+    let seen: Map<str, bool> = Map.new()
+    let i = env.len()
+    while i > 0 {
+        i = i - 1
+        env[i].overridden = seen.contains(env[i].name)
+        seen.insert(env[i].name.clone(), true)
+    }
+    let g = from.len()
+    while g > 0 {
+        g = g - 1
+        let k = from[g].rows.len()
+        while k > 0 {
+            k = k - 1
+            let name = from[g].rows[k].name.clone()
+            from[g].rows[k].overridden = seen.contains(name)
+            seen.insert(name, true)
+        }
+    }
+    ContainerEnv { container: container.clone(), from, env }
+}
+
+fn env_source_of(sources: [(SourceId, EnvSource)], kind: EnvSourceKind, name: str) -> EnvSource {
+    for s in sources { if s.0.kind == kind && s.0.name == name { return s.1.clone() } }
+    .Failed { why: "not read" }
+}
+
+fn env_keyed(j: base.Json, name: str, kind: EnvSourceKind, ref: u32, sources: [(SourceId, EnvSource)]) -> EnvValue {
+    let object = j.text(ref, ["name"])
+    let key = j.text(ref, ["key"])
+    let what = env_kind_text(kind)
+    let opt = if j.flag(ref, ["optional"]) { " (optional: not set)" } else { "" }
+    let r = EnvValue { name: name.clone(), kind, object: object.clone(), key: key.clone() }
+    match env_source_of(sources, kind, object) {
+        .Found { keys } => {
+            r.error = "$what $object has no key $key$opt"
+            for k in keys {
+                if k.0 != key { continue }
+                r.error = ""
+                if kind == .Secret { r.hidden = true } else { env_set(mut r, k.1 ?? "") }
+            }
+        }
+        .NotFound => r.error = "$what $object not found$opt"
+        .Failed { why } => r.error = why.clone()
+    }
+    r
+}
+
+priv fn env_read_error(id: SourceId, ns: str, e: kube.Error) -> EnvSource {
+    let what = "${env_kind_text(id.kind)} ${id.name}"
+    if e.code() == 404 { return .NotFound }
+    if e.code() == 403 { return .Failed { why: "not allowed to read $what in $ns" } }
+    .Failed { why: "cannot read $what: ${describe_error(e)}" }
+}
+
+fn env_read(mut c: kube.Client, ns: str, id: SourceId) -> EnvSource needs { kube.Online } {
+    let plural = if id.kind == .Secret { "secrets" } else { "configmaps" }
+    match try c.get("/api/v1/namespaces/${kube.quote(ns)}/$plural/${kube.quote(id.name)}") {
+        .Err(e) => env_read_error(id, ns, e)
+        .Ok(j) => {
+            let keys: Vec<(str, Option<str>)> = []
+            for x in tree_fields(j, j.get(j.root(), "data")) {
+                let value: Option<str> = if id.kind == .Secret { .None } else { .Some(j.str_of(x)) }
+                keys.push((j.key(x), value))
+            }
+            .Found { keys }
+        }
+    }
+}
+
+fn env_get(mut c: kube.Client, ns: str, plural: str, name: str, what: str) -> base.Json needs { kube.Online } fails { kube.Error } {
+    try { c.get("/api/v1/namespaces/${kube.quote(ns)}/$plural/${kube.quote(name)}")? } catch { e => fail with_context("cannot read $what", e) }
+}
+
+pub fn get_pod_env(mut c: kube.Client, ns: str, pod: str, container: str) -> ContainerEnv needs { kube.Online } fails { kube.Error } {
+    let j = env_get(mut c, ns, "pods", pod, "pod $ns/$pod")?
+    let sources: Vec<(SourceId, EnvSource)> = []
+    for id in env_sources(j, j.root(), container) { sources.push((id.clone(), env_read(mut c, ns, id))) }
+    resolve_env(j, j.root(), container, sources)?
+}
+
+/// Where the value of a hidden variable is.
+@derive(Eq)
+pub enum RevealFrom { Value { text: str }, ConfigMapKey { name: str, key: str } }
+
+/// `group`: the index of the `envFrom` entry, or -1 for `env[index]`. `name` must still be there.
+pub fn env_reveal_from(j: base.Json, pod: u32, container: str, group: i32, index: u32, name: str) -> RevealFrom fails { kube.Error } {
+    let c = env_container(j, pod, container)
+    if c == base.NONE { fail kube.said("the pod has no container $container") }
+    let gone = kube.said("container $container has no variable $name there any more")
+    let from_secret = kube.said("$name comes from a Secret: reveal it from the Secret")
+    if group >= 0 {
+        let f = j.item(j.get(c, "envFrom"), group.to_u64())
+        if f == base.NONE { fail gone }
+        if !j.has(j.get(f, "configMapRef")) { fail from_secret }
+        let prefix = j.text(f, ["prefix"])
+        if !name.starts_with(prefix) { fail gone }
+        return .ConfigMapKey { name: j.text(f, ["configMapRef", "name"]), key: txt_from(name, prefix.len()) }
+    }
+    let e = j.item(j.get(c, "env"), index.to_u64())
+    if e == base.NONE || j.text(e, ["name"]) != name { fail gone }
+    let v = j.get(e, "valueFrom")
+    if !j.has(v) { return .Value { text: j.text(e, ["value"]) } }
+    if j.has(j.get(v, "fieldRef")) { return .Value { text: field_value(j, pod, j.text(v, ["fieldRef", "fieldPath"])) ?? "" } }
+    let config = j.get(v, "configMapKeyRef")
+    if j.has(config) { return .ConfigMapKey { name: j.text(config, ["name"]), key: j.text(config, ["key"]) } }
+    if j.has(j.get(v, "secretKeyRef")) { fail from_secret }
+    fail kube.said("$name has no value to reveal")
+}
+
+pub fn reveal_pod_env_value(mut c: kube.Client, ns: str, pod: str, container: str, group: i32, index: u32, name: str) -> str
+    needs { kube.Online } fails { kube.Error } {
+    let j = env_get(mut c, ns, "pods", pod, "pod $ns/$pod")?
+    match env_reveal_from(j, j.root(), container, group, index, name)? {
+        .Value { text } => text.clone()
+        .ConfigMapKey { name: cm, key } => {
+            let m = env_get(mut c, ns, "configmaps", cm, "ConfigMap $cm")?
+            let v = m.at(m.root(), ["data", key.clone()])
+            if v == base.NONE { fail kube.said("ConfigMap $cm has no key $key any more") }
+            m.str_of(v)
+        }
+    }
+}

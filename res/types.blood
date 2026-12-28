@@ -1,0 +1,189 @@
+/// The types shared by the list, the detail panel and the CLI: kinds, columns, rows.
+namespace res
+
+/// What hidden Secret values are replaced with.
+pub const REDACTED: str = "<hidden: reveal to view>"
+
+/// One resource type of the cluster.
+@derive(Eq, std.Json)
+pub struct ResourceRef {
+    group: str
+    version: str
+    kind: str
+    plural: str
+    namespaced: bool
+}
+
+/// `v1` or `group/version`.
+pub fn ResourceRef.api_version(r: ResourceRef) -> str {
+    if r.group.is_empty() { r.version.clone() } else { "${r.group}/${r.version}" }
+}
+
+/// `v1/pods` or `apps/v1/deployments`.
+pub fn ResourceRef.id(r: ResourceRef) -> str {
+    if r.group.is_empty() { "${r.version}/${r.plural}" } else { "${r.group}/${r.version}/${r.plural}" }
+}
+
+pub fn ResourceRef.is(r: ResourceRef, group: str, kind: str) -> bool { r.group == group && r.kind == kind }
+
+/// The path of the resource's objects: all of them, one namespace's, or one object (`name`).
+pub fn ResourceRef.path(r: ResourceRef, ns: str, name: str) -> str {
+    let out = if r.group.is_empty() { "/api/${r.version}" } else { "/apis/${r.group}/${r.version}" }
+    if r.namespaced && !ns.is_empty() { out.push("/namespaces/${kube.quote(ns)}") }
+    out.push("/${r.plural}")
+    if !name.is_empty() { out.push("/${kube.quote(name)}") }
+    out
+}
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Category { Workloads, Network, Config, Storage, Cluster, Access, Devices, Custom, Other }
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ColumnKind {
+    Text
+    Number
+    Age
+    Status
+    PodCpu
+    PodMemory
+    NodeCpu
+    NodeMemory
+    NodeDisk
+    /// `Kind/name` or `Kind.group/name` of the controller.
+    Owner
+    Containers
+    Rollout
+    Image
+    /// Filled in by the UI.
+    Vulns
+}
+
+pub struct ColumnDef {
+    key: str
+    label: str
+    kind: ColumnKind
+    default_hidden: bool = false
+    priv source: Source = .Ui
+}
+
+/// A column as the UI gets it: without its source.
+@derive(std.Json)
+priv struct ColumnShown { key: str, label: str, kind: ColumnKind, default_hidden: bool }
+
+impl std.Json for ColumnDef {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(ColumnShown { key: x.key.clone(), label: x.label.clone(), kind: x.kind, default_hidden: x.default_hidden }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let c: ColumnShown = std.Json.from_json(bytes, mut at)?
+        ColumnDef { key: c.key.clone(), label: c.label.clone(), kind: c.kind, default_hidden: c.default_hidden, source: .Ui }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { ColumnDef.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a column", found: .Missing } }
+}
+
+/// A kind the cluster serves, with how to show it.
+@derive(std.Json)
+pub struct ResourceKind {
+    resource: ResourceRef
+    id: str
+    label: str
+    category: Category
+    /// Defined by a CustomResourceDefinition.
+    crd: bool
+    verbs: Vec<str>
+    short_names: Vec<str>
+    columns: Vec<ColumnDef>
+    actions: Vec<ActionDef>
+}
+
+@derive(Eq, std.Json)
+pub struct ResourceRow {
+    /// `namespace/name`, or the name of a cluster-scoped object.
+    key: str
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    /// Unix seconds, 0 when unknown.
+    created: i64
+    /// One text per column, in their order.
+    cells: Vec<str>
+    /// The workload status, or the type of an event.
+    status: str
+    /// Why the object needs attention, else `""`.
+    problem: str
+}
+
+@derive(Eq, std.Json)
+pub struct AccessResult { id: str, allowed: bool }
+
+@derive(Eq, std.Json)
+pub struct OwnerLink { api_version: str, kind: str, name: str, controller: bool }
+
+@derive(Eq, std.Json)
+pub struct ConditionInfo {
+    @std.Json(rename: "type")
+    kind: str
+    status: str
+    reason: str
+    message: str
+    age: str
+}
+
+@derive(Eq, std.Json)
+pub struct RelatedEvent {
+    @std.Json(rename: "type")
+    kind: str
+    reason: str
+    message: str
+    count: i64
+    age: str
+    /// Unix seconds of the last time, 0 when unknown.
+    time: i64
+}
+
+@derive(Eq, std.Json)
+pub struct SecretKey { key: str, bytes: u32 }
+
+/// A map of texts by sorted key; a JSON object.
+@derive(Eq)
+pub struct Pairs { items: Vec<(str, str)> }
+
+impl std.Json for Pairs {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = std.json.object()
+        for p in x.items { o.push(p.0, val_str(p.1)) }
+        std.Json.to_json(o.finish(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let v: std.json.Value = std.Json.from_json(bytes, mut at)?
+        let j = base.Json.of(v)
+        Pairs { items: text_fields(j, j.root()) }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { Pairs.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "an object", found: .Missing } }
+}
+
+/// What the detail panel shows about any object.
+@derive(std.Json)
+pub struct ResourceDetail {
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    uid: str
+    api_version: str
+    kind: str
+    created: i64
+    age: str
+    labels: Pairs
+    annotations: Pairs
+    finalizers: Vec<str>
+    owners: Vec<OwnerLink>
+    conditions: Vec<ConditionInfo>
+    /// The keys of a Secret, never their values.
+    secret_keys: Vec<SecretKey>
+    events: Vec<RelatedEvent>
+    pod: PodExtras
+}

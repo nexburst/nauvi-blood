@@ -1,0 +1,16 @@
+namespace res
+
+test "a table is aligned and skips the metrics columns" { provide { std.sys.Clock.Live } {
+    let k = test_kind("", "Pod", "pods", [])
+    k.columns = columns_for(k.resource, [])
+    let rows: Vec<ResourceRow> = []
+    for r in [("b", "Running"), ("a", "Pending")] {
+        rows.push(ResourceRow { key: "ns/${r.0}", name: r.0.clone(), ns: "ns", created: 0, problem: "", status: r.1.clone()
+            cells: [r.0.clone(), "ns", "1/1", r.1.clone(), "0", "node", "", "", ""] })
+    }
+    let out = render_table(k, rows)
+    let lines = out.split("\n")
+    std.test.assert_eq("header", lines[0], "NAME  NAMESPACE  READY  STATUS   RESTARTS  NODE  AGE")
+    assert lines[1].starts_with("a     ns") && lines[2].starts_with("b     ns")
+    assert !out.contains("CPU") && !out.contains("QOS") && !out.contains("CONTROLLED")
+} }

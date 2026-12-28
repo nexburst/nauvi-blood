@@ -1,0 +1,229 @@
+/// The containers of a pod for the detail panel and `describe`: image, state, ports, probes,
+/// mounts and where the environment comes from. Secrets in commands are hidden.
+namespace res
+
+@derive(std.Json)
+pub struct PodExtras {
+    phase: str = ""
+    reason: str = ""
+    message: str = ""
+    node: str = ""
+    pod_ips: Vec<str> = []
+    host_ip: str = ""
+    qos_class: str = ""
+    priority_class: str = ""
+    service_account: str = ""
+    containers: Vec<ContainerDetail> = []
+    /// The containers that have logs: all but the ephemeral ones.
+    log_containers: Vec<LogContainer> = []
+}
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ContainerKind { Init, Regular, Ephemeral }
+
+@derive(Eq, std.Json)
+pub struct StateInfo {
+    /// `running`, `waiting`, `terminated` or `""`.
+    state: str = ""
+    reason: str = ""
+    message: str = ""
+    exit_code: i32 = 0
+    /// How long ago it started or ended.
+    since: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct PortInfo { name: str, port: i32, protocol: str }
+
+@derive(Eq, std.Json)
+pub struct ProbeInfo { kind: str, summary: str }
+
+@derive(Eq, std.Json)
+pub struct MountInfo {
+    name: str
+    path: str
+    sub_path: str
+    read_only: bool
+    /// What the volume is: `configmap web`.
+    source: str
+}
+
+/// `source`: `secret:name/key`, `configmap:..`, `field:..`, `resource:..`; empty for a plain value.
+@derive(Eq, std.Json)
+pub struct EnvInfo { name: str, source: str }
+
+@derive(std.Json)
+pub struct ContainerDetail {
+    name: str
+    kind: ContainerKind
+    image: str
+    image_id: str
+    command: Vec<str>
+    args: Vec<str>
+    /// Something in the command or arguments was hidden.
+    secrets_hidden: bool
+    state: StateInfo
+    last_state: StateInfo
+    ready: bool
+    restarts: i32
+    requests: Pairs
+    limits: Pairs
+    ports: Vec<PortInfo>
+    probes: Vec<ProbeInfo>
+    mounts: Vec<MountInfo>
+    env: Vec<EnvInfo>
+}
+
+fn small_int(n: i64) -> i32 { n.to_i32() }
+
+pub fn pod_extras(j: base.Json, pod: u32) -> PodExtras needs { std.sys.Clock } {
+    let spec = j.get(pod, "spec")
+    let status = j.get(pod, "status")
+    let volumes = j.get(spec, "volumes")
+    let containers: Vec<ContainerDetail> = []
+    let logs: Vec<LogContainer> = []
+    let lists: [(ContainerKind, str, str); 3] = [
+        (.Init, "initContainers", "initContainerStatuses"), (.Regular, "containers", "containerStatuses")
+        (.Ephemeral, "ephemeralContainers", "ephemeralContainerStatuses"),
+    ]
+    for l in lists {
+        for c in arr(j, spec, [l.1.clone()]) {
+            let d = container_detail(j, c, l.0, j.find(j.get(status, l.2), "name", j.text(c, ["name"])), volumes)
+            if l.0 != .Ephemeral { logs.push(LogContainer { name: d.name.clone(), init: l.0 == .Init }) }
+            containers.push(d)
+        }
+    }
+    let ips: Vec<str> = []
+    for i in arr(j, status, ["podIPs"]) { ips.push(j.text(i, ["ip"])) }
+    if ips.is_empty() && j.kind(j.get(status, "podIP")) == .Text { ips.push(j.text(status, ["podIP"])) }
+    PodExtras {
+        phase: j.text(status, ["phase"]), reason: j.text(status, ["reason"]), message: j.text(status, ["message"])
+        node: j.text(spec, ["nodeName"]), pod_ips: ips, host_ip: j.text(status, ["hostIP"]), qos_class: j.text(status, ["qosClass"])
+        priority_class: j.text(spec, ["priorityClassName"]), service_account: j.text(spec, ["serviceAccountName"]), containers, log_containers: logs
+    }
+}
+
+fn container_detail(j: base.Json, c: u32, kind: ContainerKind, st: u32, volumes: u32) -> ContainerDetail needs { std.sys.Clock } {
+    let (command, command_hidden) = mask_args(str_items(j, c, ["command"]))
+    let (args, args_hidden) = mask_args(str_items(j, c, ["args"]))
+    let ports: Vec<PortInfo> = []
+    for p in arr(j, c, ["ports"]) {
+        ports.push(PortInfo { name: j.text(p, ["name"]), port: small_int(j.int_or(p, ["containerPort"], 0)), protocol: first_of([j.text(p, ["protocol"]), "TCP"]) })
+    }
+    let probes: Vec<ProbeInfo> = []
+    for k in ["liveness", "readiness", "startup"] {
+        let p = j.get(c, "${k}Probe")
+        if j.has(p) { probes.push(ProbeInfo { kind: k.clone(), summary: probe_summary(j, p) }) }
+    }
+    let mounts: Vec<MountInfo> = []
+    for m in arr(j, c, ["volumeMounts"]) {
+        let name = j.text(m, ["name"])
+        mounts.push(MountInfo {
+            path: j.text(m, ["mountPath"]), sub_path: j.text(m, ["subPath"]), read_only: j.flag(m, ["readOnly"])
+            source: volume_source(j, j.find(volumes, "name", name)), name
+        })
+    }
+    ContainerDetail {
+        name: j.text(c, ["name"]), kind, image: j.text(c, ["image"]), image_id: j.text(st, ["imageID"]), command, args
+        secrets_hidden: command_hidden || args_hidden, state: state_info(j, j.get(st, "state")), last_state: state_info(j, j.get(st, "lastState"))
+        ready: j.flag(st, ["ready"]), restarts: small_int(j.int_or(st, ["restartCount"], 0)), requests: quantity_pairs(j, j.at(c, ["resources", "requests"]))
+        limits: quantity_pairs(j, j.at(c, ["resources", "limits"])), ports, probes, mounts, env: env_refs(j, c)
+    }
+}
+
+fn quantity_pairs(j: base.Json, n: u32) -> Pairs {
+    let items: Vec<(str, str)> = []
+    for x in tree_fields(j, n) { items.push((j.key(x), cell_text(j, x))) }
+    Pairs { items }
+}
+
+fn ago_of(t: str) -> str needs { std.sys.Clock } { if t.is_empty() { "" } else { age_text(t) } }
+
+/// `s`: the `state` or `lastState` of a container status.
+pub fn state_info(j: base.Json, s: u32) -> StateInfo needs { std.sys.Clock } {
+    if j.has(j.get(s, "running")) { return StateInfo { state: "running", since: ago_of(j.text(s, ["running", "startedAt"])) } }
+    let t = j.get(s, "terminated")
+    if j.has(t) {
+        return StateInfo {
+            state: "terminated", reason: j.text(t, ["reason"]), message: j.text(t, ["message"])
+            exit_code: small_int(j.int_or(t, ["exitCode"], 0)), since: ago_of(j.text(t, ["finishedAt"]))
+        }
+    }
+    let w = j.get(s, "waiting")
+    if j.has(w) { return StateInfo { state: "waiting", reason: j.text(w, ["reason"]), message: j.text(w, ["message"]) } }
+    StateInfo {}
+}
+
+/// `http-get :8080/healthz delay=0s timeout=1s period=10s #success=1 #failure=3`, like kubectl.
+pub fn probe_summary(j: base.Json, p: u32) -> str {
+    let http = j.get(p, "httpGet")
+    let tcp = j.get(p, "tcpSocket")
+    let grpc = j.get(p, "grpc")
+    let action = if j.has(http) {
+        let scheme = std.text.lower(j.text(http, ["scheme"]))
+        let prefix = if scheme.is_empty() || scheme == "http" { "" } else { "$scheme://" }
+        let path = if j.kind(j.get(http, "path")) == .Text { j.text(http, ["path"]) } else { "/" }
+        "http-get $prefix${j.text(http, ["host"])}:${cell_at(j, http, ["port"])}$path"
+    } else if j.has(tcp) { "tcp-socket ${j.text(tcp, ["host"])}:${cell_at(j, tcp, ["port"])}" } else if j.has(j.get(p, "exec")) {
+        "exec [${base.join(mask_args(str_items(j, p, ["exec", "command"])).0, " ")}]"
+    } else if j.has(grpc) {
+        let service = j.text(grpc, ["service"])
+        if service.is_empty() { "grpc :${cell_at(j, grpc, ["port"])}" } else { "grpc :${cell_at(j, grpc, ["port"])} $service" }
+    } else { "unknown" }
+    "$action delay=${j.int_or(p, ["initialDelaySeconds"], 0)}s timeout=${j.int_or(p, ["timeoutSeconds"], 1)}s period=${j.int_or(p, ["periodSeconds"], 10)}s #success=${j.int_or(p, ["successThreshold"], 1)} #failure=${j.int_or(p, ["failureThreshold"], 3)}"
+}
+
+/// Where the environment of the container `c` comes from; `envFrom` first, as `PREFIX*`.
+pub fn env_refs(j: base.Json, c: u32) -> Vec<EnvInfo> {
+    let out: Vec<EnvInfo> = []
+    for f in arr(j, c, ["envFrom"]) {
+        let source = if j.has(j.get(f, "secretRef")) { "secret:${j.text(f, ["secretRef", "name"])}" } else if j.has(j.get(f, "configMapRef")) {
+            "configmap:${j.text(f, ["configMapRef", "name"])}"
+        } else { "" }
+        out.push(EnvInfo { name: "${j.text(f, ["prefix"])}*", source })
+    }
+    for e in arr(j, c, ["env"]) {
+        let v = j.get(e, "valueFrom")
+        let secret = j.get(v, "secretKeyRef")
+        let config = j.get(v, "configMapKeyRef")
+        let source = if !j.has(v) { "" } else if j.has(secret) { "secret:${j.text(secret, ["name"])}/${j.text(secret, ["key"])}" } else if j.has(config) {
+            "configmap:${j.text(config, ["name"])}/${j.text(config, ["key"])}"
+        } else if j.has(j.get(v, "fieldRef")) { "field:${j.text(v, ["fieldRef", "fieldPath"])}" } else if j.has(j.get(v, "resourceFieldRef")) {
+            "resource:${j.text(v, ["resourceFieldRef", "resource"])}"
+        } else { "unknown" }
+        out.push(EnvInfo { name: j.text(e, ["name"]), source })
+    }
+    out
+}
+
+/// What a volume is: `secret tls`, `pvc data`, `emptyDir (memory)`.
+pub fn volume_source(j: base.Json, v: u32) -> str {
+    if j.has(j.get(v, "secret")) { return "secret ${j.text(v, ["secret", "secretName"])}".trim_end() }
+    if j.has(j.get(v, "configMap")) { return "configmap ${j.text(v, ["configMap", "name"])}" }
+    if j.has(j.get(v, "persistentVolumeClaim")) { return "pvc ${j.text(v, ["persistentVolumeClaim", "claimName"])}" }
+    if j.has(j.get(v, "projected")) { return projected_text(j, arr(j, v, ["projected", "sources"])) }
+    if j.has(j.get(v, "emptyDir")) {
+        let medium = j.text(v, ["emptyDir", "medium"])
+        return if medium.is_empty() { "emptyDir" } else { "emptyDir (${std.text.lower(medium)})" }
+    }
+    if j.has(j.get(v, "hostPath")) { return "hostPath ${j.text(v, ["hostPath", "path"])}" }
+    if j.has(j.get(v, "downwardAPI")) { return "downward API" }
+    if j.has(j.get(v, "csi")) { return "csi ${j.text(v, ["csi", "driver"])}" }
+    if j.has(j.get(v, "ephemeral")) { return "ephemeral pvc" }
+    if j.has(j.get(v, "nfs")) { return "nfs ${j.text(v, ["nfs", "server"])}:${j.text(v, ["nfs", "path"])}" }
+    if j.has(j.get(v, "image")) { return "image ${j.text(v, ["image", "reference"])}".trim_end() }
+    for x in tree_fields(j, v) { if j.has(x) && j.key(x) != "name" { return j.key(x) } }
+    ""
+}
+
+fn projected_text(j: base.Json, sources: [u32]) -> str {
+    let parts: Vec<str> = []
+    for s in sources {
+        if j.has(j.get(s, "serviceAccountToken")) { return "projected (service account token)" }
+        if j.has(j.get(s, "secret")) { parts.push("secret ${j.text(s, ["secret", "name"])}") } else if j.has(j.get(s, "configMap")) {
+            parts.push("configmap ${j.text(s, ["configMap", "name"])}")
+        } else if j.has(j.get(s, "downwardAPI")) { parts.push("downward API") } else if j.has(j.get(s, "clusterTrustBundle")) { parts.push("cluster trust bundle") }
+    }
+    if parts.is_empty() { "projected" } else { "projected (${base.join(parts, ", ")})" }
+}

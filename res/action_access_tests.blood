@@ -1,0 +1,62 @@
+namespace res
+
+fn described(r: ResourceRef, ns: str, id: str) -> str {
+    let out: Vec<str> = []
+    for p in permissions_for(r, ns, id) { out.push(p.describe()) }
+    base.join(out, "; ")
+}
+
+test "actions name the requests they need" {
+    let pod = test_ref("", "Pod", "pods", true)
+    let deploy = test_ref("apps", "Deployment", "deployments", true)
+    let node = test_ref("", "Node", "nodes", false)
+    let rows: Vec<(ResourceRef, str, str, str)> = [
+        (pod.clone(), "demo", "logs", "get pods/log in namespace demo"), (pod.clone(), "demo", "shell", "create pods/exec in namespace demo")
+        (pod.clone(), "demo", "attach", "create pods/attach in namespace demo"), (pod.clone(), "demo", "debug", "patch pods/ephemeralcontainers in namespace demo")
+        (pod.clone(), "demo", "edit", "patch pods in namespace demo"), (pod.clone(), "demo", "evict", "create pods/eviction in namespace demo")
+        (pod, "demo", "forceDelete", "delete pods in namespace demo")
+        (deploy.clone(), "team-a", "scale", "patch deployments/scale.apps in namespace team-a")
+        (deploy.clone(), "team-a", "restart", "patch deployments.apps in namespace team-a")
+        (deploy, "team-a", "logs", "list pods in namespace team-a; get pods/log in namespace team-a")
+        (test_ref("batch", "CronJob", "cronjobs", true), "x", "trigger", "create jobs.batch in namespace x")
+        (node.clone(), "", "cordon", "patch nodes"), (node.clone(), "", "drain", "patch nodes; create pods/eviction")
+        (node, "", "nodeShell", "create pods in namespace kube-system; create pods/exec in namespace kube-system")
+        (test_ref("", "Service", "services", true), "demo", "logs", ""), (test_ref("", "Service", "services", true), "demo", "nope", "")
+    ]
+    for r in rows { std.test.assert_eq("${r.0.kind} ${r.2}", described(r.0, r.1, r.2), r.3) }
+    assert denied_reason(perm("create", "", "pods", "exec", .Some("demo"))) == "Not allowed: you can't create pods/exec in namespace demo"
+}
+
+test "the cache keeps answers per verb, kind and namespace" {
+    let cache = AccessCache.new()
+    let p = perm("delete", "apps", "deployments", "", .Some("team-a"))
+    assert cache.get_at(p, 0) is .None
+    assert cache.put_at(0, p, false, 0)
+    assert cache.get_at(p, 5000) is .Some(false)
+    for q in [perm("delete", "apps", "deployments", "", .Some("demo")), perm("patch", "apps", "deployments", "", .Some("team-a"))
+        perm("delete", "apps", "statefulsets", "", .Some("team-a")), perm("delete", "apps", "deployments", "", .None)] {
+        std.test.assert_eq(q.describe(), cache.get_at(q, 0).is_none(), true)
+    }
+    assert cache.get_at(p, ACCESS_TTL_MS) is .None
+    // Stale answers go when another one comes in.
+    assert cache.put_at(0, perm("get", "", "pods", "log", .Some("b")), true, ACCESS_TTL_MS)
+    assert cache.len() == 1
+    // An answer asked for before a clear is dropped.
+    let asked = cache.generation()
+    cache.clear()
+    assert !cache.put_at(asked, p, false, 0) && cache.is_empty() && cache.get_at(p, 0) is .None
+    assert cache.put_at(cache.generation(), p, true, 0) && cache.get_at(p, 0) is .Some(true)
+}
+
+test "an action is denied by its first refused request" {
+    let out = access_decide(test_ref("", "Node", "nodes", false), "", ["drain", "cordon"]
+        [(perm("patch", "", "nodes", "", .None), true), (perm("create", "", "pods", "eviction", .None), false)])
+    assert !out[0].allowed && out[0].reason == "Not allowed: you can't create pods/eviction"
+    assert out[1].allowed && out[1].reason == ""
+}
+
+test "only a 403 is forbidden" {
+    let denied = kube.Error.Api { status: kube.Status { code: 403, reason: "Forbidden", message: "nope", body: "" } }
+    assert is_forbidden(denied) && is_forbidden(with_context("listing pods", denied))
+    assert !is_forbidden(kube.Error.Api { status: kube.Status { code: 404, reason: "", message: "nope", body: "" } }) && !is_forbidden(kube.said("connection refused"))
+}

@@ -1,0 +1,138 @@
+namespace res
+
+fn custom_col(id: str, source: CustomSource, value: str) -> CustomColumn {
+    CustomColumn { id: id.clone(), label: "Col $id", source, value: value.clone() }
+}
+
+/// The message custom_column_defs refuses the columns with.
+fn defs_error(r: ResourceRef, cols: [CustomColumn]) -> str { error_of(try custom_column_defs(r, cols)) }
+
+/// The cells of the custom columns, in order.
+fn custom_cells(r: ResourceRef, cols: [CustomColumn], object: str) -> Vec<str> needs { std.sys.Clock } {
+    let defs = custom_column_defs(r, cols) ?? []
+    let j = js(object)
+    make_row(r, defs, j, j.root()).cells
+}
+
+test "field paths are simple and say what is wrong" {
+    let segs = custom_path(".spec.containers[0].image")?
+    assert segs.len() == 4 && segs[2] is .Index(0) && segs[3] is .Field("image")
+    let rows: Vec<(str, str)> = [
+        (" .status.podIP ", ""), (".spec.priority-class_name", ""), ("", "Type a field path, for example .spec.priorityClassName.")
+        ("spec.x", "A field path starts with a dot"), (".", "A field name must follow the first dot")
+        (".spec..x", "A field name is missing after \".spec.\"."), (".spec.", "A field name is missing after \".spec.\".")
+        (".spec.containers[*]", "\"[*]\" is not supported"), (".a[?(@.b==1)]", "not supported"), (".a[0", "not closed")
+        (".metadata.labels.app/name", "\"/\" cannot be"), (".a b", "A space cannot be"), (".${"a".repeat(300)}", "too long")
+    ]
+    for r in rows {
+        let e = error_of(try check_field_path(r.0))
+        std.test.assert_eq("${r.0}: $e", if r.1.is_empty() { e.is_empty() } else { e.contains(r.1) }, true)
+    }
+}
+
+test "columns are checked" {
+    let pods = test_ref("", "Pod", "pods", true)
+    assert defs_error(pods, [custom_col("a", .Label, "app")]) == ""
+    let no_name = custom_col("a", .Label, "app")
+    no_name.label = "  "
+    assert error_of(try check_custom_column(no_name)) == "Give the column a name."
+    assert error_of(try check_custom_column(custom_col("a", .Annotation, ""))).starts_with("Type the annotation key")
+    assert error_of(try check_custom_column(custom_col("a", .Label, "a b"))) != ""
+    assert defs_error(pods, [custom_col("a", .Field, "spec")]).starts_with("Column \"Col a\": A field path starts")
+    let many: Vec<CustomColumn> = []
+    for i in 0..11 { many.push(custom_col("$i", .Label, "app")) }
+    assert defs_error(pods, many).contains("at most 10")
+    assert defs_error(pods, [custom_col("a", .Label, "x"), custom_col("a", .Label, "y")]) != ""
+}
+
+test "columns on Secrets never read their data" { provide { std.sys.Clock.Live } {
+    let secrets = test_ref("", "Secret", "secrets", true)
+    let refused = defs_error(secrets, [custom_col("a", .Field, ".data")])
+    assert refused.starts_with("Column \"Col a\": ")
+    for path in [".data.password", " .data.password ", ".data[0]", ".Data.password", ".DATA", ".stringData", ".stringData.token", ".stringdata.token",
+        ".metadata.annotations.kapp.k14s.io/original"] {
+        let e = defs_error(secrets, [custom_col("a", .Field, path)])
+        std.test.assert_eq(path, if path.contains("/") { !e.is_empty() } else { e == refused }, true)
+    }
+    for key in ["kubectl.kubernetes.io/last-applied-configuration", " kubectl.kubernetes.io/last-applied-configuration "
+        "Kubectl.Kubernetes.IO/Last-Applied-Configuration", "kapp.k14s.io/original"] {
+        std.test.assert_eq(key, defs_error(secrets, [custom_col("a", .Annotation, key)]), refused)
+    }
+    for path in [".", "$$.data", ".['data']", ".[\"data\"]", ".*", "data"] {
+        let e = defs_error(secrets, [custom_col("a", .Field, path)])
+        std.test.assert_eq("$path $e", !e.is_empty() && e != refused, true)
+    }
+    let data = [custom_col("d", .Field, ".data.x")]
+    assert defs_error(test_ref("", "ConfigMap", "configmaps", true), data) == ""
+    assert defs_error(test_ref("example.com", "Secret", "secrets", true), data) == ""
+    let object = r#"{"type": "Opaque", "metadata": {"name": "s", "namespace": "ns", "annotations": {"note": "plain text",
+          "copy": "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"password\":\"aHVudGVyMg==\"}}"},
+        "ownerReferences": [{"name": "owner"}]}, "data": {"password": "aHVudGVyMg=="}}"#
+    assert_texts("secret", custom_cells(secrets, [custom_col("t", .Field, ".type"), custom_col("m", .Field, ".metadata")
+        custom_col("i", .Field, ".immutable"), custom_col("o", .Field, ".metadata.ownerReferences[0].name"), custom_col("n", .Annotation, "note")
+        custom_col("j", .Annotation, "copy"), custom_col("l", .Label, "kubectl.kubernetes.io/last-applied-configuration")], object)
+        ["Opaque", "{…}", "", "owner", "plain text", "{…}", ""])
+    assert custom_cells(test_ref("", "ConfigMap", "configmaps", true), [custom_col("j", .Annotation, "copy")], object)[0].starts_with("{\"apiVersion\"")
+} }
+
+const TEST_B64: str = "YXBpVmVyc2lvbjogdjEKa2luZDogU2VjcmV0Cm1ldGFkYXRhOgogIG5hbWU6IHMKZGF0YToKICBwYXNzd29yZDogYUhWdWRHVnlNZz09Cg=="
+
+test "long or multi-line annotations on Secrets are hidden" { provide { std.sys.Clock.Live } {
+    let at_max = "r".repeat(63)
+    let wide = "é".repeat(63)
+    let object = r#"{"metadata": {"annotations": {"owner": "team-blue", "revision": "  42  ", "at-max": "MAX", "wide": "WIDE", "empty": "",
+        "yaml": "apiVersion: v1\nkind: Secret\ndata:\n  password: aHVudGVyMg==\n", "b64": "B64", "over": "MAXx", "two": "a\r\nb"}}}"#
+        .replace("MAX", at_max).replace("WIDE", wide).replace("B64", TEST_B64)
+    let cols: Vec<CustomColumn> = []
+    for k in ["owner", "revision", "at-max", "wide", "empty", "yaml", "b64", "over", "two"] { cols.push(custom_col(k, .Annotation, k)) }
+    let hidden = SECRET_ANNOTATION_HIDDEN
+    assert_texts("secret", custom_cells(test_ref("", "Secret", "secrets", true), cols, object), ["team-blue", "42", at_max, wide, "", hidden.clone(), hidden.clone(), hidden.clone(), hidden])
+    for r in [test_ref("", "ConfigMap", "configmaps", true), test_ref("example.com", "Secret", "secrets", true)] {
+        let cells = custom_cells(r, cols, object)
+        assert cells[5].starts_with("apiVersion: v1 kind: Secret") && cells[6] == TEST_B64 && cells[8] == "a b"
+    }
+} }
+
+test "annotation field paths on Secrets are checked like annotations" { provide { std.sys.Clock.Live } {
+    let object = r#"{"metadata": {"annotations": {"owner": "team-blue", "list": "[1, 2]", "b64": "B64",
+        "backup": "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"password\":\"aHVudGVyMg==\"}}",
+        "yaml": "apiVersion: v1\nkind: Secret\ndata:\n  password: aHVudGVyMg==\n"}}}"#.replace("B64", TEST_B64)
+    let cols: Vec<CustomColumn> = []
+    for p in [".metadata.annotations.owner", ".metadata.annotations.backup", " .metadata.annotations.yaml ", ".metadata.annotations.b64"
+        ".metadata.annotations.list", ".metadata.annotations", ".metadata.annotations.missing", ".metadata.annotations.backup[0]"] {
+        cols.push(custom_col("${cols.len()}", .Field, p))
+    }
+    assert_texts("secret", custom_cells(test_ref("", "Secret", "secrets", true), cols, object)
+        ["team-blue", "{…}", SECRET_ANNOTATION_HIDDEN, SECRET_ANNOTATION_HIDDEN, "{…}", "{…}", "", ""])
+    let cells = custom_cells(test_ref("", "ConfigMap", "configmaps", true), cols, object)
+    assert cells[1].starts_with("{\"apiVersion\"") && cells[3] == TEST_B64
+} }
+
+test "cells come from labels, annotations and paths" { provide { std.sys.Clock.Live } {
+    let pods = test_ref("", "Pod", "pods", true)
+    let cols = [custom_col("v", .Label, "app.kubernetes.io/version"), custom_col("n", .Annotation, "note"), custom_col("ip", .Field, ".status.podIP")
+        custom_col("img", .Field, ".spec.containers[1].image"), custom_col("none", .Field, ".spec.nothing[3]")
+        custom_col("obj", .Field, ".spec.containers[0].ports"), custom_col("m", .Field, ".metadata"), custom_col("s", .Field, ".spec.containers")
+        custom_col("f", .Field, ".metadata.finalizers")]
+    let object = r#"{"metadata": {"name": "p", "finalizers": ["a/b", "c/d"], "labels": {"app.kubernetes.io/version": "1.2.3"},
+        "annotations": {"note": "line one\nline two XX"}}, "spec": {"containers": [{"name": "a", "image": "a:1", "ports": [{"containerPort": 80}]},
+        {"name": "b", "image": "b:2"}]}, "status": {"podIP": "10.0.0.7"}}"#.replace("XX", "x".repeat(400))
+    let cells = custom_cells(pods, cols, object)
+    assert cells[1].starts_with("line one line two x") && base.chars_len(cells[1]) == MAX_CUSTOM_VALUE + 1
+    cells[1] = "note"
+    assert_texts("cells", cells, ["1.2.3", "note", "10.0.0.7", "b:2", "", "[1 item]", "{…}", "[2 items]", "a/b,c/d"])
+    let defs = custom_column_defs(pods, cols)?
+    assert defs[0].key == "custom:v" && defs[0].label == "Col v"
+} }
+
+test "objects and lists are summed up, not serialized" {
+    let rows: Vec<(str, str)> = [
+        (r#"{"a": {"b": [1, 2]}}"#, "{…}"), ("{}", "{}"), (r#"[{"a": 1}, {"b": 2}, [3]]"#, "[3 items]"), (r#"[{"a": 1}]"#, "[1 item]")
+        (r#"["x", 2, true, null]"#, "x,2,true,"), ("[]", ""), ("7", "7")
+    ]
+    for r in rows { let j = js(r.0); std.test.assert_eq(r.0, custom_summary(j, j.root()), r.1) }
+    let long: Vec<str> = []
+    for i in 0..10_000 { long.push("\"item-$i\"") }
+    let j = js("[${base.join(long, ",")}]")
+    assert custom_summary(j, j.root()).len() < MAX_CUSTOM_VALUE + 20
+}

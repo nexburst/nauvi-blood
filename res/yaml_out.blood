@@ -1,0 +1,344 @@
+/// JSON values as YAML text, byte for byte what serde_yaml (libyaml's emitter: block style, no
+/// line width, unicode as it is) writes.
+namespace res
+
+priv struct YamlOut {
+    out: std.bytes.Bytes
+    column: i64 = 0
+    /// Whether the last character was whitespace or an indicator that needs none after it.
+    white: bool = true
+    /// Whether the line holds only indentation and indicators so far.
+    indention: bool = true
+}
+
+priv enum YamlStyle { Plain, Single, Double, Literal }
+
+/// `serde_yaml::to_string` of the node; the fields of the root object `apiVersion`, `kind` and
+/// `metadata` come first when `ordered`.
+pub fn yaml_of(j: base.Json, n: u32, ordered: bool) -> str {
+    let w = YamlOut { out: std.bytes.Bytes.new() }
+    let fields: Vec<u32> = []
+    if ordered {
+        let all = tree_fields(j, n)
+        for k in ["apiVersion", "kind", "metadata"] { for x in all { if j.key(x) == k { fields.push(x) } } }
+        for x in all {
+            let k = j.key(x)
+            if k != "apiVersion" && k != "kind" && k != "metadata" { fields.push(x) }
+        }
+    } else { fields = tree_fields(j, n) }
+    yaml_node(mut w, j, n, fields, -1, false)
+    yaml_indent(mut w, 0)
+    w.out.into_str_lossy()
+}
+
+/// An object as `nauvi yaml` prints it.
+pub fn to_yaml(v: std.json.Value) -> str {
+    let j = base.Json.of(v)
+    yaml_of(j, j.root(), true)
+}
+
+fn yaml_put(mut w: YamlOut, s: str) {
+    w.out.push_str(s)
+    w.column = w.column + base.chars_len(s).to_i64()
+}
+
+fn yaml_break(mut w: YamlOut) {
+    w.out.push_byte(10)
+    w.column = 0
+}
+
+fn yaml_indent(mut w: YamlOut, indent: i64) {
+    if !w.indention || w.column > indent || (w.column == indent && !w.white) { yaml_break(mut w) }
+    while w.column < indent { yaml_put(mut w, " ") }
+    w.white = true
+    w.indention = true
+}
+
+fn yaml_indicator(mut w: YamlOut, s: str, need_space: bool, white: bool, indention: bool) {
+    if need_space && !w.white { yaml_put(mut w, " ") }
+    yaml_put(mut w, s)
+    w.white = white
+    w.indention = w.indention && indention
+}
+
+/// `fields` are those of an object, in the order to write; `indent` is -1 at the root.
+fn yaml_node(mut w: YamlOut, j: base.Json, n: u32, fields: Vec<u32>, indent: i64, in_map: bool) {
+    match j.kind(n) {
+        .List => {
+            if j.len(n) == 0 {
+                yaml_indicator(mut w, "[", true, true, false)
+                yaml_indicator(mut w, "]", false, false, false)
+                return
+            }
+            let inner = if indent < 0 { 0 } else if in_map && !w.indention { indent } else { indent + 2 }
+            for x in j.items(n) {
+                yaml_indent(mut w, inner)
+                yaml_indicator(mut w, "-", true, false, true)
+                yaml_node(mut w, j, x, tree_fields(j, x), inner, false)
+            }
+        }
+        .Object => {
+            if fields.is_empty() {
+                yaml_indicator(mut w, "{", true, true, false)
+                yaml_indicator(mut w, "}", false, false, false)
+                return
+            }
+            let inner = if indent < 0 { 0 } else { indent + 2 }
+            for x in fields {
+                yaml_indent(mut w, inner)
+                let key = j.key(x)
+                let look = YamlLook.of(key)
+                if !look.multiline && key.len() <= 128 {
+                    yaml_scalar(mut w, key, yaml_string_style(key, look, true), inner)
+                    yaml_indicator(mut w, ":", false, false, false)
+                } else {
+                    yaml_indicator(mut w, "?", true, false, true)
+                    yaml_scalar(mut w, key, yaml_string_style(key, look, false), inner)
+                    yaml_indent(mut w, inner)
+                    yaml_indicator(mut w, ":", true, false, true)
+                }
+                yaml_node(mut w, j, x, tree_fields(j, x), inner, true)
+            }
+        }
+        .Text => {
+            let s = j.str_of(n)
+            yaml_scalar(mut w, s, yaml_string_style(s, YamlLook.of(s), false), indent)
+        }
+        .Number => yaml_scalar(mut w, tree_number(j.raw(n), false), .Plain, indent)
+        .Bool => yaml_scalar(mut w, std.text.from_utf8_lossy(j.raw(n)), .Plain, indent)
+        .Missing | .Null => yaml_scalar(mut w, "null", .Plain, indent)
+    }
+}
+
+/// What libyaml's analysis of a scalar allows.
+@derive(Copy)
+priv struct YamlLook { multiline: bool = false, plain: bool = true, single: bool = true, block: bool = true }
+
+fn yaml_break_char(c: u32) -> bool { c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+fn yaml_blank(c: u32) -> bool { c == 32 || c == 9 || c == 0 || yaml_break_char(c) }
+
+fn yaml_printable(c: u32) -> bool {
+    c == 10 || (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c != 0xfeff && c != 0xfffe && c != 0xffff)
+}
+
+fn YamlLook.of(s: str) -> YamlLook {
+    if s.is_empty() { return YamlLook { block: false } }
+    let cs = txt_chars(s)
+    let last = cs.len() - 1
+    let bad = s.starts_with("---") || s.starts_with("...")
+    let special = false
+    let breaks = false
+    let break_space = false
+    let space_break = false
+    let was_space = false
+    let was_break = false
+    let after_blank = true
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let next_blank = i == last || yaml_blank(cs[i + 1])
+        if i == 0 {
+            if c < 128 && "#,[]{}&*!|>'\"%@`".contains(txt_char(c)) { bad = true }
+            if (c == 63 || c == 58 || c == 45) && next_blank { bad = true }
+        } else {
+            if c == 58 && next_blank { bad = true }
+            if c == 35 && after_blank { bad = true }
+        }
+        if !yaml_printable(c) { special = true }
+        let is_break = yaml_break_char(c)
+        if is_break { breaks = true }
+        if c == 32 {
+            if was_break { break_space = true }
+            was_space = true
+            was_break = false
+        } else if is_break {
+            if was_space { space_break = true }
+            was_space = false
+            was_break = true
+        } else {
+            was_space = false
+            was_break = false
+        }
+        after_blank = yaml_blank(c)
+    }
+    let first_edge = cs[0] == 32 || yaml_break_char(cs[0])
+    let last_edge = cs[last] == 32 || yaml_break_char(cs[last])
+    let broken = space_break || special
+    YamlLook {
+        multiline: breaks
+        plain: !(first_edge || last_edge || break_space || broken || breaks || bad)
+        single: !(break_space || broken)
+        block: !(cs[last] == 32 || broken)
+    }
+}
+
+fn yaml_string_style(s: str, look: YamlLook, key: bool) -> YamlStyle {
+    if s.contains("\n") { return if look.block && !key { .Literal } else { .Double } }
+    if look.plain && !s.is_empty() && !yaml_not_text(s) { return .Plain }
+    if look.single { .Single } else { .Double }
+}
+
+/// Whether a plain `s` would be read as something else than text.
+priv fn yaml_not_text(s: str) -> bool {
+    if s.is_empty() { return true }
+    let words = ["null", "Null", "NULL", "~", "true", "True", "TRUE", "false", "False", "FALSE"]
+    for w in words { if s == w { return true } }
+    let c = s.byte(0)
+    // Every number starts with one of these.
+    if !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
+        // Rust's float parser also knows `inf` and `nan`, which are then not finite.
+        return false
+    }
+    let signed = c == 43 || c == 45
+    let bare = if signed { txt_from(s, 1) } else { s.clone() }
+    if bare.is_empty() { return false }
+    if bare == ".inf" || bare == ".Inf" || bare == ".INF" { return true }
+    if !signed && (s == ".nan" || s == ".NaN" || s == ".NAN") { return true }
+    let b = bare.byte(0)
+    if b == 43 || b == 45 { return false }
+    if yaml_digits(bare, 0, 10) == bare.len() { return true }
+    // Hexadecimal and the like up to 128 bits.
+    for (prefix, radix, bits) in [("0x", 16u32, 4u64), ("0o", 8u32, 3u64), ("0b", 2u32, 1u64)] {
+        if bare.starts_with(prefix) {
+            if bare.len() == 2 || yaml_digits(bare, 2, radix) != bare.len() { return false }
+            return yaml_fits_128(txt_from(bare, 2), bits, c == 45)
+        }
+    }
+    yaml_float(bare)
+}
+
+fn yaml_digits(s: str, from: u64, radix: u32) -> u64 {
+    let i = from
+    while i < s.len() {
+        match std.enc.hex_nibble(s.byte(i)) {
+            .Some(d) if d.to_u32() < radix => i = i + 1
+            _ => return i
+        }
+    }
+    i
+}
+
+fn yaml_fits_128(digits: str, bits: u64, negative: bool) -> bool {
+    let i: u64 = 0
+    while i < digits.len() && digits.byte(i) == 48 { i = i + 1 }
+    if i == digits.len() { return true }
+    let top = (std.enc.hex_nibble(digits.byte(i)) ?? 0).to_u64()
+    let size: u64 = if top >= 8 { 4 } else if top >= 4 { 3 } else if top >= 2 { 2 } else { 1 }
+    let total = size + (digits.len() - i - 1) * bits
+    if !negative { return total <= 128 }
+    if total != 128 { return total < 128 }
+    // Only -2^127.
+    if top != 8 && !(bits == 1 && top == 1) && !(bits == 3 && top == 2) { return false }
+    let k = i + 1
+    while k < digits.len() { if digits.byte(k) != 48 { return false }; k = k + 1 }
+    true
+}
+
+/// Rust's `f64::from_str` on text without a sign, when finite.
+fn yaml_float(s: str) -> bool {
+    let whole = yaml_digits(s, 0, 10)
+    let i = whole
+    let some = whole > 0
+    if i < s.len() && s.byte(i) == 46 {
+        let f = yaml_digits(s, i + 1, 10)
+        some = some || f > i + 1
+        i = f
+    }
+    if !some { return false }
+    if i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+        i = i + 1
+        if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i = i + 1 }
+        let e = yaml_digits(s, i, 10)
+        if e == i { return false }
+        i = e
+    }
+    if i != s.len() { return false }
+    let canon = if s.starts_with(".") { "0$s" } else { s.clone() }
+    canon = canon.replace(".e", ".0e").replace(".E", ".0E")
+    if canon.ends_with(".") { canon.push("0") }
+    (try { std.num.parse_f64(canon)?.is_finite() } catch { _ => false })
+}
+
+fn yaml_scalar(mut w: YamlOut, s: str, style: YamlStyle, outer: i64) {
+    let indent = if outer < 0 { 2 } else { outer + 2 }
+    match style {
+        .Plain => {
+            if !w.white && !s.is_empty() { yaml_put(mut w, " ") }
+            yaml_put(mut w, s)
+            w.white = false
+            w.indention = false
+        }
+        .Single => {
+            yaml_indicator(mut w, "'", true, false, false)
+            let breaks = false
+            for c in txt_chars(s) {
+                if yaml_break_char(c) {
+                    if !breaks && c == 10 { yaml_break(mut w) }
+                    yaml_put(mut w, txt_char(c))
+                    w.column = 0
+                    w.indention = true
+                    breaks = true
+                } else {
+                    if breaks && c != 32 { yaml_indent(mut w, indent) }
+                    if c == 39 { yaml_put(mut w, "'") }
+                    yaml_put(mut w, txt_char(c))
+                    if c != 32 {
+                        w.indention = false
+                        breaks = false
+                    }
+                }
+            }
+            if breaks { yaml_indent(mut w, indent) }
+            yaml_indicator(mut w, "'", false, false, false)
+            w.white = false
+            w.indention = false
+        }
+        .Double => {
+            yaml_indicator(mut w, "\"", true, false, false)
+            for c in txt_chars(s) {
+                if yaml_printable(c) && !yaml_break_char(c) && c != 34 && c != 92 {
+                    yaml_put(mut w, txt_char(c))
+                } else { yaml_put(mut w, yaml_escape(c)) }
+            }
+            yaml_indicator(mut w, "\"", false, false, false)
+            w.white = false
+            w.indention = false
+        }
+        .Literal => {
+            yaml_indicator(mut w, "|", true, false, false)
+            let cs = txt_chars(s)
+            if cs[0] == 32 || yaml_break_char(cs[0]) { yaml_put(mut w, "2") }
+            let len = cs.len()
+            if !yaml_break_char(cs[len - 1]) { yaml_put(mut w, "-") } else if len == 1 || yaml_break_char(cs[len - 2]) { yaml_put(mut w, "+") }
+            yaml_break(mut w)
+            w.indention = true
+            w.white = true
+            let breaks = true
+            for c in cs {
+                if yaml_break_char(c) {
+                    yaml_put(mut w, txt_char(c))
+                    w.column = 0
+                    w.indention = true
+                    breaks = true
+                } else {
+                    if breaks { yaml_indent(mut w, indent) }
+                    yaml_put(mut w, txt_char(c))
+                    w.indention = false
+                    breaks = false
+                }
+            }
+        }
+    }
+}
+
+fn yaml_escape(c: u32) -> str {
+    match c {
+        0 => "\\0", 7 => "\\a", 8 => "\\b", 9 => "\\t", 10 => "\\n", 11 => "\\v", 12 => "\\f", 13 => "\\r"
+        27 => "\\e", 34 => "\\\"", 92 => "\\\\", 0x85 => "\\N", 0xa0 => "\\_", 0x2028 => "\\L", 0x2029 => "\\P"
+        _ => {
+            let out = if c <= 0xff { "\\x" } else if c <= 0xffff { "\\u" } else { "\\U" }
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), if c <= 0xff { 2 } else if c <= 0xffff { 4 } else { 8 })
+            out
+        }
+    }
+}

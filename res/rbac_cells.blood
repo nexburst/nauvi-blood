@@ -1,0 +1,62 @@
+/// The cells of role bindings, device claims and CRDs.
+namespace res
+
+priv fn role_ref(j: base.Json, n: u32) -> str {
+    let name = cell_at(j, n, ["roleRef", "name"])
+    if name.is_empty() { "" } else { "${cell_at(j, n, ["roleRef", "kind"])}/$name" }
+}
+
+/// The namespace of a subject; its binding's when it names none.
+priv fn subject_namespace(j: base.Json, subject: u32, binding: u32) -> str {
+    first_of([j.text(subject, ["namespace"]), j.text(binding, ["metadata", "namespace"])])
+}
+
+priv fn subjects_cell(j: base.Json, n: u32) -> str {
+    let out: Vec<str> = []
+    for s in arr(j, n, ["subjects"]) {
+        let kind = j.text(s, ["kind"])
+        let name = j.text(s, ["name"])
+        out.push(if kind == "ServiceAccount" { "$kind:${subject_namespace(j, s, n)}/$name" } else { "$kind:$name" })
+    }
+    abbreviate(out)
+}
+
+/// The first three, and how many more.
+priv fn abbreviate(items: [str]) -> str {
+    let out = ""
+    for i in 0..std.num.min(items.len(), 3) {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    if items.len() > 3 { out.push(" +${items.len() - 3} more") }
+    out
+}
+
+priv fn claim_state(j: base.Json, n: u32) -> str {
+    if is_deleting(j, n) { return "Deleting" }
+    if !arr(j, n, ["status", "reservedFor"]).is_empty() { return "Reserved" }
+    if j.at(n, ["status", "allocation"]) != base.NONE { "Allocated" } else { "Pending" }
+}
+
+priv fn reserved_for(j: base.Json, n: u32) -> str {
+    let out: Vec<str> = []
+    for r in arr(j, n, ["status", "reservedFor"]) { out.push("${cell_at(j, r, ["resource"])}/${cell_at(j, r, ["name"])}") }
+    abbreviate(out)
+}
+
+priv fn template_requests(j: base.Json, n: u32) -> str {
+    let out: Vec<str> = []
+    for r in arr(j, n, ["spec", "spec", "devices", "requests"]) {
+        let name = cell_at(j, r, ["name"])
+        let class = first_of([cell_at(j, r, ["exactly", "deviceClassName"]), cell_at(j, r, ["deviceClassName"])])
+        out.push(if class.is_empty() { name } else { "$name ($class)" })
+    }
+    abbreviate(out)
+}
+
+/// The served versions of a CustomResourceDefinition.
+priv fn served_versions(j: base.Json, n: u32) -> str {
+    let out: Vec<str> = []
+    for v in arr(j, n, ["spec", "versions"]) { if j.flag(v, ["served"]) { out.push(j.text(v, ["name"])) } }
+    base.join(out, ",")
+}

@@ -1,0 +1,25 @@
+namespace res
+
+test "containers and their states" {
+    let one = r#"{"spec": {"containers": [{"name": "a"}]}, "status": {"containerStatuses": [{"name": "a", "state": STATE}]}}"#
+    let ended = one.replace("STATE", r#"{"terminated": STATE}"#)
+    let rows: Vec<(str, str)> = [
+        (r#"{"spec": {"initContainers": [{"name": "setup"}, {"name": "proxy", "restartPolicy": "Always"}],
+            "containers": [{"name": "app"}, {"name": "sidecar"}, {"name": "slow"}, {"name": "new"}]},
+          "status": {"initContainerStatuses": [{"name": "setup", "ready": false, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}},
+              {"name": "proxy", "ready": true, "state": {"running": {}}}],
+            "containerStatuses": [{"name": "sidecar", "ready": false, "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off"}}},
+              {"name": "app", "ready": true, "state": {"running": {}}}, {"name": "slow", "ready": false, "state": {"running": {}}}]}}"#,
+            "init:setup=done init:proxy=ready app=ready sidecar=waiting:CrashLoopBackOff slow=running new=unknown")
+        (ended.replace("STATE", r#"{"exitCode": 1, "reason": "Error"}"#), "a=failed:Error:1")
+        (ended.replace("STATE", r#"{"exitCode": 0, "reason": "OOMKilled"}"#), "a=failed:OOMKilled:0")
+        (ended.replace("STATE", r#"{"exitCode": 2}"#), "a=failed::2")
+        (ended.replace("STATE", r#"{"exitCode": 0}"#), "a=done")
+        (ended.replace("STATE", r#"{"exitCode": 0, "reason": "Completed"}"#), "a=done")
+        (ended.replace("STATE", r#"{"exitCode": 0, "reason": "Evicted"}"#), "a=done:Evicted")
+        ("{}", ""), (r#"{"spec": {"containers": [{"name": "a"}]}}"#, "a=unknown")
+        (one.replace("STATE", r#"{"waiting": {}}"#), "a=waiting")
+        (one.replace("STATE", "{\"waiting\": {\"reason\": \"Bad reason: with=spaces,\u{202e}and more\"}}"), "a=waiting:Badreasonwithspacesandmore")
+    ]
+    for r in rows { let j = js(r.0); std.test.assert_eq(r.0, pod_containers(j, j.root()), r.1) }
+}
