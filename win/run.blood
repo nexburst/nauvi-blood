@@ -291,7 +291,7 @@ fn described(s: ui.Scene<Root>, id: ui.Id) -> str {
     if id.is_none() { return "" }
     let node = s.slab.v.decl.find(id) ?? return ""
     for m in s.slab.v.decl.marks {
-        if m.node == node && m.value_len > 0 {
+        if m.node == node && m.value_len > 0 && m.extra != ui.engine.MARK_PANE_TITLE {
             let at = m.value_at.to_u64()
             return std.text.from_utf8_lossy(s.slab.v.decl.bytes.view_of()[at..at + m.value_len.to_u64()])
         }
