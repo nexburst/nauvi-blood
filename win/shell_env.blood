@@ -1,0 +1,127 @@
+/// The login shell's environment, when the app starts from the Dock, Finder or a launcher.
+///
+/// Such apps do not get what the shell's rc files set up: on macOS `PATH` is launchd's, so credential
+/// plugins like `aws` or `kubelogin` are not found and a `KUBECONFIG` exported in `~/.zshrc` is not
+/// seen. The login shell is run once, and `PATH` (merged) and a few variables are taken from it. Not on
+/// Windows, not from a terminal, and not with `NAUVI_NO_SHELL_ENV`.
+namespace win
+
+priv shareable extern service SetEnv {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+}
+
+/// Printed around the environment: what the rc files print does not count.
+const ENV_START: str = "__NAUVI_ENV_START__"
+const ENV_END: str = "__NAUVI_ENV_END__"
+/// Taken when the app does not have them.
+const TAKEN: [str; 14] = [
+    "KUBECONFIG", "KUBECACHEDIR", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+    "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT", "USE_GKE_GCLOUD_AUTH_PLUGIN", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR", "DIGITALOCEAN_ACCESS_TOKEN",
+]
+
+/// Before any other thread starts: it changes the environment of the process. What goes wrong is left out.
+fn import_shell_env() needs { SetEnv, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.os.windows() || std.sys.Env.var("NAUVI_NO_SHELL_ENV").is_some() || std.sys.Stdio.is_tty(0) { return }
+    let sh = std.sys.Env.var_non_empty("SHELL") ?? if std.os.macos() { "/bin/zsh" } else { "/bin/bash" }
+    if !(std.sys.Fs.exists(sh) ?? false) { sh = "/bin/sh" }
+    let theirs = shell_vars(captured(sh, ["-ilc", env_script()], 3_000))
+    provide { std.mem.Arena } { for (k, x) in env_changes(std.sys.Env.vars(), theirs) { put_env(k, x) } }
+}
+
+fn put_env(k: str, x: str) needs { SetEnv, std.mem.Arena } {
+    if (try std.ffi.CStr.from_str(k)) is .Ok(a) && (try std.ffi.CStr.from_str(x)) is .Ok(b) { let _ = SetEnv.setenv(a, b, 1) }
+}
+
+/// For sh, bash, zsh, fish and csh; plain `env` where it has no `-0`.
+fn env_script() -> str { "printf '%s' $ENV_START; env -0 2>/dev/null || env; printf '%s' $ENV_END" }
+
+/// What it prints up to the end mark; empty when that takes too long. It is stopped then.
+fn captured(program: str, args: Vec<str>, ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let child = (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok() ?? return ""
+    let out = std.bytes.Bytes.new()
+    let end = std.bytes.of_str(ENV_END)
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let whole = false
+    while !whole && std.sys.Clock.now() < until {
+        match try child.read_stdout_within(mut out, 50_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if !(e.kind is .TimedOut) { break }
+        }
+        let got = out.view_of()
+        whole = std.bytes.find(got, 0, got.len(), end) < got.len()
+    }
+    child.abort()
+    if whole { std.text.from_utf8_lossy(out.view_of()) } else { "" }
+}
+
+fn shell_vars(said: str) -> Vec<(str, str)> {
+    let from = (try said.find(ENV_START)).ok() ?? return []
+    let rest = said[from + ENV_START.len()..].clone()
+    let to = (try rest.find(ENV_END)).ok() ?? return []
+    let body = rest[..to].clone()
+    let out: Vec<(str, str)> = []
+    for x in body.split(if body.contains("\0") { "\0" } else { "\n" }) {
+        let i = (try x.find("=")).ok() ?? continue
+        if is_name(x[..i].clone()) { out.push((x[..i].clone(), x[i + 1..].clone())) }
+    }
+    out
+}
+
+fn is_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b == 95 || (b | 32) >= 97 && (b | 32) <= 122 || i > 0 && b >= 48 && b <= 57) { return false }
+    }
+    !s.is_empty()
+}
+
+/// `PATH` becomes the shell's folders in its order, then those only the app has.
+fn env_changes(ours: Vec<(str, str)>, theirs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if env_of(theirs, "PATH") is .Some(p) {
+        let now = env_of(ours, "PATH") ?? ""
+        let dirs: Vec<str> = []
+        let all = ""
+        for x in "$p:$now".split(":") { if !x.is_empty() && !dirs.contains(x) { all.push(if dirs.is_empty() { x.clone() } else { ":$x" }); dirs.push(x.clone()) } }
+        if all != now { out.push(("PATH", all)) }
+    }
+    for k in TAKEN { if env_of(ours, k).is_none() && env_of(theirs, k) is .Some(x) { out.push((k.clone(), x)) } }
+    out
+}
+
+fn env_of(all: Vec<(str, str)>, k: str) -> Option<str> {
+    for (a, x) in all { if a == k { return .Some(x.clone()) } }
+    .None
+}
+
+fn wrap(s: str) -> str { "motd noise\n$ENV_START$s${ENV_END}logout\n" }
+
+test "the environment between the marks is read" {
+    let a = shell_vars(wrap("PATH=/opt/homebrew/bin:/usr/bin\0KUBECONFIG=/k/a:/k/b\0MULTI=line1\nline2\0"))
+    assert env_of(a, "PATH") == .Some("/opt/homebrew/bin:/usr/bin") && env_of(a, "KUBECONFIG") == .Some("/k/a:/k/b") && env_of(a, "MULTI") == .Some("line1\nline2")
+    let b = shell_vars(wrap("PATH=/usr/bin\nAWS_PROFILE=dev\n"))
+    assert env_of(b, "PATH") == .Some("/usr/bin") && env_of(b, "AWS_PROFILE") == .Some("dev")
+    for bad in ["", "no marks", "${ENV_START}no end mark", wrap("just text\0=nokey\0001BAD=x\0")] { assert shell_vars(bad).is_empty() }
+    assert shell_vars(wrap("junk\0GOOD=1\0")).len() == 1
+}
+
+test "the shell's PATH comes first and only what is missing is taken" {
+    let ours = [("PATH", "/usr/bin:/bin:/app/bin"), ("AWS_PROFILE", "from-launcher")].to_vec()
+    let theirs = [("PATH", "/opt/homebrew/bin:/usr/bin:/bin"), ("AWS_PROFILE", "from-shell"), ("KUBECONFIG", "/home/u/.kube/a"), ("SECRET_TOKEN", "not taken")].to_vec()
+    assert env_changes(ours, theirs) == [("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/app/bin"), ("KUBECONFIG", "/home/u/.kube/a")]
+}
+
+test "a shell is asked, and given up on when it hangs" { provide { std.sys.Host } {
+    // Without the user's rc files.
+    assert env_of(shell_vars(captured("/bin/sh", ["-c", env_script()], 5_000)), "PATH").is_some()
+    let t = std.sys.Clock.now()
+    assert captured("/bin/sh", ["-c", "sleep 10"], 200) == "" && std.sys.Clock.now() < t + 5_000_000_000
+} }
+
+test "what is set is seen by the app and by what it runs" { provide { std.sys.Host, SetEnv, std.mem.Arena } {
+    put_env("NAUVI_TEST_PUT", "a b=c")
+    assert std.sys.Env.var("NAUVI_TEST_PUT") == .Some("a b=c")
+    assert env_of(shell_vars(captured("/bin/sh", ["-c", env_script()], 5_000)), "NAUVI_TEST_PUT") == .Some("a b=c")
+} }

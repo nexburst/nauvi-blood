@@ -1,0 +1,44 @@
+namespace prefs
+
+test "a notification: its time, its object and where it opens" {
+    // 2026-11-16 09:05:03 UTC.
+    let at = 1_794_819_903_000i64
+    let c = front.Ctx { cluster: "kind", now_ms: at + 9 * 3_600_000 }
+    c.kinds = [res.ResourceKind { resource: ref_of("Pod"), id: "v1/pods", label: "Pods", category: .Workloads, crd: false, verbs: [], short_names: [], columns: [], actions: [] }]
+    assert note_time(c, at) == "09:05:03"
+    c.now_ms = at + 16 * 3_600_000
+    assert note_time(c, at) == "Nov 16 09:05"
+    let pod = front.Target { kind: ref_of("Pod"), ns: "demo", name: "web" }
+    let node = front.Target { kind: res.ResourceRef { namespaced: false, ..ref_of("Node") }, ns: "", name: "n1" }
+    assert note_target(pod) == "Pod demo/web" && note_target(node) == "Node n1"
+    let n = front.Note { id: 1, at, level: .Error, text: "a", cluster: "kind", target: .Some(pod) }
+    assert note_problem(c, n) == ""
+    n.target = .Some(node)
+    assert note_problem(c, n).contains("does not serve Node")
+    n.cluster = "prod"
+    assert note_problem(c, n).contains("switch to it")
+}
+
+test "the tips name this computer's keys" {
+    let keys: Vec<str> = []
+    for t in tips(false) { keys.push(t.0.clone()) }
+    assert keys == ["g", "Ctrl+K", "/", "?"] && tips(true)[1].0 == "⌘K"
+}
+
+fn shown_keys(c: front.Command, mac: bool, k9s: bool) -> Vec<str> {
+    for b in front.keymap() { if b.command == c { return b.shown(mac, k9s) } }
+    []
+}
+
+test "the shortcuts: every key has a label, and k9s keys show with their setting" {
+    for b in front.keymap() { assert !b.label.is_empty() && !b.shown(false, b.keys.any({ k => k.k9s is .Some(true) })).is_empty() }
+    let cases: Vec<(front.Command, bool, bool, Vec<str>)> = [
+        (.Palette, false, false, ["Ctrl+K", "Ctrl+P"]), (.Palette, true, false, ["⌘K", "⌘P"]), (.Palette, false, true, ["Ctrl+P"]), (.Palette, true, true, ["⌘K", "⌘P"])
+        (.RowMenu, false, false, ["Shift+F10", "Menu"]), (.DetailTab, false, false, ["Ctrl+1…9"])
+        (.ToggleDock, false, false, ["Ctrl+`", "Ctrl+J"]), (.ToggleDock, true, false, ["⌃`", "⌘J"])
+        (.Refresh, false, false, ["F5", "Ctrl+R"]), (.Refresh, true, false, ["F5", "⌘R"]), (.Back, false, false, ["Alt+←"]), (.Back, true, false, ["⌘["]), (.Forward, false, false, ["Alt+→"])
+    ]
+    for (c, mac, k9s, want) in cases { assert shown_keys(c, mac, k9s) == want }
+    // As low a pair of columns as can be.
+    assert split_at([10.0, 4.0, 4.0, 2.0]) == 1 && split_at([4.0, 4.0, 4.0, 10.0]) == 3 && split_at([5.0]) == 1
+}

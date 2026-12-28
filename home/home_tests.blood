@@ -1,0 +1,179 @@
+/// The feed behind the views, the layout of the cards and columns, the images card, and the welcome screen: the cases of the
+/// original's overview, unreachable, applications, hide-metrics and first-run specs and of its welcome and imageSecurity tests.
+namespace home
+
+fn on_view(view: str) -> front.Ctx { front.Ctx { cluster: "one", view: view.clone(), ready: true, now_ms: 1_000_000, contexts: [a_context("one")], settings: desk.Settings { welcomed: true, ..desk.Settings {} } } }
+
+fn a_context(id: str) -> contexts.ContextInfo { contexts.ContextInfo { name: id.clone(), context: id.clone(), current: false, ns: .None, cluster: id.clone(), user: "u", server: "https://x:6443", file: "/k", source: "", login_command: "", login_plugin: false, plugin_login: false, local_files: [] } }
+
+fn a_source(path: str, count: u32, error: str) -> contexts.SourceInfo { contexts.SourceInfo { path: path.clone(), kind: .Kubeconfig, contexts: count, files: 1, error: error.clone() } }
+
+/// What was wanted, in words.
+fn wanted(o: front.Out<Msg, Job>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in o.wants {
+        out.push(match w {
+            .Status { text, .. } => text.clone(), .Error { text } => "error $text", .OutOfReach { on } => "out $on", .Count { text } => "count $text"
+            .Seen { fresh, .. } => "seen $fresh", .Unseen => "unseen", .Badge { view, badge } => "badge $view ${if badge is .Some(b) { "${b.count} ${b.live}" } else { "-" }}"
+            .Changed => "changed", .Settings { .. } => "settings", .Contexts => "contexts", _ => "?"
+        })
+    }
+    out
+}
+
+fn a_problem(name: str) -> insight.ProblemPod { insight.ProblemPod { ns: "demo", name: name.clone(), status: "Error", reason: "Error", restarts: 1, created: 0, owner_kind: "", owner_name: "" } }
+
+fn an_overview(problems: Vec<str>) -> insight.Overview {
+    insight.Overview { namespaces: .Some(3), nodes: .Some(insight.NodeCounts { total: 2, ready: 2 }), pods: .Some(insight.PodCounts { total: 5, running: 3, problems: problems.map({ n => a_problem(n) }), problems_total: problems.len(), ..no_pods() }), capacity: .None, events: .None, notes: [] }
+}
+
+test "the overview starts one feed, counts, badges and says what it saw" {
+    let s = State {}
+    let c = on_view("overview")
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, .View, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].stream == "feed" && o.jobs[0].job is .Feed { view: "overview", usage: true, .. }
+    assert wanted(o) == ["Connecting…", "out true"]
+    let turn = s.feed.turn
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Got { turn, got: .Overview { o: an_overview(["a", "b"]) } }, c, mut o)
+    assert wanted(o) == ["seen true", "badge v1/pods 2 true", "count 5 pods, 2 nodes", "changed", "out false"]
+    // What an older feed still says is dropped.
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Got { turn: turn - 1, got: .Failed { error: "late" } }, c, mut o)
+    assert o.wants.is_empty() && s.over.is_some()
+    // One cleared: it is named for a moment.
+    c.count = "5 pods, 2 nodes"
+    on(mut s, .Got { turn, got: .Overview { o: an_overview(["b"]) } }, c, mut o)
+    assert s.cleared == ["demo/a"] && wanted(o)[0] == "seen false"
+    on(mut s, .Forget { turn: s.cleared_turn }, c, mut o)
+    assert s.cleared.is_empty()
+    // Leaving: the badges stay, not live.
+    c.badges.insert("v1/pods", front.Badge { count: 1, scope: "", at: 0 })
+    c.view = "v1/pods"
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .View, c, mut o)
+    assert wanted(o) == ["badge v1/pods 1 false", "unseen"] && o.stops == ["feed"] && s.over.is_none()
+}
+
+test "a feed that fails is tried again with the error on screen, a wake starts it at once" {
+    let s = State {}
+    let c = on_view(front.WORKLOADS)
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, .View, c, mut o)
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Got { turn: s.feed.turn, got: .Failed { error: "boom" } }, c, mut o)
+    assert o.later.len() == 1 && s.feed.halted && wanted(o).contains("out true")
+    c.error = s.feed.shown.clone()
+    assert !c.error.is_empty()
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Retry { turn: s.feed.turn }, c, mut o)
+    assert wanted(o) == ["Retrying…", "out true"] && o.jobs.len() == 1 && s.feed.tries == 1
+    // The connection is there: only this view's own error goes.
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Got { turn: s.feed.turn, got: .State { s: .Live } }, c, mut o)
+    assert wanted(o) == ["Live", "error "] && s.feed.tries == 0
+    // Cut off, and given up after five minutes.
+    on(mut s, .Got { turn: s.feed.turn, got: .State { s: .Reconnecting { error: "reset" } } }, c, mut o)
+    c.now_ms += front.GIVE_UP_MS.to_i64()
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .Tick, c, mut o)
+    assert o.stops == ["feed"] && wanted(o)[0] == "Not connected" && s.feed.halted
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .Wake, c, mut o)
+    assert o.jobs.len() == 1 && !s.feed.halted
+}
+
+test "another namespace restarts a feed that is narrowed by it; hiding the metrics the overview's" {
+    let s = State {}
+    let c = on_view("overview")
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, .View, c, mut o)
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .Settings, c, mut o)
+    assert o.jobs.is_empty()
+    c.settings.contexts.insert("one", desk.ContextSettings { hide_metrics: true, ..desk.ContextSettings {} })
+    tell(mut s, .Settings, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Feed { usage: false, .. }
+    c.view = front.APPLICATIONS
+    tell(mut s, .View, c, mut o)
+    c.selected = ["demo"]
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .Namespaces, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Feed { namespaces, .. } && namespaces == ["demo"]
+}
+
+test "the cards fill whole rows, the wide one two places" {
+    assert tile_rows([1, 1, 1, 1, 1, 1], 1012.0) == (6u64, [(0u64, 6u64)])
+    assert tile_rows([1, 1, 1, 1, 1, 1], 632.0) == (5u64, [(0u64, 5u64), (5u64, 6u64)])
+    assert tile_rows([1, 2, 1], 240.0) == (2u64, [(0u64, 1u64), (1u64, 2u64), (2u64, 3u64)])
+    assert tile_rows([2], 50.0) == (1u64, [(0u64, 1u64)])
+}
+
+test "a column has its least first, then its share" {
+    let wide = app_widths(1028.0)
+    let sum = 0.0f32
+    for x in wide { sum += x }
+    assert (sum - 1028.0).abs() < 0.1 && wide[2] == 110.0 && wide[0] > wide[1] && wide[1] == wide[4]
+    assert app_widths(300.0) == [140.0f32, 100.0, 110.0, 130.0, 100.0, 80.0, 124.0, 64.0]
+}
+
+fn an_image(ns: str, high: u32, fixable: u32) -> images.ImageVulns {
+    images.ImageVulns { image: "x", scanned: true, running: true, fixes_known: true, counts: images.SeverityCounts { high, ..images.SeverityCounts {} }, fixable: images.SeverityCounts { high: fixable, ..images.SeverityCounts {} }, workloads: [images.Workload { ns: ns.clone(), kind: "Deployment", name: "w" }], ..images.ImageVulns {} }
+}
+
+test "the images card counts images, not vulnerabilities" {
+    let s = desk.ImageSecuritySettings { min_severity: .High, only_fixable: false, excluded_namespaces: ["kube-system"], ..desk.ImageSecuritySettings {} }
+    let f = fixes_of([an_image("demo", 5, 2), an_image("demo", 3, 0), an_image("demo", 0, 0), an_image("kube-system", 9, 9), images.ImageVulns { image: "y" }], s)
+    assert f.images == 4 && f.waiting == 1 && f.findings == 2 && f.unscanned == 1
+    assert f.headline() == "1 image has a fix waiting"
+    assert fixes_of([], s).headline() == "No known vulnerabilities" && fixes_of([images.ImageVulns { image: "y" }], s).headline() == "Not scanned yet"
+    assert fixes_of([an_image("demo", 3, 0)], s).headline() == "No fixes waiting"
+}
+
+test "why there is no context, and what each file held" {
+    let gone = a_source("/a", 0, MISSING_FILE)
+    assert no_contexts([]) == .Reading && no_contexts([gone.clone(), gone.clone()]) == .Missing
+    assert no_contexts([gone.clone(), a_source("/b", 0, "bad YAML")]) == .Unreadable && no_contexts([a_source("/b", 0, "")]) == .Empty
+    assert NoContexts.Missing.status() == "No kubeconfig" && NoContexts.Unreadable.status() == "Kubeconfig error" && NoContexts.Empty.status() == "No contexts" && NoContexts.Reading.status() == ""
+    assert found_in(gone) == ("the file does not exist", false) && found_in(a_source("/b", 1, "")) == ("1 context", true) && found_in(a_source("/b", 3, "")) == ("3 contexts", true)
+    assert next_steps(false).map({ s => s.1.clone() }) == ["Ctrl+K", "l", "s"] && next_steps(true)[0].1 == "⌘K"
+}
+
+test "the clusters to pick: pinned first, not the hidden ones nor the one shown" {
+    let s = desk.Settings { favourites: ["d"], hidden_contexts: ["b"], ..desk.Settings {} }
+    assert to_pick([a_context("a"), a_context("b"), a_context("c"), a_context("d")], s, "a").map({ x => x.name.clone() }) == ["d", "c"]
+}
+
+test "the welcome screen says which file is wrong, takes a kubeconfig, and is not shown again" {
+    let s = State {}
+    let c = front.Ctx { view: front.WELCOME, ready: true, sources: [a_source("/a", 0, MISSING_FILE)], settings: desk.Settings.first_run() }
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, .View, c, mut o)
+    // A file that is not there is no error.
+    assert wanted(o) == ["No kubeconfig"] && o.focus == .Some(field_id(false))
+    c.sources.push(a_source("/b", 0, "bad YAML"))
+    c.status.text = "Kubeconfig error"
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .Contexts, c, mut o)
+    assert wanted(o) == ["error Cannot use the kubeconfig: /b: bad YAML"]
+    // Nothing to add yet.
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Hello { m: .Source { m: .Add } }, c, mut o)
+    assert o.jobs.is_empty()
+    s.hello.form.path.set("/k/work.yaml")
+    on(mut s, .Hello { m: .Source { m: .Add } }, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Source { j: .Path { path: "/k/work.yaml" } } && s.hello.form.busy
+    on(mut s, .Hello { m: .Source { m: .Add } }, c, mut o)
+    assert o.jobs.len() == 1
+    // Its login command is asked about before anything runs.
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Hello { m: .Source { m: .Added { source: "/k/work.yaml", ask: [desk.ExecCommand { command: "aws eks get-token", contexts: ["one"], answer: .Unanswered }] } } }, c, mut o)
+    assert wanted(o) == ["contexts"] && s.hello.form.ask.len() == 1 && o.jobs.is_empty()
+    on(mut s, .Hello { m: .Source { m: .Answer { allow: false } } }, c, mut o)
+    assert o.jobs[0].job is .Source { j: .Answer { allow: false, .. } } && s.hello.form.ask.is_empty()
+    c.view = "overview"
+    o = front.Out.new<Msg, Job>()
+    tell(mut s, .View, c, mut o)
+    assert wanted(o)[0] == "settings"
+}

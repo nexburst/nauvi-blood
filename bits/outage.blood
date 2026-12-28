@@ -1,0 +1,131 @@
+/// What a view says while its cluster does not answer: which cluster, what failed in plain words, and what to check. It says it in the
+/// view, where the eye is; the raw error stays below it.
+namespace bits
+
+@derive(Eq)
+pub struct Outage {
+    /// "Can't reach kind-dev".
+    title: str
+    /// "Connection refused at 127.0.0.1:6443."
+    cause: str
+    /// What to check, `""` when the cause says it.
+    hint: str = ""
+    /// The raw error, `""` when the cause is the whole message.
+    detail: str = ""
+}
+
+pub const RUNNING_HINT: str = "Is the cluster running, or is a VPN needed?"
+
+/// `host:port` of a server's URL, or the text itself if it is not one.
+pub fn server_address(server: str) -> str {
+    let s = server.trim().clone()
+    let from = match (try s.find("://")) { .Ok(i) => i + 3, .Err(_) => return s }
+    let host = ""
+    for ch in s[from..].chars() {
+        if ch == '/' || ch == '?' || ch == '#' { break }
+        host.push_char(ch)
+    }
+    // The port a URL has anyway is not said.
+    if s.starts_with("https://") && host.ends_with(":443") { host = host[..host.len() - 4].clone() }
+    if s.starts_with("http://") && host.ends_with(":80") { host = host[..host.len() - 3].clone() }
+    if host.is_empty() { s } else { host }
+}
+
+/// The server a message names: "(https://…)" after the context, or `dial tcp HOST:PORT`.
+fn server_in(message: str) -> str {
+    for mark in ["(https://", "(http://"] {
+        if (try message.find(mark)) is .Ok(i) {
+            let rest = message[i + 1..].clone()
+            if (try rest.find(")")) is .Ok(end) { if !rest[..end].contains(" ") { return rest[..end].clone() } }
+        }
+    }
+    if (try message.find("dial tcp ")) is .Ok(i) {
+        let rest = message[i + 9..].clone()
+        let colon = match (try rest.find(":")) { .Ok(n) => n, .Err(_) => return "" }
+        let end = colon + 1
+        while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end = end + 1 }
+        if colon > 0 && end > colon + 1 && !rest[..colon].contains(" ") { return rest[..end].clone() }
+    }
+    ""
+}
+
+fn without_port(address: str) -> str {
+    let end = address.len()
+    while end > 0 && address.byte(end - 1) >= '0' && address.byte(end - 1) <= '9' { end = end - 1 }
+    if end > 0 && end < address.len() && address.byte(end - 1) == ':' { address[..end - 1].clone() } else { address.clone() }
+}
+
+fn any_in(m: str, words: Vec<str>) -> bool { words.any({ w => m.contains(w) }) }
+
+/// The cause of a failed connection, from the words of its error, and what to check.
+pub fn reach_cause(message: str, address: str) -> (str, str) {
+    let m = message.lower()
+    let it = if address.is_empty() { "the cluster" } else { address.clone() }
+    let target = if address.is_empty() { "The cluster" } else { address.clone() }
+    if m.contains("connection refused") { return ("Connection refused${if address.is_empty() { "" } else { " at $address" }}.", RUNNING_HINT) }
+    if any_in(m, ["dns error", "failed to lookup address", "no such host", "name or service not known", "nodename nor servname"]) {
+        let name = if address.is_empty() { "the cluster's address" } else { without_port(address) }
+        return ("The name $name does not resolve.", "Check the server in the kubeconfig, or connect to the VPN or network it needs.")
+    }
+    if any_in(m, ["no route to host", "network is unreachable", "host is unreachable"]) { return ("No route to $it.", "Is a VPN needed, or is the network down?") }
+    if any_in(m, ["timed out", "deadline has elapsed", "no answer within", "not answering", "no reply within"]) { return ("$target did not answer in time.", RUNNING_HINT) }
+    if any_in(m, ["lost the connection", "connection reset", "broken pipe"]) { return ("The connection to $it was lost.", RUNNING_HINT) }
+    ("$target did not answer.", RUNNING_HINT)
+}
+
+/// `status` is the word of the top bar ("Cluster unreachable", "Reconnecting…"), `error` the banner's message, `cluster` its name as
+/// the sidebar shows it.
+pub fn describe_outage(status: str, error: str, cluster: str, server: str) -> Outage {
+    let name = if cluster.is_empty() { "the cluster" } else { cluster.clone() }
+    let message = error.trim().clone()
+    // A table of several namespaces adds which ones: "Reconnecting… (a, b)".
+    let word = if status.ends_with(")") { match (try status.find("(")) { .Ok(i) => status[..i].trim().clone(), .Err(_) => status.clone() } } else { status.clone() }
+    match word {
+        "Cluster unreachable" | "Reconnecting…" | "Not connected" => {
+            let named = server_in(message)
+            let (cause, hint) = reach_cause(message, server_address(if named.is_empty() { server } else { named }))
+            Outage { title: if word == "Reconnecting…" { "Reconnecting to $name…" } else { "Can't reach $name" }, cause, hint, detail: without_backticks(message) }
+        }
+        // These say themselves what to do.
+        "Login failed" => Outage { title: "Can't log in to $name", cause: message }
+        "Certificate problem" => Outage { title: "Certificate problem with $name", cause: message }
+        _ => Outage { title: status.clone(), cause: message }
+    }
+}
+
+/// The view while the cluster does not answer, in place of the banner: ask for it with [[front.Want.OutOfReach]] while there is nothing
+/// to show, draw it while [[front.Ctx.adrift]], and answer `retry` with `Want.RetryNow`, `settings` with `Want.ClusterSettings`.
+pub fn out_of_reach<Msg>(c: front.Ctx, mut v: ui.View<Msg>, move retry: Msg, move settings: Msg) {
+    let t = c.theme
+    let info = c.info(c.cluster)
+    let known = info.is_some()
+    let server = if info is .Some(x) { x.server.clone() } else { "" }
+    let o = describe_outage(c.trouble_title() ?? "", c.error, if known { c.label(c.cluster) } else { "" }, server)
+    let text = ui.Style { text_align: .Some(.Center), ..ui.Style.plain() }
+    v.col("out-of-reach", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: c.h * 0.12 })
+        v.col("in", ui.Box { h: .Hug, max_w: 488.0, align: .Center, gap: 14.0 }) { mut v =>
+            water(mut v, t, .Adrift)
+            v.col("text", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", o.title, v.style(ui.Style { font: ui.Font.sized(look.XL, look.SEMIBOLD), color: .Some(t.text), ..text }))
+                code_text(mut v, "cause", if o.hint.is_empty() { o.cause.clone() } else { "${o.cause} ${o.hint}" }, 488.0, look.MD, t.muted, 21.0, true)
+                let small = v.style(ui.Style { font: ui.Font { line_height: 18.0, trim_line_height: false, ..ui.Font.sized(12.0, look.MONO) }, color: .Some(look.mix(t.muted, 0.85, t.bg)), ..text })
+                if c.trouble.lookup(c.cluster) is .Some(x) && !c.error.contains(front.RETRY_STOPPED) {
+                    let failed = std.num.parse_u64(x[..x.find(" ") ?? 0]) ?? 0
+                    v.text("retrying", "Retrying (attempt ${failed + 1})…", small)
+                }
+                // Line by line: a text of several keeps the font's own pitch.
+                if !o.detail.is_empty() {
+                    v.col("detail", ui.Box { h: .Hug, align: .Center }) { mut v =>
+                        let i: u64 = 0
+                        for x in look.fold(mut v, o.detail, 488.0, ui.Font.sized(12.0, look.MONO)).split("\n") { v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => v.text("t", x, small) }; i += 1 }
+                    }
+                }
+            }
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                look.button(mut v, t, "retry", "Retry now", "", look.ButtonSpec { kind: .Primary, h: 30.0, wide: true }, move retry)
+                if known { look.button(mut v, t, "settings", "Cluster settings", "", look.ButtonSpec { h: 30.0, wide: true }, move settings) } else { let _ = move settings }
+            }
+        }
+    }
+}

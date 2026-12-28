@@ -1,0 +1,805 @@
+/// What the keys do: CodeMirror's default, history, fold, search and close-bracket keymaps, with Tab for a step in.
+namespace code
+
+@derive(Copy, Eq)
+pub enum Move { Char, Group, Row, Page, Edge, Line, Doc }
+
+@derive(Copy, Eq)
+pub enum Cmd {
+    Go { by: Move, ahead: bool, extend: bool }
+    Erase { by: Move, ahead: bool }
+    Enter
+    BlankLine
+    SelectAll
+    SelectLine
+    SelectOuter
+    Simplify
+    CaretRow { ahead: bool }
+    MoveLine { ahead: bool }
+    CopyLine { ahead: bool }
+    DeleteLine
+    Shift { more: bool }
+    Reindent
+    Bracket
+    Comment
+    Split
+    Swap
+    Undo { redo: bool, moves: bool }
+    FoldHere { on: bool }
+    FoldAll { on: bool }
+    FindOpen
+    FindNext { back: bool }
+    FindClose
+    FindSame
+    FindMore
+    AskLine
+    Copy
+    Cut
+    Paste
+}
+
+fn keys_go(by: Move, ahead: bool, extend: bool) -> Option<Cmd> { .Some(.Go { by, ahead, extend }) }
+
+/// The command of a key, `None` for one the editor leaves alone. `mac`: Cmd is the main key and Ctrl moves as in Emacs.
+pub fn command_of(k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<Cmd> {
+    let main = if mac { m.cmd } else { m.ctrl }
+    let ctrl = mac && m.ctrl
+    let (sh, alt) = (m.shift, m.opt)
+    let plain = !main && !ctrl && !alt
+    match k {
+        .Left | .Right => {
+            let ahead = k is .Right
+            if main && !alt { return keys_go(if mac { .Edge } else { .Group }, ahead, sh) }
+            // ponytail: Ctrl+arrow moves by syntax there; by word here, macOS keeps those keys for its spaces anyway.
+            if alt || ctrl { return keys_go(.Group, ahead, sh) }
+            keys_go(.Char, ahead, sh)
+        }
+        .Up | .Down => {
+            let ahead = k is .Down
+            if main && alt { return .Some(.CaretRow { ahead }) }
+            if alt { return .Some(if sh { .CopyLine { ahead } } else { .MoveLine { ahead } }) }
+            if main && mac { return keys_go(.Doc, ahead, sh) }
+            if ctrl { return keys_go(.Page, ahead, sh) }
+            keys_go(.Row, ahead, sh)
+        }
+        .PageUp | .PageDown => keys_go(.Page, k is .PageDown, sh)
+        .Home | .End => keys_go(if main { .Doc } else { .Edge }, k is .End, sh)
+        .Enter => .Some(if main { .BlankLine } else { .Enter })
+        .Tab => if plain { .Some(.Shift { more: !sh }) } else { .None }
+        .Escape => .Some(.FindClose)
+        .Backspace | .Delete => {
+            let ahead = k is .Delete
+            if main && mac { return .Some(.Erase { by: .Edge, ahead }) }
+            .Some(.Erase { by: if main || alt { .Group } else { .Char }, ahead })
+        }
+        .F { n } => if n == 3 { .Some(.FindNext { back: sh }) } else { .None }
+        .Char { ch } => {
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            if main && !(mac && m.ctrl) {
+                let key: Option<Cmd> = match c {
+                    97 => if alt { .None } else { .Some(.SelectAll) }
+                    99 => .Some(.Copy)
+                    120 => .Some(.Cut)
+                    118 => .Some(.Paste)
+                    122 => .Some(.Undo { redo: sh, moves: false })
+                    121 => .Some(.Undo { redo: true, moves: false })
+                    117 => .Some(.Undo { redo: sh, moves: true })
+                    102 => .Some(.FindOpen)
+                    103 => .Some(if alt { .AskLine } else { .FindNext { back: sh } })
+                    108 => if sh { .Some(.FindSame) } else { .None }
+                    100 => .Some(.FindMore)
+                    105 => .Some(.SelectOuter)
+                    107 => if sh { .Some(.DeleteLine) } else { .None }
+                    47 => .Some(.Comment)
+                    91 | 123 => .Some(if alt || !mac && sh { .FoldHere { on: true } } else { .Shift { more: false } })
+                    93 | 125 => .Some(if alt || !mac && sh { .FoldHere { on: false } } else { .Shift { more: true } })
+                    92 | 124 => if sh || c == 124 { .Some(.Bracket) } else if alt { .Some(.Reindent) } else { .None }
+                    _ => .None
+                }
+                return key
+            }
+            if m.ctrl && alt && (c == 91 || c == 93) { return .Some(.FoldAll { on: c == 91 }) }
+            if !mac && alt && c == 108 { return .Some(.SelectLine) }
+            if !ctrl { return .None }
+            match c {
+                98 => keys_go(.Char, false, sh)
+                102 => keys_go(.Char, true, sh)
+                112 => keys_go(.Row, false, sh)
+                110 => keys_go(.Row, true, sh)
+                97 => keys_go(.Line, false, sh)
+                101 => keys_go(.Line, true, sh)
+                100 => .Some(.Erase { by: .Char, ahead: true })
+                104 => .Some(.Erase { by: if alt { .Group } else { .Char }, ahead: false })
+                107 => .Some(.Erase { by: .Line, ahead: true })
+                111 => .Some(.Split)
+                116 => .Some(.Swap)
+                118 => keys_go(.Page, true, sh)
+                108 => .Some(.SelectLine)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// The command of a key in this editor: a plain one leaves alone what a textarea does, as Tab and Escape.
+fn State.command(s: State, k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<Cmd> {
+    let cmd = command_of(k, m, mac)
+    if s.plain && !(cmd is .Some(.Go { .. }) || cmd is .Some(.Erase { .. }) || cmd is .Some(.Enter) || cmd is .Some(.SelectAll) || cmd is .Some(.Undo { .. }) || cmd is .Some(.Copy) || cmd is .Some(.Cut) || cmd is .Some(.Paste)) { return .None }
+    cmd
+}
+
+/// Do a command. `false`: nothing to do, the key goes on to the window.
+fn State.run(mut s: State, c: Cmd, ns: u64) -> bool {
+    match c {
+        .Go { by, ahead, extend } => {
+            let list: Vec<Sel> = []
+            for x in s.sels.list { list.push(s.moved(x, by, ahead, extend)) }
+            let page = by is .Page
+            let _ = s.select(Sels { list, main: s.sels.main }, ns)
+            if page { s.y += if ahead { s.page() } else { 0.0 - s.page() }; s.hold() }
+            s.reveal()
+        }
+        .Erase { by, ahead } => s.erase(by, ahead, ns)
+        .Enter => s.enter(false, ns)
+        .BlankLine => s.enter(true, ns)
+        .SelectAll => { let _ = s.select(Sels { list: [Sel { anchor: 0, head: s.text.s.len() }] }, ns) }
+        .SelectLine => {
+            let list: Vec<Sel> = []
+            for (a, b, _) in s.blocks() { list.push(Sel { anchor: a, head: if b < s.text.s.len() { b + 1 } else { b } }) }
+            let _ = s.select(Sels { list }, ns)
+        }
+        .SelectOuter => {
+            let list: Vec<Sel> = []
+            for x in s.sels.list { let (a, b) = s.outer(x.from(), x.to()); list.push(Sel { anchor: a, head: b }) }
+            return s.select(Sels { list, main: s.sels.main }, ns)
+        }
+        .Simplify => {
+            let m = s.sels.list[s.sels.main]
+            if s.sels.list.len() == 1 && m.empty() { return false }
+            return s.select(Sels { list: [if s.sels.list.len() > 1 { m } else { Sel.at(m.head) }] }, ns)
+        }
+        .CaretRow { ahead } => {
+            let list: Vec<Sel> = []
+            for x in s.sels.list { list.push(x) }
+            for x in s.sels.list {
+                let to = s.moved(Sel { anchor: x.head, head: x.head, goal: x.goal }, .Row, ahead, false)
+                let known = false
+                for y in list { known = known || y.head == to.head }
+                if !known { list.push(to) }
+            }
+            let n = list.len()
+            if n == s.sels.list.len() { return false }
+            let _ = s.select(Sels { list, main: n - 1 }, ns)
+            s.reveal()
+        }
+        .MoveLine { ahead } => s.move_line(ahead, ns)
+        .CopyLine { ahead } => {
+            if s.read_only { return false }
+            let list: Vec<Change> = []
+            for (a, b, _) in s.blocks() {
+                list.push(if ahead { Change { from: a, to: a, text: "${s.text.s[a..b]}\n" } } else { Change { from: b, to: b, text: "\n${s.text.s[a..b]}" } })
+            }
+            let after = s.sels_after(list, ahead)
+            s.change(list, move after, .Other, ns)
+            s.reveal()
+        }
+        .DeleteLine => {
+            if s.read_only { return false }
+            let list: Vec<Change> = []
+            for (a, b, _) in s.blocks() { list.push(if a > 0 { Change { from: a - 1, to: b } } else { Change { from: a, to: if b < s.text.s.len() { b + 1 } else { b } } }) }
+            let below: Vec<Sel> = []
+            for x in s.sels.list { let p = s.moved(x, .Row, true, false).head; below.push(Sel.at(map_pos(list, p, true))) }
+            s.change(list, Sels { list: below, main: s.sels.main }, .Delete, ns)
+            s.reveal()
+        }
+        .Shift { more } => s.shift(more, ns)
+        .Reindent => {
+            if s.read_only { return false }
+            let list: Vec<Change> = []
+            for l in s.chosen_lines() {
+                let (from, ind) = (s.text.from(l), s.text.indent(l))
+                let want = if ind == s.text.to(l) { 0 } else { indent_after(s.text, s.lex, from, s.unit) }
+                if s.text.s[from..ind] != " ".repeat(want) { list.push(Change { from, to: ind, text: " ".repeat(want) }) }
+            }
+            if !list.is_empty() { let after = s.sels_after(list, true); s.change(list, move after, .Other, ns) }
+        }
+        .Bracket => {
+            let list: Vec<Sel> = []
+            for x in s.sels.list { list.push(match s.other_bracket(x.head) { .Some((_, to)) => Sel.at(to), .None => x }) }
+            let went = s.select(Sels { list, main: s.sels.main }, ns)
+            s.reveal()
+            return went
+        }
+        .Comment => s.comment(ns)
+        .Split => {
+            if s.read_only { return false }
+            s.each(.Other, ns) { x => (Change { from: x.from(), to: x.to(), text: "\n" }, Sel.at(x.from())) }
+        }
+        .Swap => {
+            if s.read_only { return false }
+            let t = s.text.s.clone()
+            let list: Vec<Change> = []
+            let carets: Vec<Sel> = []
+            for x in s.sels.list {
+                if !x.empty() || x.head == 0 || x.head == t.len() { carets.push(x); continue }
+                let (a, b) = (s.text.step(x.head, false), s.text.step(x.head, true))
+                list.push(Change { from: a, to: b, text: "${t[x.head..b]}${t[a..x.head]}" })
+                carets.push(Sel.at(b))
+            }
+            if !list.is_empty() { s.change(list, Sels { list: carets, main: s.sels.main }, .Other, ns) }
+        }
+        .Undo { redo, moves } => {
+            if s.read_only && !moves { return false }
+            let _ = s.undo(redo, moves)
+            s.reveal()
+        }
+        .FoldHere { on } => {
+            let line = s.text.line_at(s.head())
+            if on {
+                // The block that starts here, else none.
+                if fold_at(s.text, s.lex, line) is .Some(f) { s.fold(f) } else { return false }
+            } else {
+                let kept: Vec<(u64, u64)> = []
+                for f in s.folds { if s.text.line_at(f.0) != line { kept.push(f) } }
+                if kept.len() == s.folds.len() { return false }
+                s.folds = kept
+                s.lay_rows()
+            }
+            s.hold()
+        }
+        .FoldAll { on } => {
+            s.folds = []
+            if on {
+                let list: Vec<(u64, u64)> = []
+                let line: u64 = 0
+                while line < s.text.lines() {
+                    if fold_at(s.text, s.lex, line) is .Some(f) { list.push(f); line = s.text.line_at(f.1) }
+                    line += 1
+                }
+                s.folds = list
+            }
+            s.lay_rows()
+            s.hold()
+        }
+        .FindOpen => s.find_open()
+        .FindNext { back } => { if s.find.ready().is_none() { s.find_open() } else { let _ = s.find_next(back, ns) } }
+        .FindClose => {
+            if s.find.line.is_some() { s.find.line = .None; return true }
+            if s.find.open { s.find.open = false; return true }
+            return s.run(.Simplify, ns)
+        }
+        .FindSame => {
+            let m = s.sels.list[s.sels.main]
+            if s.sels.list.len() > 1 || m.empty() { return false }
+            let q = Query { text: s.text.s[m.from()..m.to()].clone(), case: true, word: false, re: .None }
+            let list: Vec<Sel> = []
+            let main: u64 = 0
+            for (a, b) in q.all(s.text, 0, s.text.s.len(), 1001) { if a == m.from() { main = list.len() }; list.push(Sel { anchor: a, head: b }) }
+            if list.len() > 1000 { return false }
+            let _ = s.select(Sels { list, main }, ns)
+        }
+        .FindMore => return s.find_more(ns)
+        .AskLine => {
+            let f = ui.TextField {}
+            f.set("${s.line()}")
+            f.select_all()
+            s.find.line = .Some(move f)
+        }
+        .Copy | .Cut | .Paste => return false
+    }
+    true
+}
+
+/// Add the next place with the selected text, or select the word at the caret first.
+fn State.find_more(mut s: State, ns: u64) -> bool {
+    let list: Vec<Sel> = []
+    let empty = false
+    for x in s.sels.list { empty = empty || x.empty() }
+    if empty {
+        for x in s.sels.list { list.push(match s.text.word_at(x.head) { .Some((a, b)) => Sel { anchor: a, head: b }, .None => Sel.at(x.head) }) }
+        return s.select(Sels { list, main: s.sels.main }, ns)
+    }
+    let first = s.sels.list[0]
+    let what = s.text.s[first.from()..first.to()].clone()
+    for x in s.sels.list { if s.text.s[x.from()..x.to()] != what { return false }; list.push(x) }
+    let m = s.sels.list[s.sels.main]
+    let whole = s.text.word_at(m.head) == .Some((m.from(), m.to()))
+    let q = Query { text: what, case: true, word: false, re: .None }
+    let at = list[list.len() - 1].to()
+    let wrapped = false
+    loop {
+        let hit = q.next(s.text, at, s.text.s.len())
+        let .Some((a, b)) = hit else {
+            if wrapped { return false }
+            wrapped = true
+            at = 0
+            continue
+        }
+        at = b
+        let known = false
+        for x in list { known = known || x.from() == a }
+        if known { if wrapped { return false }; continue }
+        if whole && s.text.word_at(a) != .Some((a, b)) { continue }
+        list.push(Sel { anchor: a, head: b })
+        let _ = s.select(Sels { list, main: s.sels.main }, ns)
+        s.reveal()
+        return true
+    }
+}
+
+fn State.page(s: State) -> f32 { if s.geo.h - 5.0 > s.geo.lh { s.geo.h - 5.0 } else { s.geo.lh } }
+
+/// Where a caret goes.
+fn State.moved(s: State, x: Sel, by: Move, ahead: bool, extend: bool) -> Sel {
+    if !extend && !x.empty() && by is .Char | .Group | .Row | .Page { return Sel.at(if ahead { x.to() } else { x.from() }) }
+    let goal: Option<f32> = .None
+    let p = x.head
+    let to = match by {
+        .Char => s.text.step(p, ahead)
+        .Group => s.text.group(p, ahead)
+        .Doc => if ahead { s.text.s.len() } else { 0 }
+        .Line | .Edge => {
+            let row = s.row_at(p)
+            let parts = s.row_parts(row)
+            if ahead { parts[parts.len() - 1].1 } else {
+                let from = parts[0].0
+                let ind = if s.starts.is_empty() { s.text.indent(s.row_line(row)) } else { from }
+                // To the first word, then to the very start.
+                if by is .Edge && ind > from && p != ind { ind } else { from }
+            }
+        }
+        .Row | .Page => {
+            let row = s.row_at(p)
+            let col = x.goal ?? s.column(p).to_f32()
+            goal = .Some(col)
+            let step = if by is .Row { 1 } else { let n = (s.page() / s.geo.lh + 0.5).to_u64(); if n == 0 { 1 } else { n } }
+            let last = s.row_count() - 1
+            if ahead {
+                if row == last { goal = .None; s.text.s.len() } else { s.spot(if row + step > last { last } else { row + step }, col) }
+            } else if row == 0 { goal = .None; 0 } else { s.spot(if row < step { 0 } else { row - step }, col) }
+        }
+    }
+    // Over a fold in one step.
+    for (a, b) in s.folds { if to > a && to < b { to = if ahead { b } else { a } } }
+    Sel { anchor: if extend { x.anchor } else { to }, head: to, goal }
+}
+
+/// One change per selection, and where its caret is after it (counted in the text with only that change made).
+fn State.each(mut s: State, kind: Kind, ns: u64, f: Sel -> (Change, Sel)) {
+    let list: Vec<Change> = []
+    let carets: Vec<Sel> = []
+    let put: u64 = 0
+    let gone: u64 = 0
+    for x in s.sels.list {
+        let (c, to) = f(x)
+        carets.push(Sel { anchor: to.anchor + put - gone, head: to.head + put - gone })
+        put += c.text.len()
+        gone += c.to - c.from
+        if c.from < c.to || !c.text.is_empty() { list.push(move c) }
+    }
+    if list.is_empty() { return }
+    s.change(list, Sels { list: carets, main: s.sels.main }, kind, ns)
+    s.reveal()
+}
+
+fn State.erase(mut s: State, by: Move, ahead: bool, ns: u64) {
+    if s.read_only { return }
+    if by is .Char && !ahead && s.erase_pair(ns) { return }
+    let ends: Vec<(u64, u64)> = []
+    for x in s.sels.list {
+        if !x.empty() { ends.push((x.from(), x.to())); continue }
+        let p = x.head
+        let line = s.text.line_at(p)
+        let (from, to) = (s.text.from(line), s.text.to(line))
+        let end = match by {
+            .Char => {
+                if !ahead && p > from && p <= s.text.indent(line) && s.text.s.byte(p - 1) == 32 {
+                    // In the spaces of a line: back to the step before.
+                    let col = columns(s.text.s, from, p, 0, s.unit)
+                    let drop = if col % s.unit == 0 { s.unit } else { col % s.unit }
+                    let q = p
+                    for _ in 0..drop { if q > from && s.text.s.byte(q - 1) == 32 { q -= 1 } }
+                    q
+                } else { s.text.step(p, ahead) }
+            }
+            .Group => s.erase_group(p, from, to, ahead)
+            _ => if ahead { if p < to { to } else { s.text.step(p, true) } } else { if p > from { from } else { s.text.step(p, false) } }
+        }
+        for (a, b) in s.folds { if end > a && end < b { end = if ahead { b } else { a } } }
+        ends.push(if end < p { (end, p) } else { (p, end) })
+    }
+    // Carets that delete the same text do it once.
+    let list: Vec<Change> = []
+    let at: u64 = 0
+    for (a, b) in ends { let from = if a > at { a } else { at }; if b > from { list.push(Change { from, to: b }); at = b } }
+    if list.is_empty() { return }
+    let carets: Vec<Sel> = []
+    for (a, _) in ends { carets.push(Sel.at(map_pos(list, a, false))) }
+    s.change(list, Sels { list: carets, main: s.sels.main }, .Delete, ns)
+    s.reveal()
+}
+
+/// A word, with one space before it.
+fn State.erase_group(s: State, p: u64, from: u64, to: u64, ahead: bool) -> u64 {
+    let at = p
+    let kind: u8 = 9
+    loop {
+        if at == if ahead { to } else { from } { return if at == p { s.text.step(p, ahead) } else { at } }
+        let next = s.text.step(at, ahead)
+        let first = if ahead { at } else { next }
+        let k = s.text.kind(first)
+        if kind != 9 && k != kind { return at }
+        if !(s.text.s.byte(first) == 32 && at == p) { kind = k }
+        at = next
+    }
+}
+
+/// Between two brackets put in together, Backspace takes both.
+fn State.erase_pair(mut s: State, ns: u64) -> bool {
+    for x in s.sels.list {
+        if !x.empty() || x.head == 0 || x.head >= s.text.s.len() { return false }
+        let b = s.text.s.byte(x.head - 1)
+        if keys_closing(b) == 0 || s.text.s.byte(x.head) != keys_closing(b) { return false }
+    }
+    s.each(.Delete, ns) { x => (Change { from: x.head - 1, to: x.head + 1 }, Sel.at(x.head - 1)) }
+    true
+}
+
+/// The sign that closes what `b` opens, 0 for others.
+fn keys_closing(b: u8) -> u8 { match b { 40 => 41, 91 => 93, 123 => 125, 34 => 34, 39 => 39, _ => 0 } }
+
+/// Typed text: brackets and quotes come in pairs, and a closing one goes over the one put in before.
+fn State.typed(mut s: State, text: str, ns: u64) {
+    if s.read_only || text.is_empty() { return }
+    else if !s.plain && text.len() == 1 && s.typed_pair(text.byte(0), ns) { return }
+    s.each(.Type, ns) { x => (Change { from: x.from(), to: x.to(), text: text.clone() }, Sel.at(x.from() + text.len())) }
+    if !s.plain && (text == "]" || text == "}") { s.settle_closing(ns) }
+}
+
+fn State.typed_pair(mut s: State, b: u8, ns: u64) -> bool {
+    let t = s.text.s.clone()
+    let close = keys_closing(b)
+    let at = s.sels.list[s.sels.main].head
+    let known = s.closers.contains(at)
+    let n = t.len()
+    if close == 0 {
+        if !(b == 41 || b == 93 || b == 125) || !known { return false }
+        for x in s.sels.list { if !x.empty() || x.head >= n || t.byte(x.head) != b { return false } }
+        s.step_over(ns)
+        return true
+    }
+    if close == b {
+        // A quote.
+        for x in s.sels.list { if x.empty() && x.head < n && t.byte(x.head) == b && known { s.step_over(ns); return true } }
+        for x in s.sels.list {
+            if !x.empty() { continue }
+            let p = x.head
+            if p < n && t.byte(p) != b && s.text.kind(p) == 1 { return false }
+            if p > 0 && s.text.kind(s.text.step(p, false)) == 1 { return false }
+            // Inside a quoted text already: this one ends it.
+            let line = s.text.line_at(p)
+            let runs: Vec<Run> = []
+            if scan(t[s.text.from(line)..p], s.lex[line], mut runs).quote == b { return false }
+            if p < n && t.byte(p) == b { return false }
+        }
+    } else {
+        for x in s.sels.list {
+            if !x.empty() || x.head >= n { continue }
+            let next = t.byte(x.head)
+            if !(next <= 32 || next == 41 || next == 93 || next == 125 || next == 58 || next == 59 || next == 62) { return false }
+        }
+    }
+    let list: Vec<Change> = []
+    let carets: Vec<Sel> = []
+    let marks: Vec<u64> = []
+    let by: u64 = 0
+    for x in s.sels.list {
+        let (from, to) = (x.from(), x.to())
+        let open = ""
+        let shut = ""
+        open.push_byte(b)
+        shut.push_byte(close)
+        if x.empty() { open.push_byte(close); list.push(Change { from, to: from, text: open }) }
+        else { list.push(Change { from, to: from, text: open }); list.push(Change { from: to, to, text: shut }) }
+        carets.push(Sel { anchor: x.anchor + by + 1, head: x.head + by + 1 })
+        marks.push(to + by + 1)
+        by += 2
+    }
+    s.change(list, Sels { list: carets, main: s.sels.main }, .Type, ns)
+    for m in marks { s.closers.push(m) }
+    s.reveal()
+    true
+}
+
+/// The caret goes over the closing sign after it.
+fn State.step_over(mut s: State, ns: u64) {
+    let list: Vec<Sel> = []
+    for x in s.sels.list { list.push(Sel.at(x.head + 1)) }
+    let _ = s.select(Sels { list, main: s.sels.main }, ns)
+    s.reveal()
+}
+
+/// A line with only a closing bracket goes under the line that opened it.
+fn State.settle_closing(mut s: State, ns: u64) {
+    if s.sels.list.len() != 1 { return }
+    let p = s.head()
+    let line = s.text.line_at(p)
+    let (from, ind) = (s.text.from(line), s.text.indent(line))
+    if ind + 1 != p { return }
+    if nest_open(s.text, s.lex, p - 1).is_none() { return }
+    let want = indent_after(s.text, s.lex, from, s.unit)
+    if want == ind - from { return }
+    let list: Vec<Change> = [Change { from, to: ind, text: " ".repeat(want) }]
+    let after = s.sels_after(list, true)
+    s.change(list, move after, .Type, ns)
+}
+
+/// Nothing but spaces to the brackets on both sides.
+fn State.between_brackets(s: State, p: u64) -> bool {
+    let (a, b) = (p, p)
+    while a > 0 && s.text.s.byte(a - 1) != 10 && text_blank(s.text.s.byte(a - 1)) { a -= 1 }
+    while b < s.text.s.len() && s.text.s.byte(b) != 10 && text_blank(s.text.s.byte(b)) { b += 1 }
+    if a == 0 || b == s.text.s.len() { return false }
+    let open = s.text.s.byte(a - 1)
+    if !(open == 91 || open == 123 || open == 40) || s.text.s.byte(b) != keys_closing(open) { return false }
+    a == b || pair_of(s.text, s.lex, a - 1) == .Some((.Some(b), true))
+}
+
+fn State.enter(mut s: State, blank: bool, ns: u64) {
+    if s.read_only { return }
+    if s.plain { s.typed("\n", ns); return }
+    let list: Vec<Change> = []
+    let carets: Vec<Sel> = []
+    let put: u64 = 0
+    let gone: u64 = 0
+    for x in s.sels.list {
+        let (from, to) = (x.from(), x.to())
+        let t = s.text.s.clone()
+        let inside = !blank && from == to && s.between_brackets(from)
+        if blank { from = s.text.to(s.text.line_at(to)); to = from }
+        let line = s.text.line_at(from)
+        let start = s.text.from(line)
+        let ind = s.text.indent(line)
+        let deep = if inside { ind - start + s.unit } else { indent_after(s.text, s.lex, from, s.unit) }
+        let end = s.text.to(line)
+        while to < end && text_blank(t.byte(to)) { to += 1 }
+        // The original looks at as many characters of the line as there are before the caret in the whole text.
+        if inside { while text_blank(t.byte(from - 1)) { from -= 1 } }
+        else if from > start && (ind == end || from <= ind - start) { from = start }
+        let text = "\n${" ".repeat(deep)}"
+        let caret = from + text.len()
+        if inside { text.push("\n${" ".repeat(ind - start)}") }
+        carets.push(Sel.at(caret + put - gone))
+        put += text.len()
+        gone += to - from
+        list.push(Change { from, to, text })
+    }
+    s.change(list, Sels { list: carets, main: s.sels.main }, .Other, ns)
+    s.reveal()
+}
+
+/// The lines the selections touch, those next to each other together: from, to, and which selections.
+fn State.blocks(s: State) -> Vec<(u64, u64, Vec<Sel>)> {
+    let out: Vec<(u64, u64, Vec<Sel>)> = []
+    // The line after the last block, plus one; 0 before the first.
+    let upto: u64 = 0
+    for x in s.sels.list {
+        let first = s.text.line_at(x.from())
+        let last = s.text.line_at(x.to())
+        if !x.empty() && x.to() == s.text.from(last) { last -= 1 }
+        let n = out.len()
+        if n > 0 && upto >= first { out[n - 1].1 = s.text.to(last); out[n - 1].2.push(x) }
+        else { out.push((s.text.from(first), s.text.to(last), [x])) }
+        upto = last + 1
+    }
+    out
+}
+
+fn State.move_line(mut s: State, ahead: bool, ns: u64) {
+    if s.read_only { return }
+    let list: Vec<Change> = []
+    let carets: Vec<Sel> = []
+    let n = s.text.s.len()
+    for (a, b, in_it) in s.blocks() {
+        if if ahead { b == n } else { a == 0 } { continue }
+        let next = s.text.line_at(if ahead { b + 1 } else { a - 1 })
+        let text = s.text.line(next).clone()
+        let size = text.len() + 1
+        if ahead {
+            list.push(Change { from: a, to: a, text: "$text\n" })
+            list.push(Change { from: b, to: s.text.to(next) })
+            for x in in_it { carets.push(Sel { anchor: if x.anchor + size > n { n } else { x.anchor + size }, head: if x.head + size > n { n } else { x.head + size } }) }
+        } else {
+            list.push(Change { from: s.text.from(next), to: a })
+            list.push(Change { from: b, to: b, text: "\n$text" })
+            for x in in_it { carets.push(Sel { anchor: x.anchor - size, head: x.head - size }) }
+        }
+    }
+    if list.is_empty() { return }
+    let main = if s.sels.main < carets.len() { s.sels.main } else { 0 }
+    s.change(list, Sels { list: carets, main }, .Other, ns)
+    s.reveal()
+}
+
+/// The lines selections reach into, each once.
+fn State.chosen_lines(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in s.sels.list {
+        for l in s.text.line_at(x.from())..=s.text.line_at(x.to()) {
+            if (x.empty() || x.to() > s.text.from(l)) && (out.is_empty() || out[out.len() - 1] < l) { out.push(l) }
+        }
+    }
+    out
+}
+
+fn State.shift(mut s: State, more: bool, ns: u64) {
+    if s.read_only { return }
+    let list: Vec<Change> = []
+    for l in s.chosen_lines() {
+        let (from, ind) = (s.text.from(l), s.text.indent(l))
+        if more { list.push(Change { from, to: from, text: " ".repeat(s.unit) }); continue }
+        if ind == from { continue }
+        let col = columns(s.text.s, from, ind, 0, s.unit)
+        let keep = " ".repeat(if col > s.unit { col - s.unit } else { 0 })
+        let same: u64 = 0
+        while from + same < ind && same < keep.len() && s.text.s.byte(from + same) == 32 { same += 1 }
+        list.push(Change { from: from + same, to: ind, text: keep[same..keep.len()].clone() })
+    }
+    if list.is_empty() { return }
+    let after = s.sels_after(list, true)
+    s.change(list, move after, if more { .Other } else { .Delete }, ns)
+    s.reveal()
+}
+
+fn State.comment(mut s: State, ns: u64) {
+    if s.read_only { return }
+    // The lines of each selection with the least indentation among them; a line counts for the first one.
+    let marks: Vec<(u64, u64, bool)> = []
+    let next: u64 = 0
+    let all = true
+    let some = false
+    for x in s.sels.list {
+        let lines: Vec<u64> = []
+        let least: u64 = std.u64.MAX
+        for l in s.text.line_at(x.from())..=s.text.line_at(x.to()) {
+            if l < next || !x.empty() && x.to() <= s.text.from(l) { continue }
+            next = l + 1
+            lines.push(l)
+            let ind = s.text.indent(l)
+            if ind < s.text.to(l) && ind - s.text.from(l) < least { least = ind - s.text.from(l) }
+        }
+        for l in lines {
+            let ind = s.text.indent(l)
+            let empty = ind == s.text.to(l)
+            let on = !empty && s.text.s.byte(ind) == 35
+            some = some || on
+            if !on && (!empty || lines.len() == 1) { all = false }
+            marks.push((l, if empty { ind } else { s.text.from(l) + least }, empty && lines.len() > 1))
+        }
+    }
+    let list: Vec<Change> = []
+    for (l, at, skip) in marks {
+        let ind = s.text.indent(l)
+        if !all { if !skip { list.push(Change { from: at, to: at, text: "# " }) }; continue }
+        if some && ind < s.text.to(l) && s.text.s.byte(ind) == 35 {
+            list.push(Change { from: ind, to: if ind + 1 < s.text.to(l) && s.text.s.byte(ind + 1) == 32 { ind + 2 } else { ind + 1 } })
+        }
+    }
+    if list.is_empty() { return }
+    let after = s.sels.clone()
+    for i in 0..after.list.len() { after.list[i] = after.list[i].through(list) }
+    s.change(list, move after, .Type, ns)
+    s.reveal()
+}
+
+/// The bracket at a caret and its other half: where the bracket starts, and where a caret goes to be on the other side.
+fn State.other_bracket(s: State, p: u64) -> Option<(u64, u64)> {
+    if p > 0 && keys_shuts(s.text.s.byte(p - 1)) { if pair_of(s.text, s.lex, p - 1) is .Some((.Some(o), _)) { return .Some((p - 1, o)) } }
+    if p < s.text.s.len() && !keys_shuts(s.text.s.byte(p)) { if pair_of(s.text, s.lex, p) is .Some((.Some(o), _)) { return .Some((p, o + 1)) } }
+    if p > 0 && !keys_shuts(s.text.s.byte(p - 1)) { if pair_of(s.text, s.lex, p - 1) is .Some((.Some(o), _)) { return .Some((p - 1, o)) } }
+    if p < s.text.s.len() && keys_shuts(s.text.s.byte(p)) { if pair_of(s.text, s.lex, p) is .Some((.Some(o), _)) { return .Some((p, o + 1)) } }
+    .None
+}
+
+fn keys_shuts(b: u8) -> bool { b == 41 || b == 93 || b == 125 }
+
+fn State.fold(mut s: State, f: (u64, u64)) {
+    // Folds inside it go with it; carets in it go to its start.
+    let list: Vec<(u64, u64)> = []
+    for x in s.folds { if x.1 <= f.0 || x.0 >= f.1 { list.push(x) } }
+    list.push(f)
+    list.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) })
+    s.folds = list
+    let sels: Vec<Sel> = []
+    for x in s.sels.list {
+        sels.push(Sel { anchor: if x.anchor > f.0 && x.anchor < f.1 { f.0 } else { x.anchor }, head: if x.head > f.0 && x.head < f.1 { f.0 } else { x.head } })
+    }
+    s.sels = sels_tidy(Sels { list: sels, main: s.sels.main })
+    s.lay_rows()
+}
+
+/// The next larger piece of YAML around a place: the text, its key and value, its block, the blocks around it, everything.
+fn State.outer(s: State, from: u64, to: u64) -> (u64, u64) {
+    let best: (u64, u64) = (0, s.text.s.len())
+    let line = s.text.line_at(from)
+    let start = s.text.from(line)
+    let runs: Vec<Run> = []
+    let _ = scan(s.text.line(line), s.lex[line], mut runs)
+    let list: Vec<(u64, u64)> = []
+    for r in runs { list.push((start + r.from, start + r.to)) }
+    let open = nest_open(s.text, s.lex, from)
+    while open is .Some(o) {
+        if pair_of(s.text, s.lex, o) is .Some((.Some(e), _)) { list.push((o, e + 1)) }
+        open = nest_open(s.text, s.lex, o)
+    }
+    // The blocks that hold it: lines above with less in front.
+    let i = line
+    let deep = std.u64.MAX
+    loop {
+        let ind = s.text.indent(i)
+        if ind < s.text.to(i) && ind - s.text.from(i) < deep {
+            deep = ind - s.text.from(i)
+            let end = match fold_at(s.text, s.lex, i) { .Some((_, e)) => e, .None => nest_end(s.text, s.lex, i) }
+            list.push((ind, end))
+        }
+        if i == 0 || deep == 0 { break }
+        i -= 1
+    }
+    for (a, b) in list { if a <= from && b >= to && (a < from || b > to) && b - a < best.1 - best.0 { best = (a, b) } }
+    best
+}
+
+/// What Copy takes: the selections, or whole lines when there is none; the ranges a cut deletes.
+fn State.copied(s: State) -> (str, Vec<Change>, bool) {
+    let out = ""
+    let list: Vec<Change> = []
+    for x in s.sels.list {
+        if x.empty() { continue }
+        if !list.is_empty() { out.push("\n") }
+        out.push(s.text.s[x.from()..x.to()])
+        list.push(Change { from: x.from(), to: x.to() })
+    }
+    if !list.is_empty() { return (out, list, false) }
+    let last: Option<u64> = .None
+    for x in s.sels.list {
+        let l = s.text.line_at(x.head)
+        if last == .Some(l) { continue }
+        last = .Some(l)
+        if !list.is_empty() { out.push("\n") }
+        out.push(s.text.line(l))
+        list.push(Change { from: s.text.from(l), to: if l + 1 < s.text.lines() { s.text.to(l) + 1 } else { s.text.to(l) } })
+    }
+    (out, list, true)
+}
+
+fn State.pasted(mut s: State, given: str, ns: u64) {
+    if s.read_only || given.is_empty() { return }
+    let text = given.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = text.split("\n")
+    let per = lines.len() == s.sels.list.len()
+    let carets = true
+    for x in s.sels.list { carets = carets && x.empty() }
+    if carets && !s.linewise.is_empty() && s.linewise == text {
+        let list: Vec<Change> = []
+        let last: Option<u64> = .None
+        for i in 0..s.sels.list.len() {
+            let from = s.text.from(s.text.line_at(s.sels.list[i].head))
+            if last == .Some(from) { continue }
+            last = .Some(from)
+            list.push(Change { from, to: from, text: "${if per { lines[i] } else { text }}\n" })
+        }
+        let after = s.sels_after(list, true)
+        s.change(list, move after, .Other, ns)
+    } else {
+        let i: u64 = 0
+        let list: Vec<Change> = []
+        for x in s.sels.list { list.push(Change { from: x.from(), to: x.to(), text: if per { lines[i].clone() } else { text.clone() } }); i += 1 }
+        let ends: Vec<Sel> = []
+        let put: u64 = 0
+        let gone: u64 = 0
+        for c in list { put += c.text.len(); ends.push(Sel.at(c.from + put - gone)); gone += c.to - c.from }
+        s.change(list, Sels { list: ends, main: s.sels.main }, .Other, ns)
+    }
+    s.reveal()
+}

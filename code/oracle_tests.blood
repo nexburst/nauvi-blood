@@ -1,0 +1,317 @@
+/// What CodeMirror itself says about some texts (@codemirror/lang-yaml, language and commands of the original's lock file).
+namespace code
+
+const ORACLE_DOC_0: str = r#"a:
+    b:
+        c: 1
+        d: 2
+    e: 3
+"#
+const ORACLE_INK_0: str = r#"KP
+    KP
+        KP .
+        KP .
+    KP .
+"#
+const ORACLE_FOLDS_0: str = "1,2,5,8 2,6,4,12"
+const ORACLE_ENTER_0: str = "0 0 2 4 3 2 1 0 4 6 8 7 6 5 4 3 2 1 0 8 10 10 8 8 8 8 8 8 8 8 8 8 8 10 10 8 4 4 4 4 4 4 6 6 4 0"
+
+const ORACLE_DOC_1: str = r#"a:
+    - b: 1
+      c: 1
+    # hey
+    - c
+
+d: 1 # hi
+f:
+  c: 1  # yo
+"#
+const ORACLE_INK_1: str = r#"KP
+    P KP .
+      KP .
+    C CCC
+    P .
+
+KP . C CC
+KP
+  KP .  C CC
+"#
+const ORACLE_FOLDS_1: str = "1,2,5,7 2,10,3,10 8,2,9,6"
+const ORACLE_ENTER_1: str = "0 0 2 0 0 0 0 0 6 6 6 8 8 6 6 6 6 6 6 6 6 6 8 8 6 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 6 6 4 0 0 0 2 2 0 0 0 0 0 0 0 0 2 2 1 0 2 4 4 2 2 2 2 2 2 2 0"
+
+const ORACLE_DOC_2: str = r#"apiVersion: v1
+kind: ConfigMap # a comment
+metadata:
+  name: "web"
+  labels: {app: web, "k": 'v', n: [1, 2]}
+  annotations:
+    a.b/c: |
+      line one: not key
+        # not a comment
+
+      last
+    d: >-  # folded
+      text
+data:
+  1: 2
+  "quoted key": yes
+  url: http://example.com:80/a#b
+  t: 2024-01-01T00:00:00Z
+list:
+- a
+- b: 1
+  c: 2
+- - x
+  - y
+-
+  z: 1
+"#
+const ORACLE_INK_2: str = r#"KKKKKKKKKKP ..
+KKKKP ......... C C CCCCCCC
+KKKKKKKKP
+  KKKKP SSSSS
+  KKKKKKP PKKKP ...P KKKP SSSP KP P.P .PP
+  KKKKKKKKKKKP
+    KKKKKP S
+      .... .... ... ...
+        . ... . .......
+
+      ....
+    KP SS  C CCCCCC
+      ....
+KKKKP
+  KP .
+  KKKKKKK KKKKP ...
+  KKKP .........................
+  KP ....................
+KKKKP
+P .
+P KP .
+  KP .
+P P .
+  P .
+P
+  KP .
+"#
+const ORACLE_FOLDS_2: str = "3,9,13,10 6,14,13,10 7,12,11,10 12,19,13,10 14,5,18,25 19,5,26,6 21,6,22,6 23,5,24,5 25,1,26,6"
+const ORACLE_ENTER_2: str = "0 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 2 1 0 2 2 2 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 4 11 11 11 4 4 11 11 11 11 11 11 11 11 4 4 11 11 11 11 11 11 4 4 4 35 35 35 34 10 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 3 2 1 0 4 4 4 4 4 6 6 6 6 1 2 3 4 5 6 6 6 6 6 6 6 6 6 8 8 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 4 4 4 4 4 4 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 1 2 3 4 5 6 6 6 6 6 0 0 0 0 0 2 2 1 0 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 2 2 2 2 2 2 2 2 2 4 4 2 2 2 2 4 2 2 2 2 2 2 2 2 2 2 2 2 2 4 2 2 2 2 2 2 2 2 2 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 4 2 2 4 2 2 2 0 0 0 0 0 2 0 2 2 0 0 2 2 2 4 4 2 2 2 2 2 4 4 2 0 2 2 4 4 2 2 2 2 4 4 2 0 2 2 1 0 2 4 4 2 0"
+
+const ORACLE_DOC_3: str = r#"--- # doc
+%TAG x
+a: &anchor val
+b: *anchor
+c: !!str 12
+d: !mine {x: 1}
+? complex
+: value
+e: "multi
+  line: x
+  end"
+f: 'it''s'
+g: "a\"b"
+...
+---
+- |
+ lit
+- text
+- key: value
+  more: |2+
+      x
+      y
+z: 1
+"#
+const ORACLE_INK_3: str = r#"PPP C CCC
+WWWW S
+KP WWWWWWW ...
+KP WWWWWWW
+KP WWWWW ..
+KP WWWWW PKP .P
+P KKKKKKK
+P .....
+KP SSSSSS
+  SSSSS S
+  SSSS
+KP SSSSSSS
+KP SSSSSS
+PPP
+PPP
+P S
+ ...
+P ....
+P KKKP .....
+  KKKKP SSS
+      .
+      .
+KP .
+"#
+const ORACLE_FOLDS_3: str = "7,9,8,7 9,9,11,6 16,3,17,4 19,12,22,7 20,11,22,7"
+const ORACLE_ENTER_3: str = "0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 2 10 2 2 9 0 0 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 2 2 2 2 2 2 2 4 4 2 2 2 2 2 2 2 2 0 0 2 2 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 2 2 2 2 1 1 1 1 0 2 2 0 0 0 0 0 2 2 0 0 2 4 4 0 0 0 0 2 2 2 2 2 2 2 2 4 4 4 4 4 4 1 2 3 4 5 6 6 6 6 6 6 6 6 6 6 0 0 2 2 0 0"
+
+const ORACLE_DOC_4: str = r#"b: [a,
+  b, {c: d,
+    e: f}
+  ]
+c:
+  # comment
+  d: 1
+
+  # tail comment
+
+e:
+# zero comment
+  - 1
+f: @bad
+g: 1
+i:j
+k:
+  - "x": 1
+  - 'y' : 2
+"#
+const ORACLE_INK_4: str = r#"KP P.P
+  .P PKP .P
+    KP .P
+  P
+KP
+  C CCCCCCC
+  KP .
+
+  C CCCC CCCCCCC
+
+KP
+C CCCC CCCCCCC
+  P .
+KP ....
+KP .
+KKK
+KP
+  P KKKP .
+  P KKK P .
+"#
+const ORACLE_FOLDS_4: str = "1,6,4,3 2,11,3,9 5,2,7,6 11,2,13,5 17,2,19,11"
+const ORACLE_ENTER_4: str = "0 0 2 2 2 4 4 4 4 4 4 4 4 4 6 4 4 6 6 6 6 6 6 6 6 6 6 5 4 3 3 3 0 0 0 2 2 1 0 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 4 4 2 0 0 2 2 0 0 0 0 0 0 2 2 0 0 0 2 0 0 0 2 0 0 0 4 4 2 2 2 6 6 4 2 2 2 4 4 2 2 2 4 6 6 4 0"
+
+const ORACLE_DOC_5: str = r#"{
+  "kind": "Pod",
+  "spec": {
+    "containers": [
+      {"name": "a", "image": "b:1"},
+      {
+        "name": "c"
+      }
+    ],
+    "nodeName": null
+  }
+}"#
+const ORACLE_INK_5: str = r#"P
+  KKKKKKP SSSSSP
+  KKKKKKP P
+    KKKKKKKKKKKKP P
+      PKKKKKKP SSSP KKKKKKKP SSSSSPP
+      P
+        KKKKKKP SSS
+      P
+    PP
+    KKKKKKKKKKP ....
+  P
+P"#
+const ORACLE_FOLDS_5: str = "1,1,12,0 3,11,11,3 4,19,9,5 6,7,8,7"
+const ORACLE_ENTER_5: str = "0 2 2 2 2 2 2 2 2 2 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 6 6 6 6 6 6 6 6 6 6 8 7 7 7 7 7 7 8 8 7 7 7 7 7 7 7 7 7 7 7 7 8 8 7 7 8 7 6 6 6 6 6 6 6 6 6 6 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 10 10 8 8 8 6 6 6 6 6 6 6 6 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 6 6 4 4 4 4 2 2 2 2 0 0"
+
+const ORACLE_DOC_6: str = r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"apps/v1","kind":"Deployment"}
+  name: web
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    spec:
+      containers:
+      - args:
+        - --port=80
+        - -c
+        - |
+          set -e
+          if true; then
+            echo hi
+          fi
+        env:
+        - name: A
+          value: "1"
+        - name: B
+          valueFrom:
+            secretKeyRef: {name: s, key: k}
+        image: nginx:1.27
+        name: web
+        resources: {}
+      restartPolicy: Always
+status:
+  conditions:
+  - lastTransitionTime: "2024-05-01T10:00:00Z"
+    message: Deployment has minimum availability.
+    status: "True"
+    type: Available
+  observedGeneration: 3
+
+"#
+const ORACLE_INK_6: str = r#"KKKKKKKKKKP .......
+KKKKP ..........
+KKKKKKKKP
+  KKKKKKKKKKKP
+    KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKP S
+      ............................................
+  KKKKP ...
+  KKKKKKKKKP ....
+KKKKP
+  KKKKKKKKP .
+  KKKKKKKKP
+    KKKKKKKKKKKP
+      KKKP ...
+  KKKKKKKKP
+    KKKKP
+      KKKKKKKKKKP
+      P KKKKP
+        P .........
+        P ..
+        P S
+          ... ..
+          .. ..... ....
+            .... ..
+          ..
+        KKKP
+        P KKKKP .
+          KKKKKP SSS
+        P KKKKP .
+          KKKKKKKKKP
+            KKKKKKKKKKKKP PKKKKP .P KKKP .P
+        KKKKKP ..........
+        KKKKP ...
+        KKKKKKKKKP PP
+      KKKKKKKKKKKKKP ......
+KKKKKKP
+  KKKKKKKKKKP
+  P KKKKKKKKKKKKKKKKKKP SSSSSSSSSSSSSSSSSSSSSS
+    KKKKKKKP .......... ... ....... .............
+    KKKKKKP SSSSSS
+    KKKKP .........
+  KKKKKKKKKKKKKKKKKKP .
+
+"#
+const ORACLE_FOLDS_6: str = "3,9,8,17 4,14,6,50 5,55,6,50 9,5,34,27 11,11,13,14 12,16,13,14 14,11,34,27 15,9,34,27 16,17,33,21 17,13,33,21 20,11,24,12 25,12,30,43 26,17,27,20 28,17,30,43 29,20,30,43 35,7,41,23 36,13,40,19 37,46,40,19"
+const ORACLE_ENTER_6: str = "0 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 0 0 0 2 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 2 1 0 2 2 2 2 2 2 2 2 2 2 2 4 4 3 2 1 0 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 6 6 6 6 1 2 3 4 5 6 6 6 6 6 6 6 6 6 6 6 6 6 6 8 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 8 6 6 6 6 6 6 6 6 6 6 6 6 6 2 2 2 2 2 2 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 2 2 2 2 0 0 0 0 0 2 2 1 0 2 2 2 2 2 2 2 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 4 4 3 2 1 0 4 4 4 4 4 4 4 4 4 4 4 6 6 5 4 3 2 1 0 6 6 6 8 8 6 6 6 2 2 2 2 2 2 2 2 2 2 2 4 4 3 2 1 0 4 4 4 4 6 6 5 4 3 2 1 0 6 6 6 6 6 6 6 6 6 6 8 6 6 6 6 6 6 6 8 8 6 6 6 8 10 8 8 8 8 8 8 8 8 8 10 10 12 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 10 10 12 8 8 8 8 8 8 8 8 8 8 10 10 10 10 1 2 3 4 5 6 7 8 9 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 8 8 8 8 8 8 8 8 8 8 8 8 10 8 8 8 8 8 8 8 8 8 10 10 8 8 8 10 12 12 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 12 12 10 10 10 8 8 8 8 8 8 8 8 8 10 10 8 8 8 10 12 12 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 12 12 11 10 9 8 7 6 5 4 3 2 1 0 12 12 12 12 12 12 12 12 12 12 12 12 14 14 14 27 27 27 27 14 14 27 27 27 27 27 27 14 14 26 12 8 8 8 8 8 8 8 8 8 8 8 8 8 8 10 10 8 8 8 8 8 10 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 10 10 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 10 10 10x 8 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 8 8 6 6 6 6 6 6 0 0 0 0 0 0 0 2 2 1 0 2 2 2 2 2 2 2 2 2 2 4 2 2 2 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 6 6 2 2 2 2 2 2 2 2 2 2 2 2 2 2 6 2 2 6 2 2 2 2 4 4 4 4 4 4 4 4 4 4 4 4 6 6 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 6 6 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 6 6 4 4 4 4 4 4 4 4 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4 4 2 0 0"
+
+fn oracle() -> Vec<(str, str, str, str)> {
+    [(ORACLE_DOC_0, ORACLE_INK_0, ORACLE_FOLDS_0, ORACLE_ENTER_0),
+    (ORACLE_DOC_1, ORACLE_INK_1, ORACLE_FOLDS_1, ORACLE_ENTER_1),
+    (ORACLE_DOC_2, ORACLE_INK_2, ORACLE_FOLDS_2, ORACLE_ENTER_2),
+    (ORACLE_DOC_3, ORACLE_INK_3, ORACLE_FOLDS_3, ORACLE_ENTER_3),
+    (ORACLE_DOC_4, ORACLE_INK_4, ORACLE_FOLDS_4, ORACLE_ENTER_4),
+    (ORACLE_DOC_5, ORACLE_INK_5, ORACLE_FOLDS_5, ORACLE_ENTER_5),
+    (ORACLE_DOC_6, ORACLE_INK_6, ORACLE_FOLDS_6, ORACLE_ENTER_6)]
+}

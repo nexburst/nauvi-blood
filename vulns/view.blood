@@ -1,0 +1,294 @@
+/// How image security looks: the two tabs, their lists and the bar of the scanner on this computer.
+namespace vulns
+
+fn line_of(size: f32) -> f32 { (size * 1.21).round() }
+
+fn inked(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font { tabular_digits: true, line_height: line_of(size), trim_line_height: false, ..ui.Font.sized(size, face) }, color: .Some(color), ..ui.Style.plain() } }
+
+fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
+
+fn wide(mut v: ui.View<Msg>, s: str, size: f32, face: u8) -> f32 { v.measure_text(s, ui.Font.sized(size, face)).ceil() }
+
+/// One line, cut at `w`.
+fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: f32) { v.text(key, look.cut(mut v, base.single_line(s), w, ui.Font.sized(size, face)), v.style(inked(size, face, color))) }
+
+/// Text that wraps, `w` wide.
+fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: f32) { v.text_box(key, look.fold(mut v, s, w, ui.Font.sized(size, face)), .Fill, .Hug, v.style(inked(size, face, color))) }
+
+/// Text in one ink, in a [[flow]]. `gap`: the space before it, 0 to stick to what is before. `link`: opens this page.
+@derive(Copy)
+struct Ink { size: f32, face: u8, color: ui.Color, gap: f32 = 3.6 }
+
+struct Run { s: str, ink: Ink, link: str = "" }
+
+struct Bit { s: str, ink: Ink, gap: f32, link: str }
+
+/// Runs of different inks one after the other, broken into lines at spaces like a browser does.
+fn flow(mut v: ui.View<Msg>, key: str, runs: Vec<Run>, w: f32) {
+    let lines: Vec<Vec<Bit>> = [[]]
+    let x: f32 = 0.0
+    let tall: f32 = 0.0
+    for r in runs {
+        let font = ui.Font.sized(r.ink.size, r.ink.face)
+        tall = std.num.max(tall, line_of(r.ink.size))
+        let space = v.measure_text(" ", font)
+        let first = true
+        for word in base.single_line(r.s).split(" ") {
+            if word.is_empty() { continue }
+            let before = if first { r.ink.gap } else { space }
+            let pieces = look.fold(mut v, word, w, font).split("\n")
+            for i in 0..pieces.len() {
+                let long = v.measure_text(pieces[i], font)
+                let before = if i == 0 { before } else { 0.0f32 }
+                // Only words are kept together: the pieces of a path are not.
+                if x > 0.0 && x + before + long > w && !(first && before == 0.0 && pieces[i].len() < 3) { lines.push([]); x = 0.0 }
+                let last = lines.len() - 1
+                let lead = if x == 0.0 { 0.0f32 } else { before }
+                let n = lines[last].len()
+                if !first && n > 0 && i == 0 && x > 0.0 { let was = lines[last][n - 1].s.clone(); lines[last][n - 1].s = "$was ${pieces[i]}" }
+                else { lines[last].push(Bit { s: pieces[i].clone(), ink: r.ink, gap: lead, link: r.link.clone() }) }
+                x += lead + long
+                first = false
+            }
+        }
+    }
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: tall }, align: .Center }) { mut v =>
+            for k in 0..lines[i].len() {
+                let b = lines[i][k]
+                v.row_ix(k, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: b.gap } }) { mut v =>
+                    v.text("t", b.s, v.style(inked(b.ink.size, b.ink.face, b.ink.color)))
+                    if !b.link.is_empty() {
+                        v.on_click(.Want { w: .Browse { url: b.link.clone() } })
+                        look.tip(mut v, "Open ${b.link} in the browser")
+                    }
+                }
+            }
+        } }
+    }
+}
+
+/// How two texts share a line when they do not both fit: each gives up in proportion.
+fn share(a: f32, b: f32, room: f32) -> (f32, f32) { if a + b <= room { (a, b) } else { (room * a / (a + b), room * b / (a + b)) } }
+
+fn alarm_color(a: bits.Alarm, t: look.Theme) -> ui.Color { match a { .Critical => t.red, .High => t.amber, .Neutral => look.mix(t.muted, 0.6, t.bg) } }
+
+fn row_height(c: front.Ctx) -> f32 { if c.settings.row_height == .Compact { 46.0 } else { 52.0 } }
+
+pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if c.view != front.SECURITY { return }
+    let set = c.settings.image_security
+    if !c.settings.image_security_enabled(c.cluster) {
+        let reads = if set.source == .Local { "the pods' images" } else { "the scan reports the Trivy Operator (or Kubescape) keeps in the cluster" }
+        vacant(mut v, c, "off", "Image security is off for this cluster", "When it is on, nauvi reads $reads for the namespaces you pick when this view, the Overview, a pod or workload panel or the Vulns column is shown. ${scans_text(set.source)}", [("Turn on for this cluster", .TurnOn), ("Settings…", .Want { w: .Preferences { section: "" } })])
+        return
+    }
+    v.col("security", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        tabs(s, c.theme, mut v)
+        if s.tab == .Images { draw_images(s, c, mut v) } else { draw_configs(s, c, mut v) }
+    }
+}
+
+fn tabs(s: State, t: look.Theme, mut v: ui.View<Msg>) {
+    v.stack("tabs", ui.Box { h: .Fixed { pt: 40.0 } }) { mut v =>
+        v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v => look.rule(mut v, "rule", t.border, true) }
+        v.row("list", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            for x in [(Tab.Images, "images", "Vulnerabilities"), (Tab.Config, "config", "Configuration")] {
+                let on = s.tab == x.0
+                v.col(x.1, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                    v.on_click(.Show { tab: x.0 })
+                    v.describe_radio(on)
+                    v.describe_click_label(x.2)
+                    v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", x.2, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..inked(look.BASE, if on { look.MEDIUM } else { look.REGULAR }, if on { t.text } else { t.muted }) })) }
+                    v.rect("line", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(ui.Style.plain().with_bg(if on { t.accent } else { ui.Color.clear() })) })
+                }
+            }
+        }
+    }
+}
+
+/// A list with nothing in it, and why.
+fn vacant(mut v: ui.View<Msg>, c: front.Ctx, key: str, title: str, detail: str, acts: Vec<(str, Msg)>, leads: bool = true) {
+    v.row(key, ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top: 48.0 } }) { mut v => bits.empty(mut v, c.theme, "e", .Buoy, title, detail, acts, leads) }
+}
+
+fn all_namespaces() -> (str, Msg) { ("All namespaces", .Want { w: .Namespaces { list: [] } }) }
+
+fn waiting(mut v: ui.View<Msg>, t: look.Theme, s: str) { v.col("waiting", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 24.0) }) { mut v => v.text("t", s, v.style(inked(look.MD, look.REGULAR, t.muted))) } }
+
+fn title(mut v: ui.View<Msg>, t: look.Theme, head: str) { v.text("head", head, v.style(inked(look.MD, look.SEMIBOLD, t.text))); v.describe_heading() }
+
+fn when(mut v: ui.View<Msg>, t: look.Theme, read: str, reading: bool) {
+    v.row("read", ui.Box { w: .Hug, h: .Fixed { pt: 15.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        v.text("t", read, v.style(inked(look.SM, look.REGULAR, t.muted)))
+        v.row("again", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            if !reading { v.on_click(.Again) }
+            v.text("t", if reading { "Reading…" } else { "Read again" }, v.style(inked(look.SM, look.REGULAR, if reading { t.muted } else { t.accent })))
+        }
+    }
+}
+
+/// The headline of a list, more about it, and when it was read.
+fn summary(mut v: ui.View<Msg>, t: look.Theme, head: str, more: str, read: str, reading: bool, w: f32) {
+    let (a, b) = (wide(mut v, head, look.MD, look.SEMIBOLD), wide(mut v, more, look.MD, look.REGULAR))
+    let link = if reading { "Reading…" } else { "Read again" }
+    let c = wide(mut v, read, look.SM, look.REGULAR) + 10.0 + wide(mut v, link, look.SM, look.REGULAR)
+    let one = a + 10.0 + b <= w
+    let all = (if one { a + 10.0 + b } else { std.num.max(a, b) }) + 16.0 + c <= w
+    v.col("summary", ui.Box { h: .Hug, pad: ui.Insets { top: 12.0, bottom: 8.0 } }) { mut v =>
+        v.row("first", ui.Box { h: .Hug, align: .End }) { mut v =>
+            v.col("what", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                if one { v.row("one", ui.Box { h: .Hug, gap: 10.0 }) { mut v => title(mut v, t, head); line(mut v, "more", more, look.MD, look.REGULAR, t.muted, b) } }
+                else { title(mut v, t, head); para(mut v, "more", more, look.MD, look.REGULAR, t.muted, w) }
+            }
+            if all { when(mut v, t, read, reading) }
+        }
+        if !all { gap(mut v, "g", 16.0); when(mut v, t, read, reading) }
+    }
+    look.rule(mut v, "rule", t.border, true)
+}
+
+fn bullets(mut v: ui.View<Msg>, t: look.Theme, key: str, list: Vec<str>, w: f32) {
+    if list.is_empty() { return }
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        for i in 0..list.len() { bullet(mut v, i, t.muted, [Run { s: list[i].clone(), ink: Ink { size: look.SM, face: look.REGULAR, color: t.muted } }], w) }
+    }
+}
+
+fn bullet(mut v: ui.View<Msg>, i: u64, color: ui.Color, runs: Vec<Run>, w: f32) {
+    v.row_ix(i, ui.Box { h: .Hug }) { mut v =>
+        v.row("dot", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 15.0 }, align: .Center, pad: ui.Insets { left: 5.0 } }) { mut v => v.rect("d", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(color), radius: 2.0, ..ui.Style.plain() }) }) }
+        flow(mut v, "t", runs, w - 18.0)
+    }
+}
+
+struct RowLook { key: str, name: str, name_tip: str, place: str, alarm: bits.Alarm, says: str, from: str, old: str, old_tip: str, on: bool }
+
+fn draw_row(mut v: ui.View<Msg>, t: look.Theme, r: RowLook, h: f32, w: f32) {
+    let st = ui.Style { bg: if r.on { .Some(t.bg_hover) } else { .None }, hover_bg: .Some(t.bg_hover), pressed_bg: if r.on { .Some(t.bg_hover) } else { .None }, clip_children: true, ..ui.Style.plain() }
+    // A path of keys (`--play`) is split at each `/`.
+    v.col(r.key.replace("/", "_"), ui.Box { h: .Fixed { pt: h }, style: v.style(st) }) { mut v =>
+        v.on_click(.Pick { key: r.key.clone() })
+        v.describe_pane_title("${r.name}: ${r.says}")
+        let room = w - 32.0
+        v.col("in", ui.Box { h: .Fill, justify: .Center, gap: 3.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let (a, b) = share(wide(mut v, r.name, look.BASE, look.MONO_MEDIUM), wide(mut v, r.place, look.SM, look.REGULAR), room)
+            v.row("top", ui.Box { h: .Fixed { pt: 15.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("name", ui.Box { w: .Hug, h: .Hug }) { mut v => line(mut v, "t", r.name, look.BASE, look.MONO_MEDIUM, t.text, a); look.tip(mut v, r.name_tip) }
+                v.row("place", ui.Box { w: .Hug, h: .Hug }) { mut v => line(mut v, "t", r.place, look.SM, look.REGULAR, t.muted, b); look.tip(mut v, r.place) }
+            }
+            let from = if r.old.is_empty() { r.from.clone() } else { "${r.from} ·" }
+            let old = if r.old.is_empty() { 0.0 } else { wide(mut v, " ${r.old}", look.SM, look.REGULAR) }
+            let (a, b) = share(14.0 + wide(mut v, r.says, look.BASE, look.REGULAR), wide(mut v, from, look.SM, look.REGULAR) + old, room)
+            v.row("low", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("says", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(alarm_color(r.alarm, t)), radius: 4.0, ..ui.Style.plain() }) })
+                    line(mut v, "t", r.says, look.BASE, look.REGULAR, t.text, a - 14.0)
+                }
+                v.row("from", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    line(mut v, "t", from, look.SM, look.REGULAR, t.muted, b)
+                    let left = b - wide(mut v, from, look.SM, look.REGULAR)
+                    if !r.old.is_empty() && left > 12.0 { v.row("old", ui.Box { w: .Hug, h: .Hug }) { mut v => gap(mut v, "g", 3.4); line(mut v, "t", r.old, look.SM, look.REGULAR, t.amber, left - 2.4); look.tip(mut v, r.old_tip) } }
+                }
+            }
+        }
+        look.rule(mut v, "rule", t.border, true)
+    }
+}
+
+fn nothing_matches(c: front.Ctx, mut v: ui.View<Msg>, what: str) { vacant(mut v, c, "none", "No $what matches the filter", "Nothing in this list has \"${c.search}\".", [("Clear filter", .Want { w: .Search { text: "" } })]) }
+
+fn draw_images(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let p = s.pics
+    let w = c.room.w - 32.0
+    if !p.error.is_empty() { vacant(mut v, c, "error", "Could not read the image scans", p.error, [("Try again", .Again)]); return }
+    let .Some(l) = p.list else { waiting(mut v, t, if s.set.source == .Local { "Reading the pods' images…" } else { "Reading the scan reports…" }); return }
+    if state_message(l.list) is .Some((title, detail)) {
+        let n = l.list.unscanned.to_u64()
+        let more = if l.list.state == .NoReports && n > 0 { "\n$n running ${many(n, "image", "images")} not scanned yet." } else { "" }
+        vacant(mut v, c, "state", title, "$detail$more", if l.list.state == .Forbidden && !c.selected.is_empty() && l.list.all_namespaces_allowed { [all_namespaces()] } else { [] }, false)
+        return
+    }
+    summary(mut v, t, headline(p.rows), headline_detail(p.rows, s.set), "Read ${ago_text(s.now - l.read_at)}", p.reading, w)
+    if s.set.source.uses_local() { scan_bar(s, t, mut v, w) }
+    bullets(mut v, t, "notes", view_notes(l.list), w)
+    gap(mut v, "g", 4.0)
+    if p.shown.is_empty() {
+        if c.search.is_empty() { vacant(mut v, c, "none", "No images here", "No pod in these namespaces runs an image, or every one is in a namespace Settings → Image security leaves out.", []) } else { nothing_matches(c, mut v, "image") }
+        return
+    }
+    look.rows(mut v, "images", p.roll, p.shown.len(), row_height(c), c.room.h, { e => .Roll { e } }) { mut v, i =>
+        let r = p.rows[p.shown[i]]
+        let (from, old) = source_text(r.row, s.now)
+        draw_row(mut v, t, RowLook {
+            key: r.key.clone(), name: r.row.image.clone(), name_tip: if r.row.digest.is_empty() { r.row.image.clone() } else { "${r.row.image}\n${r.row.digest}" }, place: workloads_text(r.loads), alarm: r.says.alarm, says: r.says.text.clone(), from
+            old: if old { "old scan" } else { "" }, old_tip: "The report is more than 7 days old: the operator may have stopped scanning this image.", on: r.key == p.pick
+        }, row_height(c), w)
+    }
+}
+
+/// What the scanner on this computer can do for the list, does, and could not do.
+fn scan_bar(s: State, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let ready = to_scan(s.pics.rows).len()
+    let blocked = unscannable(s.pics.rows)
+    v.col("scan", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        if s.scan.now is .Some(aim) {
+            v.row("now", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                line(mut v, "t", progress_text(s.scan.done, s.scan.total, aim.image), look.SM, look.REGULAR, t.text, w - 80.0)
+                v.describe_live_polite()
+                look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 24.0 }, .StopScan)
+            }
+            return
+        }
+        if ready > 0 {
+            v.row("ready", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("t", "${images_text(ready)} not scanned yet.", v.style(inked(look.SM, look.REGULAR, t.muted)))
+                look.button(mut v, t, "all", "Scan ${images_text(ready)} with ${s.set.scanner.label()}", "", look.ButtonSpec { kind: .Primary, h: 24.0 }, .ScanAll)
+            }
+        } else if blocked == 0 { v.text("done", "Every running image here was scanned.", v.style(inked(look.SM, look.REGULAR, t.muted))) }
+        if blocked > 0 { v.text("blocked", unscannable_text(blocked), v.style(inked(look.SM, look.REGULAR, t.muted))) }
+    }
+    let errors = s.scan.errors
+    if errors.is_empty() || s.scan.now.is_some() { return }
+    v.col("errors", ui.Box { h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        for i in 0..std.num.min(errors.len(), 5) {
+            bullet(mut v, i, t.red, [Run { s: errors[i].0.image.clone(), ink: Ink { size: look.SM, face: look.MONO, color: t.red } }, Run { s: ": ${errors[i].1}", ink: Ink { size: look.SM, face: look.REGULAR, color: t.red, gap: 0.0 } }], w)
+        }
+        if errors.len() > 5 { bullet(mut v, 5, t.muted, [Run { s: "+${errors.len() - 5} more", ink: Ink { size: look.SM, face: look.REGULAR, color: t.muted } }], w) }
+        v.describe_live_polite()
+    }
+}
+
+fn draw_configs(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let p = s.conf
+    let w = c.room.w - 32.0
+    if !s.set.source.uses_cluster() {
+        vacant(mut v, c, "local", "Configuration checks come from the cluster", "They come from the Trivy Operator or Kubescape in the cluster. Source is set to a scanner on this computer only, so nauvi reads no reports from the cluster. Pick a Source with the cluster's reports in Settings → Image security to see them.", [("Settings…", .Want { w: .Preferences { section: "" } })], false)
+        return
+    }
+    if !p.error.is_empty() { vacant(mut v, c, "error", "Could not read the configuration audits", p.error, [("Try again", .Again)]); return }
+    let .Some(l) = p.list else { waiting(mut v, t, "Reading the Trivy Operator's ConfigAuditReports…"); return }
+    if config_message(l.list) is .Some((title, detail)) {
+        vacant(mut v, c, "state", title, detail, if l.list.state == .Forbidden && !c.selected.is_empty() && l.list.all_namespaces_allowed { [all_namespaces()] } else { [] }, false)
+        return
+    }
+    summary(mut v, t, config_headline(p.rows), config_detail_text(p.rows, s.set), "Read ${ago_text(s.now - l.read_at)}", p.reading, w)
+    bullets(mut v, t, "notes", config_notes(l.list), w)
+    gap(mut v, "g", 4.0)
+    if p.shown.is_empty() {
+        if c.search.is_empty() { vacant(mut v, c, "none", "No workloads here", "Every report is in a namespace Settings → Image security leaves out.", []) } else { nothing_matches(c, mut v, "workload") }
+        return
+    }
+    look.rows(mut v, "configs", p.roll, p.shown.len(), row_height(c), c.room.h, { e => .Roll { e } }) { mut v, i =>
+        let r = p.rows[p.shown[i]]
+        let (from, old) = config_source(r.row, s.now)
+        draw_row(mut v, t, RowLook {
+            key: r.key.clone(), name: target_text(r.row.target), name_tip: "", place: r.row.target.ns.clone(), alarm: r.says.alarm, says: r.says.text.clone(), from
+            old: if old { "old check" } else { "" }, old_tip: "The report is more than 7 days old: the operator may have stopped checking this workload.", on: r.key == p.pick
+        }, row_height(c), w)
+    }
+}

@@ -1,0 +1,108 @@
+/// What can be done with the object: a few buttons above the tabs, the rest in More.
+namespace panel
+
+@derive(Eq, Copy)
+enum Do { Logs, Shell, Edit, Link, AskAi, AddAi, Act { id: res.ActionId } }
+
+/// What opens a tab, what changes the object, what goes to an AI, and last what destroys.
+@derive(Eq, Copy)
+enum Part { Open, Change, Ai, Danger }
+
+/// `right`: what the access check is asked, `""` for nothing.
+@derive(Eq)
+struct Action { act: Do, label: str, part: Part, right: str = "" }
+
+fn Action.tip(a: Action) -> str { match a.act { .AskAi => "Ask AI about this", .AddAi => "Add to the Ask AI list", _ => a.label.replace("…", "") } }
+
+/// A shorter word on the button, where the name is long.
+fn Action.word(a: Action) -> str { match a.act { .AskAi => "Ask AI", .Act { id: .Restart } => "Restart", .Act { id: .Trigger } => "Trigger", _ => a.label.clone() } }
+
+/// The name an action goes by in [[desk.Desk.check_actions]].
+fn right_of(a: res.ActionId) -> str {
+    match a {
+        .Delete => "delete", .ForceDelete => "forceDelete", .Scale => "scale", .Restart => "restart", .Cordon => "cordon", .Uncordon => "uncordon", .Drain => "drain"
+        .Trigger => "trigger", .Suspend => "suspend", .Resume => "resume", .PortForward => "portForward", .Debug => "debug", .NodeShell => "nodeShell", .Attach => "attach", .Evict => "evict"
+    }
+}
+
+/// The kinds whose pods have logs of their own to show together.
+fn is_workload(r: res.ResourceRef) -> bool { r.group == "apps" && (r.kind == "Deployment" || r.kind == "StatefulSet" || r.kind == "DaemonSet" || r.kind == "ReplicaSet") || r.is("batch", "Job") }
+
+/// Every action, in the order and groups of the row's menu.
+fn panel_actions(r: res.ResourceRef, list: Vec<res.ActionDef>, ai: bool) -> Vec<Action> {
+    let opens: Vec<res.ActionId> = [.NodeShell, .Attach, .Debug]
+    let out: Vec<Action> = []
+    if r.is("", "Pod") || is_workload(r) { out.push(Action { act: .Logs, label: "Logs", part: .Open, right: "logs" }) }
+    if r.is("", "Pod") { out.push(Action { act: .Shell, label: "Shell", part: .Open, right: "shell" }) }
+    for a in list { if opens.contains(a.id) && !a.destructive { out.push(Action { act: .Act { id: a.id }, label: a.label.clone(), part: .Open, right: right_of(a.id) }) } }
+    out.push(Action { act: .Edit, label: "Edit YAML", part: .Change, right: "edit" })
+    for a in list { if !opens.contains(a.id) && !a.destructive { out.push(Action { act: .Act { id: a.id }, label: a.label.clone(), part: .Change, right: right_of(a.id) }) } }
+    if ai {
+        out.push(Action { act: .AskAi, label: "Ask AI about this…", part: .Ai })
+        out.push(Action { act: .AddAi, label: "Add to Ask AI", part: .Ai })
+    }
+    out.push(Action { act: .Link, label: "Copy link", part: .Ai })
+    for a in list { if a.destructive { out.push(Action { act: .Act { id: a.id }, label: a.label.clone(), part: .Danger, right: right_of(a.id) }) } }
+    out
+}
+
+const BAR_BUTTONS: u64 = 4
+
+/// The buttons, and what goes in More: first the everyday ones, then the kind's first change, Ask AI last; never what destroys.
+/// `drop` takes that many off before Ask AI, for a panel too narrow for them.
+fn split_bar(list: Vec<Action>, drop: u64) -> (Vec<Action>, Vec<Action>) {
+    let ask = list.find_index({ a => a.act == .AskAi })
+    let first: Vec<u64> = []
+    for i in 0..list.len() { if list[i].act is .Logs | .Shell | .Edit | .Act { id: .NodeShell } { first.push(i) } }
+    if list.find_index({ a => a.part == .Change && a.act is .Act { .. } }) is .Some(i) { first.push(i) }
+    let taken = drop + if ask.is_some() { 1 } else { 0 }
+    let room = if taken < BAR_BUTTONS { BAR_BUTTONS - taken } else { 0 }
+    let picked: Vec<u64> = []
+    for i in first { if picked.len() < room { picked.push(i) } }
+    if ask is .Some(i) { picked.push(i) }
+    let more: Vec<Action> = []
+    for i in 0..list.len() { if !picked.contains(i) { more.push(list[i].clone()) } }
+    (picked.map({ i => list[i].clone() }), more)
+}
+
+// ---- icons, on a grid of 24 ----
+
+fn arc(mut out: Vec<(f32, f32, f32, f32)>, cx: f32, cy: f32, r: f32, from: f32, to: f32) {
+    let n: u64 = 24
+    let (px, py) = (cx + r * std.f32.cos(from), cy + r * std.f32.sin(from))
+    for i in 1..n + 1 {
+        let a = from + (to - from) * i.to_f32() / n.to_f32()
+        let (x, y) = (cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+        out.push((px, py, x, y))
+        px = x
+        py = y
+    }
+}
+
+/// The strokes of an action whose icon the shared set does not have.
+fn strokes(a: Do) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    match a {
+        .Shell | .Act { id: .NodeShell } => out = [(4.0, 17.0, 10.0, 12.0), (10.0, 12.0, 4.0, 7.0), (12.0, 19.0, 20.0, 19.0)]
+        .Act { id: .Scale } => out = [(7.0, 9.0, 12.0, 4.0), (12.0, 4.0, 17.0, 9.0), (7.0, 15.0, 12.0, 20.0), (12.0, 20.0, 17.0, 15.0)]
+        .Act { id: .PortForward } => out = [(16.0, 3.0, 20.0, 7.0), (20.0, 7.0, 16.0, 11.0), (20.0, 7.0, 4.0, 7.0), (8.0, 21.0, 4.0, 17.0), (4.0, 17.0, 8.0, 13.0), (4.0, 17.0, 20.0, 17.0)]
+        .Act { id: .Trigger } => out = [(7.0, 4.0, 20.0, 12.0), (20.0, 12.0, 7.0, 20.0), (7.0, 20.0, 7.0, 4.0)]
+        .Act { id: .Suspend } => out = [(8.0, 5.0, 8.0, 19.0), (16.0, 5.0, 16.0, 19.0)]
+        .Act { id: .Restart } => { out = [(3.0, 3.0, 3.0, 8.0), (3.0, 8.0, 8.0, 8.0), (3.0, 8.0, 6.0, 5.3)]; arc(mut out, 12.0, 12.0, 9.0, -2.302, 3.1416) }
+        .Act { id: .Cordon } => { out = [(5.6, 5.6, 18.4, 18.4)]; arc(mut out, 12.0, 12.0, 9.0, 0.0, 6.2832) }
+        .Act { id: .Uncordon } => { out = [(8.0, 12.0, 11.0, 15.0), (11.0, 15.0, 16.0, 9.0)]; arc(mut out, 12.0, 12.0, 9.0, 0.0, 6.2832) }
+        .Act { id: .Resume } => { out = [(10.0, 8.0, 16.0, 12.0), (16.0, 12.0, 10.0, 16.0), (10.0, 16.0, 10.0, 8.0)]; arc(mut out, 12.0, 12.0, 9.0, 0.0, 6.2832) }
+        _ => ()
+    }
+    out
+}
+
+fn action_icon(mut v: ui.View<Msg>, a: Do, color: ui.Color) {
+    let shared: Option<look.Icon> = match a { .Logs => .Some(.Logs), .Edit => .Some(.Edit), .AskAi => .Some(.Sparkles), .AddAi => .Some(.Plus), _ => .None }
+    if shared is .Some(i) { look.icon(mut v, "icon", i, 14.0, color); return }
+    let list = strokes(a)
+    v.canvas_static("icon", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let k: f32 = 14.0 / 24.0
+        for (x0, y0, x1, y1) in list { c.line(ui.canvas.Pt.new(x0 * k, y0 * k), ui.canvas.Pt.new(x1 * k, y1 * k), ui.canvas.StrokeStyle { width: 2.0 * k, ink: color, caps: ui.CAP_ROUND }) }
+    }
+}

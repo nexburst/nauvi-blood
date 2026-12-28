@@ -26,8 +26,12 @@ pub enum Msg {
     Woke
     /// The system went dark or light.
     Dark { on: bool }
+    /// The system asks for less motion, or no longer does.
+    Still { on: bool }
     Tick
     Hover { id: ui.Id, at: ui.Rect, text: str }
+    Pressing { on: bool }
+    Ringed { ring: Option<Ring> }
     TipDue { id: ui.Id }
     Resized { info: ui.WindowInfo }
     CloseAsked
@@ -41,6 +45,10 @@ pub enum Msg {
     /// The width of the detail panel while its edge is dragged, and once it is let go.
     PanelWidth { w: f32, done: bool }
     DropTip
+    Pasted { to: ui.Id, text: str }
+    /// Where the view was drawn.
+    Room { at: ui.Rect }
+    Laid { at: Vec<(ui.Id, ui.Rect)> }
 }
 
 /// The window's own work.
@@ -90,23 +98,42 @@ pub struct Win {
     closing: bool = false
     closed: bool = false
     pending: Vec<Pending> = []
+    /// What had the keys before the question: it gets them back.
+    back: Option<ui.Id> = .None
     typed: ui.TextField = ui.TextField {}
     tip: Tip = Tip {}
+    /// The node with the keyboard, whether it got it with the keyboard, and whether Enter and Space press it: a button that
+    /// was clicked leaves them to the table, as in the original's web view.
+    focused: ui.Id = ui.Id.none()
+    keyed: bool = false
+    presses: bool = false
+    ring: Option<Ring> = .None
+    given: ui.Id = ui.Id.none()
+    cursor: ui.PointerCursor = .Default
     title: str = "nauvi"
     /// The cluster changed: the loop ends its streams.
     cut: bool = false
     saving: bool = false
     /// Text for the clipboard, and windows to open: the loop does both.
     copy: Option<str> = .None
+    /// Who wants the clipboard's text; `clip` is the clipboard of a played test.
+    paste: Option<ui.Id> = .None
+    clip: str = ""
+    /// To open: contexts in new windows, and `nauvi://` links.
     windows: Vec<str> = []
     serial: u64 = 0
     dark: bool = true
+    still: bool = false
     zoom: u32 = 0
     /// The cluster to show first, `""` for the remembered one.
     first: str = ""
     panel_w: f32 = 0.0
+    /// A link to open once the window is ready.
+    asked: Option<Asked> = .None
     /// The settings this window has seen.
     seen: u64 = 0
+    /// The nodes each part wants to know the place of.
+    watched: Vec<(str, Vec<ui.Id>)> = []
 }
 
 const NOTICE_MS: u64 = 6_000
@@ -125,7 +152,8 @@ fn Win.tell(mut w: Win, d: desk.Desk, e: front.Event) {
 fn Win.adopt(mut w: Win, d: desk.Desk, move o: front.Out<PartMsg, PartJob>) {
     let part = front.Out.new<Msg, Job>()
     part.adopt("part", move o, { move m => .Part { m: move m } }, { move j => .Part { j: move j } })
-    let front.Out { jobs, stops, wants, later, focus } = part
+    let front.Out { jobs, stops, wants, later, focus, feeds } = part
+    for (id, f) in move feeds { d.feed(id, move f) }
     for x in stops { w.out.stop(x) }
     for x in move jobs { w.job(move x) }
     for x in move later { w.out.later.push(move x) }
@@ -140,13 +168,13 @@ fn Win.job(mut w: Win, move s: front.Started<Msg, Job>) {
         let what = base.single_line(what)
         let name = w.c.context_name(cluster)
         w.pending.push(Pending { cluster, name, what, job: .Some(move s) })
-        if w.pending.len() == 1 { w.ask_name() }
+        if w.pending.len() == 1 { w.back = if w.out.focus.is_some() { w.out.focus } else { .Some(w.focused) }; w.ask_name() }
     } else { w.out.jobs.push(move s) }
 }
 
 fn Win.ask_name(mut w: Win) {
     w.typed = ui.TextField {}
-    w.out.focus = .Some(ui.key("root").child("protected").child("place").child("dialog").child("name"))
+    w.out.focus = .Some(front.root().child("protected").child("place").child("dialog").child("name-field"))
 }
 
 fn Win.own(mut w: Win, move job: Job) { w.out.jobs.push(front.Started { job: move job }) }
@@ -174,7 +202,7 @@ fn Win.note(mut w: Win, level: front.Level, text: str, target: Option<front.Targ
     if text.is_empty() { return }
     w.serial = w.serial + 1
     let n = front.Note { id: w.serial, at: w.c.now_ms, level, text: text.clone(), cluster: w.c.cluster.clone(), target: target.clone() }
-    if front.add_note(mut w.c.notes, move n) || w.c.unread == 0 { w.c.unread = w.c.unread + 1 }
+    if front.add_note(mut w.c.notes, move n) || w.c.unread == 0 { w.c.unread = if w.c.bell { 0 } else { w.c.unread + 1 } }
 }
 
 fn Win.notice(mut w: Win, level: front.Level, text: str, actions: Vec<(str, front.Want)>) {
@@ -198,7 +226,7 @@ fn Win.status(mut w: Win, ok: Option<bool>, text: str) {
 /// What a want would throw away edits for.
 fn Win.leaves(w: Win, x: front.Want) -> bool {
     match x {
-        .Go { .. } | .GoOnly { .. } | .ClosePanel | .Cluster { .. } | .Reconnect { .. } => true
+        .Go { .. } | .GoOnly { .. } | .Release { .. } | .ClosePanel | .Cluster { .. } | .Reconnect { .. } => true
         .Open { target, .. } => if w.c.target is .Some(t) { !t.same(target) } else { true }
         _ => false
     }
@@ -214,6 +242,12 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .Go { view } => w.go(d, view, "")
         .GoOnly { view, status } => w.go(d, view, status)
         .Open { target, tab } => w.open(d, move target, tab)
+        .Release { ns, name } => {
+            w.c.release = .Some((ns, name))
+            w.go(d, front.HELM, "")
+            w.c.release = .None
+        }
+        .TagNews { text } => if text.is_empty() { let _ = w.c.tag_news.shift_remove(w.c.cluster) } else { w.c.tag_news.insert(w.c.cluster.clone(), move text) }
         .ClosePanel => if w.c.target.is_some() {
             w.c.target = .None
             w.c.wide = false
@@ -265,7 +299,8 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             .None => { let _ = w.c.badges.shift_remove(view) }
         }
         .Forwards { list } => w.c.forwards = move list
-        .Browse { url } => w.elsewhere("", .Browse { url: move url })
+        // A link of the app opens in the window of its context.
+        .Browse { url } => if contexts.is_link(url) { w.windows.push(move url) } else { w.elsewhere("", .Browse { url: move url }) }
         .Settings { patch } => {
             w.patch(d, patch)
             w.tell(d, .Settings)
@@ -279,7 +314,18 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .Palette { query } => w.ask(d, { mut p, c, mut o => prefs_palette(mut p, query, c, mut o) })
         .Preferences { section } => w.ask(d, { mut p, c, mut o => prefs_preferences(mut p, section, c, mut o) })
         .ClusterSettings { id } => w.ask(d, { mut p, c, mut o => fleet_settings(mut p, id, c, mut o) })
+        .InstallMetrics { addon } => w.ask(d, { mut p, c, mut o => packs_install_metrics(mut p, addon, c, mut o) })
         .AskAi { target } => w.ask(d, { mut p, c, mut o => prefs_ask_ai(mut p, target, c, mut o) })
+        .AskAiAbout { list } => {
+            w.c.ai_about = move list
+            w.ask(d, { mut p, c, mut o => prefs_ask_ai(mut p, .None, c, mut o) })
+            w.c.ai_about = []
+        }
+        .AiList { list } => {
+            if list.is_empty() { w.c.ai_open = false }
+            w.c.ai_lists.insert(w.c.cluster.clone(), move list)
+        }
+        .AiFound { on } => w.c.ai_found = on
         .Berth { view } => w.berth(d, view)
         .Column { on } => {
             w.c.column = on
@@ -290,7 +336,68 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             d.remember(key, value)
             w.c.memory = d.memory()
         }
+        .Back { back } => w.back(d, back)
+        .Tabs { list } => {
+            w.c.tabs = Map.new()
+            for (id, n) in list { w.c.tabs.insert(id.clone(), n) }
+        }
+        .Seen { seen, fresh } => w.watched(d, move seen, fresh)
+        .Unseen => if w.c.seen is .Some(s) {
+            let gone = s.clone()
+            gone.live = false
+            w.c.seen = .Some(move gone)
+        }
+        .Bell { on } => {
+            w.c.bell = on
+            w.c.unread = 0
+        }
+        .ClearNotes => {
+            w.c.notes = []
+            w.c.unread = 0
+        }
+        .Help { item } => w.ask(d, { mut p, c, mut o => prefs_help(mut p, item, c, mut o) })
+        .Paste { to } => w.paste = .Some(to)
+        .SearchHow { regex, match_case } => {
+            w.c.regex = regex
+            w.c.match_case = match_case
+            w.tell(d, .Search)
+        }
+        .AiOpen { on } => w.c.ai_open = on && !w.c.ai_list().is_empty()
+        .AskRows => {
+            w.c.rows = .None
+            w.tell(d, .AskRows)
+        }
+        .Rows { rows } => {
+            w.c.rows = .Some(move rows)
+            w.tell(d, .Rows)
+        }
+        .DockOpen { on } => w.c.dock_open = on
+        .DockFull { on } => w.c.dock_full = on
+        .Hide { id } => w.ask(d, { mut p, c, mut o => rail_hide(mut p, id, c, mut o) })
+        .Press { command } => w.key(d, command, 0)
+        .NamespacesAgain => w.only("namespaces", .Namespaces)
+        .KindsAgain => w.only("kinds", .Kinds)
+        .Watch { part, ids } => {
+            w.watched.retain({ (x: (str, Vec<ui.Id>)) -> bool => x.0 != part })
+            if !ids.is_empty() { w.watched.push((part, ids)) }
+        }
+        .Verdict { text } => w.c.verdict = move text
     }
+}
+
+/// The overview saw the problem pods: they go into the watch log.
+fn Win.watched(mut w: Win, d: desk.Desk, move s: front.Seen, fresh: bool) {
+    if s.cluster != w.c.cluster { return }
+    let now = w.c.now_ms
+    let keys: Vec<str> = []
+    for p in s.problems { keys.push("${p.ns}/${p.name}") }
+    let day = std.time.at_offset(std.time.Timestamp { ns: now * 1_000_000 }, w.c.offset(now)).date
+    let (cleared, earned) = w.c.watch.observe(keys, s.total, now, "${day.year}-${day.month.to_u64()}-${day.day.to_u64()}", fresh)
+    if !earned.is_empty() { w.c.earned = move earned }
+    s.at = now
+    s.cleared = move cleared
+    w.c.seen = .Some(move s)
+    d.remember("watch.${w.c.cluster}", std.json.encode(w.c.watch))
 }
 
 /// Lets a part do something, and takes what it asks for.
@@ -331,7 +438,7 @@ fn Win.open(mut w: Win, d: desk.Desk, move t: front.Target, tab: str) {
     let kind = w.c.kinds.find({ k => k.resource.group == t.kind.group && k.resource.kind == t.kind.kind })
     if kind is .Some(k) && k.id != w.c.view {
         // The filter is shared by the tables: it stays only if the object's row is still there.
-        if !w.c.search.is_empty() && !t.name.contains(w.c.search) {
+        if !w.c.search.is_empty() && !w.c.search_keeps(t.name) {
             w.c.search = ""
             w.tell(d, .Search)
         }
@@ -421,6 +528,8 @@ fn Win.show(mut w: Win, d: desk.Desk, id: str, view: str, again: bool) {
     w.c.error = ""
     w.c.out_of_reach = false
     w.c.status = front.Status {}
+    w.c.watch = d.memory().lookup("watch.$id").and_then({ move t => (try std.json.decode<front.WatchLog>(t)).ok() }) ?? front.WatchLog {}
+    w.c.earned = ""
     let s = w.c.own()
     w.c.view = if !view.is_empty() { view.clone() } else if s.view.is_empty() { "overview" } else { s.view.clone() }
     w.title = if id.is_empty() { "nauvi" } else { base.single_line(id) }
@@ -494,6 +603,11 @@ fn Win.start(mut w: Win, d: desk.Desk) {
     let last = w.c.settings.last_context.clone()
     if w.c.main && !last.is_empty() && w.has(last) { id = last }
     if !w.first.is_empty() && w.has(w.first) { id = w.first.clone() }
+    if w.asked is .Some(a) && !w.has(a.link.context) {
+        let name = a.link.context.clone()
+        w.asked = .None
+        w.notice(.Error, unknown_context(name), [])
+    }
     let welcome = w.c.main && w.first.is_empty() && (w.c.contexts.is_empty() || !w.c.settings.welcomed)
     if id.is_empty() {
         w.c.view = front.WELCOME
@@ -512,6 +626,7 @@ fn Win.has_kinds(mut w: Win, d: desk.Desk, move list: Vec<res.ResourceKind>) {
     w.settle(d)
     w.check_access()
     w.tell(d, .Kinds)
+    w.take_link(d)
 }
 
 /// The view restored may be of a kind this cluster does not serve.
@@ -583,7 +698,10 @@ fn Win.news(mut w: Win, d: desk.Desk) {
         any = true
         match n {
             .Connect { cluster, failed, error } => if failed == 0 { let _ = w.c.trouble.shift_remove(cluster) } else { w.c.trouble.insert(cluster.clone(), "$failed $error") }
-            .State { .. } => ()
+            .State { cluster, state, pinned_by } => {
+                if state == .Disconnected { let _ = w.c.behind.remove(cluster) } else { w.c.behind.insert(cluster.clone(), (state, pinned_by.clone())) }
+                if state == .Idle { let _ = w.c.idle.insert(cluster.clone()) } else { let _ = w.c.idle.remove(cluster) }
+            }
         }
     }
     let now = d.connected(w.id)
@@ -642,15 +760,21 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
         .FilesChanged => w.only("contexts", .Contexts { start: false })
         .Woke => w.tell(d, .Wake)
         .Dark { on } => w.dark = on
+        .Still { on } => w.still = on
         .Tick => {
             w.news(d)
             w.tell(d, .Tick)
         }
-        .Hover { id, at, text } => {
+        .Hover { id, at, text } => if id == w.tip.id {
+            w.tip.text = move text
+            w.tip.at = at
+        } else {
             let warm = w.tip.shown || w.c.now_ms - w.tip.since < 600
             w.tip = Tip { id, at, text: move text, shown: false, since: if w.tip.shown { w.c.now_ms } else { w.tip.since } }
             if !id.is_none() { w.out.after(if warm { 60 } else { 300 }, .TipDue { id }) }
         }
+        .Pressing { on } => w.presses = on
+        .Ringed { ring } => w.ring = ring
         .TipDue { id } => if id == w.tip.id { w.tip.shown = true }
         .Resized { info } => {
             w.c.w = info.w
@@ -675,7 +799,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
                 w.tell(d, .Discard)
                 for x in move held { w.want(d, move x) }
                 if closing { w.on(d, .CloseAsked) }
-            }
+            } else { w.c.kept = w.c.kept + 1 }
         }
         .Typed { change } => { let _ = w.typed.apply_change(change) }
         .Confirm { yes } => w.confirm(yes)
@@ -689,7 +813,16 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             w.panel_w = panel_width(to, w.c.w)
             if done { w.patch(d, desk.SettingsPatch { detail_width: .Some(w.panel_w.to_u32()) }) }
         }
+        .Pasted { to, text } => w.tell(d, .Pasted { to, text })
         .DropTip => w.tip.shown = false
+        .Room { at } => {
+            w.c.room = at
+            w.tell(d, .Room)
+        }
+        .Laid { at } => {
+            w.c.laid = at
+            w.tell(d, .Laid)
+        }
     }
     if w.seen != d.revision() {
         w.seen = d.revision()
@@ -698,7 +831,10 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
     }
     let dark = match w.c.settings.theme { .Dark => true, .Light => false, .System => w.dark }
     if w.c.theme.dark != dark { w.c.theme = look.Theme.of(dark) }
+    if w.c.ai_shown is .Some(t) && !(w.c.target is .Some(now) && now.same(t)) { w.c.ai_shown = .None }
     if w.c.ready { w.history.record(Spot { view: w.c.view.clone(), namespaces: w.c.selected.clone(), target: w.c.target.clone() }, w.c.now_ms) }
+    w.c.can_back = w.history.can_go(true)
+    w.c.can_forward = w.history.can_go(false)
     if d.unsaved() && !w.saving {
         w.saving = true
         w.out.jobs.push(front.Started { job: .Save, cluster: .Some("") })
@@ -724,7 +860,7 @@ fn Win.confirm(mut w: Win, yes: bool) {
             } else if move refused is .Some(m) { w.out.after(0, move m) }
         }
     }
-    if !w.pending.is_empty() { w.ask_name() }
+    if !w.pending.is_empty() { w.ask_name() } else if w.back is .Some(id) && !id.is_none() { w.out.focus = .Some(id) }
 }
 
 /// The panel's width for a wish of `w` in a window `win` wide.

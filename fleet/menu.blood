@@ -1,0 +1,62 @@
+/// A small menu under the button that opened it: the actions of a row, the choices of a select. It has the keyboard while it is open.
+namespace fleet
+
+pub struct Choice { label: str, act: Msg, danger: bool = false, off: bool = false, on: bool = false }
+
+pub struct Menu {
+    /// `""`: none.
+    title: str = ""
+    items: Vec<Choice>
+    lit: u64 = 0
+    /// The button, which gets the keyboard back.
+    from: ui.Id
+}
+
+/// On by `by`, past what is not offered, around the ends.
+fn Menu.step(mut m: Menu, by: i64) {
+    let n = m.items.len()
+    for _ in 0..n {
+        m.lit = if by > 0 { (m.lit + 1) % n } else { (m.lit + n - 1) % n }
+        if !m.items[m.lit].off { return }
+    }
+}
+
+fn draw_menu(m: Menu, c: front.Ctx, mut v: ui.View<Msg>) {
+    let .Some(r) = c.rect(m.from) else { return }
+    let t = c.theme
+    let w = std.num.max(170.0f32, if m.title.is_empty() { r.w } else { 0.0 })
+    for x in m.items { w = std.num.max(w, v.measure_text(x.label, ui.Font.sized(look.BASE, look.REGULAR)).ceil() + 32.0 + if m.title.is_empty() { 22.0 } else { 0.0 }) }
+    let h = m.items.len().to_f32() * 28.0 + 10.0 + if m.title.is_empty() { 0.0 } else { 28.0 }
+    let x = std.num.max(4.0f32, std.num.min(if m.title.is_empty() { r.x + r.w - w } else { r.x }, c.w - w - 4.0))
+    let y = if r.y + r.h + 2.0 + h > c.h - 4.0 { std.num.max(4.0f32, c.h - h - 4.0) } else { r.y + r.h + 2.0 }
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .MenuClose)
+        v.key(.Tab, ui.Mods {}, .MenuClose)
+        v.key(.Down, ui.Mods {}, .MenuStep { by: 1 })
+        v.key(.Up, ui.Mods {}, .MenuStep { by: -1 })
+        v.key(.Enter, ui.Mods {}, .MenuPick { i: m.lit })
+        v.key(.Space, ui.Mods {}, .MenuPick { i: m.lit })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(.MenuClose)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let frame = ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, ..ui.Style.plain() }
+            v.col("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(frame) }) { mut v =>
+                if !m.title.is_empty() {
+                    v.row("title", ui.Box { h: .Fixed { pt: 23.0 }, pad: ui.Insets { left: 10.0, top: 4.0 } }) { mut v => v.text("t", look.cut(mut v, m.title, w - 30.0, ui.Font.sized(look.XS, look.REGULAR)), v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+                    look.rule(mut v, "line", t.border, true)
+                    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+                }
+                for i in 0..m.items.len() {
+                    let it = m.items[i].clone()
+                    let st = ui.Style { bg: if i == m.lit && !it.off { .Some(t.bg_hover) } else { .None }, hover_bg: if it.off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+                        if !it.off { v.on_click(.MenuPick { i }) }
+                        v.text("t", it.label, v.style(look.ink(look.BASE, look.REGULAR, if it.off { t.muted } else if it.danger { t.error_text } else { t.text })))
+                        if it.on { look.icon(mut v, "on", .Check, 14.0, t.accent) }
+                    }
+                }
+            }
+        }
+    }
+}

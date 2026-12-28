@@ -1,0 +1,61 @@
+namespace desk
+
+fn print_of(path: str, sha: str) -> images.Fingerprint { images.Fingerprint { path: path.clone(), size: 1, modified: 2, sha256: sha.clone() } }
+
+test "one approval per scanner, private, and forgotten" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()
+        let p = "$dir/image-scanner.json"
+        assert approved_scanner(p, .Trivy) is .None
+        set_scanner_approval(p, .Trivy, .Some(print_of("/a/trivy", "1")))?
+        set_scanner_approval(p, .Grype, .Some(print_of("/a/grype", "2")))?
+        set_scanner_approval(p, .Trivy, .Some(print_of("/b/trivy", "3")))?
+        assert approved_scanner(p, .Trivy) == .Some(print_of("/b/trivy", "3"))
+        assert approved_scanner(p, .Grype) == .Some(print_of("/a/grype", "2"))
+        set_scanner_approval(p, .Trivy, .None)?
+        assert approved_scanner(p, .Trivy) is .None && approved_scanner(p, .Grype).is_some()
+        assert std.sys.Fs.stat(p)?.mode & 0o777 == 0o600
+        // A broken file is no approval.
+        std.sys.Fs.write(p, std.bytes.of_str("{"))?
+        assert approved_scanner(p, .Grype) is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the size and hash of a scanner's file" {
+    let f = print_of("/a/trivy", "0123456789abcdef")
+    assert file_text(f) == "1 bytes, SHA-256 0123456789ab…"
+    f.size = 1536
+    assert file_text(f) == "1.5 KB, SHA-256 0123456789ab…"
+    f.size = 130 * 1024 * 1024
+    assert file_text(f) == "130.0 MB, SHA-256 0123456789ab…"
+}
+
+test "a changed file is not the one that was approved" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()
+        let path = "$dir/grype"
+        std.sys.Fs.write(path, std.bytes.of_str("one"))?
+        let d = Desk.open("$dir/config", .None)
+        defer d.close()
+        let file = approvals_file(d)
+        set_scanner_approval(file, .Grype, .Some(d.scanner_file(path)?.fingerprint))?
+        assert approved_scanner(file, .Grype) == .Some(d.scanner_file(path)?.fingerprint)
+        std.sys.Fs.write(path, std.bytes.of_str("another"))?
+        assert approved_scanner(file, .Grype) != .Some(d.scanner_file(path)?.fingerprint)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an ignore file that cannot be used says why" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()
+        assert (try read_ignore_file("x/.trivyignore")) is .Err(e) && e.message() == "The ignore file x/.trivyignore is not a full path; choose it again."
+        assert (try read_ignore_file("$dir/none")) is .Err(a) && a.message().starts_with("Cannot read the ignore file $dir/none: ")
+        assert (try read_ignore_file(dir)) is .Err(b) && b.message() == "The ignore file $dir is not a file."
+        std.sys.Fs.write("$dir/.trivyignore", std.bytes.of_str("CVE-2024-1\n???\n"))?
+        let f = read_ignore_file("$dir/.trivyignore")?
+        assert f.rules.len() == 1 && f.skipped == [2u32]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

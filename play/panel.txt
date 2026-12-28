@@ -1,0 +1,79 @@
+# The panel of a Deployment and of its pod: actions, tags, YAML, environment.
+# On the kind cluster, after `kubectl apply -f play/panel.yaml` (delete the namespace nbp-panel afterwards):
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/panel.txt nauvi://CONTEXT/apps/v1/Deployment/nbp-panel/api
+size 1280 1400
+quiet
+wait 800
+quiet
+
+shot target/play/panel-01-deployment.png
+# The action bar: the arrow keys go along it and around its end; More opens with Enter and takes the keyboard.
+key tab
+quiet
+tap root/page/main/panel/body/part/panel/panel/top/bar/more
+quiet
+key down
+key down
+quiet
+shot target/play/panel-02-more.png
+key escape
+quiet
+key right
+key right
+quiet
+shot target/play/panel-03-bar-keys.png
+# Tags: the first click asks which registry may be asked; Cancel asks nobody.
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/images/main-api@busybox:1.36/v/tags/start
+quiet
+shot target/play/panel-04-tags-ask.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/images/main-api@busybox:1.36/v/tags/consent/actions/cancel
+quiet
+shot target/play/panel-05-tags-cancelled.png
+# Scale… and Delete are asked of the window; Edit YAML opens the editor.
+tap root/page/main/panel/body/part/panel/panel/top/tabs/YAML
+quiet
+wait 500
+quiet
+shot target/play/panel-06-yaml.png
+# A change of the template, tested by the server and looked at, then given up.
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/pane/code/ed/text
+quiet
+key cmd+up
+key cmd+f
+quiet
+text replicas: 2
+quiet
+key enter
+key escape
+quiet
+text replicas: 3
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/head/review
+quiet
+wait 800
+quiet
+shot target/play/panel-07-review.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/head/split
+quiet
+shot target/play/panel-08-review-split.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/head/back
+quiet
+# Another tab and back: the edit is still there. Reload asks first; Escape keeps it, Discard reads the object again.
+tap root/page/main/panel/body/part/panel/panel/top/tabs/Overview
+quiet
+tap root/page/main/panel/body/part/panel/panel/top/tabs/YAML
+quiet
+shot target/play/panel-09-edit-kept.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/head/reload
+quiet
+shot target/play/panel-10-discard.png
+key escape
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/head/reload
+quiet
+key tab
+key enter
+quiet
+wait 500
+quiet
+shot target/play/panel-11-discarded.png

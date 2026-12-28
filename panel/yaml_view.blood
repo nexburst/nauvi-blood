@@ -1,0 +1,142 @@
+/// The YAML tab on screen: its buttons, what the server says, the editor or the diff.
+namespace panel
+
+fn editor_id() -> ui.Id { all_id().child("yaml").child("pane").child("code").child("ed").child("text") }
+
+fn yaml_tab(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    let y = s.yaml
+    v.col("yaml", ui.Box { h: .Hug }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
+            v.text("t", "YAML", v.style(look.ink(10.5, look.MONO_MEDIUM, th.muted)))
+            v.describe_heading()
+            if y.dirty() { dot(mut v, th, "Unsaved changes") }
+            v.space()
+            if y.reviewing {
+                look.button(mut v, th, "unified", "Unified", "", look.ButtonSpec { kind: if y.split { .Plain } else { .Accent } }, .Yaml { m: .Split { on: false } })
+                look.button(mut v, th, "split", "Side by side", "", look.ButtonSpec { kind: if y.split { .Accent } else { .Plain } }, .Yaml { m: .Split { on: true } })
+                look.button(mut v, th, "back", "Back to editing", "", look.ButtonSpec {}, .Yaml { m: .Back })
+                look.button(mut v, th, "save", "Save", "", look.ButtonSpec { kind: .Primary, disabled: y.busy }, .Yaml { m: .Save })
+            } else {
+                if s.is_secret() { look.button(mut v, th, "reveal", if y.revealed { "Hide values" } else { "Reveal values" }, "", look.ButtonSpec {}, .Yaml { m: .Reload { reveal: !y.revealed } }) }
+                look.button(mut v, th, "reload", "Reload", "", look.ButtonSpec {}, .Yaml { m: .Reload { reveal: y.revealed } })
+                look.button(mut v, th, "review", "Review & save…", "", look.ButtonSpec { kind: .Primary, disabled: s.yaml_locked() || !y.dirty() || y.busy }, .Yaml { m: .Review })
+            }
+        }
+        status_bar(s, c, mut v, w)
+        let h = if y.h > 0.0 { y.h } else { std.num.max(220.0f32, (c.h * 0.5).round()) }
+        look.rule(mut v, "line", th.border, true)
+        v.col("pane", ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(th.code_bg), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            if y.reviewing {
+                if y.ed.is(y.base) { v.col("same", ui.Box { h: .Hug, pad: ui.Insets.xy(PAD, 10.0) }) { mut v => muted(mut v, th, "t", "No changes.", w - 2.0 * PAD) } }
+                else { v.scope("diff", { move m => .Yaml { m: .Diff { m: move m } } }) { mut v => code.draw_diff(y.diff, c, mut v, "diff", "${t.kind.kind} YAML changes", w, h) } }
+            } else { v.scope("code", { move m => .Yaml { m: .Code { m: move m } } }) { mut v => code.draw(y.ed, c, mut v, "ed", "${t.kind.kind} YAML", w, h) } }
+        }
+        // The height can be dragged.
+        v.col("grip", ui.Box { h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(th.border), hover_bg: .Some(th.accent), ..ui.Style.plain() }) }) { mut v =>
+            v.on_drag({ e => match e.kind { .Move | .End => .Some(.Yaml { m: .Height { h: h + e.dy } }), _ => Option<Msg>.None } })
+            look.tip(mut v, look.HEIGHT_GRIP)
+        }
+    }
+}
+
+const FIELDS_SHOWN: u64 = 4
+
+fn field_list(list: Vec<str>) -> str {
+    if list.len() <= FIELDS_SHOWN { return base.join(list, ", ") }
+    let few: Vec<str> = []
+    for i in 0..FIELDS_SHOWN { few.push(list[i].clone()) }
+    "${base.join(few, ", ")} and ${list.len() - FIELDS_SHOWN} more"
+}
+
+/// A message of the server, or about it, in its frame.
+fn note(mut v: ui.View<Msg>, key: str, edge: ui.Color, icon: look.Icon, said: Vec<Bit>, w: f32, more: (mut ui.View<Msg>, f32) -> ()) {
+    let inner = w - 22.0 - 22.0
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        v.describe_live_polite()
+        // A long answer scrolls in its frame.
+        let lines = wrapped(mut v, said, inner)
+        let tall = lines.len().to_f32() * line_of(look.SM)
+        v.row("in", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(11.0, 7.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(edge), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+            v.col("i", ui.Box { w: .Fixed { pt: 14.0 }, h: .Hug }) { mut v => look.icon(mut v, "icon", icon, 14.0, edge) }
+            v.col("text", ui.Box { w: .Fixed { pt: inner }, h: .Hug }) { mut v =>
+                if tall > 104.0 { v.scroll("long", ui.Box { h: .Fixed { pt: 104.0 } }) { mut v => flow_lines(mut v, "t", said, lines, inner, 0) } } else { flow_lines(mut v, "t", said, lines, inner, 0) }
+                more(mut v, inner)
+            }
+        }
+    }
+}
+
+fn line_note(mut v: ui.View<Msg>, key: str, icon: look.Icon, s: str, ink: ui.Color, face: u8, w: f32) {
+    v.row(key, ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        v.describe_live_polite()
+        look.icon(mut v, "icon", icon, 14.0, ink)
+        para(mut v, "t", s, look.SM, face, ink, w - 20.0)
+    }
+}
+
+fn takeover_note(mut v: ui.View<Msg>, t: look.Theme, list: Vec<res.FieldTakeover>, done: bool, w: f32) {
+    let tools = tool_list(list.map({ x => x.manager.clone() }))
+    let text = if done { "This save took over fields that $tools had set. $tools may set them back the next time it runs." } else { "Saving takes over fields that $tools set. $tools may set them back the next time it runs." }
+    note(mut v, "took", t.amber, .Warning, [Bit { s: text, ink: t.text }], w) { mut v, w =>
+        gap(mut v, "g", 4.0)
+        for i in 0..list.len() {
+            v.row_ix(i, ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+                look.tip(mut v, list[i].manager)
+                v.text("dot", "•", v.style(look.ink(look.SM, look.REGULAR, t.text)))
+                flow(mut v, "t", [Bit { s: manager_label(list[i].manager), ink: t.text, face: look.BOLD }, Bit { s: ": ", ink: t.text }, Bit { s: base.join(list[i].fields, ", "), ink: t.text, face: look.MONO, size: look.XS }], w - 18.0, 0)
+            }
+        }
+    }
+}
+
+fn status_bar(s: State, c: front.Ctx, mut v: ui.View<Msg>, wide: f32) {
+    let t = c.theme
+    let y = s.yaml
+    let w = wide - 2.0 * PAD
+    v.col("status", ui.Box { h: .Hug, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if !y.status.is_empty() { v.col("progress", ui.Box { h: .Hug, pad: ui.Insets { bottom: 6.0 } }) { mut v => v.describe_live_polite(); muted(mut v, t, "t", y.status, w) } }
+        if y.conflict is .Some((fields, why)) {
+            let said: Vec<Bit> = if !why.is_empty() { [Bit { s: why.clone(), ink: t.text }] } else if fields.is_empty() { [Bit { s: "This object changed on the server since you loaded it. Nothing was saved.", ink: t.text }] } else { [Bit { s: "You and someone else both changed ", ink: t.text }, Bit { s: field_list(fields), ink: t.text, face: look.MONO, size: look.XS }, Bit { s: " since you loaded this object. Nothing was saved.", ink: t.text }] }
+            note(mut v, "conflict", t.amber, .Warning, said, w) { mut v, _ =>
+                v.row("do", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    look.button(mut v, t, "lose", "Reload (lose my edits)", "", look.ButtonSpec { disabled: y.busy }, .Yaml { m: .Lose })
+                    look.button(mut v, t, "latest", "Compare with the latest", "", look.ButtonSpec { disabled: y.busy }, .Yaml { m: .Latest })
+                }
+            }
+        }
+        if !y.error.is_empty() { note(mut v, "error", t.red, .Error, [Bit { s: y.error.clone(), ink: t.error_text }, Bit { s: if y.error_at is .Some(n) { " (line $n)" } else { "" }, ink: t.muted }], w) { mut _v, _ => () } }
+        if y.reviewing && y.status.is_empty() {
+            if !y.rebased.is_empty() {
+                note(mut v, "rebased", t.accent, .Refresh, [
+                    Bit { s: "The object changed on the server while you were editing (", ink: t.text }
+                    Bit { s: field_list(y.rebased), ink: t.text, face: look.MONO, size: look.XS }
+                    Bit { s: "). Your edits are now on top of the latest version: check them, then save.", ink: t.text }
+                ], w) { mut _v, _ => () }
+            }
+            if y.overwrite { note(mut v, "over", t.amber, .Warning, [Bit { s: "This compares your edits with the latest version. Saving replaces what changed there with your version of it.", ink: t.text }], w) { mut _v, _ => () } }
+            line_note(mut v, "fine", .Check, "The server accepted these changes in a test run. Check them, then save.", t.text, look.REGULAR, w)
+            if !y.pending.is_empty() { takeover_note(mut v, t, y.pending, false, w) }
+        }
+        if !y.saved_at.is_empty() {
+            line_note(mut v, "saved", .Ok, "Saved at ${y.saved_at}.", t.green, look.SEMIBOLD, w)
+            if !y.took.is_empty() { takeover_note(mut v, t, y.took, true, w) }
+        }
+        if s.yaml_locked() && y.status.is_empty() && y.error.is_empty() { muted(mut v, t, "hint", "Values are hidden. Reveal them to edit this Secret.", w); gap(mut v, "g", 8.0) }
+    }
+}
+
+/// The clipboard's text, for the editor that asked.
+fn pasted(mut s: State, e: front.Event, c: front.Ctx) {
+    let rev = s.yaml.ed.rev
+    code.tell(mut s.yaml.ed, e, c)
+    if s.yaml.ed.rev != rev { typed_yaml(mut s) }
+    code.tell(mut s.data.value, e, c)
+    for k in s.data.boxes.keys() {
+        let Some(b) = s.data.boxes.remove(k) else { continue }
+        let rev = b.rev
+        code.tell(mut b, e, c)
+        if b.rev != rev { typed_value(mut s, k, b.text()) }
+        s.data.boxes.insert(k.clone(), move b)
+    }
+}

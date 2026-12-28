@@ -1,25 +1,412 @@
 /// The overview, workloads, applications, the welcome screen, and what stands above a view.
 namespace home
 
-pub struct State {}
+/// The watch behind the view shown: one at a time, tried again with growing waits, given up after five minutes of trouble.
+struct Feed {
+    /// The view it feeds, `""`: none runs.
+    view: str = ""
+    /// Which one: what an older one still says is dropped.
+    turn: u64 = 0
+    /// Failed starts in a row.
+    tries: u64 = 0
+    /// Reconnecting since when, 0: it is not.
+    since: i64 = 0
+    /// Not running: a wake starts it again.
+    halted: bool = false
+    /// The next summary is its first.
+    fresh: bool = true
+    /// The error in the banner is this one, so only that is taken back.
+    shown: str = ""
+}
 
-pub enum Msg { Nothing }
+pub struct State {
+    feed: Feed = Feed {}
+    over: Option<insight.Overview> = .None
+    loads: Option<insight.WorkloadsOverview> = .None
+    /// What the overview was started with: its namespace, and whether metrics are hidden.
+    ns: str = ""
+    hidden: bool = false
+    /// Ages are counted from here; it moves every 15 s.
+    now: i64 = 0
+    /// The rows that are open, by key.
+    open: std.Set<str> = std.Set.new()
+    /// The problem pods that just cleared, and when they go.
+    cleared: Vec<str> = []
+    cleared_turn: u64 = 0
+    /// What this window saw of each cluster's use.
+    used: std.Map<str, Vec<insight.UsageSample>> = std.Map.new()
+    usage: Option<bits.ClusterUsage> = .None
+    /// When it was asked for; 0: not yet.
+    usage_at: i64 = 0
+    usage_asked: bool = false
+    memory: bool = false
+    /// Whether metrics-server may be installed: asked once, `""`: yes, or not known.
+    offer_asked: bool = false
+    offer_denied: str = ""
+    /// The images of the namespaces shown with what is known of them, and for which it was asked.
+    images: Option<Vec<images.ImageVulns>> = .None
+    images_of: Option<str> = .None
+    apps: Apps = Apps {}
+    hello: Welcome = Welcome {}
+}
 
-pub enum Job { Nothing }
+pub enum Msg {
+    /// A control asks this of the window.
+    Want { w: front.Want }
+    Got { turn: u64, got: Got }
+    Retry { turn: u64 }
+    Fold { key: str }
+    Forget { turn: u64 }
+    Usage { u: bits.ClusterUsage }
+    NoUsage
+    Memory { on: bool }
+    Offer { denied: str }
+    Images { list: Option<Vec<images.ImageVulns>> }
+    App { m: AppMsg }
+    Hello { m: HelloMsg }
+}
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+/// What a feed says.
+pub enum Got {
+    Overview { o: insight.Overview }
+    Workloads { o: insight.WorkloadsOverview }
+    Apps { l: insight.ApplicationsList }
+    State { s: kube.WatchState }
+    Failed { error: str }
+}
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub enum Job {
+    Feed { view: str, turn: u64, ns: str, namespaces: Vec<str>, usage: bool }
+    Usage
+    Offer
+    Images { kinds: Vec<res.ResourceKind>, namespaces: Vec<str> }
+    Source { j: SourceJob }
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Feed { view, turn, ns, namespaces, usage } => {
+            if (try feed(view, ns, namespaces, usage, d, at, { move got => say(.Got { turn, got: move got }) })) is .Err(e) { say(.Got { turn, got: .Failed { error: e.message() } }) }
+        }
+        .Usage => match move (try usage_now(d, at)) { .Ok(u) => say(.Usage { u: move u }), .Err(_) => say(.NoUsage) }
+        // Not known: the dialog checks again, and the dry run asks the API server.
+        .Offer => if move (try offer(d, at)) is .Ok(denied) { say(.Offer { denied }) }
+        .Images { kinds, namespaces } => say(.Images { list: (try image_list(kinds, namespaces, d, at)).ok() ?? .None })
+        .Source { j } => source_run(move j, d, { move m => say(.Hello { m: .Source { m: move m } }) })
+    }
+}
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+fn feed(view: str, ns: str, namespaces: Vec<str>, usage: bool, d: desk.Desk, at: front.At, say: (move Got) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let prober = d.prober(at.place)?
+    defer prober.release()
+    let c = d.watching(at.place)?
+    defer c.close()
+    match view {
+        "overview" => insight.watch_overview(c, prober, if ns.is_empty() { Option<str>.None } else { .Some(ns.clone()) }, usage, { u =>
+            say(match u { .Summary { overview } => .Overview { o: overview.clone() }, .State { state } => .State { s: state.clone() } })
+            true
+        })
+        "workloads" => insight.watch_workloads(c, prober, namespaces, { u =>
+            say(match u { .Summary { overview } => .Workloads { o: overview.clone() }, .State { state } => .State { s: state.clone() } })
+            true
+        })
+        _ => insight.watch_applications(c, prober, namespaces, { u =>
+            say(match u { .List { list } => .Apps { l: list.clone() }, .State { state } => .State { s: state.clone() } })
+            true
+        })
+    }
+}
 
+/// The last hour of the cluster from its Prometheus, or why not.
+fn usage_now(d: desk.Desk, at: front.At) -> bits.ClusterUsage needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let .Some(target) = d.prometheus(at.place, mut c, false).target else { return bits.ClusterUsage {} }
+    let from = target.label()
+    match move (try insight.prometheus_cluster_usage(mut c, target, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())) {
+        .Ok(h) => if h.samples.is_empty() { bits.ClusterUsage { note: "Prometheus at $from has no CPU and memory samples of the nodes in the last hour.", prometheus: from } } else { bits.ClusterUsage { samples: h.samples.clone(), from_prometheus: true, prometheus: from } }
+        .Err(e) => bits.ClusterUsage { note: e.message(), prometheus: from }
+    }
+}
+
+/// Why metrics-server may not be installed here, `""`: it may.
+fn offer(d: desk.Desk, at: front.At) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let a = helm.metrics_addon_access(mut c, .MetricsServer, helm.metrics_addon(.MetricsServer).ns)?
+    if a.allowed { "" } else { a.reason.clone() }
+}
+
+fn image_list(kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, d: desk.Desk, at: front.At) -> Option<Vec<images.ImageVulns>> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let l = d.image_reports(at.place, mut c, kinds, namespaces, false)?
+    if l.state == .Ok { .Some(l.images.clone()) } else { .None }
+}
+
+/// The views with a feed.
+fn has_feed(view: str) -> bool { view == "overview" || view == front.WORKLOADS || view == front.APPLICATIONS }
+
+const USAGE_EVERY_MS: i64 = 60_000
+const AGE_EVERY_MS: i64 = 15_000
+/// How long a cleared problem stays in the list.
+const CLEARED_MS: u64 = 2_600
+
+/// Starts the feed of the view shown. `again`: one of the automatic retries, which keeps the error on screen.
+fn start(mut s: State, again: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.feed.turn += 1
+    s.feed.view = c.view.clone()
+    s.feed.since = 0
+    s.feed.halted = false
+    s.feed.fresh = true
+    if !again {
+        s.feed.tries = 0
+        calm(mut s, c, mut out)
+    }
+    s.now = c.now_ms
+    s.ns = c.ns()
+    s.hidden = c.own().hide_metrics
+    // The overview keeps its last summary until the next one is there.
+    if s.feed.view == front.WORKLOADS { s.loads = .None }
+    if s.feed.view == front.APPLICATIONS { s.apps.list = .None }
+    out.want(.Status { ok: .None, text: if again { "Retrying…" } else { "Connecting…" } })
+    out.stream("feed", .Feed { view: s.feed.view.clone(), turn: s.feed.turn, ns: s.ns.clone(), namespaces: c.selected.clone(), usage: !s.hidden })
+    say_empty(s, mut out)
+}
+
+/// The view leaves the screen, or its cluster does.
+fn stop(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.feed.view.is_empty() { return }
+    if s.feed.view == "overview" {
+        for view in ["v1/pods", "v1/nodes"] {
+            if c.badges.lookup(view) is .Some(b) && b.live { out.want(.Badge { view: view.clone(), badge: .Some(front.Badge { live: false, ..b }) }) }
+        }
+        out.want(.Unseen)
+    }
+    out.stop("feed")
+    s.feed = Feed { turn: s.feed.turn + 1 }
+    s.over = .None
+    s.loads = .None
+    s.apps = Apps {}
+    s.open = std.Set.new()
+    s.cleared = []
+    s.usage = .None
+    s.usage_at = 0
+    s.usage_asked = false
+    s.offer_asked = false
+    s.offer_denied = ""
+    s.memory = false
+}
+
+/// Takes back the error this view showed.
+fn calm(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.feed.shown.is_empty() && c.error == s.feed.shown { out.want(.Error { text: "" }) }
+    s.feed.shown = ""
+}
+
+fn wrong(mut s: State, text: str, mut out: front.Out<Msg, Job>) {
+    s.feed.shown = text.clone()
+    out.want(.Error { text: text.clone() })
+}
+
+/// Nothing to show yet, so while the cluster is out of reach the view says that itself.
+fn say_empty(s: State, mut out: front.Out<Msg, Job>) {
+    let on = s.feed.view == "overview" && s.over.is_none() || s.feed.view == front.WORKLOADS && s.loads.is_none()
+    out.want(.OutOfReach { on })
+}
+
+fn got(mut s: State, move g: Got, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move g {
+        .Overview { o } => summary(mut s, move o, c, mut out)
+        .Workloads { o } => {
+            s.loads = .Some(move o)
+            say_count(s, c, mut out)
+            out.want(.Changed)
+            say_empty(s, mut out)
+        }
+        .Apps { l } => {
+            s.apps.take(move l, c.search)
+            say_count(s, c, mut out)
+            out.want(.Changed)
+        }
+        .State { s: .Live } => {
+            s.feed.since = 0
+            s.feed.tries = 0
+            out.want(.Status { ok: .Some(true), text: "Live" })
+            calm(mut s, c, mut out)
+        }
+        .State { s: .Reconnecting { error } } => {
+            if s.feed.since == 0 { s.feed.since = c.now_ms }
+            out.want(.Status { ok: .Some(false), text: "Reconnecting…" })
+            wrong(mut s, error, mut out)
+        }
+        .State { .. } => out.want(.Status { ok: .None, text: "Connecting…" })
+        .Failed { error } => {
+            let said = front.cluster_error(error)
+            out.want(.Status { ok: .Some(false), text: said.status.clone() })
+            s.over = .None
+            s.feed.halted = true
+            s.feed.tries += 1
+            if front.retry_delay(s.feed.tries) is .Some(ms) {
+                wrong(mut s, said.text, mut out)
+                out.after(ms, .Retry { turn: s.feed.turn })
+            } else { wrong(mut s, front.stopped_message(said.text), mut out) }
+            say_empty(s, mut out)
+        }
+    }
+}
+
+fn summary(mut s: State, move o: insight.Overview, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if o.pods is .Some(p) {
+        let was: Vec<insight.ProblemPod> = if s.over is .Some(x) && x.pods is .Some(y) && y.problems_total == y.problems.len() { y.problems.clone() } else { [] }
+        if !s.feed.fresh && p.problems_total == p.problems.len() {
+            let gone: Vec<str> = []
+            for b in was { if !p.problems.any({ q => q.ns == b.ns && q.name == b.name }) { gone.push("${b.ns}/${b.name}") } }
+            if !gone.is_empty() {
+                s.cleared = gone
+                s.cleared_turn += 1
+                out.after(CLEARED_MS, .Forget { turn: s.cleared_turn })
+            }
+        }
+        out.want(.Seen { seen: front.Seen { cluster: c.cluster.clone(), problems: p.problems.clone(), total: p.problems_total, healthy: p.running }, fresh: s.feed.fresh })
+        s.feed.fresh = false
+    }
+    for (view, count, scope) in move overview_badges(o) {
+        let b: Option<front.Badge> = if count == 0 { .None } else { .Some(front.Badge { count, scope, at: c.now_ms }) }
+        let same = match (b, c.badges.get_view(view)) { (.Some(x), .Some(y)) => x.count == y.count && x.scope == y.scope && y.live, (.None, .None) => true, _ => false }
+        if !same { out.want(.Badge { view, badge: b }) }
+    }
+    if o.capacity is .Some(k) && !s.hidden {
+        let own = s.used.lookup(c.cluster) ?? []
+        bits.record_cluster(mut own, k, c.now_ms.to_u64())
+        s.used.insert(c.cluster.clone(), own)
+        if s.usage_at == 0 { ask_usage(mut s, c, mut out) }
+        if !k.metrics && !s.offer_asked {
+            s.offer_asked = true
+            out.run(.Offer)
+        }
+    }
+    s.over = .Some(move o)
+    say_count(s, c, mut out)
+    out.want(.Changed)
+    say_empty(s, mut out)
+}
+
+fn ask_usage(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.usage_at = c.now_ms
+    s.usage_asked = true
+    out.run(.Usage)
+}
+
+/// The images of the namespaces shown, once per scope.
+fn ask_images(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if c.view != "overview" || !c.kinds_loaded || !c.settings.image_security_enabled(c.cluster) { return }
+    let of = base.join(c.selected, ",")
+    if s.images_of == .Some(of.clone()) { return }
+    s.images_of = .Some(of)
+    out.run(.Images { kinds: c.kinds.clone(), namespaces: c.selected.clone() })
+}
+
+fn say_count(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let text = if s.feed.view == "overview" {
+        if s.over is .Some(o) { overview_count(o.pods, o.nodes) } else { return }
+    } else if s.feed.view == front.WORKLOADS {
+        if s.loads is .Some(o) {
+            let n: u64 = 0
+            for k in o.kinds { n += k.total }
+            "$n workload objects"
+        } else { return }
+    } else { s.apps.count() }
+    if text != c.count { out.want(.Count { text }) }
+}
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Want { w } => out.want(move w)
+        .Got { turn, got: g } => if turn == s.feed.turn { got(mut s, move g, c, mut out) }
+        .Retry { turn } => if turn == s.feed.turn && s.feed.halted { start(mut s, true, c, mut out) }
+        .Fold { key } => if !s.open.remove(key) { let _ = s.open.insert(key) }
+        .Forget { turn } => if turn == s.cleared_turn { s.cleared = [] }
+        .Usage { u } => { s.usage = .Some(move u); s.usage_asked = false; s.usage_at = c.now_ms }
+        .NoUsage => { s.usage_asked = false; s.usage_at = c.now_ms }
+        .Memory { on } => s.memory = on
+        .Offer { denied } => s.offer_denied = denied
+        .Images { list } => s.images = move list
+        .App { m } => {
+            s.apps.on(move m, c, mut out)
+            say_count(s, c, mut out)
+        }
+        .Hello { m } => s.hello.on(move m, c, mut out)
+    }
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.hello.tell(e, c, mut out)
+    match e {
+        .Cluster => {
+            // Its streams have ended; its samples are kept for when it is shown again.
+            stop(mut s, c, mut out)
+            s.images = .None
+            s.images_of = .None
+        }
+        .View => {
+            if !has_feed(c.view) { stop(mut s, c, mut out); return }
+            if c.view == s.feed.view {
+                // The window cleared what this view said.
+                say_count(s, c, mut out)
+                say_empty(s, mut out)
+                if !s.feed.shown.is_empty() { out.want(.Error { text: s.feed.shown.clone() }) }
+            } else {
+                stop(mut s, c, mut out)
+                if c.ready { start(mut s, false, c, mut out); ask_images(mut s, c, mut out) }
+            }
+        }
+        .Namespaces => if has_feed(c.view) && c.ready {
+            // The overview only needs one for who may not see the whole cluster.
+            if s.feed.view != "overview" || s.ns != c.ns() { start(mut s, false, c, mut out) }
+            ask_images(mut s, c, mut out)
+        }
+        .Refresh => if has_feed(c.view) && c.ready { start(mut s, false, c, mut out) }
+        .Kinds => ask_images(mut s, c, mut out)
+        .Settings => {
+            if s.feed.view == "overview" && s.hidden != c.own().hide_metrics { start(mut s, false, c, mut out) }
+            ask_images(mut s, c, mut out)
+        }
+        .Search => if s.feed.view == front.APPLICATIONS { s.apps.show(c.search); say_count(s, c, mut out) }
+        .Wake => if !s.feed.view.is_empty() && (s.feed.halted || s.feed.since > 0) { start(mut s, false, c, mut out) }
+        .Tick => {
+            if c.now_ms - s.now >= AGE_EVERY_MS { s.now = c.now_ms }
+            if s.feed.since > 0 && c.now_ms - s.feed.since >= front.GIVE_UP_MS.to_i64() {
+                out.stop("feed")
+                s.feed.since = 0
+                s.feed.halted = true
+                out.want(.Status { ok: .Some(false), text: "Not connected" })
+                wrong(mut s, front.reconnect_stopped_message(s.feed.shown), mut out)
+            }
+            if s.over is .Some(o) && o.capacity.is_some() && !s.hidden && !s.usage_asked && c.now_ms - s.usage_at >= USAGE_EVERY_MS { ask_usage(mut s, c, mut out) }
+        }
+        _ => ()
+    }
+}
+
+pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool {
+    if k == .Escape && c.view == front.APPLICATIONS && !s.apps.selected.is_empty() {
+        s.apps.close()
+        return true
+    }
+    false
+}
 
 pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if c.view == "overview" {
+        if s.over is .Some(o) { draw_overview(s, o, c, mut v) } else { nothing_yet(c, [], mut v) }
+    } else if c.view == front.WORKLOADS {
+        if s.loads is .Some(o) { draw_workloads(s, o, c, mut v) } else { nothing_yet(c, c.selected, mut v) }
+    } else if c.view == front.APPLICATIONS { draw_apps(s.apps, s.now, c, mut v) } else if c.view == front.WELCOME { draw_welcome(s.hello, c, mut v) }
+}
 
-pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn side(s: State, c: front.Ctx, mut v: ui.View<Msg>) { if c.view == front.APPLICATIONS { draw_app(s.apps, c, mut v) } }
 
 pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

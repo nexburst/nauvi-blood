@@ -1,0 +1,84 @@
+namespace code
+
+fn kt_num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+fn kt_sels(s: str) -> Sels {
+    let list: Vec<Sel> = []
+    for x in s.split(",") { let p = x.split("-"); list.push(Sel { anchor: kt_num(p[0]), head: kt_num(p[1]) }) }
+    let n = list.len()
+    Sels { list, main: n - 1 }
+}
+
+fn kt_show(s: State) -> str {
+    let out = ""
+    for x in s.sels.list { if !out.is_empty() { out.push(",") }; out.push("${x.anchor}-${x.head}") }
+    "$out/${s.sels.main}¦${s.text.s}"
+}
+
+fn kt_do(mut s: State, what: str, ns: u64) {
+    let c: Cmd = match what {
+        "enter" => .Enter, "blank" => .BlankLine, "more" => .Shift { more: true }, "less" => .Shift { more: false }, "comment" => .Comment
+        "up" => .MoveLine { ahead: false }, "down" => .MoveLine { ahead: true }, "copyup" => .CopyLine { ahead: false }, "copydown" => .CopyLine { ahead: true }
+        "bs" => .Erase { by: .Char, ahead: false }, "del" => .Erase { by: .Char, ahead: true }
+        "gbs" => .Erase { by: .Group, ahead: false }, "gdel" => .Erase { by: .Group, ahead: true }
+        "swap" => .Swap, "split" => .Split, "selline" => .SelectLine, "simplify" => .Simplify
+        "undo" => .Undo { redo: false, moves: false }, "redo" => .Undo { redo: true, moves: false }
+        "undosel" => .Undo { redo: false, moves: true }, "redosel" => .Undo { redo: true, moves: true }
+        "next" => .FindMore, "same" => .FindSame
+        _ => {
+            if what.starts_with("sel:") { let _ = s.select(kt_sels(what[4..what.len()]), ns) } else { s.typed(what[5..what.len()].clone(), ns) }
+            return
+        }
+    }
+    let _ = s.run(c, ns)
+}
+
+test "keys: random editing goes as in CodeMirror" {
+    let wrong: u64 = 0
+    for script in oracle_edits() {
+        let steps = script.split("¶")
+        let s = State.of(steps[0])
+        for i in 1..steps.len() {
+            let p = steps[i].splitn("¦", 3)
+            let was = kt_show(s)
+            kt_do(mut s, p[1], kt_num(p[0]) * 1_000_000)
+            if kt_show(s) != p[2] {
+                wrong += 1
+                let m = "\nBEFORE $was\nDO ${p[1]}\nHERE ${kt_show(s)}\nTHERE ${p[2]}\nEND"
+                let _ = dbg(m)
+                break
+            }
+            assert s.lex == lex_all(s.text)
+        }
+    }
+    assert wrong == 0
+}
+
+test "a plain box types what is typed" {
+    let s = State.of("a: 1")
+    s.plain = true
+    s.geo = Geo { w: 300.0, h: 100.0 }
+    let _ = s.run(.Go { by: .Doc, ahead: true, extend: false }, 0)
+    for x in ["\n", "  x", "{", "\"", "]"] { s.typed(x, 0) }
+    s.enter(false, 0)
+    assert s.text() == "a: 1\n  x{\"]\n"
+    assert s.command(.Tab, ui.Mods {}, true).is_none() && s.command(.Escape, ui.Mods {}, true).is_none()
+    assert s.command(.Char { ch: 102 }, ui.Mods { cmd: true }, true).is_none()
+    assert s.command(.Enter, ui.Mods {}, true) == .Some(.Enter)
+}
+
+test "a plain box wraps long lines after a space" {
+    let s = State.of("one two three\nab\n\nabcdefghijkl")
+    s.plain = true
+    s.geo = Geo { w: 100.0, h: 100.0 }
+    s.wrap(8)
+    assert s.starts == [0, 8, 14, 17, 18, 26]
+    assert s.row_count() == 6 && s.row_parts(0) == [(0, 7)] && s.row_parts(1) == [(8, 13)] && s.row_parts(5) == [(26, 30)]
+    let _ = s.run(.Go { by: .Doc, ahead: false, extend: false }, 0)
+    let _ = s.run(.Go { by: .Row, ahead: true, extend: false }, 0)
+    assert s.head() == 8 && s.row_at(8) == 1 && s.column(10) == 2
+    let _ = s.run(.Go { by: .Edge, ahead: true, extend: false }, 0)
+    assert s.head() == 13
+    s.typed(" four", 0)
+    assert s.row_count() == 7 && s.text().starts_with("one two three four\nab")
+}

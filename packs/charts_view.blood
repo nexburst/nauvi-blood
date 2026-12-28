@@ -1,0 +1,155 @@
+/// How the charts, the repositories and the panel of one chart look.
+namespace packs
+
+const CHART_HEAD: [str; 4] = ["Chart", "Version", "App version", "Description"]
+const CHART_COLUMNS: [(f32, f32); 4] = [(180.0, 2.0), (100.0, 0.0), (110.0, 0.0), (200.0, 4.0)]
+
+fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let l = s.shelf
+    let w = c.room.w - 32.0
+    v.col("charts", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        if !s.missing.is_empty() { above(mut v, "missing", s.missing, t.error_text, w) }
+        if l.bare() { no_repos(l, t, std.num.min(560.0, w), mut v); return }
+        v.row("repobar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            let said = if !l.repos_loaded { "Reading repositories…" } else if l.repos.is_empty() { "No chart repositories configured." } else { "${if l.repos.len() == 1 { "Repository" } else { "Repositories" }}: ${base.join(l.repos.map({ r => r.name.clone() }), ", ")}" }
+            v.row("said", ui.Box { h: .Hug }) { mut v => line(mut v, "t", said, look.SM, look.REGULAR, t.muted, w - 170.0) }
+            look.button(mut v, t, "manage", if l.is_open() { "Hide repositories" } else { "Manage repositories" }, "", look.ButtonSpec { h: BTN_H }, .Shelf { m: .Open { on: !l.is_open() } })
+            v.describe_switch(l.is_open())
+        }
+        if l.is_open() {
+            draw_repos(l, t, true, w, mut v)
+            gap(mut v, "g-repos", 8.0)
+        }
+        if !l.error.is_empty() { above(mut v, "error", "Could not search the repositories: ${l.error}", t.error_text, w) }
+        let wide = widths(CHART_COLUMNS, w)
+        table_head(mut v, t, CHART_HEAD, [], wide)
+        if !l.loaded { waiting(mut v, t, 12.0, "Loading…"); return }
+        if l.shown.is_empty() {
+            if !l.repos.is_empty() && l.error.is_empty() { waiting(mut v, t, 12.0, if l.charts.is_empty() { "The repositories have no charts." } else { "No charts match the filter." }) }
+            return
+        }
+        look.rows(mut v, "rows", l.roll, l.shown.len(), row_height(c), c.room.h, { e => .Shelf { m: .Roll { e } } }) { mut v, i =>
+            let x = l.charts[l.shown[i]]
+            table_row(mut v, t, x.name, x.name, s.chart.on && s.chart.name == x.name, row_height(c), .Shelf { m: .Pick { chart: x.name.clone() } }) { mut v =>
+                cell(mut v, 0, x.name, x.name, t.text, wide[0], false)
+                cell(mut v, 1, x.version, "", t.text, wide[1], false)
+                cell(mut v, 2, x.app_version, "", t.text, wide[2], false)
+                cell(mut v, 3, x.description, x.description, t.muted, wide[3], false)
+            }
+        }
+    }
+}
+
+/// No repository yet: well-known ones, one click each, and the form for any other.
+fn no_repos(l: Shelf, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
+    v.col("start", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: 40.0 } }) { mut v =>
+        let detail = "Charts come from repositories, as with helm repo add. Add a well-known one, or any other by its URL below."
+        let picture = bits.water_width(w - 32.0, v.measure_text(detail, ui.Font.sized(look.BASE, look.REGULAR)))
+        let text = w - 46.0 - picture
+        v.row("empty", ui.Box { w: .Fixed { pt: w }, h: .Hug, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+            bits.water_in(mut v, t, .Buoy, picture)
+            v.col("text", ui.Box { h: .Hug }) { mut v =>
+                v.text("title", "No chart repositories yet", v.style(look.ink(look.MD, look.MEDIUM, t.text)))
+                gap(mut v, "g1", 2.0)
+                bits.code_text(mut v, "detail", detail, text, look.BASE, t.muted, 19.0, false)
+                gap(mut v, "g2", 10.0)
+                let wide: Vec<f32> = []
+                for x in SUGGESTED { wide.push(v.measure_text("Add ${x.0}", ui.Font.sized(look.SM, look.REGULAR)).ceil() + 22.0) }
+                let rows = bits.flow_rows(wide, 8.0, text)
+                for i in 0..rows.len() {
+                    if i > 0 { gap(mut v, "gap$i", 8.0) }
+                    v.row("row$i", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                        for j in rows[i].0..rows[i].1 {
+                            let x = SUGGESTED[j].clone()
+                            look.button(mut v, t, x.0, "Add ${x.0}", "", look.ButtonSpec { disabled: l.busy, h: BTN_H }, .Shelf { m: .Do { ask: .Add { name: x.0.clone(), url: x.1.clone() } } })
+                            look.tip(mut v, x.1)
+                        }
+                    }
+                }
+            }
+        }
+        gap(mut v, "g", 14.0)
+        v.col("form", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v => draw_repos(l, t, false, w, mut v) }
+    }
+}
+
+/// The repositories in the user's helm configuration: add, remove, update.
+fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) {
+    let small = look.ButtonSpec { disabled: l.busy, h: 20.0 }
+    v.col("repos", ui.Box { h: .Hug, gap: 6.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(13.0, 9.0), ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title("Chart repositories")
+        wrong(mut v, t, "error", l.repos_error, look.SM, w - 28.0)
+        if !l.repos.is_empty() {
+            v.col("list", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                for r in l.repos {
+                    v.row(r.name, ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        let asks = l.confirming == r.name
+                        let name_w = std.num.min(v.measure_text(r.name, ui.Font.sized(look.BASE, look.SEMIBOLD)), 220.0f32)
+                        line(mut v, "name", r.name, look.BASE, look.SEMIBOLD, t.text, 220.0)
+                        v.row("url", ui.Box { h: .Hug }) { mut v => line(mut v, "t", r.url, look.BASE, look.REGULAR, t.muted, w - 190.0 - name_w); look.tip(mut v, r.url) }
+                        look.button(mut v, t, "update", "Update", "Update ${r.name}", small, .Shelf { m: .Do { ask: .Update { names: [r.name.clone()] } } })
+                        look.button(mut v, t, "remove", if asks { "Remove?" } else { "Remove" }, if asks { "Confirm removing ${r.name}" } else { "Remove ${r.name}" }, look.ButtonSpec { kind: .Danger, ..small }, .Shelf { m: .Do { ask: .Remove { name: r.name.clone() } } })
+                    }
+                }
+            }
+        } else if hint && l.repos_loaded && l.repos_error.is_empty() { para(mut v, "none", "No chart repositories yet. Add one below, for example bitnami, https://charts.bitnami.com/bitnami.", look.BASE, look.REGULAR, t.muted, w - 28.0) }
+        // The empty list keeps its gap.
+        if l.repos.is_empty() && !hint { v.spacer("list", .Fixed { pt: 1.0 }, .Fixed { pt: 0.0 }) }
+        for i in 0..l.notes.len() { para(mut v, "note$i", base.multi_line(l.notes[i]), look.SM, look.REGULAR, t.amber, w - 28.0); v.describe_live_polite() }
+        v.row("add", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            look.input(mut v, t, "name", "name", l.name, .Fixed { pt: 110.0 }, 29.0, { move change => .Shelf { m: .Name { change: move change } } })
+            v.describe_pane_title("Repository name")
+            v.on_key(.Enter, ui.Mods {}, .Shelf { m: .Add })
+            look.input(mut v, t, "url", "https://…", l.url, .Fill, 29.0, { move change => .Shelf { m: .Url { change: move change } } })
+            v.describe_pane_title("Repository URL")
+            v.on_key(.Enter, ui.Mods {}, .Shelf { m: .Add })
+            look.button(mut v, t, "go", if l.busy { "Working…" } else { "Add" }, "", look.ButtonSpec { disabled: !l.can_add(), h: BTN_H }, .Shelf { m: .Add })
+            look.button(mut v, t, "all", "Update all", "", look.ButtonSpec { disabled: l.busy || l.repos.is_empty(), h: BTN_H }, .Shelf { m: .Do { ask: .Update { names: [] } } })
+            look.tip(mut v, "Download the newest index of every repository")
+        }
+    }
+}
+
+fn draw_chart(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let p = s.chart
+    let left = panel_room(c)
+    if !p.versions_error.is_empty() { left -= tall(mut v, p.versions_error, look.BASE, PANEL - 33.0) + 24.0 }
+    panel(mut v, t, "chart", "Chart", p.name, .Chart { m: .Close }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: 45.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            bar_label(mut v, t, "Version")
+            select(mut v, s, c, "pick", "Chart version", .Version, p.versions.is_empty())
+            v.rect("push", ui.Box { h: .Fixed { pt: 1.0 } })
+            look.button(mut v, t, "install", "Install…", "", look.ButtonSpec { kind: .Primary, disabled: !s.missing.is_empty() || p.now.is_none(), h: BTN_H }, .Chart { m: .Install })
+            look.tip(mut v, if s.missing.is_empty() { "Install this chart version into the cluster" } else { s.missing.clone() })
+        }
+        if !p.versions_error.is_empty() { v.col("versions-error", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => wrong(mut v, t, "t", p.versions_error, look.BASE, PANEL - 33.0) } }
+        let list: Vec<(str, bool, Msg)> = []
+        for (tab, label) in CHART_TABS { list.push((label.clone(), p.tab == tab, .Chart { m: .Tab { tab } })) }
+        tabs(mut v, t, list)
+        if !p.error.is_empty() { note(mut v, t, p.error, t.error_text); return }
+        let .Some(x) = p.now else { note(mut v, t, "Loading…", t.muted); return }
+        match p.tab {
+            .Readme => v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                let list: Vec<(str, str)> = [("Version", x.version.clone()), ("App version", x.app_version.clone()), ("Description", x.description.clone())]
+                if !x.home.is_empty() { list.push(("Home", x.home.clone())) }
+                facts(mut v, t, "facts", list, PANEL - 33.0, 120.0, look.REGULAR)
+                gap(mut v, "g", 12.0)
+                if x.readme.trim().is_empty() { muted(mut v, t, "none", "The chart has no README.", 500.0) } else { written(mut v, t, "readme", x.readme, PANEL - 33.0) }
+            }
+            .Values => if x.values.trim().is_empty() { note(mut v, t, "The chart has no default values.", t.muted) } else { v.scope("text", { move m => .Chart { m: .Code { m: move m } } }) { mut v => code.draw(p.ed, c, mut v, "ed", "Default values", PANEL - 1.0, left) } }
+            .Versions => v.scroll("versions", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                v.describe_pane_title("Versions")
+                for i in 0..p.versions.len() {
+                    let y = p.versions[i]
+                    let on = y.version == p.version
+                    v.row_ix(i, ui.Box { h: .Hug, gap: 12.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                        link(mut v, "v", y.version, if on { look.SEMIBOLD } else { look.REGULAR }, if on { t.text } else { t.accent }, 300.0, .Chart { m: .Show { version: y.version.clone() } })
+                        v.text("app", base.single_line(y.app_version), v.style(inked(look.BASE, look.REGULAR, t.muted)))
+                    }
+                }
+            }
+        }
+    }
+}

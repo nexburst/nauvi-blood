@@ -26,6 +26,8 @@ pub struct ButtonSpec {
     icon: Option<Icon> = .None
     disabled: bool = false
     h: f32 = 26.0
+    /// Of a state that fills the view: more room at the sides, semibold, a plain one in the colour of text.
+    wide: bool = false
 }
 
 struct Paint { bg: Option<ui.Color>, hover_bg: ui.Color, border: ui.Color, hover_border: ui.Color, ink: ui.Color, hover_ink: ui.Color }
@@ -45,6 +47,9 @@ fn paint(t: Theme, k: Kind) -> Paint {
 /// A button with a label (`""`: the icon alone, then say what it does in `name`).
 pub fn button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: str, spec: ButtonSpec, move msg: Msg) {
     let p = paint(t, spec.kind)
+    if spec.wide && spec.kind is .Plain { p.ink = t.text }
+    // Faded as one thing, not its text over its fill.
+    if spec.disabled { p = Paint { bg: if p.bg is .Some(b) { .Some(mix(b, 0.45, t.bg_raised)) } else { .None }, border: if p.border.a == 0.0 { p.border } else { mix(p.border, 0.45, t.bg_raised) }, ink: mix(p.ink, 0.45, t.bg_raised), ..p } }
     let filled = spec.kind is .Primary | .DangerFill
     let st = ui.Style {
         bg: p.bg
@@ -55,16 +60,17 @@ pub fn button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: st
         color: .Some(p.ink)
         hover_color: .Some(p.hover_ink)
         radius: if spec.kind is .Ghost { 6.0 } else { 7.0 }
-        opacity: if spec.disabled { 0.45 } else { 1.0 }
-        pad: ui.Insets.xy(if label.is_empty() { (spec.h - 16.0) / 2.0 } else { 10.0 }, 0.0)
+        // The engine draws what has the keyboard as pressed: the ring alone marks it.
+        pressed_bg: .Some(p.bg ?? ui.Color.clear())
+        pad: ui.Insets.xy(if label.is_empty() { (spec.h - 16.0) / 2.0 } else if spec.wide { 15.0 } else { 10.0 }, 0.0)
         ..ui.Style.plain()
     }
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: spec.h }, align: .Center, justify: .Center, gap: 5.0, style: v.style(st) }) { mut v =>
         if spec.disabled { let _ = move msg } else { v.on_click(move msg) }
         if !name.is_empty() { v.describe_click_label(name) }
-        if spec.icon is .Some(i) { icon(mut v, "icon", i, 14.0, p.ink) }
+        if spec.icon is .Some(i) { icon(mut v, "icon", i, 14.0, if spec.kind is .Ai && !spec.disabled { t.accent } else { p.ink }) }
         if !label.is_empty() {
-            v.text("label", label, v.style(ui.Style { font: ui.Font.sized(SM, if filled { SEMIBOLD } else { REGULAR }), color: .Some(p.ink), ..ui.Style.plain() }))
+            v.text("label", label, v.style(ui.Style { font: ui.Font.sized(SM, if filled || spec.wide { SEMIBOLD } else { REGULAR }), color: .Some(p.ink), ..ui.Style.plain() }))
         }
     }
 }
@@ -103,10 +109,21 @@ pub fn check<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, name: str, on: bool, 
 pub fn input<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, hint: str, f: ui.TextField, w: ui.Sizing, h: f32, send: (move ui.FieldChange) -> Msg) {
     let st = v.style(ui.Style {
         bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0
-        color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 0.0), font: ui.Font.sized(BASE, REGULAR)
+        color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, std.num.max(0.0f32, (h - 17.0) / 2.0)), font: ui.Font.sized(BASE, REGULAR)
         ..ui.Style.plain()
     })
     v.text_field(key, hint, f, ui.FieldSpec { w, h: .Fixed { pt: h }, font: .Some(ui.Font.sized(BASE, REGULAR)), style: st }, send)
+}
+
+/// The round ✕ of a search field that is not empty, on the right end of a field `h` high. Draw it in a stack, over the field.
+pub fn search_clear<Msg>(mut v: ui.View<Msg>, t: Theme, h: f32, move msg: Msg) {
+    v.row("clear-at", ui.Box { h: .Fixed { pt: h }, align: .Center, justify: .End, pad: ui.Insets { right: 7.0 } }) { mut v =>
+        v.row("clear", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.muted), hover_bg: .Some(t.text), radius: 6.5, ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(move msg)
+            v.describe_click_label("Clear the search")
+            icon(mut v, "x", .Close, 9.0, t.bg_raised)
+        }
+    }
 }
 
 /// A count or a word in a rounded tint of its colour.
@@ -174,7 +191,15 @@ pub struct Spot { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0 }
 
 /// A menu at a spot (see [[at_press]]), kept inside a window of `win` points. Draw it from `over`. `lit` is the line the
 /// keyboard is on.
-pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: Option<u64>, move close: Msg, pick: u64 -> Msg) {
+pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: Option<u64>, move close: Msg, pick: u64 -> Msg) { menu_over(mut v, t, key, at, win, items, lit, [], move close, pick) }
+
+/// The same with the keyboard: the arrows send `step(1)` or `step(-1)`, Enter and Space take the line `lit`. While a menu is open no key
+/// reaches what is under it, also not the control it belongs to.
+pub fn menu_keyed<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: u64, move close: Msg, pick: u64 -> Msg, step: i64 -> Msg) {
+    menu_over(mut v, t, key, at, win, items, .Some(lit), [(ui.KeyIn.Down, step(1)), (.Up, step(-1)), (.Enter, pick(lit)), (.Space, pick(lit))], move close, pick)
+}
+
+fn menu_over<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: Option<u64>, keys: Vec<(ui.KeyIn, Msg)>, move close: Msg, pick: u64 -> Msg) {
     let w: f32 = if at.w > 220.0 { at.w } else { 220.0 }
     let h: f32 = 10.0
     for i in items { h = h + if i.apart { 37.0 } else { 28.0 } }
@@ -182,13 +207,14 @@ pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, w
     let shown = if h > most { most } else { h }
     let x = if at.x + w > win.w - 8.0 { win.w - 8.0 - w } else { at.x }
     let y = if at.y + shown > win.h - 8.0 { win.h - 8.0 - shown } else { at.y }
-    let veil = v.style(ui.Style { overlay: true, pad: ui.Insets { left: if x > 0.0 { x } else { 0.0 }, top: if y > 0.0 { y } else { 0.0 } }, ..ui.Style.plain() })
-    v.stack(key, ui.Box { h: .Fill }) { mut v =>
+    // Only the whole is an overlay: one that fills the window keeps clicks and keys from what is under it, also from "beside".
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, close.clone())
-        v.rect("beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) })
+        for (k, msg) in keys { v.key(k, ui.Mods {}, msg.clone()) }
+        v.rect("beside", ui.Box { h: .Fill })
         v.on_click(move close)
         v.decorative()
-        v.col("place", ui.Box { h: .Fill, style: veil }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: if x > 0.0 { x } else { 0.0 }, top: if y > 0.0 { y } else { 0.0 } } }) { mut v =>
             let frame = v.style(ui.Style {
                 overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 8.0
                 pad: ui.Insets.all(4.0), shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, clip_children: true
@@ -214,7 +240,7 @@ fn item<Msg>(mut v: ui.View<Msg>, t: Theme, i: u64, it: Item, lit: bool, move ms
     }
 }
 
-/// Call right after a node or first inside a container: a press on it sends the spot just below it, for a [[menu]].
+/// Call right after a node (not inside it): a press on it sends the spot just below it, for a [[menu]].
 pub fn at_press<Msg>(mut v: ui.View<Msg>, send: Spot -> Msg) {
     v.on_input({ move e =>
         match e.kind {
@@ -227,17 +253,21 @@ pub fn at_press<Msg>(mut v: ui.View<Msg>, send: Spot -> Msg) {
 /// `.row-list`: a card whose rows are split by hairlines (draw them with [[rule]]).
 pub fn card<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, body: (mut ui.View<Msg>) -> ()) {
     let st = v.style(ui.Style { bg: .Some(t.bg_card), border_w: 1.0, border: .Some(t.border), radius: 10.0, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.35 } else { 0.07 }, clip_children: true, ..ui.Style.plain() })
-    v.col(key, ui.Box { style: st }) { mut v => body(mut v) }
+    v.col(key, ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v => body(mut v) }
 }
 
 /// `.sec-head`: the head of a section, with how many of its things need a look.
 pub fn section<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, title: str, count: str) {
-    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
         v.text("title", title, v.style(ink(LG, SEMIBOLD, t.text)))
         v.describe_heading()
         if !count.is_empty() { pill(mut v, t, "count", count, t.red) }
     }
 }
+
+/// Given to [[tip]] for something that is dragged sideways or up and down: the pointer shows it, there is no tip.
+pub const WIDTH_GRIP: str = "↔"
+pub const HEIGHT_GRIP: str = "↕"
 
 /// Call right after a control: the window shows `text` when the pointer rests on it. ponytail: it travels as the node's
 /// accessibility value, which a screen reader reads as its description.

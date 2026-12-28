@@ -1,0 +1,90 @@
+/// What the palette and the dialogs of this part share: their frame, a box that scrolls by code, and text.
+namespace prefs
+
+/// Something over the whole window: at `top`, or in the middle. Escape and a press beside it send `close`.
+fn overlay(mut v: ui.View<Msg>, t: look.Theme, key: str, w: f32, h: ui.Sizing, top: Option<f32>, name: str, close: Msg, body: (mut ui.View<Msg>) -> ()) {
+    let dim: f32 = if top.is_some() { 0.67 } else { 0.8 }
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, dim)), ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: if top.is_some() { .Start } else { .Center }, pad: ui.Insets { top: top ?? 0.0 } }) { mut v =>
+            let frame = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0
+                shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: 0.5, clip_children: true, fade_enter: true, ..ui.Style.plain()
+            })
+            v.col("dialog", ui.Box { w: .Fixed { pt: w }, h, style: frame }) { mut v =>
+                v.describe_dialog()
+                v.describe_pane_title(name)
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// The id of the node `overlay` draws its body in.
+fn overlay_id(key: str) -> ui.Id { front.root().child("part").child("prefs").child(key).child("place").child("dialog") }
+
+/// The head of a dialog: its title and the close mark.
+fn head(mut v: ui.View<Msg>, t: look.Theme, title: str, pad: ui.Insets, close: Msg) {
+    v.row("head", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, pad }) { mut v =>
+        v.text("title", title, v.style(look.ink(look.MD, look.SEMIBOLD, t.text)))
+        v.describe_heading()
+        close_mark(mut v, t, close)
+    }
+}
+
+fn close_mark(mut v: ui.View<Msg>, t: look.Theme, close: Msg) {
+    v.row("x", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(close.clone())
+        v.describe_click_label("Close")
+        look.tip(mut v, "Close (Esc)")
+        look.icon(mut v, "icon", .Close, 14.0, t.muted)
+    }
+}
+
+/// Where a box is scrolled to, and how high it and its content are, as known.
+@derive(Copy)
+pub struct Slide { y: f32 = 0.0, view: f32 = 0.0, all: f32 = 0.0 }
+
+fn Slide.to(mut s: Slide, y: f32) { s.y = std.num.max(0.0f32, std.num.min(y, s.all - s.view)) }
+
+/// Scroll just enough to show what lies between `top` and `end`.
+fn Slide.show(mut s: Slide, top: f32, end: f32) { if top < s.y { s.to(top) } else if end > s.y + s.view { s.to(end - s.view) } }
+
+fn Slide.more(s: Slide) -> bool { s.all - s.view - s.y > 1.0 }
+
+/// A box that shows its content from `y` on; `roll` gets how far the wheel pulls it: up shows what is below. The window's own scrolling cannot be moved by code.
+fn slide(mut v: ui.View<Msg>, key: str, b: ui.Box, y: f32, roll: f32 -> Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.list(key, b, ui.ListAt { first: 0, end: 1, anchor: 0, top: -y, sticky: .None, count: 1 }) { mut v =>
+        v.col("all", ui.Box { h: .Hug }) { mut v => body(mut v) }
+    }
+    // After the list: `on_input` belongs to what was closed last, and does nothing first inside a container.
+    v.on_input({ move e => match e.kind { .Wheel { dy, .. } => .Send(roll(-dy)), _ => .Pass } })
+}
+
+fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, ink: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(look.ink(size, look.REGULAR, ink))) }
+
+/// A paragraph with the line height a browser gives the size.
+fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, ink: ui.Color) {
+    let line = (size * 1.21).round()
+    v.text_box(key, s, .Fill, .Hug, v.style(ui.Style { font: ui.Font { line_height: line, trim_line_height: false, ..ui.Font.sized(size, look.REGULAR) }, color: .Some(ink), ..ui.Style.plain() }))
+}
+
+fn room(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
+
+/// Text that does something: underlined by the accent alone, as the original's `.link`.
+fn link(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, size: f32, off: bool, msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        if !off { v.on_click(msg.clone()) }
+        v.text("t", label, v.style(ui.Style { hover_color: .Some(if off { t.muted } else { t.text }), inherit_hover: true, ..look.ink(size, look.REGULAR, if off { t.muted } else { t.accent }) }))
+    }
+}
+
+/// A key in a hint, in the frame its place uses.
+/// `pad` is inside the border, as in the original.
+fn key_cap(mut v: ui.View<Msg>, key: str, s: str, size: f32, pad: ui.Insets, border: ui.Color, bg: Option<ui.Color>, ink: ui.Color) {
+    let inside = ui.Insets.xy(pad.left + 1.0, 0.0)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: (size * 1.2).round() + (pad.top + 1.0) * 2.0 }, align: .Center, style: v.style(ui.Style { bg, border_w: 1.0, border: .Some(border), radius: 4.0, pad: inside, ..ui.Style.plain() }) }) { mut v => v.text("k", s, v.style(look.ink(size, look.MONO, ink))) }
+}

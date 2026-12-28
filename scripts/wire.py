@@ -9,7 +9,7 @@ o = ["/// The parts of the window. Written by scripts/wire.py, not by hand.", "n
 o += ["pub struct Parts {"] + [f"    {p}: {p}.State = {p}.State {{}}" for p in PARTS] + ["}", ""]
 o += ["pub enum PartMsg {"] + [f"    {cap(p)} {{ m: {p}.Msg }}" for p in PARTS] + ["}", ""]
 o += ["pub enum PartJob {"] + [f"    {cap(p)} {{ j: {p}.Job }}" for p in PARTS] + ["}", ""]
-o += ["fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {", "    match move job {"]
+o += ["fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {", "    match move job {"]
 o += [f"        .{cap(p)} {{ j }} => {p}.run(move j, d, at, {{ move m => say(.{cap(p)} {{ m: move m }}) }})" for p in PARTS] + ["    }", "}", ""]
 A = lambda p, call, ind="    ": [f"{ind}let o = front.Out.new<{p}.Msg, {p}.Job>()", f"{ind}{call}",
     f"{ind}out.adopt(\"{p}\", move o, {{ move m => .{cap(p)} {{ m: move m }} }}, {{ move j => .{cap(p)} {{ j: move j }} }})"]
@@ -24,7 +24,8 @@ o += ["/// Offers a shortcut to the parts until one takes it.", "fn key_parts(mu
 o += [f"    if key_{p}(mut s, k, ix, c, mut out) {{ return true }}" for p in PARTS] + ["    false", "}", ""]
 ASK = [("dock", "open", "pane: front.Pane", "pane"), ("act", "ask", "action: res.ActionId, targets: Vec<front.Target>", "action, targets"), ("act", "create", "yaml: str", "yaml"),
        ("fwd", "ask", "target: front.Target, port: str", "target, port"), ("prefs", "palette", "query: str", "query"), ("prefs", "preferences", "section: str", "section"),
-       ("prefs", "ask_ai", "target: Option<front.Target>", "target"), ("fleet", "settings", "id: str", "id")]
+       ("prefs", "ask_ai", "target: Option<front.Target>", "target"), ("prefs", "help", "item: front.HelpItem", "item"), ("fleet", "settings", "id: str", "id"), ("rail", "hide", "id: str", "id"),
+       ("packs", "install_metrics", "addon: str", "addon")]
 for p, f, sig, args in ASK:
     o += [f"fn {p}_{f}(mut s: Parts, {sig}, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {{"] + A(p, f"{p}.{f}(mut s.{p}, {args}, c, mut o)") + ["}", ""]
 for p in PARTS:

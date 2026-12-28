@@ -1,0 +1,167 @@
+/// Secret-looking text masked before it goes to the app's log: bearer and basic credentials, JWTs, PEM blocks, a URL's user and
+/// password, and the values of token, password, secret and kubeconfig key fields. The messages of the app already leave those out
+/// ([[kube]]'s errors); this is the second line of defence, for text the app does not control. It masks too much rather than too little.
+// ponytail: read by hand; Blood's `regex` package is not in this project's lock file.
+namespace desk
+
+/// What replaces a masked value.
+const MASK: str = "[redacted]"
+
+/// A field whose name has one of these holds a credential.
+const SECRET_NAMES: [str; 11] = ["token", "password", "passwd", "secret", "client-key-data", "client-certificate-data", "certificate-authority-data", "authorization", "api-key", "apikey", "credential"]
+
+/// `text` with secret-looking parts masked.
+pub fn redact(text: str) -> str { mask_fields(mask_schemes(mask_users(mask_jwts(mask_pem(text))))) }
+
+fn is_secret_name(key: str) -> bool { for n in SECRET_NAMES { if key.contains(n) { return true } }; false }
+
+fn alnum(b: u8) -> bool { std.text.is_ascii_alpha(b) || (b >= '0' && b <= '9') }
+
+fn has(set: str, b: u8) -> bool { for i in 0..set.len() { if set.byte(i) == b { return true } }; false }
+
+/// Where the run of letters, digits and the characters of `more` that starts at `i` ends.
+fn run_end(s: str, i: u64, more: str) -> u64 {
+    let at = i
+    while at < s.len() && (alnum(s.byte(at)) || has(more, s.byte(at))) { at = at + 1 }
+    at
+}
+
+/// Where the white space at `i` ends.
+fn space_end(s: str, i: u64) -> u64 {
+    let at = i
+    while at < s.len() && std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, at))) {
+        at = at + 1
+        while !s.is_char_boundary(at) { at = at + 1 }
+    }
+    at
+}
+
+/// No letter, digit or `_` before `i`.
+fn word_starts(s: str, i: u64) -> bool { i == 0 || !(alnum(s.byte(i - 1)) || s.byte(i - 1) == '_' || s.byte(i - 1) >= 0x80) }
+
+fn mask_pem(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let head = pem_line(s, i, "-----BEGIN ")
+        if head == i { i = i + 1; continue }
+        let end = head
+        while end < s.len() && pem_line(s, end, "-----END ") == end { end = end + 1 }
+        out.push(s[from..i])
+        out.push(MASK)
+        from = if end < s.len() { pem_line(s, end, "-----END ") } else { end }
+        i = from
+    }
+    out.push(s[from..])
+    out
+}
+
+/// The end of the `-----BEGIN X-----` at `i`; `i`: there is none.
+fn pem_line(s: str, i: u64, start: str) -> u64 {
+    if s.byte(i) != '-' || !s[i..].starts_with(start) { return i }
+    let at = i + start.len()
+    while at < s.len() && ((s.byte(at) >= 'A' && s.byte(at) <= 'Z') || (s.byte(at) >= '0' && s.byte(at) <= '9') || s.byte(at) == ' ') { at = at + 1 }
+    if at > i + start.len() && s[at..].starts_with("-----") { at + 5 } else { i }
+}
+
+fn mask_jwts(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 'e' || !s[i..].starts_with("eyJ") || !word_starts(s, i) { i = i + 1; continue }
+        let a = run_end(s, i + 3, "_-")
+        let b = if a < s.len() && s.byte(a) == '.' { run_end(s, a + 1, "_-") } else { a }
+        if a < i + 7 || b < a + 5 || b >= s.len() || s.byte(b) != '.' { i = i + 1; continue }
+        out.push(s[from..i])
+        out.push(MASK)
+        from = run_end(s, b + 1, "_-")
+        i = from
+    }
+    out.push(s[from..])
+    out
+}
+
+/// The user and password in a URL.
+fn mask_users(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != ':' || !s[i..].starts_with("://") || i == 0 || !(alnum(s.byte(i - 1)) || "+.-".contains(s[i - 1..i])) { i = i + 1; continue }
+        let start = i + 3
+        let end = start
+        while end < s.len() && s.byte(end) > ' ' && s.byte(end) != '/' && s.byte(end) != '@' { end = end + 1 }
+        if end > start && end < s.len() && s.byte(end) == '@' {
+            out.push(s[from..start])
+            out.push(MASK)
+            from = end
+        }
+        i = end
+    }
+    out.push(s[from..])
+    out
+}
+
+/// `Authorization: Bearer x`, `Basic x`.
+fn mask_schemes(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let end = run_end(s, i, "")
+        if end == i { i = i + 1; continue }
+        let word = s[i..end]
+        if (word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic")) && word_starts(s, i) {
+            let value = space_end(s, end)
+            let to = run_end(s, value, "._~+/=-")
+            if value > end && to >= value + 8 {
+                out.push(s[from..value])
+                out.push(MASK)
+                from = to
+                end = to
+            }
+        }
+        i = end
+    }
+    out.push(s[from..])
+    out
+}
+
+/// `token=x`, `password: x`, `"client-key-data": "x"`, `--token x`.
+fn mask_fields(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let end = run_end(s, i, "_.-")
+        if end == i { i = i + 1; continue }
+        let start = i
+        i = end
+        let key = s[start..end].lower()
+        if !is_secret_name(key) { continue }
+        // A module's path (`nauvi::exec_credentials: ...`) names no field.
+        if s[..start].ends_with("::") { continue }
+        let at = space_end(s, if end < s.len() && s.byte(end) == '"' { end + 1 } else { end })
+        if at < s.len() && (s.byte(at) == ':' || s.byte(at) == '=') {
+            at = space_end(s, at + 1)
+            if at < s.len() && s.byte(at) == '"' { at = at + 1 }
+        } else {
+            // "key value" is a value only after a flag (`--token x`); otherwise it is prose ("the token expired").
+            at = space_end(s, end)
+            if at == end || !key.starts_with("--") { continue }
+        }
+        let to = at
+        while to < s.len() && s.byte(to) > ' ' && !has("\",;&}]'`", s.byte(to)) { to = to + 1 }
+        let value = s[at..to]
+        // Masked already, or the scheme, whose own value is.
+        if value.is_empty() || value.starts_with("[redacted") || value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic") { continue }
+        out.push(s[from..at])
+        out.push(MASK)
+        from = to
+        i = to
+    }
+    out.push(s[from..])
+    out
+}

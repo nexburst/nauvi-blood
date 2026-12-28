@@ -1,0 +1,66 @@
+/// What the app says about itself in About, "Copy diagnostics" and a bug report: the version, the commit and the system. No paths (they
+/// name the user), no contexts, servers, settings or environment values.
+namespace prefs
+
+const REPO_URL: str = "https://github.com/nexburst/nauvi"
+const DOCS_SITE: str = "https://nexburst.github.io/nauvi/docs/"
+const AI_DOCS: str = "reference/app/ask-ai.html"
+@derive(Eq)
+pub struct Facts {
+    os: str
+    arch: str
+    /// The commit it was built from: `scripts/app.sh` writes it in the bundle.
+    commit: str = "unknown"
+}
+
+fn docs_url(version: str, page: str) -> str { "${DOCS_SITE}v$version/$page" }
+
+fn read_facts() -> Facts needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let os = if std.os.macos() {
+        let v = plist_value(std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist") ?? "", "ProductVersion")
+        if v.is_empty() { "macOS" } else { "macOS $v" }
+    } else if std.os.windows() { "Windows" } else {
+        let name = os_release_name(std.sys.Fs.read_text("/etc/os-release") ?? "")
+        let kernel = (std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "").trim().clone()
+        "${if name.is_empty() { "Linux" } else { name }}${if kernel.is_empty() { "" } else { ", Linux $kernel" }}"
+    }
+    let arch = match std.os.host_arch() { .Some(.Aarch64) => "aarch64", .Some(_) => "x86_64", .None => "unknown" }
+    // Contents/MacOS/nauvi-desktop, so the list lies two up.
+    let exe = this_program() ?? ""
+    let bundle = plist_value(std.sys.Fs.read_text("${exe[0..exe.rfind("/MacOS/") ?? 0]}/Info.plist") ?? "", "NauviCommit")
+    Facts { os, arch: arch.clone(), commit: if bundle.is_empty() { "unknown" } else { bundle } }
+}
+
+/// The string after a key of a property list.
+fn plist_value(text: str, key: str) -> str {
+    let at = text.find("<key>$key</key>") ?? return ""
+    let from = text.find_from("<string>", at) ?? return ""
+    let end = text.find_from("</string>", from) ?? return ""
+    text[from + 8..end].trim().clone()
+}
+
+/// `PRETTY_NAME` (or `NAME`) of an os-release file; `""`: neither.
+fn os_release_name(text: str) -> str {
+    for key in ["PRETTY_NAME=", "NAME="] {
+        for l in text.split("\n") {
+            if l.starts_with(key) {
+                let v = l[key.len()..].trim().replace("\"", "")
+                if !v.is_empty() { return v }
+            }
+        }
+    }
+    ""
+}
+
+fn Facts.text(f: Facts) -> str { "nauvi ${desk.VERSION}\nCommit: ${f.commit}\nOS: ${f.os} (${f.arch})" }
+
+/// The first line of every run's log.
+fn Facts.line(f: Facts) -> str { "nauvi ${desk.VERSION} (${f.commit}) starting on ${f.os} (${f.arch})" }
+
+/// A new issue with the diagnostics filled in.
+fn bug_report_url(f: Facts) -> str {
+    let body = "**What happened**\n\n\n**What you expected**\n\n\n**Steps to reproduce**\n\n1. \n\n**Diagnostics**\n\n```\n${f.text()}\n```\n\n<!-- The app log (Help → Open log folder) can help too. Check it for names you would rather not share before you attach it. -->\n"
+    let out = "$REPO_URL/issues/new?body="
+    std.enc.push_percent(mut out, body, .Component)
+    out
+}

@@ -1,0 +1,118 @@
+/// Links the app was asked to open: as the argument of a launch, or by `nauvi show` in an Ask AI terminal.
+/// A link only navigates: it opens the object's panel in a window on that context, if the context is one of
+/// the user's.
+namespace win
+
+/// A link that waits for its window to have started and to know its kinds.
+struct Asked { link: contexts.ObjectLink, by_ai: bool = false }
+
+/// `apps/v1`, or `v1` for the core group.
+fn link_api(l: contexts.ObjectLink) -> str { if l.group.is_empty() { l.version.clone() } else { "${l.group}/${l.version}" } }
+
+/// `Pod demo/web`, `Node n1`, or `the Pod table in demo`.
+fn link_title(l: contexts.ObjectLink) -> str {
+    if l.is_table() { return if l.ns.is_empty() { "the ${l.kind} table" } else { "the ${l.kind} table in ${l.ns}" } }
+    if l.ns.is_empty() { "${l.kind} ${l.name}" } else { "${l.kind} ${l.ns}/${l.name}" }
+}
+
+/// The kind a link names: at its version, else at the one the cluster serves now.
+fn link_kind(kinds: Vec<res.ResourceKind>, l: contexts.ObjectLink) -> Option<res.ResourceKind> {
+    let found: Option<res.ResourceKind> = .None
+    for k in kinds {
+        if k.resource.group != l.group || k.resource.kind != l.kind { continue }
+        if k.resource.version == l.version { return .Some(k.clone()) }
+        if found.is_none() { found = .Some(k.clone()) }
+    }
+    found
+}
+
+/// Why the link cannot be shown in a window on `current`, or `""`.
+fn link_problem(l: contexts.ObjectLink, current: str, kind: Option<res.ResourceKind>) -> str {
+    if l.context != current { return "This link is for the context ${l.context}, but this window shows ${if current.is_empty() { "another one" } else { current.clone() }}. Nothing was opened." }
+    let k = kind ?? return "$current does not serve ${l.kind} (${link_api(l)}). Nothing was opened."
+    let spaced = k.resource.namespaced
+    let bad = if l.is_table() { !spaced && !l.ns.is_empty() } else { spaced == l.ns.is_empty() }
+    if !bad { return "" }
+    "A ${l.kind} ${if spaced { "lives in a namespace" } else { "is cluster-scoped" }}, but the link says otherwise. Nothing was opened."
+}
+
+/// Shows the link that waits, once the window is on its cluster.
+fn Win.take_link(mut w: Win, d: desk.Desk) {
+    let a = w.asked.clone() ?? return
+    if !w.c.ready || !w.c.kinds_loaded { return }
+    w.asked = .None
+    let kind = link_kind(w.c.kinds, a.link)
+    let problem = link_problem(a.link, w.c.cluster, kind)
+    if !problem.is_empty() { return w.notice(.Error, problem, []) }
+    if kind is .Some(k) {
+        // Ask AI never makes the user choose about their unsaved edits.
+        if a.by_ai && w.c.unsaved.len() > 0 { return w.notice(.Error, "Ask AI asked to show ${link_title(a.link)}, but there are unsaved changes. Nothing was opened.", []) }
+        if !a.link.ns.is_empty() && (if a.link.is_table() { w.c.selected != [a.link.ns.clone()] } else { !w.c.selected.is_empty() && !w.c.selected.contains(a.link.ns) }) {
+            w.want(d, .Namespaces { list: [a.link.ns.clone()] })
+        }
+        if a.link.is_table() {
+            w.want(d, .Go { view: k.id.clone() })
+            w.notice(.Success, "Opened by Ask AI: ${link_title(a.link)}", [])
+            return
+        }
+        let target = front.Target { kind: k.resource.clone(), ns: a.link.ns.clone(), name: a.link.name.clone() }
+        w.c.ai_shown = if a.by_ai { .Some(target.clone()) } else { .None }
+        w.want(d, .Open { target, tab: "" })
+    }
+}
+
+/// What a launch asks of the running app; the window to bring to the front, if any.
+fn App.launched(mut a: App, d: desk.Desk, args: Vec<str>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    if args.len() > 1 && args[1] == contexts.SHOW_FLAG {
+        match d.show_asked(args.get(2) ?? "", args.get(3) ?? "") {
+            .Ignored => ()
+            .Dropped { win, token, line } => for i in 0..a.wins.len() { if a.wins[i].id == win { a.wins[i].tell(d, .AskAiSaid { token: token.clone(), line: line.clone() }) } }
+            .Show { win, link } => for i in 0..a.wins.len() { if a.wins[i].id == win { a.wins[i].ask_link(d, Asked { link: link.clone(), by_ai: true }) } }
+        }
+        return .None
+    }
+    for x in args { if contexts.is_link(x) { return a.open_link(d, x) } }
+    if a.wins.is_empty() { .None } else { .Some(a.wins[0].id) }
+}
+
+fn Win.ask_link(mut w: Win, d: desk.Desk, move a: Asked) {
+    w.asked = .Some(move a)
+    w.take_link(d)
+}
+
+/// Opens a `nauvi://` link: in the main window while it still starts, else in a window on its context,
+/// else in a new one.
+fn App.open_link(mut a: App, d: desk.Desk, raw: str) -> Option<u64> {
+    if a.wins.is_empty() { return .None }
+    let link = match try contexts.parse_link(raw) {
+        .Ok(l) => l.clone()
+        .Err(e) => {
+            a.wins[0].notice(.Error, "This nauvi link can't be opened: ${e.message()}. Nothing was opened.", [])
+            return .Some(a.wins[0].id)
+        }
+    }
+    let all = a.wins[0].c.contexts
+    let started = !a.wins[0].c.cluster.is_empty() || !all.is_empty()
+    if !started {
+        // The window tells what is wrong with the context when it knows them.
+        a.wins[0].first = link.context.clone()
+        a.wins[0].asked = .Some(Asked { link })
+        return .Some(a.wins[0].id)
+    }
+    if !a.wins[0].has(link.context) {
+        a.wins[0].notice(.Error, unknown_context(link.context), [])
+        return .Some(a.wins[0].id)
+    }
+    for i in 0..a.wins.len() {
+        if a.wins[i].c.cluster == link.context && !a.wins[i].closed {
+            a.wins[i].ask_link(d, Asked { link: link.clone() })
+            return .Some(a.wins[i].id)
+        }
+    }
+    a.open(d, link.context)
+    let i = a.wins.len() - 1
+    a.wins[i].asked = .Some(Asked { link })
+    .Some(a.wins[i].id)
+}
+
+fn unknown_context(name: str) -> str { "This link is for the context $name, which is not in your kubeconfigs. Nothing was opened." }

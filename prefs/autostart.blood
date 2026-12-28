@@ -1,0 +1,82 @@
+/// Start at login: a desktop entry in `~/.config/autostart` on Linux, a Launch Agent on macOS, a `Run` value on Windows. The entry is the
+/// setting: nothing is kept in the settings file, so one removed by hand is seen here. It starts the program that runs now, and is
+/// written again at every start, so a moved app leaves no stale one.
+namespace prefs
+
+const RUN_KEY: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+/// The program the entry starts. The AppImage only when this program is inside the mount of it (`APPDIR`): one inherited from another
+/// program is not trusted. The paths are resolved already, `""` for what is not there.
+fn launch_path(exe: str, image: str, dir: str) -> str {
+    if image.starts_with("/") && !dir.is_empty() && exe.starts_with("$dir/") && !image.starts_with("$dir/") { image.clone() } else { exe.clone() }
+}
+
+/// Why a path cannot go into an `Exec=` line as it is: spaces, quotes and what the desktop entry spec reserves would run something
+/// else, or nothing. `""`: it can.
+fn exec_problem(path: str) -> str {
+    if !path.starts_with("/") { return "the app's path is not absolute: ${kube.debug_text(path)}" }
+    for ch in path.chars() {
+        if std.text.is_whitespace(ch) || ch < 128 && "\"'\\`$%;&|<>()*?#~".contains(std.text.from_scalar(ch)) { return "the app's path has a '${std.text.from_scalar(ch)}', which a startup entry cannot hold: $path" }
+    }
+    ""
+}
+
+/// The value of the `Run` key: quoted, or Windows would try `C:\Program.exe` first.
+fn run_value(path: str) -> str fails { kube.Error } {
+    if path.is_empty() || path.contains("\"") { fail kube.said("the app's path cannot go into a startup entry: ${kube.debug_text(path)}") }
+    "\"$path\""
+}
+
+fn desktop_entry(path: str) -> str { "[Desktop Entry]\nType=Application\nVersion=1.0\nName=nauvi\nComment=nauvi startup script\nExec=$path\nStartupNotify=false\nTerminal=false\n" }
+
+fn launch_agent(path: str) -> str {
+    let p = path.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n  <dict>\n  <key>Label</key>\n  <string>nauvi</string>\n  <key>ProgramArguments</key>\n  <array><string>$p</string></array>\n  <key>RunAtLoad</key>\n  <true/>\n  </dict>\n</plist>\n"
+}
+
+/// The file of the entry; Windows has none.
+fn entry_path() -> str needs { std.sys.Env } fails { kube.Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { fail kube.said("the home folder is not known") }
+    if std.os.macos() { "$home/Library/LaunchAgents/nauvi.plist" } else { "$home/.config/autostart/nauvi.desktop" }
+}
+
+fn this_program() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kube.Error } {
+    let exe = try { std.sys.Process.self_path()? } catch { e => fail kube.said("could not find the app's path: $e") }
+    if std.os.windows() { return exe }
+    if std.os.macos() { return std.sys.Fs.resolve(exe) ?? exe }
+    let path = launch_path(std.sys.Fs.resolve(exe) ?? exe, std.sys.Fs.resolve(std.sys.Env.var("APPIMAGE") ?? "") ?? "", std.sys.Fs.resolve(std.sys.Env.var("APPDIR") ?? "") ?? "")
+    let why = exec_problem(path)
+    if !why.is_empty() { fail kube.said(why) }
+    path
+}
+
+fn reg(args: Vec<str>) -> bool needs { kube.Online } fails { kube.Error } {
+    let cmd = std.sys.command("reg")
+    for a in args { std.sys.arg(mut cmd, a) }
+    (try { std.sys.Process.run_status(cmd)? } catch { e => fail kube.said("$e") }).status is .Code { code: 0 }
+}
+
+fn autostart_on() -> bool needs { kube.Online } fails { kube.Error } {
+    if std.os.windows() { return reg(["query", RUN_KEY, "/v", "nauvi"])? }
+    std.sys.Fs.exists(entry_path()?) ?? false
+}
+
+fn set_autostart(on: bool) needs { kube.Online } fails { kube.Error } {
+    if std.os.windows() {
+        let ok = if on { reg(["add", RUN_KEY, "/v", "nauvi", "/t", "REG_SZ", "/d", run_value(this_program()?)?, "/f"])? } else { !autostart_on()? || reg(["delete", RUN_KEY, "/v", "nauvi", "/f"])? }
+        if !ok { fail kube.said("the registry refused it") }
+        return
+    }
+    put_entry(entry_path()?, if on { this_program()? } else { "" })?
+}
+
+/// Writes the entry that starts `program`; `""` takes it away.
+fn put_entry(path: str, program: str) needs { std.sys.Fs } fails { kube.Error } {
+    try {
+        if !program.is_empty() {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(if std.os.macos() { launch_agent(program) } else { desktop_entry(program) }).view_of())?
+        } else if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch { e => fail kube.said("$e") }
+}

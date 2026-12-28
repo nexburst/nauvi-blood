@@ -1,0 +1,223 @@
+/// The tables of the original's hotbar, hidden, clusterTree, sidebarKinds, sidebarExpected, problemPill, problems, sonar,
+/// clusterMenu and groupMenu tests.
+namespace rail
+
+fn item(id: str, label: str) -> desk.HotbarItem { desk.HotbarItem { context: id.clone(), label: label.clone() } }
+
+fn bar(ids: str) -> Vec<desk.HotbarItem> { ids.split(" ").map({ i => item(i, "") }) }
+
+fn ids(items: Vec<desk.HotbarItem>) -> str { base.join(items.map({ i => i.context.clone() }), " ") }
+
+fn context(id: str, source: str, file: str) -> contexts.ContextInfo {
+    contexts.ContextInfo { name: id.clone(), context: id.clone(), current: false, ns: .None, cluster: id.clone(), user: "u", server: "https://x:6443", file: file.clone(), source: source.clone(), login_command: "", login_plugin: false, plugin_login: false, local_files: [] }
+}
+
+fn a_kind(c: res.Category, group: str, kind: str, crd: bool, short: Vec<str>) -> res.ResourceKind {
+    let plural = "${kind.lower()}s"
+    let id = if group.is_empty() { "v1/$plural" } else { "$group/v1/$plural" }
+    res.ResourceKind { resource: res.ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural, namespaced: true }, id, label: "${kind}s", category: c, crd, verbs: [], short_names: short.clone(), columns: [], actions: [] }
+}
+
+fn kind_list(list: Vec<res.ResourceKind>) -> str { base.join(list.map({ k => k.resource.kind.clone() }), " ") }
+
+fn pod(name: str, reason: str, status: str, restarts: i64) -> insight.ProblemPod { insight.ProblemPod { ns: "demo", name: name.clone(), status: status.clone(), reason: reason.clone(), restarts, created: 0, owner_kind: "", owner_name: "" } }
+
+fn four() -> front.Ctx { front.Ctx { cluster: "a", contexts: [context("a", "", "/k"), context("b", "", "/k"), context("c", "/x/team.conf", "/x/team.conf"), context("d", "/x/team.conf", "/x/team.conf")] } }
+
+fn entries(m: Menu) -> Vec<str> { m.items.map({ e => e.label.clone() }) }
+
+fn why(m: Menu, label: str) -> str { if m.items.find({ e => e.label.starts_with(label) }) is .Some(e) { e.reason.clone() } else { "none" } }
+
+test "hotbar labels: initials, the start of one word, four signs, one line" {
+    for (name, want) in [("kind-nauvi-test", "KNT"), ("prod eu west 1", "PEW"), ("minikube", "MI"), ("dev-2", "D2"), ("ünïcode-ok", "ÜO"), ("--", "?")] { assert default_label(name) == want }
+    assert clean_label("  production ") == "prod"
+    assert clean_label("a\u{202e}b\nc") == "ab c"
+    assert clean_label("") == ""
+}
+
+test "a made label another item shows gets a number" {
+    let items: Vec<desk.HotbarItem> = [item("a", ""), item("b", ""), item("c", ""), item("d", "KNT2"), item("e", "ABCD")]
+    assert item_labels(items, ["kind-nauvi-test", "kind-nauvi-test-qa", "kind-nauvi-tool", "x", "y"]) == ["KNT", "KNT3", "KNT4", "KNT2", "ABCD"]
+    assert item_labels([item("a", " ")], ["kind-x"]) == ["KX"]
+    assert item_labels([item("x", "ABCD"), item("y", "")], ["", "abcd-bcd-cde-def"])[1] == "ABC"
+    assert item_labels(bar("p q"), ["solo", "solo"])[1] == "SO2"
+}
+
+test "the hotbar: added at the end, taken off, moved past what is not shown" {
+    assert ids(toggle_item(toggle_item([], "a"), "b")) == "a b"
+    assert ids(toggle_item(bar("a b"), "a")) == "b"
+    let full: Vec<desk.HotbarItem> = []
+    for i in 0..desk.HOTBAR_MAX { full.push(item("c$i", "")) }
+    assert toggle_item(full, "x").len() == desk.HOTBAR_MAX
+    assert ids(shown_items(bar("a gone h b"), ["a", "b", "h"], ["h"])) == "a b"
+    let named = with_label(bar("a b"), "b", "Bravo")
+    assert named[0].label == "" && named[1].label == "Brav"
+    for (id, before, want) in [("c", "a", "c a b"), ("a", "", "b c a"), ("a", "a", "a b c"), ("x", "a", "a b c")] { assert ids(move_before(bar("a b c"), id, before)) == want }
+    let all = bar("a gone b c")
+    let shown = shown_items(all, ["a", "b", "c"], [])
+    for (id, up, want) in [("b", true, "b a gone c"), ("a", false, "gone b a c"), ("c", false, "a gone b c"), ("b", false, "a gone c b"), ("a", true, "a gone b c")] { assert ids(move_by(all, shown, id, up)) == want }
+}
+
+test "hidden contexts, and what runs on each cluster" {
+    let all: Vec<contexts.ContextInfo> = [context("a", "", ""), context("b", "", ""), context("c", "", "")]
+    for (hidden, keep, want) in [("", "", "a b c"), ("b c", "", "a"), ("b c", "c", "a c"), ("gone", "", "a b c")] { assert base.join(shown_contexts(all, hidden.split(" "), keep.split(" ")).map({ x => x.name.clone() }), " ") == want }
+    assert set_hidden([], "a", true) == ["a"]
+    assert set_hidden(["a", "b"], "a", true) == ["b", "a"]
+    assert set_hidden(["a", "b"], "a", false) == ["b"]
+    assert set_hidden(["b"], "a", false) == ["b"]
+    for (f, t, long, short) in [(0u64, 0u64, "", ""), (1, 0, "1 port-forward", "1 forward"), (2, 1, "2 port-forwards and 1 dock tab", "2 forwards · 1 tab"), (0, 3, "3 dock tabs", "3 tabs")] {
+        let r = Running { forwards: f, tabs: t }
+        assert r.text() == long && r.short() == short
+    }
+}
+
+test "contexts by source: the default kubeconfig first, then as the catalog lists them" {
+    let got = by_source([context("a", "/x/team.yaml", "/x/team.yaml"), context("kind", "", "/home/u/.kube/config"), context("b", "/y/folder", "/y/folder/one.yaml"), context("c", "/x/team.yaml", "/x/team.yaml"), context("prod", "", "/etc/other")])
+    assert base.join(got.map({ g => "${default_source_name(g.path)}:${base.join(g.contexts.map({ x => x.name.clone() }), ",")}" }), " ") == "Kubeconfig:kind,prod team.yaml:a,c folder:b"
+    assert got[0].title == "/home/u/.kube/config\n/etc/other" && got[1].title == "/x/team.yaml"
+    assert by_source([]).is_empty()
+    for (p, want) in [("/a/b/team.yaml", "team.yaml"), ("C:\\Users\\me\\kube\\dev.yaml", "dev.yaml"), ("/a/folder/", "folder")] { assert base_name(p) == want }
+    let s = desk.Settings {}
+    assert source_name(s, "/a/team.conf") == "team.conf" && source_name(s, "") == "Kubeconfig"
+    for (p, own, want) in [("/a/team.conf", "Team", "Team"), ("", "Home", "Home"), ("/a/x", "Te\u{202e}am\nB", "Team B"), ("/a/x", "\u{200b}", "x")] {
+        let t = desk.Settings {}
+        t.source_names.insert(p.clone(), own.clone())
+        assert source_name(t, p) == want
+    }
+    assert NodeState.Idle.text(true) == "Shown in this window"
+    assert NodeState.Idle.text(false).contains("expand to connect") && NodeState.Connected.text(false).contains("keep running")
+}
+
+test "the common kinds first and in their order, the rest under More" {
+    let (common, more) = split_common(.Workloads, "ReplicaSet Job Pod Deployment ReplicationController".split(" ").map({ k => a_kind(.Workloads, "", k, false, []) }))
+    assert kind_list(common) == "Pod Deployment Job" && kind_list(more) == "ReplicaSet ReplicationController"
+    assert split_common(.Workloads, [a_kind(.Workloads, "", "Pod", true, [])]).1.len() == 1
+    assert split_common(.Custom, [a_kind(.Custom, "x", "Widget", true, [])]).0.len() == 1
+    let (none, devices) = split_common(.Devices, [a_kind(.Devices, "resource.k8s.io", "DeviceClass", false, [])])
+    assert none.is_empty() && devices.len() == 1
+    assert matches("deploy", ["Deployments", "deploy"]) && !matches("deploy", ["Pods", "po"]) && matches("", ["anything"])
+}
+
+test "kinds every cluster is expected to have are greyed out when it does not serve them" {
+    assert missing_kinds(.Devices, []).len() == 4
+    let some = missing_kinds(.Devices, [a_kind(.Devices, "resource.k8s.io", "DeviceClass", false, []), a_kind(.Custom, "example.com", "ResourceClaim", true, [])])
+    assert base.join(some.map({ l => l.view.clone() }), " ") == "absent:ResourceClaim absent:ResourceClaimTemplate absent:ResourceSlice"
+    assert missing_kinds(.Workloads, []).is_empty()
+    assert missing_kinds(.Devices, [])[0].absent == "Device Classes: this cluster does not serve DeviceClass (resource.k8s.io)"
+}
+
+test "Enter in the filter opens kubectl's exact name before the first line left" {
+    let c = front.Ctx { cluster: "a", kinds_loaded: true, berths: front.default_berths(), kinds: [a_kind(.Workloads, "", "Pod", false, ["po"]), a_kind(.Workloads, "apps", "Deployment", false, ["deploy"]), a_kind(.Network, "", "Service", false, ["svc"]), a_kind(.Custom, "x.io", "Podling", true, ["pl"])] }
+    for (text, want) in [("svc", "v1/services"), (" PO ", "v1/pods"), ("pl", "x.io/v1/podlings"), ("deplo", "apps/v1/deployments"), ("overv", "overview"), ("nothing here", "")] { assert lens_target(c, text, false) == want }
+    // Called with G: empty, it opens what needs a look.
+    c.badges.insert("v1/services", front.Badge { count: 2 })
+    assert lens_target(c, "", true) == "v1/services"
+}
+
+test "the title of a badge: how many, where, and how old" {
+    let b = front.Badge { count: 1, scope: "in demo" }
+    assert badge_title(b, "Pods", 0) == "1 Pod needs attention in demo"
+    assert badge_title(front.Badge { count: 3 }, "Nodes", 0) == "3 Nodes need attention"
+    assert badge_title(b, "Network Policies", 0) == "1 Network Policy needs attention in demo"
+    let old = front.Badge { count: 1, scope: "in demo", live: false }
+    assert badge_title(old, "Pods", 300_000) == "1 Pod needs attention in demo (when last watched, 5m ago; open the view to update)"
+    assert badge_title(old, "Pods", 1000).contains("just now")
+}
+
+test "the problem pill" {
+    for (n, want) in [(Option<u64>.Some(0), "No problems"), (.Some(1), "1 problem pod"), (.Some(4), "4 problem pods"), (.None, "— problem pods")] { assert pill_text(n) == want }
+    assert pill_title(.Some(4)) == "4 pods need a look. Click to see them."
+    assert pill_title(.Some(1)) == "1 pod needs a look. Click to see it."
+    assert pill_title(.Some(0)).contains("watch log") && pill_title(.None).contains("Overview")
+    assert problem_line(pod("a", "CrashLoopBackOff", "CrashLoopBackOff", 6)) == "CrashLoopBackOff · 6 restarts"
+    assert problem_line(pod("a", "Pending for 2m", "Pending", 0)) == "Pending for 2m"
+    assert problem_line(pod("a", "Error", "Error", 1)) == "Error · 1 restart"
+}
+
+fn away(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+test "the sonar: errors near the middle, a pod at one bearing, the fleet at the edge" {
+    let crashed = pod("crashed", "CrashLoopBackOff", "CrashLoopBackOff", 0)
+    let pending = pod("db-0", "Pending for 60m", "Pending", 0)
+    assert is_error(crashed) && !is_error(pending) && !is_error(pod("x", "Pending", "Pending", 0))
+    let both = blips([crashed.clone(), pending], 100.0)
+    assert both.len() == 2 && both[0].error != both[1].error
+    let a = both.find({ b => b.error }) ?? both[0].clone()
+    let w = both.find({ b => !b.error }) ?? both[0].clone()
+    assert away(a.x, a.y) < 45.0 && away(w.x, w.y) > 55.0
+    let one = blips([crashed], 100.0)
+    assert one[0].x == a.x && one[0].y == a.y
+    assert fleet(500, 100.0).len() == 48 && fleet(3, 100.0).len() == 3
+    for d in fleet(20, 100.0) { assert away(d.0, d.1) > 80.0 }
+}
+
+test "the menu of a cluster" {
+    let c = four()
+    let s = State {}
+    assert entries(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none())) == ["Connect", "Open in new window", "Add to hotbar", "Rename…", "Appearance ›", "Cluster settings…", "Copy context name", "Hide in nauvi…", "Remove from kubeconfig…"]
+    for (state, first) in [(NodeState.Connected, "Disconnect"), (.Failed, "Disconnect"), (.Connecting, "Disconnect"), (.Consent, "Connect"), (.Idle, "Connect")] {
+        s.set("b", Node { state })
+        assert entries(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none()))[0] == first
+    }
+    let here = cluster_menu(s, c, "a", 0.0, 0.0, ui.Id.none())
+    assert !entries(here).contains("Connect") && !entries(here).contains("Disconnect")
+    assert why(here, "Hide").starts_with("Shown in this window") && why(here, "Remove from kubeconfig").contains("switch to another cluster")
+    assert why(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none()), "Remove from kubeconfig") == ""
+    c.settings.hidden_contexts = ["b"]
+    c.settings.hotbar = bar("b")
+    let hidden = entries(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none()))
+    assert hidden.contains("Unhide") && !hidden.contains("Hide in nauvi…") && hidden.contains("Remove from hotbar")
+    let own = desk.ContextSettings { color: "#22c55e" }
+    c.settings.contexts.insert("b", own)
+    let colours = colour_menu(c, "b", 0.0, 0.0, ui.Id.none())
+    assert colours.items.len() == 8
+    assert base.join(colours.items.filter({ e => e.checked is .Some(true) }).map({ e => e.label.clone() }), " ") == "Green"
+}
+
+test "the menu of a kubeconfig source" {
+    let c = four()
+    let s = State {}
+    let file = "/x/team.conf"
+    c.sources = [contexts.SourceInfo { path: file.clone(), kind: .File, contexts: 2, error: "" }]
+    let m = source_menu(s, c, file, 0.0, 0.0, ui.Id.none())
+    assert entries(m) == ["Rename…", "Collapse all", "Hide all contexts in this group…", "Remove this kubeconfig file from nauvi…"]
+    assert why(m, "Collapse") == "No cluster of this group is expanded" && why(m, "Hide all") == "" && why(m, "Remove") == ""
+    assert source_menu(s, c, "", 0.0, 0.0, ui.Id.none()).items.len() == 3
+    for (kind, n, last) in [(contexts.SourceKind.Folder, 4u64, "Remove this folder from nauvi…"), (.Pasted, 3, "Hide all contexts in this group…")] {
+        c.sources[0].kind = kind
+        let got = entries(source_menu(s, c, file, 0.0, 0.0, ui.Id.none()))
+        assert got.len() == n && got[n - 1] == last
+    }
+    c.sources[0].kind = .File
+    s.unfold("d", true)
+    assert why(source_menu(s, c, file, 0.0, 0.0, ui.Id.none()), "Collapse") == ""
+    c.cluster = "c"
+    c.settings.hidden_contexts = ["d"]
+    let here = source_menu(s, c, file, 0.0, 0.0, ui.Id.none())
+    assert why(here, "Hide all").contains("Shown in this window") && why(here, "Remove").contains("shown in this window")
+}
+
+test "a menu's keys pass over what is not offered" {
+    let no = Msg.CloseMenu
+    let m = Menu { title: "", x: 0.0, y: 0.0, items: [Entry { label: "a", act: no.clone(), disabled: true }, Entry { label: "b", act: no.clone() }, Entry { label: "c", act: no.clone(), reason: "why" }, Entry { label: "d", act: no }] }.ready()
+    assert m.lit == 1
+    for (by, last, want) in [(Option<i64>.Some(1), false, 3u64), (.Some(1), false, 1), (.Some(-1), false, 3), (.None, false, 1), (.None, true, 3)] {
+        m.step(by, last)
+        assert m.lit == want
+    }
+}
+
+test "the header gives way before anything leaves the window" {
+    // Alone at 1280 it has all its words; another cluster takes the room of Go to and of the word Terminal.
+    let a = head_fit(1280.0, 400.0, 500.0, 420.0, 90.0, [])
+    assert !a.narrow && a.chips == 0
+    let b = head_fit(1280.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0])
+    assert b.narrow && b.chips == 2
+    // Then the chips become a number.
+    let c = head_fit(1280.0, 480.0, 500.0, 420.0, 90.0, [90.0, 90.0])
+    assert c.narrow && c.chips == 1
+    assert head_fit(2000.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0, 90.0, 90.0]).chips == 3
+    assert head_fit(1100.0, 300.0, 500.0, 420.0, 90.0, []).narrow
+    // Last the switcher gives way.
+    assert head_fit(1100.0, 600.0, 500.0, 420.0, 90.0, []).cut == 40.0
+}

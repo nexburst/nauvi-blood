@@ -40,6 +40,7 @@ test "a change to a protected cluster waits for its name, and never reaches anot
     defer d.close()
     let w = landed(d)
     w.c.settings.contexts.insert("one", desk.ContextSettings { mode: .Protected })
+    w.focused = ui.key("terminal")
     w.job(front.Started { job: .Version, change: .Some("Delete pod p") })
     w.job(front.Started { job: .Version })
     assert w.pending.len() == 1 && w.out.jobs.len() == 1
@@ -47,13 +48,37 @@ test "a change to a protected cluster waits for its name, and never reaches anot
     assert w.pending.len() == 1
     w.typed.set("one")
     w.on(d, .Confirm { yes: true })
-    assert w.pending.is_empty() && w.out.jobs.len() == 2 && w.out.jobs[1].confirm == "one"
+    assert w.pending.is_empty() && w.out.jobs.len() == 2 && w.out.jobs[1].confirm == "one" && w.out.focus == .Some(ui.key("terminal"))
     w.job(front.Started { job: .Version, change: .Some("Delete pod p"), refused: .Some(.Woke) })
     w.show(d, "two", "", false)
     w.out = front.Out.new<Msg, Job>()
     w.typed.set("one")
     w.on(d, .Confirm { yes: true })
     assert w.pending.is_empty() && w.out.jobs.is_empty() && w.out.later.len() == 1
+    let _ = move w
+} }
+
+test "the overview's problems go into the watch log of the cluster shown" { provide { std.sys.Host } {
+    let d = desk.Desk.open("", .None)
+    defer d.close()
+    let w = landed(d)
+    w.c.now_ms = 1_794_819_600_000
+    let pod = insight.ProblemPod { ns: "a", name: "x", status: "Error", reason: "", restarts: 0, created: 0, owner_kind: "", owner_name: "" }
+    w.want(d, .Seen { seen: front.Seen { cluster: "one", problems: [pod], total: 1 }, fresh: true })
+    w.want(d, .Seen { seen: front.Seen { cluster: "one" }, fresh: false })
+    assert w.c.watch.cleared == 1 && (w.c.seen.clone().map({ move s => s.cleared == ["a/x"] }) ?? false) && !w.c.earned.is_empty()
+    w.want(d, .Seen { seen: front.Seen { cluster: "two" }, fresh: false })
+    w.want(d, .Unseen)
+    assert w.c.seen.clone().map({ move s => s.cluster == "one" && !s.live }) ?? false
+    w.show(d, "two", "", false)
+    assert w.c.watch.cleared == 0 && w.c.earned.is_empty()
+    w.show(d, "one", "", false)
+    assert w.c.watch.cleared == 1
+    w.want(d, .Bell { on: true })
+    w.want(d, .Note { level: .Info, text: "read at once", target: .None })
+    assert w.c.notes.len() == 1 && w.c.unread == 0
+    w.want(d, .ClearNotes)
+    assert w.c.notes.is_empty()
     let _ = move w
 } }
 
@@ -75,4 +100,20 @@ test "namespaces are trimmed, counted once and close a panel they hide" { provid
 test "zoom goes in the original's steps" {
     assert zoomed(100, true) == 110 && zoomed(100, false) == 90 && zoomed(200, true) == 200 && zoomed(50, false) == 50
     assert panel_width(0.0, 1280.0) == 420.0 && panel_width(5000.0, 1000.0) == 750.0 && panel_width(10.0, 1000.0) == 320.0
+}
+
+test "a link names its kind at the version served, and says why it cannot be shown" {
+    let r = res.ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true }
+    let pod = res.ResourceKind { id: r.id(), resource: r, label: "Pods", category: .Other, crd: false, verbs: [], short_names: [], columns: [], actions: [] }
+    let l = contexts.ObjectLink { context: "a", group: "", version: "v0", kind: "Pod", ns: "demo", name: "web" }
+    let served = link_kind([pod], l)
+    std.test.assert_eq("fine", link_problem(l, "a", served), "")
+    std.test.assert_eq("elsewhere", link_problem(l, "b", served), "This link is for the context a, but this window shows b. Nothing was opened.")
+    std.test.assert_eq("not served", link_problem(l, "a", .None), "a does not serve Pod (v0). Nothing was opened.")
+    let bare = l.clone()
+    bare.ns = ""
+    std.test.assert_eq("no namespace", link_problem(bare, "a", served), "A Pod lives in a namespace, but the link says otherwise. Nothing was opened.")
+    bare.name = ""
+    std.test.assert_eq("a table of all", link_problem(bare, "a", served), "")
+    std.test.assert_eq("title", link_title(bare), "the Pod table")
 }

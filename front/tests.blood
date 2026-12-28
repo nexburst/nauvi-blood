@@ -44,3 +44,55 @@ test "keys are named as each platform writes them" {
     assert hint(.RowMenu, true, false) == "⇧F10 or Menu"
     assert hint(.DetailTab, true, false) == "⌘1…9"
 }
+
+fn arn(name: str, place: str, account: str) -> str { "arn:aws:eks:$place:$account:cluster/$name" }
+
+test "cloud names: the cluster, and what qualifies it" {
+    let cases: Vec<(str, str, str)> = [
+        (arn("payments-prod", "eu-west-1", "123456789012"), "payments-prod", "eu-west-1 123456789012"), ("arn:aws-us-gov:eks:us-gov-west-1:1:cluster/gov", "gov", "us-gov-west-1 1")
+        ("ana@blue.us-east-2.eksctl.io", "blue", "us-east-2 ana"), ("gke_my-project_europe-west1-b_web-cluster", "web-cluster", "europe-west1-b my-project")
+        ("/subscriptions/0000/resourceGroups/rg-prod/providers/Microsoft.ContainerService/managedClusters/aks-prod", "aks-prod", "rg-prod 0000")
+    ]
+    for (id, name, q) in cases {
+        let got = cloud_name(id) ?? CloudName { name: "none", qualifiers: [] }
+        assert got.name == name && base.join(got.qualifiers, " ") == q
+    }
+    for id in ["kind-nauvi-test", "aks-prod-admin", "arn:aws:iam::1:role/x", "gke_only_two"] { assert cloud_name(id).is_none() }
+}
+
+test "every cluster has a label of its own" {
+    assert cut_middle("minikube", MAX_LABEL) == "minikube" && cut_middle("x".repeat(MAX_LABEL), MAX_LABEL) == "x".repeat(MAX_LABEL)
+    assert cut_middle("team-platform-production-eu-west-1-cluster-blue-0123456789ab", MAX_LABEL) == "team-plat…e-0123456789ab"
+    let a = arn("prod", "eu-west-1", "111")
+    let b = arn("prod", "eu-west-1", "222")
+    assert short_label([a.clone(), b.clone()], a) == "prod (eu-west-1, 111)" && short_label([a.clone(), b.clone()], b) == "prod (eu-west-1, 222)"
+    assert short_label(["prod", a.clone()], "prod") == "prod" && short_label(["prod", a.clone()], a) == "prod (eu-west-1)"
+    // Nothing else tells these apart than all of it.
+    let one = "${"a".repeat(20)}-one-${"z".repeat(30)}"
+    assert short_label([one.clone(), one.replace("one", "two")], one) == one
+    let ids: Vec<str> = [arn("prod", "eu-west-1", "1"), arn("prod", "us-east-1", "1"), "prod", "prod (eu-west-1)", "gke_p_eu_prod", "x".repeat(60)]
+    let seen: Set<str> = Set.new()
+    for id in ids { let _ = seen.insert(short_label(ids, id)) }
+    assert seen.len() == ids.len()
+}
+
+test "berths speak kubectl, or the start of the name" {
+    let kinds: Vec<res.ResourceKind> = []
+    for (id, label, short) in [("v1/pods", "Pods", "po"), ("apps/v1/deployments", "Deployments", "deployment deploy"), ("x/v1/widgets", "Fancy Widgets", "")] {
+        kinds.push(res.ResourceKind { id: id.clone(), label: label.clone(), category: .Workloads, crd: false, verbs: [], short_names: if short.is_empty() { [] } else { short.split(" ").map({ x => x.clone() }) }, columns: [], actions: [], resource: res.ResourceRef { group: "", version: "v1", kind: label.clone(), plural: "", namespaced: true } })
+    }
+    for (id, want) in [("v1/pods", "po"), ("apps/v1/deployments", "dep"), ("x/v1/widgets", "fan"), ("overview", "ov"), ("helm", "helm")] { assert berth_code(id, kinds) == want }
+    for (id, want) in [("v1/pods", "pod"), ("apps/v1/deployments", "dep"), ("v1/services", "ser"), ("", "?")] { assert berth_code(id, []) == want }
+}
+
+test "why a cluster cannot connect: its own server, never one a name brings" {
+    let cases: Vec<(str, str, str)> = [
+        ("Cannot reach the cluster for `eks` (https://10.0.0.1:443): client error (Connect): deadline has elapsed (timed out after 30 s)", "https://10.0.0.1:443", "Cannot reach 10.0.0.1:443: timed out after 30 s.")
+        ("Cannot reach the cluster for `kind` (https://127.0.0.1:6443): client error (Connect): tcp connect error: Connection refused (os error 111)", "https://127.0.0.1:6443", "Cannot reach 127.0.0.1:6443: connection refused.")
+        ("Cannot reach the cluster for `x` (https://api.example.test): dns error: failed to lookup address", "https://api.example.test", "Cannot reach api.example.test:443: the name does not resolve.")
+        ("Cannot reach the cluster: no answer", "https://h:443", "Cannot reach h:443: no answer.")
+        ("Cannot reach the cluster for `prod (https://10.9.9.9) timed out after 1 s` (https://real:6443): tcp connect error: Connection refused", "https://real:6443", "Cannot reach real:6443: connection refused.")
+        ("Login to `a\u{202e}b` failed:\nnope", "", "Login to `ab` failed: nope"), ("Login to `eks` failed: the plugin exited with 1", "", "Login to `eks` failed: the plugin exited with 1")
+    ]
+    for (error, server, want) in cases { assert connect_reason(error, server) == want }
+}

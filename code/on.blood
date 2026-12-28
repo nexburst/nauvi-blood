@@ -1,0 +1,272 @@
+/// What an editor is told, and what it does about it.
+namespace code
+
+pub enum Msg {
+    /// Of the text: pointer, wheel, keys, typed text, focus.
+    In { e: ui.InputEvent, geo: Geo }
+    Do { cmd: Cmd }
+    Query { change: ui.FieldChange }
+    With { change: ui.FieldChange }
+    Line { change: ui.FieldChange }
+    Case
+    Regexp
+    Word
+    All
+    Replace
+    ReplaceAll
+    GoLine
+    /// The search or the question for a line goes away.
+    Shut
+    /// The caret blinks.
+    Beat { n: u64 }
+    /// The pointer is held beyond an edge while it selects.
+    Pull { n: u64 }
+}
+
+/// An editor starts no jobs of its own.
+pub enum Job { Nothing }
+
+/// Hand the `out` on with [[front.Out.adopt]]. The text changed if [[State.rev]] did.
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.set_tab(c.settings.editor_tab_size.to_u64())
+    let ns = std.num.max(c.now_ms, 0).to_u64() * 1_000_000
+    match move m {
+        .In { e, geo } => {
+            s.geo = geo
+            if s.cols > 0 && geo.cw > 0.0 { s.wrap(std.num.max((geo.w - s.gutter() - 14.0) / geo.cw, 8.0f32).to_u64()) }
+            s.hold()
+            s.took(e, ns, mut out)
+        }
+        .Do { cmd } => s.told(cmd, ns, mut out)
+        .Query { change } => { let _ = s.find.query.apply_change(change) }
+        .With { change } => { let _ = s.find.with.apply_change(change) }
+        .Line { change } => if move std.mem.replace<Option<ui.TextField>>(mut s.find.line, .None) is .Some(f) {
+            let _ = f.apply_change(change)
+            s.find.line = .Some(move f)
+        }
+        .Case => s.find.case = !s.find.case
+        .Regexp => s.find.regexp = !s.find.regexp
+        .Word => s.find.word = !s.find.word
+        .All => s.pick_all(ns)
+        .Replace => s.find_replace(ns)
+        .ReplaceAll => s.find_replace_all(ns)
+        .GoLine => {
+            if s.find.line is .Some(f) && find_line(f.value, s.line(), s.text.lines()) is .Some((line, col)) {
+                let (a, b) = (s.text.from(line - 1), s.text.to(line - 1))
+                let _ = s.select(Sels { list: [Sel.at(if a + col < b { a + col } else { b })] }, ns)
+                s.center(line - 1)
+            }
+            s.find.line = .None
+            out.focus = .Some(s.geo.id)
+        }
+        .Shut => {
+            if s.find.line.is_some() { s.find.line = .None } else { s.find.open = false }
+            out.focus = .Some(s.geo.id)
+        }
+        .Beat { n } => if n == s.beat && s.focused { s.dim = !s.dim; out.after(BLINK_MS, .Beat { n }) }
+        .Pull { n } => if n == s.beat && !(s.drag is .No) { s.dragged(ns); s.pull(mut out) }
+    }
+}
+
+/// What the window tells its parts.
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx) {
+    if e is .Pasted { to, text } && to == s.geo.id && s.geo.id != ui.Id.none() { s.pasted(text, std.num.max(c.now_ms, 0).to_u64() * 1_000_000) }
+}
+
+const BLINK_MS: u64 = 600
+
+/// The caret shows, and blinks from now.
+fn State.wake(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.beat += 1
+    s.dim = false
+    if s.focused { out.after(BLINK_MS, .Beat { n: s.beat }) }
+}
+
+fn State.took(mut s: State, e: ui.InputEvent, ns: u64, mut out: front.Out<Msg, Job>) {
+    let mac = front.on_mac()
+    match e.kind {
+        .Down { button, clicks } => if button is .Left {
+            s.pressed(e.x, e.y, clicks, e.mods, if mac { e.mods.cmd } else { e.mods.ctrl }, ns)
+            s.wake(mut out)
+        }
+        .Move => if !(s.drag is .No) { s.at = Spot { x: e.x, y: e.y }; s.dragged(ns); s.beat += 1; s.pull(mut out) }
+        .Up { .. } | .Cancel => if !(s.drag is .No) { s.drag = .No; s.wake(mut out) }
+        .Wheel { dx, dy, .. } => {
+            if e.mods.shift && dx == 0.0 { s.x += dy } else { s.x += dx; s.y += dy }
+            s.hold()
+        }
+        .Key { key, .. } => if s.command(key, e.mods, mac) is .Some(cmd) { s.told(cmd, ns, mut out); s.wake(mut out) }
+            else if key is .Space { s.typed(" ", ns); s.wake(mut out) }
+        .Text { text } => { s.marked = ""; s.typed(text, ns); s.wake(mut out) }
+        .Composing { text, .. } => { if !s.read_only { s.marked = text.clone() }; s.wake(mut out) }
+        .Focus => { s.focused = true; s.wake(mut out) }
+        .Blur => { s.focused = false; s.marked = ""; s.drag = .No }
+        _ => ()
+    }
+}
+
+fn State.told(mut s: State, cmd: Cmd, ns: u64, mut out: front.Out<Msg, Job>) {
+    match cmd {
+        .Copy | .Cut => {
+            let (text, gone, line) = s.copied()
+            if text.is_empty() && !line { return }
+            s.linewise = if line { text.clone() } else { "" }
+            out.want(.Copy { text, what: "" })
+            if cmd is .Cut && !s.read_only {
+                let left: Vec<Sel> = []
+                for x in s.sels.list { left.push(Sel.at(map_pos(gone, x.head, true))) }
+                s.change(gone, Sels { list: left, main: s.sels.main }, .Other, ns)
+                s.reveal()
+            }
+        }
+        .Paste => if !s.read_only { out.want(.Paste { to: s.geo.id }) }
+        _ => {
+            let _ = s.run(cmd, ns)
+            match cmd {
+                .FindOpen | .AskLine => out.focus = .Some(if s.find.line.is_some() { s.geo.line } else { s.geo.find })
+                .FindNext { .. } => if s.find.ready().is_none() { out.focus = .Some(s.geo.find) } else if !s.focused { s.find.query.select_all() }
+                .FindClose => out.focus = .Some(s.geo.id)
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Every match selected, at most 1000.
+fn State.pick_all(mut s: State, ns: u64) {
+    let .Some(q) = s.find.ready() else { return }
+    let hits = q.all(s.text, 0, s.text.s.len(), 1001)
+    if hits.is_empty() || hits.len() > 1000 { return }
+    let list: Vec<Sel> = []
+    for (a, b) in hits { list.push(Sel { anchor: a, head: b }) }
+    let _ = s.select(Sels { list }, ns)
+}
+
+fn State.center(mut s: State, line: u64) {
+    s.y = s.row_of(line).to_f32() * s.geo.lh + 4.0 - (s.geo.h - s.geo.lh) / 2.0
+    s.x = 0.0
+    s.hold()
+}
+
+// The pointer.
+
+fn State.row_under(s: State, y: f32) -> u64 {
+    let r = (y + s.y - 4.0) / s.geo.lh
+    if r <= 0.0 { return 0 }
+    let n = s.row_count()
+    if r.to_u64() >= n { n - 1 } else { r.to_u64() }
+}
+
+fn State.col_under(s: State, x: f32) -> f32 {
+    let c = (x - s.gutter() - 6.0 + s.x) / s.geo.cw
+    if c < 0.0 { 0.0 } else { c }
+}
+
+/// The fold whose mark is at a column of a row.
+fn State.mark_at(s: State, row: u64, col: f32) -> Option<(u64, u64)> {
+    let parts = s.row_parts(row)
+    let c: u64 = 0
+    for i in 0..parts.len() {
+        c = columns(s.text.s, parts[i].0, parts[i].1, c, s.unit)
+        if i + 1 < parts.len() && col >= c.to_f32() && col < (c + FOLD_MARK).to_f32() { return .Some((parts[i].1, parts[i + 1].0)) }
+        c += FOLD_MARK
+    }
+    .None
+}
+
+fn State.pressed(mut s: State, x: f32, y: f32, clicks: u32, m: ui.Mods, add: bool, ns: u64) {
+    s.focused = true
+    let row = s.row_under(y)
+    let g = s.gutter()
+    let below = y + s.y - 4.0 >= s.row_count().to_f32() * s.geo.lh
+    if x < g {
+        if x >= g - FOLD_W - 1.0 && !below { s.toggle(s.row_line(row)) }
+        return
+    }
+    let col = s.col_under(x)
+    if !below && s.mark_at(row, col) is .Some(f) {
+        s.unfold(f)
+        return
+    }
+    if m.opt {
+        s.drag = .Rect { row, col }
+    } else {
+        let at = s.spot(row, col)
+        // Beside the character it is on, for a double click.
+        let left = s.column(at).to_f32() > col
+        s.drag = .Text { at, clicks: (std.num.max(clicks, 1) - 1) % 3 + 1, left, keep: s.sels.clone(), extend: m.shift, add }
+    }
+    s.at = Spot { x, y }
+    s.dragged(ns)
+}
+
+fn State.unfold(mut s: State, f: (u64, u64)) {
+    let kept: Vec<(u64, u64)> = []
+    for x in s.folds { if x != f { kept.push(x) } }
+    s.folds = kept
+    s.lay_rows()
+    s.hold()
+}
+
+/// Fold what starts on a line, or open it.
+fn State.toggle(mut s: State, line: u64) {
+    for f in s.folds { if s.text.line_at(f.0) == line { s.unfold(f); return } }
+    if fold_at(s.text, s.lex, line) is .Some(f) { s.fold(f); s.hold() }
+}
+
+fn State.unit_at(s: State, pos: u64, left: bool, clicks: u32) -> (u64, u64) {
+    if clicks == 1 { return (pos, pos) }
+    if clicks == 2 { return s.text.group_at(pos, left) }
+    let l = s.text.line_at(pos)
+    (s.text.from(l), if s.text.to(l) < s.text.s.len() { s.text.to(l) + 1 } else { s.text.to(l) })
+}
+
+/// Select what the pointer has gone over.
+fn State.dragged(mut s: State, ns: u64) {
+    let (row, col) = (s.row_under(s.at.y), s.col_under(s.at.x))
+    let to: Sels = match s.drag {
+        .No => return
+        .Rect { row: r0, col: c0 } => {
+            let list: Vec<Sel> = []
+            let (lo, hi) = if r0 < row { (r0, row) } else { (row, r0) }
+            for r in lo..=hi { list.push(Sel { anchor: s.spot(r, c0), head: s.spot(r, col) }) }
+            Sels { main: if row >= r0 { list.len() - 1 } else { 0 }, list }
+        }
+        .Text { at, clicks, left, keep, extend, add } => {
+            let now = s.spot(row, col)
+            let (a, b) = s.unit_at(now, s.column(now).to_f32() > col, clicks)
+            let x = Sel { anchor: a, head: b }
+            if at != now && !extend {
+                let (c, d) = s.unit_at(at, left, clicks)
+                let (from, to) = (if a < c { a } else { c }, if b > d { b } else { d })
+                x = if from < a { Sel { anchor: from, head: to } } else { Sel { anchor: to, head: from } }
+            }
+            if extend {
+                let m = keep.list[keep.main]
+                let far = if a > m.anchor { a - m.anchor } else { m.anchor - a } > if b > m.anchor { b - m.anchor } else { m.anchor - b }
+                let list = keep.list.clone()
+                list[keep.main] = if a <= m.anchor && b >= m.anchor { Sel { anchor: a, head: b } } else { Sel { anchor: m.anchor, head: if far { a } else { b } } }
+                Sels { list, main: keep.main }
+            } else if add {
+                let list: Vec<Sel> = []
+                let on = false
+                for k in keep.list { if clicks == 1 && at == now && keep.list.len() > 1 && k.from() <= now && k.to() >= now { on = true } else { list.push(k) } }
+                if on { Sels { main: if keep.main < list.len() { keep.main } else { list.len() - 1 }, list } } else { list.push(x); Sels { main: list.len() - 1, list } }
+            } else { Sels { list: [x] } }
+        }
+    }
+    let _ = s.select(move to, ns)
+}
+
+/// Scrolls while the pointer is held beyond an edge.
+fn State.pull(mut s: State, mut out: front.Out<Msg, Job>) {
+    let g = s.geo
+    let (dx, dy) = (beyond(s.at.x, s.gutter(), g.w), beyond(s.at.y, 0.0, g.h))
+    if dx == 0.0 && dy == 0.0 { return }
+    s.x += dx
+    s.y += dy
+    s.hold()
+    out.after(50, .Pull { n: s.beat })
+}
+
+fn beyond(p: f32, lo: f32, hi: f32) -> f32 { if p < lo { p - lo } else if p > hi { p - hi } else { 0.0 } }

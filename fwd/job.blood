@@ -1,0 +1,95 @@
+/// The jobs of port-forwards. Each runs in one of its own from start to stop, so it goes on whatever the window shows.
+namespace fwd
+
+pub enum Job {
+    /// Save a forward, then go on as `then` says.
+    Keep { f: desk.SavedForward, then: Then }
+    Drop { id: str }
+    /// Start a saved forward and serve it until it is stopped. `auto`: it was not asked for by hand.
+    Run { f: desk.SavedForward, auto: bool }
+    /// The ports of a Service, for the dialog.
+    Ports { seq: u64, ns: str, name: str }
+    /// Which forwards run in any window, while the view shows it.
+    Away
+}
+
+/// How long the last run of a forward has to give back its port, and how often what changes is looked at.
+const HANDOVER_MS: u64 = 2_000
+const LOOK_MS: i64 = 500
+/// Before a saved forward's id: what only one job of the app may hold.
+const CLAIM: str = "forward/"
+
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Keep { f, then } => match try d.keep_forward(at.place.cluster, f) {
+            .Ok(kept) => say(.Kept { f: kept, then })
+            .Err(e) => say(.NotKept { error: e.message(), then })
+        }
+        .Drop { id } => d.drop_forward(at.place.cluster, id)
+        .Run { f, auto } => run_one(d, at, f, auto, say)
+        .Ports { seq, ns, name } => {
+            // Typing the port still works without them.
+            if (try service_ports(d, at, ns, name)) is .Ok(list) { say(.Ports { seq, list }) }
+        }
+        .Away => {
+            let last: Vec<str> = []
+            say(.Away { ids: [] })
+            while true {
+                let now = d.claimed(CLAIM)
+                if last != now { say(.Away { ids: now.clone() }); last = now }
+                if (try std.tasks.sleep(std.time.millis(LOOK_MS))) is .Err(_) { return }
+            }
+        }
+    }
+}
+
+fn service_ports(d: desk.Desk, at: front.At, ns: str, name: str) -> Vec<shell.ServicePortInfo> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    shell.service_ports(mut c, ns, name)?.filter({ p => p.protocol == "TCP" })
+}
+
+fn run_one(d: desk.Desk, at: front.At, f: desk.SavedForward, auto: bool, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    // The run before this one gives its port back first. Another window that has it keeps it.
+    let name = "$CLAIM${f.id}"
+    let by = kube.deadline_in(HANDOVER_MS)
+    while !d.claim(name) {
+        if auto { say(.Down { id: f.id.clone(), error: "" }); return }
+        if std.sys.Clock.now() > by { say(.Down { id: f.id.clone(), error: "it is running in another window: stop it there to start it here" }); return }
+        if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return }
+    }
+    defer d.close_wire(name)
+    let got = try serve(d, at, f, auto, say)
+    say(.Down { id: f.id.clone(), error: if got is .Err(e) { e.message() } else { "the forward ended" } })
+}
+
+fn serve(d: desk.Desk, at: front.At, f: desk.SavedForward, auto: bool, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    if auto && d.settings().context_mode(at.place.cluster) == .Protected {
+        fail kube.said("${match d.catalog().find(at.place.cluster) { .Some(x) => x.context.clone(), .None => at.place.cluster.clone() }} is protected: start it by hand and type the context name")
+    }
+    d.allow(at.place, .Forward, at.confirm)?
+    let remote = shell.RemotePort.parse(f.remote)?
+    let local = shell.LocalPort.from_option(desk.parse_local_port(f.local_port)?)
+    d.pin(at.place, .PortForward)
+    defer d.unpin(at.place, .PortForward)
+    let c = d.client(at.place)?
+    defer c.close()
+    let (p, server) = shell.start_forward(mut c, f.target, remote, local)?
+    defer p.release()
+    say(.Up { id: f.id.clone(), remote_port: p.remote_port, local: p.local_port, status: p.status() })
+    let hand = std.sync.Channel.unbounded<shell.ForwardServer>()
+    match move hand.send(server) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => item.close() }
+    provide { std.sys.Env.Snapshot } { scope {
+        let served = std.sync.Atomic.new(false)
+        let t = fork { if move hand.try_recv() is .Ok(s) { s.run() }; served.store(true, .Release) }
+        let last = p.status()
+        while !served.load(.Acquire) && (try std.tasks.sleep(std.time.millis(LOOK_MS))) is .Ok(_) {
+            let now = p.status()
+            // Only what the view shows.
+            if now.pod != last.pod || now.connections != last.connections || now.last_error != last.last_error { say(.Now { id: f.id.clone(), status: now.clone() }) }
+            last = now
+        }
+        t.join_ok()
+    } }
+    hand.close_drain({ move s => s.close() })
+}

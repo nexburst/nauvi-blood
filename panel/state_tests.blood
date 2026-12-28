@@ -1,0 +1,493 @@
+/// The panel's state: what a message asks for, and what an answer leaves behind.
+namespace panel
+
+/// A panel that shows an object, with nothing asked yet.
+fn sh_state(group: str, kind: str, name: str) -> State {
+    State { of: .Some(sh_target(group, kind, name)), turn: 1, opened: 1 }
+}
+
+fn sh_target(group: str, kind: str, name: str) -> front.Target { front.Target { kind: rk(group, kind, "x").resource, ns: "demo", name: name.clone() } }
+
+fn sh_detail() -> res.ResourceDetail {
+    res.ResourceDetail { name: "web", ns: "demo", uid: "u", api_version: "apps/v1", kind: "Deployment", created: 0, age: "1h", labels: res.Pairs { items: [] }, annotations: res.Pairs { items: [] }, finalizers: [], owners: [], conditions: [], secret_keys: [], events: [], pod: res.PodExtras {} }
+}
+
+fn sh_out() -> front.Out<Msg, Job> { front.Out.new<Msg, Job>() }
+
+/// Sends one message; what it asked for comes back.
+fn sh_on(mut s: State, move m: Msg, c: front.Ctx) -> front.Out<Msg, Job> {
+    let o = sh_out()
+    on(mut s, move m, c, mut o)
+    o
+}
+
+fn sh_got(mut s: State, move g: Got, c: front.Ctx) -> front.Out<Msg, Job> { sh_on(mut s, .Got { turn: s.turn, g: move g }, c) }
+
+/// What was put on the clipboard.
+fn sh_copied(o: front.Out<Msg, Job>) -> str {
+    for w in o.wants { if w is .Copy { text, .. } { return text.clone() } }
+    ""
+}
+
+fn sh_entry(key: str, value: str, hidden: bool, binary: bool) -> res.DataEntry { res.DataEntry { key: key.clone(), field: .Data, bytes: 7, binary, value: value.clone(), hidden } }
+
+fn sh_data(mut s: State, list: Vec<res.DataEntry>, rv: str, immutable: bool, c: front.Ctx) {
+    let _ = sh_got(mut s, .Data { r: .Ok(res.DataEntries { resource_version: rv.clone(), immutable, entries: list.clone() }), then: .Load }, c)
+}
+
+fn sh_secret(c: front.Ctx) -> State {
+    let s = sh_state("", "Secret", "db-creds")
+    sh_data(mut s, [sh_entry("password", "", true, false), sh_entry("tls.key", "", true, true)], "1", false, c)
+    s
+}
+
+fn sh_settings(c: front.Ctx) -> State {
+    let s = sh_state("", "ConfigMap", "settings")
+    sh_data(mut s, [sh_entry("app.conf", "a=1", false, false), sh_entry("mode", "dev", false, false)], "1", false, c)
+    s
+}
+
+fn sh_type(mut s: State, key: str, text: str, c: front.Ctx) {
+    let b = s.data.boxes.remove(key) ?? data_editor("")
+    b.set(text)
+    s.data.boxes.insert(key.clone(), move b)
+    typed_value(mut s, key, text)
+    let _ = c
+}
+
+fn sh_patch(o: front.Out<Msg, Job>) -> (Vec<res.DataChange>, str) {
+    for j in o.jobs { if j.job.ask is .Patch { changes, rv } { return (changes.clone(), rv.clone()) } }
+    ([], "none")
+}
+
+test "data: a Secret's value is read on the click, and dropped again" {
+    let c = front.Ctx {}
+    let s = sh_secret(c)
+    assert s.data.revealed.is_empty()
+    let o = sh_on(mut s, .Data { m: .Reveal { key: "password" } }, c)
+    assert o.jobs.len() == 1 && o.jobs[0].job.ask is .Value { to: .Show, .. }
+    let _ = sh_got(mut s, .Value { key: "password", to: .Show, r: .Ok(res.RevealedValue { value: "hunter2", binary: false }) }, c)
+    // Only that key.
+    assert s.data.revealed.len() == 1
+    let _ = sh_on(mut s, .Data { m: .Hide { key: "password" } }, c)
+    assert s.data.revealed.is_empty()
+
+    // Copy reads it without showing it.
+    let _ = sh_on(mut s, .Data { m: .Copy { key: "password" } }, c)
+    let o = sh_got(mut s, .Value { key: "password", to: .Copy, r: .Ok(res.RevealedValue { value: "hunter2", binary: false }) }, c)
+    assert sh_copied(o) == "hunter2" && s.data.status == "Copied the value of \"password\"." && s.data.revealed.is_empty()
+
+    let _ = sh_got(mut s, .Value { key: "password", to: .Show, r: .Err("Not allowed: cannot get secrets \"db-creds\"") }, c)
+    assert s.data.problem.starts_with("Could not read \"password\": Not allowed")
+
+    // Another tab drops what was shown, and an answer that comes after it.
+    let _ = sh_got(mut s, .Value { key: "password", to: .Show, r: .Ok(res.RevealedValue { value: "hunter2", binary: false }) }, c)
+    let _ = sh_on(mut s, .Pick { tab: .Yaml }, c)
+    assert s.data.revealed.is_empty()
+    let _ = sh_got(mut s, .Value { key: "password", to: .Show, r: .Ok(res.RevealedValue { value: "hunter2", binary: false }) }, c)
+    assert s.data.revealed.is_empty()
+}
+
+test "data: only the edited key is saved, and is hidden after it" {
+    let c = front.Ctx {}
+    let s = sh_secret(c)
+    let _ = sh_got(mut s, .Value { key: "password", to: .Edit, r: .Ok(res.RevealedValue { value: "hunter2", binary: false }) }, c)
+    assert s.data.boxes.lookup("password") is .Some(_)
+    sh_type(mut s, "password", "s3cret", c)
+    assert summary_of(s.data.edits) == "1 changed"
+    // The old value typed back is no change.
+    sh_type(mut s, "password", "hunter2", c)
+    assert !s.data.dirty()
+    sh_type(mut s, "password", "s3cret", c)
+    let o = sh_on(mut s, .Data { m: .Save }, c)
+    let (changes, rv) = sh_patch(o)
+    assert rv == "1" && changes == [res.DataChange { key: "password", field: .Data, delete: false, value: "s3cret", encoding: .Text }]
+    assert s.data.busy && s.unsaved
+    let o = sh_got(mut s, .Patched { r: .Ok(.Applied { takeovers: [] }), keys: ["password"] }, c)
+    assert s.data.revealed.is_empty() && !s.data.dirty() && !s.unsaved
+    assert o.wants.any({ w => w is .Unsaved { on: false, .. } })
+    let _ = sh_got(mut s, .Data { r: .Ok(res.DataEntries { resource_version: "2", immutable: false, entries: [] }), then: .Saved }, c)
+    assert s.data.status == "Saved." && !s.data.busy && s.data.rv == "2"
+}
+
+test "data: a binary value must stay base64" {
+    let c = front.Ctx {}
+    let s = sh_secret(c)
+    let _ = sh_got(mut s, .Value { key: "tls.key", to: .Edit, r: .Ok(res.RevealedValue { value: "/w==", binary: true }) }, c)
+    sh_type(mut s, "tls.key", "not base64!", c)
+    let o = sh_on(mut s, .Data { m: .Save }, c)
+    assert o.jobs.is_empty() && s.data.problem == "Not valid base64: tls.key." && !s.data.busy
+}
+
+test "data: change, add and remove keys in one save" {
+    let c = front.Ctx {}
+    let s = sh_settings(c)
+    let _ = sh_on(mut s, .Data { m: .Edit { key: "mode" } }, c)
+    sh_type(mut s, "mode", "prod", c)
+    let _ = sh_on(mut s, .Data { m: .Remove { key: "app.conf" } }, c)
+    let _ = sh_on(mut s, .Data { m: .Adding { on: true } }, c)
+    // A name that is taken or not allowed is not added.
+    for bad in ["mode", "bad key", ""] {
+        s.data.key.set(bad)
+        let _ = sh_on(mut s, .Data { m: .Add }, c)
+        assert s.data.edits.len() == 2 && s.data.adding
+    }
+    s.data.key.set("level")
+    s.data.value.set("debug")
+    let _ = sh_on(mut s, .Data { m: .Add }, c)
+    assert !s.data.adding && summary_of(s.data.edits) == "1 changed, 1 added, 1 removed" && s.data.added() == ["level"]
+    let o = sh_on(mut s, .Data { m: .Save }, c)
+    assert base.join(sh_patch(o).0.map({ x => "${x.key}=${x.value}${if x.delete { "-" } else { "" }}" }), " ") == "app.conf=- level=debug mode=prod"
+    let _ = sh_on(mut s, .Data { m: .Undo { key: "app.conf" } }, c)
+    assert summary_of(s.data.edits) == "1 changed, 1 added"
+}
+
+test "data: a conflict keeps the edits, which can go over the latest version" {
+    let c = front.Ctx {}
+    let s = sh_settings(c)
+    let _ = sh_on(mut s, .Data { m: .Edit { key: "mode" } }, c)
+    sh_type(mut s, "mode", "prod", c)
+    let _ = sh_on(mut s, .Data { m: .Save }, c)
+    let _ = sh_got(mut s, .Patched { r: .Ok(.Conflict { resource_version: "5", fields: [], reason: "" }), keys: ["mode"] }, c)
+    assert s.data.conflict && s.data.dirty() && !s.data.busy
+    // Without a version: the latest is read first.
+    let o = sh_on(mut s, .Data { m: .SaveOver }, c)
+    let (changes, rv) = sh_patch(o)
+    assert rv == "" && changes.len() == 1 && !s.data.conflict
+}
+
+test "data: nothing changes that may not, or cannot" {
+    let c = front.Ctx {}
+    let s = sh_settings(c)
+    let _ = sh_on(mut s, .Data { m: .Edit { key: "mode" } }, c)
+    sh_type(mut s, "mode", "prod", c)
+    let _ = sh_got(mut s, .Access { list: [res.ActionAccess { id: "edit", allowed: false, reason: "cannot patch configmaps in demo" }] }, c)
+    assert s.data_locked() == "cannot patch configmaps in demo"
+    let o = sh_on(mut s, .Data { m: .Save }, c)
+    assert o.jobs.is_empty()
+    let s = sh_state("", "ConfigMap", "frozen")
+    sh_data(mut s, [sh_entry("mode", "dev", false, false)], "1", true, c)
+    assert s.data_locked().starts_with("This ConfigMap is immutable")
+}
+
+test "data: edits stay over the YAML tab, with the version they are for" {
+    let c = front.Ctx {}
+    let s = sh_settings(c)
+    let _ = sh_on(mut s, .Data { m: .Edit { key: "mode" } }, c)
+    sh_type(mut s, "mode", "prod", c)
+    let _ = sh_on(mut s, .Pick { tab: .Yaml }, c)
+    let _ = sh_on(mut s, .Pick { tab: .Overview }, c)
+    sh_data(mut s, [sh_entry("mode", "test", false, false)], "9", false, c)
+    assert (s.data.boxes.lookup("mode") ?? data_editor("")).text() == "prod" && s.data.rv == "1"
+    // Reload asks first; keeping them changes nothing, giving them up reads again.
+    let o = sh_on(mut s, .Data { m: .Reload }, c)
+    assert o.jobs.is_empty() && s.asked == .Some(.Data)
+    let _ = sh_on(mut s, .Dropped { yes: false }, c)
+    assert s.data.dirty() && s.asked.is_none()
+    let _ = sh_on(mut s, .Data { m: .Reload }, c)
+    let o = sh_on(mut s, .Dropped { yes: true }, c)
+    assert !s.data.dirty() && o.jobs.len() == 1
+}
+
+fn sh_var(name: str, value: str, hidden: bool) -> res.EnvValue { res.EnvValue { name: name.clone(), kind: .Literal, value: value.clone(), hidden } }
+
+test "environment: values come one at a time, and go with the list" {
+    let c = front.Ctx {}
+    let s = sh_state("", "Pod", "web-1")
+    let all = res.ContainerEnv { container: "app", from: [], env: [sh_var("MODE", "production", false), sh_var("API_TOKEN", "", true)] }
+    let o = sh_on(mut s, .Env { container: "app", m: .Toggle }, c)
+    assert o.jobs.len() == 1 && o.jobs[0].job.ask is .Env { .. }
+    let _ = sh_got(mut s, .Env { container: "app", gen: s.env_gen, r: .Ok(all.clone()) }, c)
+    assert s.env_counts.lookup("app") == .Some(2)
+
+    let o = sh_on(mut s, .Env { container: "app", m: .Copy { row: "e0", value: sh_var("MODE", "production", false) } }, c)
+    assert sh_copied(o) == "production" && (s.envs.lookup("app") ?? EnvBox {}).status == "Copied the value of MODE."
+    // A hidden one cannot be copied before it is shown.
+    let o = sh_on(mut s, .Env { container: "app", m: .Copy { row: "e1", value: sh_var("API_TOKEN", "", true) } }, c)
+    assert o.wants.is_empty()
+
+    // An answer to a reading that is over lands nowhere.
+    let old = s.env_gen
+    let _ = sh_on(mut s, .Env { container: "app", m: .Reload }, c)
+    let _ = sh_got(mut s, .Env { container: "app", gen: s.env_gen, r: .Ok(all.clone()) }, c)
+    let _ = sh_got(mut s, .EnvValue { container: "app", gen: old, row: "e1", name: "API_TOKEN", r: .Ok("tok-123") }, c)
+    assert (s.envs.lookup("app") ?? EnvBox {}).revealed.is_empty()
+    let _ = sh_got(mut s, .EnvValue { container: "app", gen: s.env_gen, row: "e1", name: "API_TOKEN", r: .Err("Not allowed") }, c)
+    assert (s.envs.lookup("app") ?? EnvBox {}).errors.lookup("e1") == .Some("Could not read API_TOKEN: Not allowed")
+    let _ = sh_got(mut s, .EnvValue { container: "app", gen: s.env_gen, row: "e1", name: "API_TOKEN", r: .Ok("tok-123") }, c)
+    let b = s.envs.lookup("app") ?? EnvBox {}
+    assert b.revealed.lookup("e1") == .Some("tok-123") && b.errors.is_empty()
+
+    // Closed: gone, but the number stays.
+    let _ = sh_on(mut s, .Env { container: "app", m: .Toggle }, c)
+    assert s.envs.is_empty() && s.env_counts.lookup("app") == .Some(2)
+}
+
+const SH_WEB: str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: demo\n  resourceVersion: \"1\"\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n      - image: nginx:1.27\n        name: app\n"
+
+/// The YAML tab of demo/web, loaded.
+fn sh_yaml(c: front.Ctx) -> State {
+    let s = sh_state("apps", "Deployment", "web")
+    let _ = sh_on(mut s, .Pick { tab: .Yaml }, c)
+    let _ = sh_got(mut s, .Yaml { r: .Ok(SH_WEB), latest: false }, c)
+    s
+}
+
+fn sh_edited(c: front.Ctx) -> State {
+    let s = sh_yaml(c)
+    s.yaml.ed.set(SH_WEB.replace("replicas: 2", "replicas: 5"))
+    typed_yaml(mut s)
+    let o = sh_out()
+    flag(mut s, mut o)
+    s
+}
+
+/// The save or the test that was asked for: its version, and whether it only tests.
+fn sh_apply(o: front.Out<Msg, Job>) -> (str, bool) {
+    for j in o.jobs { if j.job.ask is .Apply { rv, dry, .. } { return (rv.clone(), dry) } }
+    ("none", false)
+}
+
+fn sh_ok() -> Result<res.ApplyOutcome, str> { .Ok(.Applied { takeovers: [] }) }
+
+test "yaml: tested first, then looked at, then saved" {
+    let c = front.Ctx {}
+    let s = sh_yaml(c)
+    assert s.yaml.loaded && !s.yaml.ed.read_only && s.yaml.rv == "1" && !s.yaml.dirty()
+    let o = sh_on(mut s, .Yaml { m: .Review }, c)
+    assert o.jobs.is_empty()
+
+    let s = sh_edited(c)
+    assert s.unsaved
+    let o = sh_on(mut s, .Yaml { m: .Review }, c)
+    assert sh_apply(o) == ("1", true) && s.yaml.busy
+    let _ = sh_got(mut s, .Applied { r: .Ok(.Applied { takeovers: [res.FieldTakeover { manager: "helm", fields: [".spec.replicas"] }] }), moved: .None, dry: true }, c)
+    assert s.yaml.reviewing && s.yaml.pending.len() == 1
+    let o = sh_on(mut s, .Yaml { m: .Save }, c)
+    assert sh_apply(o) == ("1", false)
+    let o = sh_got(mut s, .Applied { r: .Ok(.Applied { takeovers: s.yaml.pending.clone() }), moved: .None, dry: false }, c)
+    assert o.wants.any({ w => w is .Note { text, .. } && text == "Saved the YAML of Deployment web." })
+    let _ = sh_got(mut s, .Yaml { r: .Ok(s.yaml.ed.text().replace("\"1\"", "\"2\"")), latest: false }, c)
+    assert !s.yaml.saved_at.is_empty() && s.yaml.took.len() == 1 && !s.yaml.dirty() && !s.unsaved && s.yaml.rv == "2" && !s.yaml.reviewing
+    // The next edit makes it old news.
+    s.yaml.ed.set("kind: x\n")
+    typed_yaml(mut s)
+    assert s.yaml.saved_at == "" && s.yaml.took.is_empty()
+}
+
+test "yaml: what the server refuses is said, and the edit stays" {
+    let c = front.Ctx {}
+    let s = sh_edited(c)
+    let _ = sh_on(mut s, .Yaml { m: .Review }, c)
+    let _ = sh_got(mut s, .Applied { r: .Err("Deployment.apps \"web\" is invalid: spec.replicas: Invalid value: 5: too many"), moved: .None, dry: true }, c)
+    assert s.yaml.error.starts_with("The server rejected this YAML: Deployment.apps \"web\" is invalid") && !s.yaml.reviewing && !s.yaml.busy && s.yaml.dirty()
+    assert s.yaml.error_at == .Some(line_of_path(s.yaml.ed.text(), parse_path("spec.replicas")) ?? 0)
+
+    let _ = sh_on(mut s, .Yaml { m: .Review }, c)
+    assert s.yaml.error == ""
+    let _ = sh_got(mut s, .Applied { r: sh_ok(), moved: .None, dry: true }, c)
+    let _ = sh_on(mut s, .Yaml { m: .Save }, c)
+    let _ = sh_got(mut s, .Applied { r: .Err("admission webhook denied the request"), moved: .None, dry: false }, c)
+    assert s.yaml.error == "Could not save YAML: admission webhook denied the request" && s.yaml.dirty()
+}
+
+test "yaml: the same field changed by someone else" {
+    let c = front.Ctx {}
+    let s = sh_edited(c)
+    let _ = sh_on(mut s, .Yaml { m: .Review }, c)
+    let _ = sh_got(mut s, .Applied { r: .Ok(.Conflict { resource_version: "8", fields: [".spec.replicas"], reason: "" }), moved: .None, dry: true }, c)
+    assert s.yaml.conflict == .Some(([".spec.replicas"], "")) && !s.yaml.reviewing
+    // Compared with the latest: the edit is tested over that version, and it is said that a save replaces what changed.
+    let o = sh_on(mut s, .Yaml { m: .Latest }, c)
+    assert o.jobs[0].job.ask is .Yaml { latest: true, .. }
+    let o = sh_got(mut s, .Yaml { r: .Ok(SH_WEB.replace("\"1\"", "\"8\"").replace("replicas: 2", "replicas: 3")), latest: true }, c)
+    assert sh_apply(o) == ("8", true) && s.yaml.overwrite && s.yaml.conflict.is_none()
+    let _ = sh_got(mut s, .Applied { r: sh_ok(), moved: .None, dry: true }, c)
+    assert s.yaml.reviewing && s.yaml.overwrite
+    // The warning goes with its review.
+    let _ = sh_on(mut s, .Yaml { m: .Back }, c)
+    let _ = sh_on(mut s, .Yaml { m: .Review }, c)
+    assert !s.yaml.overwrite
+}
+
+test "yaml: other fields changed: the edit moves onto the newer version" {
+    let c = front.Ctx {}
+    let s = sh_edited(c)
+    let _ = sh_on(mut s, .Yaml { m: .Review }, c)
+    let newer = SH_WEB.replace("\"1\"", "\"6\"")
+    let _ = sh_got(mut s, .Applied { r: sh_ok(), moved: .Some(Moved { base: newer, text: newer.replace("replicas: 2", "replicas: 5"), rv: "6", changed: [".metadata.labels.team"] }), dry: true }, c)
+    assert s.yaml.reviewing && s.yaml.rebased == [".metadata.labels.team"] && s.yaml.rv == "6" && s.yaml.dirty()
+    let _ = sh_on(mut s, .Yaml { m: .Back }, c)
+    assert s.yaml.rebased.is_empty() && s.yaml.dirty()
+    let _ = sh_on(mut s, .Yaml { m: .Review }, c)
+    let _ = sh_got(mut s, .Applied { r: sh_ok(), moved: .None, dry: true }, c)
+    // Changed between the look and the save: nothing is saved, the newer version is tested first.
+    let _ = sh_on(mut s, .Yaml { m: .Save }, c)
+    let last = SH_WEB.replace("\"1\"", "\"7\"")
+    let o = sh_got(mut s, .Applied { r: .Ok(.Rebased { yaml: "", latest: "", resource_version: "7", changed: [".status"] }), moved: .Some(Moved { base: last, text: last.replace("replicas: 2", "replicas: 5"), rv: "7", changed: [".spec.paused"] }), dry: false }, c)
+    assert sh_apply(o) == ("7", true) && s.yaml.rebased == [".spec.paused"]
+}
+
+test "yaml: edits stay over the tabs, and Reload asks" {
+    let c = front.Ctx {}
+    let s = sh_edited(c)
+    let _ = sh_on(mut s, .Pick { tab: .Overview }, c)
+    let o = sh_on(mut s, .Pick { tab: .Yaml }, c)
+    assert s.yaml.ed.text().contains("replicas: 5") && !o.jobs.any({ j => j.job.ask is .Yaml { .. } })
+    let o = sh_on(mut s, .Yaml { m: .Reload { reveal: false } }, c)
+    assert o.jobs.is_empty() && s.asked.is_some()
+    assert key(mut s, .Escape, 0, front.Ctx { target: s.of.clone(), ..front.Ctx {} }, mut sh_out()) && s.asked.is_none() && s.yaml.dirty()
+    let _ = sh_on(mut s, .Yaml { m: .Reload { reveal: false } }, c)
+    let o = sh_on(mut s, .Dropped { yes: true }, c)
+    assert o.jobs.len() == 1
+    let _ = sh_got(mut s, .Yaml { r: .Ok(SH_WEB), latest: false }, c)
+    assert !s.yaml.dirty() && !s.unsaved
+}
+
+test "yaml: a Secret is locked until its values are shown" {
+    let c = front.Ctx {}
+    let s = sh_state("", "Secret", "db-creds")
+    let _ = sh_on(mut s, .Pick { tab: .Yaml }, c)
+    let _ = sh_got(mut s, .Yaml { r: .Ok("kind: Secret\nstringData:\n  password: <hidden>\n"), latest: false }, c)
+    assert s.yaml.ed.read_only && s.yaml_locked()
+    let o = sh_on(mut s, .Yaml { m: .Reload { reveal: true } }, c)
+    assert o.jobs[0].job.ask is .Yaml { reveal: true, .. }
+    let _ = sh_got(mut s, .Yaml { r: .Ok("kind: Secret\nstringData:\n  password: hunter2\n"), latest: false }, c)
+    assert !s.yaml.ed.read_only
+    // Left without an edit: nothing of it stays.
+    let _ = sh_on(mut s, .Pick { tab: .Overview }, c)
+    assert s.yaml.ed.text() == "" && !s.yaml.revealed && s.yaml.base == ""
+}
+
+fn sh_open(mut s: State, t: Option<front.Target>, tab: str, opened: u64, kept: u64) -> front.Ctx {
+    let c = front.Ctx { target: t.clone(), tab: tab.clone(), opened, kept, ..front.Ctx {} }
+    let o = sh_out()
+    tell(mut s, .Target, c, mut o)
+    c
+}
+
+fn sh_use(mut s: State, c: front.Ctx) -> front.Out<Msg, Job> {
+    s.tags.insert("app@nginx:1.27", TagBox { report: .Some(mongo()) })
+    sh_on(mut s, .Tag { key: "app@nginx:1.27", m: .Use { container: "app", init: false, image: "nginx:1.29" } }, c)
+}
+
+test "use a tag: the YAML of its own object, changed and not saved" {
+    let c = front.Ctx {}
+    let s = sh_state("apps", "Deployment", "web")
+    s.info = .Some(sh_detail())
+    let o = sh_use(mut s, c)
+    assert o.wants.any({ w => w is .Open { tab: "yaml", .. } }) && s.image.is_some()
+    let c = sh_open(mut s, s.of.clone(), "yaml", 2, 0)
+    let _ = sh_got(mut s, .Yaml { r: .Ok(SH_WEB), latest: false }, c)
+    assert s.yaml.ed.text().contains("image: \"nginx:1.29\"") && s.yaml.dirty() && s.image.is_none()
+    assert s.yaml.status == "Changed the image of app to nginx:1.29. Review the change and save to apply it."
+}
+
+test "use a tag of a pod: the object that sets its image" {
+    let c = front.Ctx { kinds: [rk("apps", "Deployment", "deployments")], ..front.Ctx {} }
+    let s = sh_state("", "Pod", "web-1")
+    let o = sh_use(mut s, c)
+    assert o.jobs.len() == 1 && o.jobs[0].job.ask is .Owner { .. } && o.wants.is_empty()
+    let edit = ImageEdit { target: sh_target("", "Pod", "web-1"), container: "app", init: false, image: "nginx:1.29", kept: 0 }
+    // Said as the server's side puts it, and nothing opens.
+    let o = sh_got(mut s, .Owner { edit: edit.clone(), key: "app@nginx:1.27", r: .Err("Pod web-1 is a static pod.") }, c)
+    assert o.wants.is_empty() && (s.tags.lookup("app@nginx:1.27") ?? TagBox {}).use_error == "Pod web-1 is a static pod."
+    let o = sh_got(mut s, .Owner { edit: edit.clone(), key: "app@nginx:1.27", r: .Ok(tags.WorkloadName { group: "apps", kind: "Deployment", name: "web" }) }, c)
+    assert o.wants.any({ w => w is .Open { target, tab: "yaml" } && target.name == "web" })
+    // Another kind: the panel closes before it opens again.
+    let _ = sh_open(mut s, .None, "", 1, 0)
+    assert s.image.is_some()
+    let c = sh_open(mut s, .Some(sh_target("apps", "Deployment", "web")), "yaml", 2, 0)
+    let _ = sh_got(mut s, .Yaml { r: .Ok(SH_WEB), latest: false }, c)
+    assert s.yaml.ed.text().contains("nginx:1.29")
+}
+
+test "use a tag: the change is for that opening only" {
+    let c = front.Ctx {}
+    // The YAML could not be read: a later opening shows it as it is.
+    let s = sh_state("apps", "Deployment", "web")
+    let _ = sh_use(mut s, c)
+    let c = sh_open(mut s, s.of.clone(), "yaml", 2, 0)
+    let _ = sh_got(mut s, .Yaml { r: .Err("deployments.apps \"web\" is forbidden"), latest: false }, c)
+    assert s.yaml.status.starts_with("Could not load YAML") && s.image.is_none() && !s.yaml.dirty() && !s.yaml.loaded
+    // The user kept other edits instead.
+    let s = sh_state("", "Pod", "web-1")
+    s.image = .Some(ImageEdit { target: sh_target("apps", "Deployment", "web"), container: "app", init: false, image: "nginx:1.29", kept: 0 })
+    let _ = sh_open(mut s, .Some(sh_target("apps", "Deployment", "web")), "yaml", 2, 1)
+    assert s.image.is_none()
+    // Another object, or the object on another tab.
+    for (name, tab) in [("api", "yaml"), ("web", "")] {
+        let s = sh_state("", "Pod", "web-1")
+        s.image = .Some(ImageEdit { target: sh_target("apps", "Deployment", "web"), container: "app", init: false, image: "nginx:1.29", kept: 0 })
+        let _ = sh_open(mut s, .Some(sh_target("apps", "Deployment", name)), tab, 2, 0)
+        assert s.image.is_none()
+    }
+    // A Job's template cannot be changed.
+    let s = sh_state("batch", "Job", "migrate")
+    let o = sh_use(mut s, c)
+    assert o.wants.is_empty() && (s.tags.lookup("app@nginx:1.27") ?? TagBox {}).use_error.contains("Job's pod template")
+}
+
+test "tags: asked before a registry is, and only once" {
+    let c = front.Ctx {}
+    let s = sh_state("apps", "Deployment", "web")
+    let o = sh_on(mut s, .Tag { key: "k", m: .Start { image: "nginx:1.27", image_id: "" } }, c)
+    assert o.jobs[0].job.ask is .Tags { ask: true, again: false, .. }
+    let _ = sh_got(mut s, .Consent { key: "k", hosts: ["docker.io"] }, c)
+    assert (s.tags.lookup("k") ?? TagBox {}).consent == ["docker.io"]
+    let o = sh_on(mut s, .Tag { key: "k", m: .Allow { image: "nginx:1.27", image_id: "", always: false } }, c)
+    assert o.jobs[0].job.ask is .Tags { ask: false, allow, .. } && allow == ["docker.io"] && o.wants.is_empty()
+    let _ = sh_got(mut s, .Tags { key: "k", r: .Err("Docker Hub limits how often it answers") }, c)
+    assert (s.tags.lookup("k") ?? TagBox {}).error.starts_with("Docker Hub limits")
+    let o = sh_on(mut s, .Tag { key: "k", m: .Again { image: "nginx:1.27", image_id: "" } }, c)
+    assert o.jobs[0].job.ask is .Tags { again: true, .. }
+    let _ = sh_on(mut s, .Tag { key: "k", m: .Hide }, c)
+    assert s.tags.is_empty()
+    // The answer to a box that was closed opens nothing.
+    let _ = sh_got(mut s, .Tags { key: "k", r: .Ok(mongo()) }, c)
+    assert s.tags.is_empty()
+    let _ = sh_on(mut s, .Tag { key: "k", m: .Start { image: "nginx:1.27", image_id: "" } }, c)
+    let o = sh_on(mut s, .Tag { key: "k", m: .Allow { image: "nginx:1.27", image_id: "", always: true } }, c)
+    assert o.wants.any({ w => w is .Settings { patch } && patch.registry_tags == .Some(true) })
+}
+
+test "live: changes, deletion, and what an older opening still says" {
+    let c = front.Ctx {}
+    let s = sh_state("apps", "Deployment", "web")
+    let d = sh_detail()
+    let o = sh_got(mut s, .Detail { d: d.clone() }, c)
+    assert o.later.is_empty()
+    d.labels = res.Pairs { items: [("rolled", "yes")] }
+    let o = sh_got(mut s, .Detail { d: d.clone() }, c)
+    // Changed: what hangs on it, and its images, are read again once.
+    assert o.later.len() == 2
+    let o = sh_got(mut s, .Detail { d: d.clone() }, c)
+    assert o.later.is_empty()
+    let _ = sh_got(mut s, .Deleted, c)
+    assert s.deleted && s.info.is_some()
+    let o = sh_on(mut s, .Do { a: .Logs }, c)
+    assert o.wants.is_empty()
+    let _ = sh_got(mut s, .Detail { d: d.clone() }, c)
+    assert !s.deleted
+    let _ = sh_on(mut s, .Got { turn: 0, g: .Deleted }, c)
+    assert !s.deleted
+}
+
+test "copy link" {
+    let c = front.Ctx { cluster: "kind-dev", ..front.Ctx {} }
+    let s = sh_state("", "Pod", "web-1")
+    assert sh_copied(sh_on(mut s, .Do { a: .Link }, c)) == "nauvi://kind-dev/core/v1/Pod/demo/web-1"
+}
+
+test "usage: nothing is asked while metrics are hidden" {
+    let c = front.Ctx { cluster: "dev", ..front.Ctx {} }
+    let s = sh_state("", "Pod", "web-1")
+    let o = sh_on(mut s, .Range { r: .SixHours }, c)
+    assert o.jobs.len() == 1 && o.later.len() == 1
+    // An older round stops there.
+    let o = sh_on(mut s, .Poll { turn: 1, n: s.usage.turn - 1 }, c)
+    assert o.jobs.is_empty()
+    c.settings.contexts.insert("dev", desk.ContextSettings { hide_metrics: true })
+    let o = sh_on(mut s, .Poll { turn: 1, n: s.usage.turn }, c)
+    assert o.jobs.is_empty() && o.later.is_empty()
+}

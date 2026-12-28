@@ -1,0 +1,110 @@
+namespace sheet
+
+fn pod(ns: str, name: str, restarts: str, created: i64, status: str) -> res.ResourceRow {
+    let r = row_of(ns, name, [name.clone(), restarts.clone(), ""])
+    r.created = created
+    r.status = status.clone()
+    r
+}
+
+fn how(sort: str, desc: bool, filter: str, only: str) -> How {
+    let k = kind_of("Pod", "", [("name", "text"), ("restarts", "number"), ("age", "age")])
+    let by = columns_of(k).find({ c => c.key == sort })
+    How { cells: [0, 1, 2], by, desc, only: only.clone(), filter: bits.Filter.read(filter, false, false), kind: k }
+}
+
+fn batch(snapshot: bool, applied: Vec<res.ResourceRow>, deleted: Vec<str>) -> res.Batch<res.ResourceRow> { res.Batch { snapshot, applied: applied.clone(), deleted: deleted.clone() } }
+
+fn shown(r: Rows) -> str {
+    let out: Vec<str> = []
+    for i in 0..r.len() { out.push(r.key(i).to_owned()) }
+    base.join(out, " ")
+}
+
+test "rows filtered and sorted, ties by key" {
+    let rows: Vec<res.ResourceRow> = [pod("prod", "web-b", "10", 300, "Running"), pod("dev", "Web-A", "2", 100, "Running"), pod("prod", "db", "0", 200, "Pending")]
+    for (sort, desc, filter, only, want) in [
+        ("", false, "", "", "dev/Web-A prod/db prod/web-b"), ("", false, "  WEB ", "", "dev/Web-A prod/web-b"), ("", false, "nothing", "", "")
+        ("restarts", false, "", "", "prod/db dev/Web-A prod/web-b"), ("restarts", true, "", "", "prod/web-b dev/Web-A prod/db")
+        ("age", false, "", "", "dev/Web-A prod/db prod/web-b"), ("gone", true, "", "", "dev/Web-A prod/db prod/web-b")
+        ("restarts", true, "prod", "", "prod/web-b prod/db"), ("", false, "", "Pending", "prod/db"), ("", false, "web", "Running", "dev/Web-A prod/web-b"), ("", false, "web", "Pending", "")
+    ] {
+        let h = how(sort, desc, filter, only)
+        let r = Rows {}
+        let _ = r.take(batch(true, rows, []), "", h, Data {}, [])
+        assert shown(r) == want
+        // The same rows one by one, and all at once after the fact.
+        let one = Rows {}
+        for x in rows { let _ = one.take(batch(false, [x.clone()], []), "", h, Data {}, []) }
+        assert shown(one) == want
+        one.show(h, Data {})
+        assert shown(one) == want
+    }
+    let h = how("restarts", true, "", "")
+    let r = Rows {}
+    let _ = r.take(batch(true, [pod("b", "x", "1", 0, ""), pod("a", "y", "1", 0, ""), pod("c", "z", "1", 0, "")], []), "", h, Data {}, [])
+    assert shown(r) == "a/y b/x c/z"
+}
+
+test "a snapshot replaces the rows of its watch only, and a stopped watch takes its own" {
+    let h = how("", false, "", "")
+    let r = Rows {}
+    let _ = r.take(batch(true, [pod("a", "x", "0", 0, ""), pod("a", "y", "0", 0, "")], []), "a", h, Data {}, [])
+    let _ = r.take(batch(true, [pod("b", "x", "0", 0, "")], []), "b", h, Data {}, [])
+    let _ = r.take(batch(true, [pod("a", "y", "1", 0, "")], []), "a", h, Data {}, [])
+    assert shown(r) == "a/y b/x"
+    let _ = r.take(batch(false, [], ["b/x", "b/none"]), "b", h, Data {}, [])
+    assert shown(r) == "a/y"
+    let _ = r.take(batch(true, [pod("b", "z", "0", 0, "")], []), "b", h, Data {}, [])
+    r.forget("a", h)
+    assert shown(r) == "b/z"
+}
+
+test "problems are counted and a changed status is told, not a new row or another cell" {
+    let h = how("", false, "", "")
+    let marks: Vec<Column> = []
+    let bad = pod("a", "x", "0", 0, "Running")
+    bad.problem = "CrashLoopBackOff"
+    let r = Rows {}
+    assert r.take(batch(true, [pod("a", "x", "0", 0, "Running"), pod("a", "y", "0", 0, "Running")], []), "", h, Data {}, marks).is_empty()
+    assert r.take(batch(false, [pod("a", "y", "3", 0, "Running")], []), "", h, Data {}, marks).is_empty()
+    assert r.take(batch(false, [bad.clone()], []), "", h, Data {}, marks) == ["a/x"]
+    assert r.problems == 1
+    assert shown(r) == "a/x a/y"
+    r.show(how("", false, "", NEEDS_ATTENTION), Data {})
+    assert shown(r) == "a/x"
+    let _ = r.take(batch(false, [], ["a/x"]), "", h, Data {}, marks)
+    assert r.problems == 0
+}
+
+test "many small changes end like one order of them all" {
+    let h = how("restarts", true, "1", "")
+    let r = Rows {}
+    let seed: u64 = 7
+    let all: Map<str, res.ResourceRow> = Map.new()
+    for step in 0..400u64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let n = (seed >> 33) % 60
+        let p = pod("n${n % 3}", "p$n", "${(seed >> 40) % 9}", (seed >> 45).to_i64() % 1000, "")
+        if step % 5 == 4 { let _ = r.take(batch(false, [], [p.key.clone()]), "", h, Data {}, []); let _ = all.remove(p.key) }
+        else { let _ = r.take(batch(false, [p.clone()], []), "", h, Data {}, []); all.insert(p.key.clone(), p) }
+    }
+    let whole = Rows {}
+    let _ = whole.take(batch(true, all.values(), []), "", h, Data {}, [])
+    assert shown(r) == shown(whole) && r.len() > 5
+    for i in 0..r.len() { assert r.find(h, r.key(i).to_owned()) == .Some(i) }
+}
+
+test "a range of marks goes both ways, and is the row alone without its start" {
+    let h = how("", false, "", "")
+    let r = Rows {}
+    for n in ["a", "b", "c", "d", "e"] { let _ = r.take(batch(false, [pod("", n, "0", 0, "")], []), "", h, Data {}, []) }
+    for (a, b, want) in [("b", "d", "bcd"), ("d", "b", "bcd"), ("c", "c", "c"), ("", "c", "c"), ("zzz", "c", "c"), ("a", "zzz", "")] { assert base.join(r.range(h, a, b), "") == want }
+}
+
+test "a row flashes at most once in five seconds" {
+    let last: Map<str, i64> = Map.new()
+    assert flash_due(mut last, ["a", "b"], 1_000_000) == ["a", "b"]
+    assert flash_due(mut last, ["a", "c"], 1_001_000) == ["c"]
+    assert flash_due(mut last, ["a", "c"], 1_006_000) == ["a", "c"]
+}

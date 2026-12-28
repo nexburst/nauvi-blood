@@ -1,0 +1,7 @@
+/// `pkg/vt` of Blood v0.0.25 (MIT, see ../BLOOD-LICENSE), unchanged, without its tests: a VT500/xterm terminal emulator.
+Package {
+    name: "vt"
+    src: "."
+    deps: [Dep { name: "ui.tokens", source: .Blood }]
+    caps: []
+}

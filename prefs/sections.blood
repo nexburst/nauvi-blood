@@ -1,0 +1,338 @@
+/// What the sections of the settings hold: their settings, texts and controls. Building them draws nothing, so the search reads the
+/// same rows.
+namespace prefs
+
+struct Btn { label: str, name: str = "", kind: look.Kind = .Plain, off: bool = false, tip: str = "", msg: Msg }
+
+struct Opt { label: str, off: bool = false, msg: Msg }
+
+enum Ctl {
+    None
+    Toggle { name: str, on: bool, off: bool, msg: Msg }
+    /// One of a few, side by side.
+    Segments { list: Vec<(str, bool, Msg)> }
+    Buttons { list: Vec<Btn> }
+    /// A field `w` wide, saved with Enter or when it is left; `unit` after it.
+    Field { key: str, name: str, hint: str, w: f32, unit: str }
+    /// A menu of choices; `at` is the one chosen.
+    Pick { key: str, name: str, list: Vec<Opt>, at: u64 }
+}
+
+enum Ink { Muted, Text, Red, Amber }
+
+enum Row {
+    /// A name with what it does, and its control on the right.
+    Setting { name: str, about: str, ctl: Ctl }
+    /// Only a name and its control.
+    Line { label: str, ctl: Ctl }
+    /// A box to tick before what it says.
+    Choice { label: str, name: str, on: bool, msg: Msg }
+    /// Names in backticks are code.
+    Text { text: str, ink: Ink }
+    /// What is said about something, with buttons on the right.
+    Status { text: str, ink: Ink, list: Vec<Btn> }
+    Buttons { list: Vec<Btn> }
+    /// Behind "Details".
+    Details { text: str }
+    Head { text: str, top: f32 }
+    /// A framed thing: a bold name, a path, what it is.
+    Card { name: str, path: str, note: str, good: bool, error: str, btn: Option<Btn> }
+    Rule { r: images.IgnoreRule, active: bool }
+    Entry { key: str, client: str, place: str, text: str, name: str, body: str }
+    Code { text: str }
+    Version { commit: str }
+    Repo { name: str, url: str, asks: bool, busy: bool }
+    NewRepo { can: bool, busy: bool, any: bool }
+    Pair { name: str, text: str }
+}
+
+struct Fieldset { section: str, title: str, tight: bool = false, gap: f32 = 8.0, rows: Vec<Row> }
+
+fn sections() -> Vec<(str, str)> {
+    [("appearance", "Appearance"), ("editor", "Editor and logs"), ("app", "Startup and updates"), ("clusters", "Clusters"), ("metrics", "Metrics"), ("helm", "Helm"), ("agents", "Agents (MCP)"), ("image-security", "Image security"), ("keyboard", "Keyboard"), ("about", "About nauvi"), ("all", "All settings")]
+}
+
+fn page(m: PageMsg) -> Msg { .Page { m: m.clone() } }
+
+fn set(p: desk.SettingsPatch) -> Msg { .Page { m: .Set { p: p.clone() } } }
+
+fn toggle(name: str, about: str, on: bool, msg: Msg) -> Row { .Setting { name: name.clone(), about: about.clone(), ctl: .Toggle { name: name.clone(), on, off: false, msg: msg.clone() } } }
+
+fn muted(text: str) -> Row { .Text { text: text.clone(), ink: .Muted } }
+
+fn fieldsets(s: State, p: Page, c: front.Ctx) -> Vec<Fieldset> {
+    let out = appearance(c)
+    for f in editor(c) { out.push(f.clone()) }
+    for f in startup(s, p, c) { out.push(f.clone()) }
+    for f in clusters(c) { out.push(f.clone()) }
+    out.push(metrics(p, c))
+    out.push(helm_repos(p))
+    out.push(ai_section(s, p, c))
+    out.push(agents(p, c))
+    out.push(security(p, c))
+    let mac = front.on_mac()
+    out.push(Fieldset { section: "keyboard", title: "Keyboard", rows: [
+        toggle("k9s keys", "Adds the k9s keys that mean something else in nauvi.", c.settings.k9s_keys, set(desk.SettingsPatch { k9s_keys: .Some(!c.settings.k9s_keys) }))
+        .Details { text: if mac { "⌃K kills (force deletes) the focused pod, and ⇧L opens a pod's previous logs. The other k9s keys (⌃D delete, d describe, ⇧F port-forward, ⇧J owner, o node, r restart, the sorts and :) always work. ? lists them all." } else { "Ctrl+K kills (force deletes) the focused pod, and the command palette stays on Ctrl+P, and Shift+L opens a pod's previous logs. The other k9s keys (Ctrl+D delete, d describe, Shift+F port-forward, Shift+J owner, o node, r restart, the sorts and :) always work. ? lists them all." } }
+    ] })
+    let facts: Row = match s.facts { .Some(f) => .Code { text: f.text() }, .None => muted("Loading…") }
+    out.push(Fieldset { section: "about", title: "About", tight: true, rows: [
+        .Version { commit: s.facts.clone().map({ move f => f.commit }) ?? "…" }, facts
+        .Status { text: if p.copied == "facts" { "Copied." } else { "" }, ink: .Muted, list: [
+            Btn { label: "Open log folder", msg: .Want { w: .Help { item: .LogFolder } } }
+            Btn { label: "Copy diagnostics", off: s.facts.is_none(), msg: page(.Copy { id: "facts", text: s.facts.clone().map({ move f => f.text() }) ?? "" }) }
+        ] }
+        muted("The diagnostics are the version, commit and OS, nothing about your clusters. Help → Report a bug opens a GitHub issue with them filled in.")
+    ] })
+    out
+}
+
+fn segments<T: std.Eq + std.Clone>(now: T, list: Vec<(str, T)>, patch: T -> desk.SettingsPatch) -> Ctl {
+    let out: Vec<(str, bool, Msg)> = []
+    for (label, x) in list { out.push((label.clone(), x == now, set(patch(x)))) }
+    .Segments { list: out }
+}
+
+fn appearance(c: front.Ctx) -> Vec<Fieldset> {
+    let st = c.settings
+    let (mac, k9s) = (front.on_mac(), st.k9s_keys)
+    [
+        Fieldset { section: "appearance", title: "Theme and zoom", rows: [
+            .Setting { name: "Theme", about: "System follows your desktop's light or dark preference.", ctl: segments(st.theme, [("System", .System), ("Dark", .Dark), ("Light", .Light)], { x => desk.SettingsPatch { theme: .Some(x) } }) }
+            .Setting { name: "Zoom: ${st.zoom}%", about: "${front.hint(.ZoomIn, mac, k9s)}, ${front.hint(.ZoomOut, mac, k9s)} and ${front.hint(.ZoomReset, mac, k9s)} zoom this window; others take it when they open.", ctl: .Buttons { list: [
+                Btn { label: "−", name: "Zoom out", off: st.zoom <= 50, msg: .Want { w: .Press { command: .ZoomOut } } }
+                Btn { label: "+", name: "Zoom in", off: st.zoom >= 200, msg: .Want { w: .Press { command: .ZoomIn } } }
+                Btn { label: "Reset", off: st.zoom == 100, msg: .Want { w: .Press { command: .ZoomReset } } }
+            ] } }
+            .Setting { name: "Terminal font size", about: "Applies to open terminals at once.", ctl: .Field { key: "term-font", name: "Terminal font size", hint: "", w: 64.0, unit: "px" } }
+        ] }
+        Fieldset { section: "appearance", title: "Times", rows: [
+            .Setting { name: "Time zone", about: "For usage charts, notifications, the footer and Jump to time in logs.", ctl: segments(st.time_zone, [("Local time", .Local), ("UTC", .Utc)], { x => desk.SettingsPatch { time_zone: .Some(x) } }) }
+            .Details { text: "Log lines keep the time they were written with." }
+        ] }
+        Fieldset { section: "appearance", title: "Layout", rows: [
+            .Setting { name: "Table rows", about: "Compact fits more rows on the screen.", ctl: segments(st.row_height, [("Normal", .Normal), ("Compact", .Compact)], { x => desk.SettingsPatch { row_height: .Some(x) } }) }
+            .Setting { name: "Detail panel width: ${st.detail_width}px", about: "Drag the panel's left edge to resize it.", ctl: .Buttons { list: [Btn { label: "Reset", off: st.detail_width == 420, msg: set(desk.SettingsPatch { detail_width: .Some(420) }) }] } }
+            .Details { text: "The last context, view and namespaces, and each table's sort and columns, are remembered too." }
+        ] }
+    ]
+}
+
+/// The choices as options, with the value saved now among them even if it is not one that is offered.
+fn numbers(now: u32, offered: Vec<u32>, first: bool, label: u32 -> str, patch: u32 -> Msg) -> (Vec<Opt>, u64) {
+    let all: Vec<u32> = []
+    if first && !offered.contains(now) { all.push(now) }
+    for n in offered { all.push(n) }
+    if !all.contains(now) { all.push(now) }
+    let list: Vec<Opt> = []
+    for n in all { list.push(Opt { label: label(n), msg: patch(n) }) }
+    (list, all.find_index({ n => n == now }) ?? 0)
+}
+
+fn editor(c: front.Ctx) -> Vec<Fieldset> {
+    let st = c.settings
+    let (tabs, tab) = numbers(st.editor_tab_size, [2, 4, 8], false, { n => "$n spaces" }, { n => set(desk.SettingsPatch { editor_tab_size: .Some(n) }) })
+    let logs = st.logs.clone()
+    let tails: Vec<Opt> = []
+    let tail: u64 = 1
+    for x in ["100", "200", "1000", "5000", "all"] {
+        let l = logs.clone()
+        l.tail = x.clone()
+        if x == st.logs.tail { tail = tails.len() }
+        tails.push(Opt { label: if x == "all" { "All lines" } else { "$x lines" }, msg: set(desk.SettingsPatch { logs: .Some(l) }) })
+    }
+    let (stamps, wrap) = (logs.clone(), logs.clone())
+    stamps.timestamps = !logs.timestamps
+    wrap.wrap = !logs.wrap
+    [
+        Fieldset { section: "editor", title: "Local terminal", rows: [
+            toggle("Offer a kubectl that matches the cluster", "When yours is more than one minor version off, download the matching one from dl.k8s.io.", st.kubectl_match, set(desk.SettingsPatch { kubectl_match: .Some(!st.kubectl_match) }))
+            .Details { text: "Its SHA-256 is checked against the one dl.k8s.io itself publishes: that catches a corrupted download, not a compromised dl.k8s.io. It is used only in this app's local terminals, never in place of your own." }
+        ] }
+        Fieldset { section: "editor", title: "YAML editor", rows: [
+            .Setting { name: "Font size", about: "Applies to open editors at once.", ctl: .Field { key: "editor-font", name: "Editor font size", hint: "", w: 64.0, unit: "px" } }
+            .Setting { name: "Tab size", about: "Tab and Enter indent by this much.", ctl: .Pick { key: "tab-size", name: "Editor tab size", list: tabs, at: tab } }
+        ] }
+        Fieldset { section: "editor", title: "Log defaults", rows: [
+            .Setting { name: "Tail", about: "How many lines a log view starts with.", ctl: .Pick { key: "tail", name: "Default tail lines", list: tails, at: tail } }
+            toggle("Show timestamps", "The time each line was written, before it.", logs.timestamps, set(desk.SettingsPatch { logs: .Some(stamps) }))
+            toggle("Wrap long lines", "Off, a long line scrolls sideways.", logs.wrap, set(desk.SettingsPatch { logs: .Some(wrap) }))
+        ] }
+    ]
+}
+
+fn startup(s: State, p: Page, c: front.Ctx) -> Vec<Fieldset> {
+    let rows: Vec<Row> = [.Setting { name: "Start nauvi when you log in", about: "Adds the app to your desktop's startup applications.", ctl: .Toggle { name: "Start at login", on: p.auto is .Some(true), off: p.auto.is_none() || p.auto_busy, msg: page(.Autostart { on: !(p.auto is .Some(true)) }) } }]
+    if !p.auto_error.is_empty() { rows.push(.Text { text: p.auto_error.clone(), ink: .Red }) }
+    let last = if s.up.checking { "Checking…" } else if !s.up.error.is_empty() { s.up.error.clone() } else if s.up.found is .Some(k) { k.summary() } else { "Not checked yet." }
+    let on = c.settings.check_updates
+    [
+        Fieldset { section: "app", title: "Startup", rows }
+        Fieldset { section: "app", title: "Updates", rows: [
+            toggle("Check for updates automatically", "Asks GitHub for the latest release on start, then every 12 hours.", on, set(desk.SettingsPatch { check_updates: .Some(!on) }))
+            .Setting { name: "Last check", about: last, ctl: .Buttons { list: [Btn { label: "Check for updates", off: s.up.checking, msg: page(.CheckUpdates) }] } }
+            .Details { text: "Nothing is downloaded or installed: a new version is on its release page." }
+        ] }
+    ]
+}
+
+fn idle_label(minutes: u32) -> str {
+    if minutes == 0 { "Never" } else if minutes == 60 { "1 hour" } else if minutes % 60 == 0 { "${minutes / 60} hours" } else if minutes == 1 { "1 minute" } else { "$minutes minutes" }
+}
+
+fn pin_text(p: desk.Pin) -> str {
+    match p { .PortForward => "a port-forward", .Terminal => "a terminal", .LocalShell => "a local shell", .LogStream => "a log stream", .Drain => "a drain", .PluginLogin => "its sign-in plugin" }
+}
+
+/// What the state of a cluster in the background says.
+fn behind_text(state: desk.ClusterState, pins: Vec<desk.Pin>) -> str {
+    match state {
+        .Idle => "Disconnected while idle; it connects again when you use it."
+        .Disconnected => "Disconnected."
+        .Connected => {
+            if pins.is_empty() { return "Connected." }
+            let words: Vec<str> = []
+            for p in pins { words.push(pin_text(p)) }
+            let last = words.pop() ?? ""
+            "Connected, kept by ${if words.is_empty() { last } else { "${base.join(words, ", ")} and $last" }}."
+        }
+    }
+}
+
+fn clusters(c: front.Ctx) -> Vec<Fieldset> {
+    let st = c.settings
+    let (list, at) = numbers(st.idle_disconnect_minutes, [1, 5, 10, 30, 60, 0], true, idle_label, { n => set(desk.SettingsPatch { idle_disconnect_minutes: .Some(n) }) })
+    let idle: Vec<Row> = [.Setting { name: "Disconnect when idle for", about: "A cluster this window does not show, left untouched this long.", ctl: .Pick { key: "idle", name: "Disconnect idle clusters after", list, at } }]
+    let ids: Vec<str> = []
+    for id in c.behind.keys() { if id != c.cluster { ids.push(id.clone()) } }
+    ids.sort()
+    for id in ids { if c.behind.lookup(id) is .Some(x) { idle.push(.Pair { name: c.label(id), text: behind_text(x.0, x.1) }) } }
+    idle.push(.Details { text: "It stays connected while a port-forward, terminal, log stream or drain runs there, and using it connects it again. Clusters that sign in through a plugin stay connected." })
+    let out = [
+        Fieldset { section: "clusters", title: "Background clusters", rows: idle }
+        Fieldset { section: "clusters", title: "Container images", rows: [
+            toggle("Always allow registry look-ups", "Available tags and Check for updates ask the registries without asking you first.", st.registry_tags, set(desk.SettingsPatch { registry_tags: .Some(!st.registry_tags) }))
+            .Setting { name: "Check for updates when a list opens", about: if st.registry_tags { "Pods, Deployments, StatefulSets and DaemonSets check the images shown when you open them." } else { "Needs Always allow registry look-ups." }, ctl: .Toggle { name: "Check for updates when a list opens", on: st.registry_tags && st.tag_check_on_open, off: !st.registry_tags, msg: set(tag_check(c, !st.tag_check_on_open)) } }
+            .Details { text: "Off, the first look-up at a registry asks first, naming it. The registry is asked from this computer, over HTTPS only. Private registries use your docker login, never the cluster's pull secrets. Nothing is asked until you click, or, with Check for updates when a list opens on, until you open one of those lists or change its namespace or filter. Answers are kept for ten minutes." }
+        ] }
+    ]
+    if !c.cluster.is_empty() {
+        let name = c.label(c.cluster)
+        out.push(Fieldset { section: "clusters", title: "This cluster", rows: [.Setting { name, about: "Display name, colour, namespaces and the local terminal's folder.", ctl: .Buttons { list: [Btn { label: "Settings for $name…", msg: page(.ThisCluster) }] } }] })
+    }
+    out
+}
+
+/// What it finds shows in the Image column: it is turned on once, here, so that hiding it later sticks.
+fn tag_check(c: front.Ctx, on: bool) -> desk.SettingsPatch {
+    let kinds: Vec<(str, desk.KindSettings)> = []
+    if on {
+        for k in c.kinds {
+            let r = k.resource
+            if !(r.group.is_empty() && r.kind == "Pod" || r.group == "apps" && (r.kind == "Deployment" || r.kind == "StatefulSet" || r.kind == "DaemonSet")) { continue }
+            let own = c.settings.kind(k.id)
+            if own.shown.contains("image") || !k.columns.any({ x => x.key == "image" && x.default_hidden }) { continue }
+            own.shown.push("image")
+            kinds.push((k.id.clone(), own))
+        }
+    }
+    desk.SettingsPatch { tag_check_on_open: .Some(on), kinds }
+}
+
+/// Why a Prometheus setting cannot be used; `""`: it can.
+pub fn prometheus_error(value: str) -> str {
+    let v = value.trim()
+    if v.is_empty() || v.lower() == "off" { return "" }
+    let parts: Vec<str> = []
+    for x in v.split("/") { parts.push(x.clone()) }
+    let good = parts.len() == 2 && is_dns_text(parts[0])
+    if good {
+        let rest: Vec<str> = []
+        for x in parts[1].split(":") { rest.push(x.clone()) }
+        good = rest.len() <= 2 && !rest.any({ x => !is_dns_text(x) })
+    }
+    if good { "" } else { "Use namespace/service:port, for example monitoring/prometheus-k8s:web." }
+}
+
+fn is_dns_text(s: str) -> bool {
+    for i in 0..s.len() { let ch = s.byte(i); if !(std.text.is_ascii_alnum(ch) || ch == '.' || ch == '-') { return false } }
+    !s.is_empty()
+}
+
+fn metrics(p: Page, c: front.Ctx) -> Fieldset {
+    let value = p.text("prom")
+    let rows: Vec<Row> = [.Setting { name: "Service${if c.cluster.is_empty() { "" } else { " for ${c.label(c.cluster)}" }}", about: "Empty detects it; namespace/service:port picks one; off uses only metrics-server.", ctl: .Field { key: "prom", name: "Prometheus Service", hint: "Detect automatically", w: 260.0, unit: "" } }]
+    let bad = prometheus_error(value)
+    if !bad.is_empty() { rows.push(.Text { text: bad, ink: .Red }) }
+    let used = if !p.prom_error.is_empty() { "Could not check: ${p.prom_error}" } else if p.prom is .Some(d) {
+        if d.target is .Some(t) { "Using ${t.label()}${if d.from_settings { " (from Settings)" } else { " (detected)" }}." } else { d.note.clone() }
+    } else { "Checking…" }
+    rows.push(.Setting { name: "In use", about: used, ctl: .Buttons { list: [Btn { label: "Detect again", off: p.prom_busy, msg: page(.Prom { again: true }) }] } })
+    if p.prom is .Some(d) && d.target.is_none() && !d.from_settings && value.trim().is_empty() {
+        let denied = p.prom_denied.clone()
+        rows.push(.Status { text: "None here? Install a small one (Prometheus, kube-state-metrics, node-exporter) with helm.", ink: .Muted, list: [Btn { label: "Install Prometheus…", off: !denied.is_empty(), tip: denied.clone(), msg: page(.InstallPrometheus) }] })
+        if !denied.is_empty() { rows.push(muted(denied)) }
+    }
+    rows.push(.Details { text: "Usage charts show 1h, 6h and 24h from Prometheus, through the API server's service proxy." })
+    Fieldset { section: "metrics", title: "Prometheus", rows }
+}
+
+fn helm_repos(p: Page) -> Fieldset {
+    let rows: Vec<Row> = [muted("Shared with the helm command line (its repositories.yaml); the charts are under Helm → Charts.")]
+    if !p.repos_error.is_empty() { rows.push(.Text { text: p.repos_error.clone(), ink: .Red }) }
+    for r in p.repos { rows.push(.Repo { name: r.name.clone(), url: r.url.clone(), asks: p.confirming == r.name, busy: p.repo_busy }) }
+    if p.repos.is_empty() && p.repos_known && p.repos_error.is_empty() { rows.push(muted("No chart repositories yet. Add one below, for example bitnami, https://charts.bitnami.com/bitnami.")) }
+    for w in p.repo_notes { rows.push(.Text { text: w.clone(), ink: .Amber }) }
+    rows.push(.NewRepo { can: !p.repo_busy && !p.text("repo-name").trim().is_empty() && !p.text("repo-url").trim().is_empty(), busy: p.repo_busy, any: !p.repos.is_empty() })
+    Fieldset { section: "helm", title: "Helm repositories", rows }
+}
+
+fn ai_section(s: State, p: Page, c: front.Ctx) -> Fieldset {
+    let st = c.settings
+    let rows: Vec<Row> = []
+    let a = s.ai.clone() ?? AiSetup {}
+    let list: Vec<Opt> = []
+    let at: u64 = 0
+    let now = if st.ask_ai_cli.is_empty() { a.chosen.clone() } else { st.ask_ai_cli.clone() }
+    for x in a.found {
+        if x.id == now { at = list.len() }
+        list.push(Opt { label: x.label.clone(), msg: set(desk.SettingsPatch { ask_ai_cli: .Some(x.id.clone()) }) })
+    }
+    if !a.found.any({ x => x.id == contexts.CUSTOM_CLI }) {
+        if now == contexts.CUSTOM_CLI { at = list.len() }
+        list.push(Opt { label: "Custom command", off: st.ask_ai_command.is_empty(), msg: set(desk.SettingsPatch { ask_ai_cli: .Some(contexts.CUSTOM_CLI) }) })
+    }
+    if a.found.is_empty() {
+        if now != contexts.CUSTOM_CLI { at = list.len() }
+        list.push(Opt { label: "None found on PATH", off: true, msg: page(.PickClose) })
+    }
+    rows.push(.Line { label: "Ask AI starts", ctl: .Pick { key: "ask-ai", name: "Ask AI CLI", list, at } })
+    if s.ai is .Some(_) {
+        let (known, missing): (Vec<str>, Vec<str>) = ([], [])
+        for x in a.found { if x.id != contexts.CUSTOM_CLI { known.push(x.label.clone()) } }
+        for x in a.missing { missing.push(x.label.clone()) }
+        let found = if a.found.is_empty() { "No AI CLI found on PATH." } else { "Found on PATH: ${if known.is_empty() { "none" } else { base.join(known, ", ") }}." }
+        rows.push(muted("$found${if missing.is_empty() { "" } else { " Not found: ${base.join(missing, ", ")}." }} ${if a.nauvi { "The nauvi CLI is on PATH, so the skill can use it." } else { "The nauvi CLI is not on PATH, so the skill can use kubectl only." }}"))
+        if !a.skills.is_empty() { rows.push(.Text { text: "nauvi skill", ink: .Text }) }
+        for x in a.skills {
+            let there = x.state is .Current | .Outdated
+            rows.push(.Card { name: x.label.clone(), path: x.path.clone(), note: skill_state_text(x.state), good: there, error: p.skill_errors.lookup(x.id) ?? "", btn: if there { .Some(Btn { label: "Remove", name: "Remove the nauvi skill for ${x.label}", msg: page(.RemoveSkill { id: x.id.clone() }) }) } else { .None } })
+        }
+    }
+    rows.push(.Line { label: "Custom command", ctl: .Field { key: "ai-command", name: "Custom AI command", hint: "my-agent --flag", w: 260.0, unit: "" } })
+    if !a.custom_error.is_empty() { rows.push(.Text { text: a.custom_error.clone(), ink: .Red }) }
+    rows.push(.Choice { label: "Let Ask AI open views", name: "", on: st.ask_ai_open_views, msg: set(desk.SettingsPatch { ask_ai_open_views: .Some(!st.ask_ai_open_views) }) })
+    rows.push(muted("The AI can then run `nauvi show` to open an object's panel or a table in the window of its Ask AI terminal, at most one every 3 seconds. It only opens views: no action, no dialog, and Back returns to where you were. It works in Ask AI sessions started after you turn it on. Links the AI prints (`nauvi://`) open with a click either way."))
+    rows.push(muted("A program on PATH or a full path, then its arguments. It runs as it is, never through a shell. It gets the prompt, after the nauvi guidance, in the file named by `NAUVI_PROMPT_FILE`. Ask AI writes the nauvi skill (`SKILL.md`, kubectl and the nauvi CLI) for the CLI it starts and updates it when nauvi changes; it sets up no MCP server and changes no other setting of your CLIs. The skill is not read-only: what the CLI runs in its shell is approved by the CLI's own prompts, not by nauvi. Like a local terminal, Ask AI opens nothing on a read-only context, and its terminals close when a context turns read-only."))
+    Fieldset { section: "agents", title: "AI", tight: true, rows }
+}
+
+fn Page.copy_label(p: Page, id: str) -> str { if p.copied == id { "Copied" } else { "Copy" } }
+
+fn agents(p: Page, c: front.Ctx) -> Fieldset {
+    let rows: Vec<Row> = [muted("Use the coding agent you already have (Claude Code, Codex, Cursor, Gemini CLI…) with this cluster. nauvi has no model and stores no key: your agent signs in itself. Ask AI gives the CLIs it starts the nauvi skill and no MCP server; for an agent without skills (Cursor, Claude Desktop, VS Code), you can add the `nauvi mcp` tools yourself with one of these entries${if c.cluster.is_empty() { "" } else { ", for ${c.label(c.cluster)}" }}. nauvi never adds them for you.")]
+    for e in mcp_entries(c.cluster) { rows.push(.Entry { key: e.client.clone(), client: e.client.clone(), place: e.place.clone(), text: p.copy_label(e.client), name: "Copy the entry for ${e.client}", body: e.text.clone() }) }
+    rows.push(.Entry { key: "guide", client: "A guide for the agent", place: "Paste it into AGENTS.md, CLAUDE.md or a skill", text: p.copy_label("guide"), name: "Copy the guide for the agent", body: "" })
+    rows.push(muted("Read-only: the agent can list, describe and read logs and events; Secret values are never returned. Adding `--allow-writes` after `mcp` lets it scale, restart, delete and apply. A read-only or protected context refuses those either way. On any row, `A` copies a prompt about that object."))
+    Fieldset { section: "agents", title: "Agents", tight: true, gap: 10.0, rows }
+}

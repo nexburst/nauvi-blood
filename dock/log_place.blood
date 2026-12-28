@@ -1,0 +1,211 @@
+/// Where the lines of a log lie in its pane, and what the pointer and the keys do there.
+namespace dock
+
+/// Characters per row while long lines wrap.
+fn Geo.per_row(g: Geo) -> u64 { std.num.max((g.w - LOG_LEFT) / g.cw, 1.0f32).to_u64() }
+
+/// Columns before the text: the prefix of a merged line and a space.
+fn Log.lead(l: Log, tag: u32) -> u64 {
+    if tag == 0 { return 0 }
+    let p = l.label(tag).0
+    if p.is_empty() { 0 } else { p.len() + 1 }
+}
+
+/// How many rows each line takes, one per tag kept at hand: reading a label for every line would cost.
+fn Log.leads(l: Log) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..l.tags.len() { out.push(l.lead(i.to_u32())) }; out }
+
+fn rows_of(x: Line, lead: u64, per: u64) -> u64 { let n = lead + x.cols.to_u64(); if n <= per { 1 } else { (n + per - 1) / per } }
+
+/// The top of line `i`.
+pub fn Log.top_of(l: Log, i: u64, g: Geo) -> f32 {
+    if !l.wrap { return i.to_f32() * LOG_LINE }
+    let (per, leads) = (g.per_row(), l.leads())
+    let n: u64 = 0
+    for k in 0..i { let x = l.shown[k].line; n += rows_of(x, leads[x.tag.to_u64()], per) }
+    n.to_f32() * LOG_LINE
+}
+
+/// The line at a height, and which of its rows.
+pub fn Log.at_height(l: Log, y: f32, g: Geo) -> (u64, u64) {
+    if l.shown.is_empty() { return (0, 0) }
+    let row = std.num.max(y / LOG_LINE, 0.0f32).to_u64()
+    if !l.wrap { return (std.num.min(row, l.shown.len() - 1), 0) }
+    let (per, leads) = (g.per_row(), l.leads())
+    for k in 0..l.shown.len() {
+        let x = l.shown[k].line
+        let n = rows_of(x, leads[x.tag.to_u64()], per)
+        if row < n { return (k, row) }
+        row -= n
+    }
+    let x = l.shown[l.shown.len() - 1].line
+    (l.shown.len() - 1, rows_of(x, leads[x.tag.to_u64()], per) - 1)
+}
+
+/// How far it is scrolled: to the end while it follows.
+pub fn Log.scrolled(l: Log, g: Geo) -> f32 {
+    let most = std.num.max(l.top_of(l.shown.len(), g) - g.h, 0.0f32)
+    if l.follow && l.at_end { most } else { std.num.max(std.num.min(l.y, most), 0.0f32) }
+}
+
+fn Log.in_view(l: Log) -> (u64, u64) { let y = l.scrolled(l.geo); (l.at_height(y, l.geo).0, l.at_height(y + l.geo.h - 1.0, l.geo).0) }
+
+pub fn Log.scroll_by(mut l: Log, dx: f32, dy: f32) {
+    let most = std.num.max(l.top_of(l.shown.len(), l.geo) - l.geo.h, 0.0f32)
+    l.y = std.num.max(std.num.min(l.scrolled(l.geo) + dy, most), 0.0f32)
+    l.at_end = most - l.y < 40.0
+    if dx != 0.0 && !l.wrap { l.x = std.num.max(std.num.min(l.x + dx, l.widest() - l.geo.w), 0.0f32) }
+}
+
+fn Log.widest(l: Log) -> f32 {
+    let leads = l.leads()
+    let n: u64 = 0
+    for x in l.shown { n = std.num.max(n, leads[x.line.tag.to_u64()] + x.line.cols.to_u64()) }
+    LOG_LEFT + n.to_f32() * l.geo.cw + 8.0
+}
+
+fn Log.scroll_to(mut l: Log, i: u64, middle: bool) {
+    let most = std.num.max(l.top_of(l.shown.len(), l.geo) - l.geo.h, 0.0f32)
+    let y = l.top_of(i, l.geo) - if middle { (l.geo.h - LOG_LINE) / 2.0 } else { 0.0 }
+    l.y = std.num.max(std.num.min(y, most), 0.0f32)
+    l.at_end = most - l.y < 40.0
+}
+
+/// The prefix, a space and the text: what a selection counts in.
+pub fn Log.full(l: Log, x: Line) -> str { let p = if x.tag == 0 { "" } else { l.label(x.tag).0 }; if p.is_empty() { x.text.clone() } else { "$p ${x.text}" } }
+
+fn Log.mark_at(l: Log, x: f32, y: f32) -> Option<Mark> {
+    if l.shown.is_empty() { return .None }
+    let g = l.geo
+    let (i, row) = l.at_height(y + l.scrolled(g), g)
+    let s = l.full(l.shown[i].line)
+    let from = row_start(s, row, if l.wrap { g.per_row() } else { 0 })
+    let col = std.num.max((x - LOG_LEFT + if l.wrap { 0.0 } else { l.x }) / l.geo.cw, 0.0f32)
+    .Some(Mark { id: l.shown[i].id, at: code.at_column(s, from, s.len(), if l.wrap { std.num.min(col, g.per_row().to_f32()) } else { col }, TAB) })
+}
+
+/// Where row `row` of a line that wraps after `per` columns starts (`per` 0: it does not wrap).
+pub fn row_start(s: str, row: u64, per: u64) -> u64 {
+    if per == 0 { return 0 }
+    let at: u64 = 0
+    for _ in 0..row { at = row_end(s, at, per) }
+    at
+}
+
+pub fn row_end(s: str, from: u64, per: u64) -> u64 {
+    if per == 0 || s.len() - from <= per { return s.len() }
+    let at = code.at_column(s, from, s.len(), per.to_f32(), TAB)
+    if at > from { at } else { s.len() }
+}
+
+fn before_mark(a: Mark, b: Mark) -> bool { a.id < b.id || a.id == b.id && a.at < b.at }
+
+/// The selection, its start first.
+pub fn Log.selected(l: Log) -> Option<(Mark, Mark)> {
+    let (a, b) = l.sel?
+    if a == b { return .None }
+    .Some(if before_mark(b, a) { (b, a) } else { (a, b) })
+}
+
+pub fn Log.selected_text(l: Log) -> str {
+    let .Some((a, b)) = l.selected() else { return "" }
+    let out = ""
+    for x in l.shown {
+        if x.id < a.id { continue }
+        if x.id > b.id { break }
+        let s = l.full(x.line)
+        let to = if x.id == b.id { std.num.min(b.at, s.len()) } else { s.len() }
+        let from = if x.id == a.id { std.num.min(a.at, to) } else { 0 }
+        out.push(s[from..to])
+        if x.id != b.id { out.push("\n") }
+    }
+    out
+}
+
+/// The word around a place, or the whole line at the third click.
+fn Log.unit(l: Log, m: Mark, clicks: u32) -> (Mark, Mark) {
+    if clicks < 2 { return (m, m) }
+    let i = l.index(m.id) ?? return (m, m)
+    let s = l.full(l.shown[i].line)
+    if clicks > 2 { return (Mark { id: m.id, at: 0 }, Mark { id: m.id, at: s.len() }) }
+    let (a, b) = (std.num.min(m.at, s.len()), std.num.min(m.at, s.len()))
+    while a > 0 && wordy(s.byte(a - 1)) { a -= 1 }
+    while b < s.len() && wordy(s.byte(b)) { b += 1 }
+    if a == b && b < s.len() { b = s.cluster_in(b, s.len()).end }
+    (Mark { id: m.id, at: a }, Mark { id: m.id, at: b })
+}
+
+fn wordy(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 128 }
+
+fn Log.drag_to(mut l: Log) {
+    let .Some((a, b, clicks)) = l.drag else { return }
+    let now = l.mark_at(l.at_x, l.at_y) ?? return
+    let (c, d) = l.unit(now, clicks)
+    l.sel = .Some(if before_mark(c, a) { (b, c) } else { (a, if before_mark(d, b) { b } else { d }) })
+}
+
+/// Goes on selecting while the pointer is held above or below.
+fn Log.pull(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    let y = l.at_y
+    let by = if y < 0.0 { y } else if y > l.geo.h { y - l.geo.h } else { 0.0 }
+    if by == 0.0 { return }
+    l.scroll_by(0.0, by)
+    l.drag_to()
+    out.after(50, .Pull { n: l.pulls })
+}
+
+fn Log.pointer(mut l: Log, e: ui.InputEvent, mut out: front.Out<LogMsg, LogJob>) {
+    let main = if front.on_mac() { e.mods.cmd } else { e.mods.ctrl }
+    match e.kind {
+        .Wheel { dx, dy, .. } => if e.mods.shift && dx == 0.0 { l.scroll_by(dy, 0.0) } else { l.scroll_by(dx, dy) }
+        .Down { button, clicks } => if button is .Left && l.mark_at(e.x, e.y) is .Some(m) {
+            l.at_x = e.x; l.at_y = e.y
+            let n = (std.num.max(clicks, 1) - 1) % 3 + 1
+            if e.mods.shift && l.sel is .Some(s) { l.drag = .Some((s.0, s.0, 1)); l.drag_to(); return }
+            let (a, b) = l.unit(m, n)
+            l.drag = .Some((a, b, n))
+            l.sel = .Some((a, b))
+        }
+        .Move => if l.drag.is_some() {
+            l.at_x = e.x; l.at_y = e.y
+            l.drag_to()
+            l.pulls += 1
+            l.pull(mut out)
+        }
+        .Up { .. } | .Cancel => l.drag = .None
+        .Key { key, .. } => match key {
+            .Down => l.scroll_by(0.0, 40.0)
+            .Up => l.scroll_by(0.0, -40.0)
+            .Left => l.scroll_by(-40.0, 0.0)
+            .Right => l.scroll_by(40.0, 0.0)
+            .PageDown => l.scroll_by(0.0, l.geo.h * 0.875)
+            .PageUp => l.scroll_by(0.0, l.geo.h * -0.875)
+            .Space => l.scroll_by(0.0, l.geo.h * if e.mods.shift { -0.875 } else { 0.875 })
+            .Home => l.scroll_by(0.0, -1.0e9)
+            .End => l.scroll_by(0.0, 1.0e9)
+            .Char { ch } => {
+                if main && ch == 'c' { let text = l.selected_text(); if !text.is_empty() { out.want(.Copy { text, what: "" }) } }
+                else if main && ch == 'a' { if !l.shown.is_empty() { let last = l.shown[l.shown.len() - 1].clone(); l.sel = .Some((Mark { id: l.shown[0].id, at: 0 }, Mark { id: last.id, at: l.full(last.line).len() })) } }
+                else { on_step(mut l, !e.mods.shift, mut out) }
+            }
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+/// `n` and `N`, like less and vim.
+fn on_step(mut l: Log, ahead: bool, mut out: front.Out<LogMsg, LogJob>) {
+    l.going = .Some(ahead)
+    if !l.busy { l.go(mut out) }
+}
+
+/// The keys the pane takes for itself.
+pub fn Log.takes(l: Log, key: ui.KeyIn, m: ui.Mods) -> bool {
+    let main = if front.on_mac() { m.cmd } else { m.ctrl }
+    match key {
+        .Down | .Up | .Left | .Right | .PageDown | .PageUp | .Home | .End => !m.cmd && !m.ctrl && !m.opt
+        .Space => !m.cmd && !m.ctrl && !m.opt
+        .Char { ch } => if m.cmd || m.ctrl || m.opt { main && !m.shift && (ch == 'c' || ch == 'a') } else { l.searching() && (ch == 'n' || ch == 'N') }
+        _ => false
+    }
+}

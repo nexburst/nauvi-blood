@@ -1,0 +1,351 @@
+/// What changed between two texts, found and tidied up as in @codemirror/merge (after Myers 1986 and diff-match-patch), so that
+/// the review of an edit shows the same changes as the original's.
+namespace code
+
+/// `from_a..to_a` of the first text became `from_b..to_b` of the second.
+@derive(Copy, Eq, Show)
+pub struct Edit { from_a: u64, to_a: u64, from_b: u64, to_b: u64 }
+
+/// Lines `a0..a1` of the first text and `b0..b1` of the second, with the changes inside them. Either side may be empty.
+@derive(Eq, Show)
+pub struct Chunk { a0: u64, a1: u64, b0: u64, b1: u64, edits: Vec<Edit> }
+
+/// Beyond it the search for the smallest difference stops for a rough one.
+const DIFF_DEPTH: u64 = 250
+
+fn Edit.by(e: Edit, n: i64) -> Edit {
+    Edit { from_a: diff_add(e.from_a, n), to_a: diff_add(e.to_a, n), from_b: diff_add(e.from_b, n), to_b: diff_add(e.to_b, n) }
+}
+
+fn diff_add(x: u64, n: i64) -> u64 { (x.to_i64() + n).to_u64() }
+
+pub fn changes(a: str, b: str) -> Vec<Edit> {
+    if a == b { return [] }
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let out: Vec<Edit> = []
+    diff_find(x.view_of(), 0, x.len(), y.view_of(), 0, y.len(), mut out)
+    diff_normal(x.view_of(), y.view_of(), mut out)
+    diff_pretty(a, b, x.view_of(), y.view_of(), mut out)
+    out
+}
+
+/// Is a position between two characters?
+fn diff_edge(s: [u8], i: u64) -> bool { i == 0 || i >= s.len() || s[i] & 0xc0 != 0x80 }
+
+fn diff_same(a: [u8], i: u64, b: [u8], j: u64, n: u64) -> bool { i + n <= a.len() && j + n <= b.len() && std.bytes.eq(a[i..i + n], b[j..j + n]) }
+
+fn diff_prefix(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> u64 {
+    let n = std.bytes.common_prefix_len(a[a0..a1], b[b0..b1])
+    while n > 0 && !(diff_edge(a, a0 + n) && diff_edge(b, b0 + n)) { n -= 1 }
+    n
+}
+
+fn diff_suffix(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> u64 {
+    let n: u64 = 0
+    while n < a1 - a0 && n < b1 - b0 && a[a1 - n - 1] == b[b1 - n - 1] { n += 1 }
+    while n > 0 && !(diff_edge(a, a1 - n) && diff_edge(b, b1 - n)) { n -= 1 }
+    n
+}
+
+fn diff_find(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64, mut out: Vec<Edit>) {
+    let pre = diff_prefix(a, a0, a1, b, b0, b1)
+    let (a0, b0) = (a0 + pre, b0 + pre)
+    let post = diff_suffix(a, a0, a1, b, b0, b1)
+    let (a1, b1) = (a1 - post, b1 - post)
+    let (na, nb) = (a1 - a0, b1 - b0)
+    if na == 0 && nb == 0 { return }
+    let whole = Edit { from_a: a0, to_a: a1, from_b: b0, to_b: b1 }
+    if na == 0 || nb == 0 { out.push(whole); return }
+    // One side whole inside the other.
+    if na > nb {
+        let at = std.bytes.find(a, a0, a1, b[b0..b1])
+        if at < a1 {
+            out.push(Edit { from_a: a0, to_a: at, from_b: b0, to_b: b0 })
+            out.push(Edit { from_a: at + nb, to_a: a1, from_b: b1, to_b: b1 })
+            return
+        }
+    } else if nb > na {
+        let at = std.bytes.find(b, b0, b1, a[a0..a1])
+        if at < b1 {
+            out.push(Edit { from_a: a0, to_a: a0, from_b: b0, to_b: at })
+            out.push(Edit { from_a: a1, to_a: a1, from_b: at + na, to_b: b1 })
+            return
+        }
+    }
+    if na == 1 || nb == 1 { out.push(whole); return }
+    // A piece they share that is at least half of the longer one splits the work.
+    let long = if na > nb { na } else { nb }
+    let shared: Option<(u64, u64, u64)> = .None
+    if long >= 4 && (if na < nb { na } else { nb }) * 2 >= long { shared = diff_shared(a, a0, a1, b, b0, b1, long / 4, .None) }
+    if shared.is_none() { shared = diff_snake(a, a0, a1, b, b0, b1) }
+    let .Some((x, y, n)) = shared else { out.push(whole); return }
+    diff_find(a, a0, x, b, b0, y, mut out)
+    diff_find(a, x + n, a1, b, y + n, b1, mut out)
+}
+
+/// The longest shared piece found from samples of `size`, halved down to `least` until there is one: where it is on both sides and
+/// its length.
+fn diff_shared(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64, size: u64, least: Option<u64>) -> Option<(u64, u64, u64)> {
+    if a1 - a0 < b1 - b0 {
+        let (x, y, n) = diff_shared(b, b0, b1, a, a0, a1, size, least)?
+        return .Some((y, x, n))
+    }
+    let best: Option<(u64, u64, u64)> = .None
+    let step = size
+    while step > 0 && step >= (least ?? 0) {
+        let start = a0 + step
+        while start < a1 {
+            while !diff_edge(a, start) { start += 1 }
+            let end = start + step
+            if end >= a1 { break }
+            while end > start && !diff_edge(a, end) { end -= 1 }
+            if end == start { end += 1; while !diff_edge(a, end) { end += 1 } }
+            if end >= a1 { break }
+            let at = b0
+            while at < b1 {
+                let hit = std.bytes.find(b, at, b1, a[start..end])
+                if hit >= b1 { break }
+                let more = diff_prefix(a, end, a1, b, hit + (end - start), b1)
+                let less = diff_suffix(a, a0, start, b, b0, hit)
+                let n = end - start + more + less
+                let longer = if best is .Some((_, _, m)) { m < n } else { true }
+                if longer { best = .Some((start - less, hit - less, n)) }
+                at = hit + 1
+            }
+            start = end
+        }
+        if best.is_some() || least.is_none() { break }
+        step /= 2
+    }
+    best
+}
+
+/// One of the two searches, from the start or from the end: how far each diagonal got, the middle one at `mid`.
+struct Front { far: Vec<i64>, mid: i64, low: i64 = 0, high: i64 = 0 }
+
+fn front_of(depth: u64) -> Front {
+    let far: Vec<i64> = std.Vec.filled(2 * depth + 4, -1)
+    far[depth + 2] = 0
+    Front { far, mid: depth.to_i64() + 1 }
+}
+
+/// A place both share, where the searches from both ends meet. Too far apart: a rough one, or none.
+fn diff_snake(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> Option<(u64, u64, u64)> {
+    let (na, nb) = (a1 - a0, b1 - b0)
+    let least = if na < nb { na } else { nb }
+    if least > DIFF_DEPTH * 64 { return .None }
+    if least > DIFF_DEPTH * 16 { return diff_shared(a, a0, a1, b, b0, b1, least / 6, .Some(50)) }
+    let off = (na + nb + 1) / 2
+    let cap = if off < DIFF_DEPTH + 1 { off } else { DIFF_DEPTH + 1 }
+    let one = front_of(cap)
+    let two = front_of(cap)
+    let odd = (na + nb) % 2 != 0
+    for depth in 0..off {
+        if depth > DIFF_DEPTH { return diff_shared(a, a0, a1, b, b0, b1, least / 6, .Some(50)) }
+        let met = front_step(mut one, two, odd, depth.to_i64(), a, a0, a1, b, b0, b1, false)
+        if met.is_none() { met = front_step(mut two, one, !odd, depth.to_i64(), a, a0, a1, b, b0, b1, true) }
+        if met is .Some((x, y)) {
+            let (x, y) = (a0 + x, b0 + y)
+            while !diff_edge(a, x) { x += 1 }
+            while !diff_edge(b, y) { y += 1 }
+            if x == a1 && y == b1 || x == a0 && y == b0 { return .None }
+            return .Some((x, y, 0))
+        }
+    }
+    .None
+}
+
+fn front_step(mut f: Front, o: Front, meet: bool, depth: i64, a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64, back: bool) -> Option<(u64, u64)> {
+    let (na, nb) = ((a1 - a0).to_i64(), (b1 - b0).to_i64())
+    let k = f.low - depth
+    while k <= depth - f.high {
+        let i = (f.mid + k).to_u64()
+        let x = if k == -depth || k != depth && f.far[i - 1] < f.far[i + 1] { f.far[i + 1] } else { f.far[i - 1] + 1 }
+        let y = x - k
+        while x >= 0 && y >= 0 && x < na && y < nb && (if back { a[a1 - x.to_u64() - 1] == b[b1 - y.to_u64() - 1] } else { a[a0 + x.to_u64()] == b[b0 + y.to_u64()] }) { x += 1; y += 1 }
+        f.far[i] = x
+        if x > na { f.high += 2 }
+        else if y > nb { f.low += 2 }
+        else if meet {
+            let j = o.mid + (na - nb) - k
+            if j >= 0 && j < o.far.len().to_i64() && o.far[j.to_u64()] != -1 {
+                let far = o.far[j.to_u64()]
+                if !back && x >= na - far { return .Some((x.to_u64(), y.to_u64())) }
+                if back && far >= na - x { return .Some((far.to_u64(), (o.mid + far - j).to_u64())) }
+            }
+        }
+        k += 2
+    }
+    .None
+}
+
+/// Changes with fewer than `gap` characters between them become one.
+fn diff_join(mut list: Vec<Edit>, gap: u64) {
+    let out: Vec<Edit> = []
+    for e in list {
+        if !out.is_empty() {
+            let p = out[out.len() - 1]
+            if p.to_a + gap > e.from_a && p.to_b + gap > e.from_b {
+                out[out.len() - 1] = Edit { from_a: p.from_a, to_a: e.to_a, from_b: p.from_b, to_b: e.to_b }
+                continue
+            }
+        }
+        out.push(e)
+    }
+    list = out
+}
+
+/// Drops what is the same at the ends of a change, and moves insertions and deletions over a neighbour they can join.
+fn diff_normal(a: [u8], b: [u8], mut list: Vec<Edit>) {
+    // The original goes on until nothing moves; a text cannot make it move forever, but this is cheap to say.
+    for _ in 0..1000 {
+        diff_join(mut list, 1)
+        let moved = false
+        for i in 0..list.len() {
+            let e = list[i]
+            let pre = diff_prefix(a, e.from_a, e.to_a, b, e.from_b, e.to_b)
+            e = Edit { from_a: e.from_a + pre, from_b: e.from_b + pre, ..e }
+            let post = diff_suffix(a, e.from_a, e.to_a, b, e.from_b, e.to_b)
+            e = Edit { to_a: e.to_a - post, to_b: e.to_b - post, ..e }
+            list[i] = e
+            let (na, nb) = (e.to_a - e.from_a, e.to_b - e.from_b)
+            if na > 0 && nb > 0 { continue }
+            let before = e.from_a - (if i > 0 { list[i - 1].to_a } else { 0 })
+            let after = (if i + 1 < list.len() { list[i + 1].from_a } else { a.len() }) - e.to_a
+            if before == 0 || after == 0 { continue }
+            let text = if na > 0 { a[e.from_a..e.to_a] } else { b[e.from_b..e.to_b] }
+            if before <= text.len() && std.bytes.eq(a[e.from_a - before..e.from_a], text[text.len() - before..text.len()]) {
+                list[i] = e.by(-before.to_i64())
+                moved = true
+            } else if after <= text.len() && std.bytes.eq(a[e.to_a..e.to_a + after], text[0..after]) {
+                list[i] = e.by(after.to_i64())
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+}
+
+/// Changes grow to whole words and move to whole lines where they can.
+fn diff_pretty(a: str, b: str, x: [u8], y: [u8], mut list: Vec<Edit>) {
+    let pos: u64 = 0
+    for i in 0..list.len() {
+        let e = list[i]
+        let (na, nb) = (e.to_a - e.from_a, e.to_b - e.from_b)
+        if na > 0 && nb > 0 || diff_chars(x, e.from_a, e.to_a) > 3 || diff_chars(y, e.from_b, e.to_b) > 3 {
+            let next = if i + 1 < list.len() { list[i + 1].from_a } else { a.len() }
+            let (room_before, room_after) = (e.from_a - pos, next - e.to_a)
+            let before = e.from_a - word_start(a, e.from_a, room_before)
+            let after = word_end(a, e.to_a, room_after) - e.to_a
+            if (na == 0 || nb == 0) && before > 0 && after > 0 {
+                let n = if na > nb { na } else { nb }
+                let (t, from, to) = if na > 0 { (x, e.from_a, e.to_a) } else { (y, e.from_b, e.to_b) }
+                if n > before && diff_same(x, e.from_a - before, t, to - before, before) {
+                    e = e.by(-before.to_i64())
+                    before = 0
+                    after = word_end(a, e.to_a, next - e.to_a) - e.to_a
+                } else if n > after && diff_same(x, e.to_a, t, from, after) {
+                    e = e.by(after.to_i64())
+                    after = 0
+                    before = e.from_a - word_start(a, e.from_a, e.from_a - pos)
+                }
+            }
+            if before > 0 || after > 0 {
+                e = Edit { from_a: e.from_a - before, to_a: e.to_a + after, from_b: e.from_b - before, to_b: e.to_b + after }
+            } else if na == 0 || nb == 0 {
+                let (t, from, to) = if na == 0 { (y, e.from_b, e.to_b) } else { (x, e.from_a, e.to_a) }
+                let first = std.bytes.find_byte(t, from, to, 10)
+                if first < to {
+                    let last = to
+                    while t[last - 1] != 10 { last -= 1 }
+                    if first - from <= room_after && diff_same(t, from, t, to, first - from) { e = e.by((first - from).to_i64()) }
+                    else if to - last <= room_before && to - last <= from && diff_same(t, from - (to - last), t, last, to - last) { e = e.by(-(to - last).to_i64()) }
+                }
+            }
+            list[i] = e
+        }
+        pos = e.to_a
+    }
+    diff_join(mut list, 3)
+}
+
+fn diff_chars(s: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if s[i] & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// How many bytes the letter or digit at a position takes, 0 when there is none.
+fn word_ahead(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let c = std.text.decode_char(s, i)
+    if std.text.is_alphanumeric(c.c) { c.len } else { 0 }
+}
+
+fn word_behind(s: str, i: u64) -> u64 { if i == 0 { 0 } else { word_ahead(s, std.text.char_start_before(s, i)) } }
+
+/// Longer words than this are left alone.
+const WORD_SCAN: u64 = 8
+
+fn word_end(s: str, pos: u64, room: u64) -> u64 {
+    if pos == s.len() || word_behind(s, pos) == 0 { return pos }
+    let at = pos
+    for _ in 0..WORD_SCAN {
+        let n = word_ahead(s, at)
+        if n == 0 || at + n > pos + room { return at }
+        at += n
+    }
+    pos
+}
+
+fn word_start(s: str, pos: u64, room: u64) -> u64 {
+    if pos == 0 || word_ahead(s, pos) == 0 { return pos }
+    let at = pos
+    for _ in 0..WORD_SCAN {
+        let n = word_behind(s, at)
+        if n == 0 || pos - (at - n) > room { return at }
+        at -= n
+    }
+    pos
+}
+
+/// The changed lines: changes on the same line, or on lines that touch, go together.
+pub fn chunks(a: Text, b: Text) -> Vec<Chunk> {
+    let list = changes(a.s, b.s)
+    let out: Vec<Chunk> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let (a0, b0) = chunk_from(list[i], a, b)
+        let (a1, b1) = chunk_to(list[i], a, b)
+        let edits: Vec<Edit> = [list[i]]
+        while i + 1 < list.len() {
+            let (na, nb) = chunk_from(list[i + 1], a, b)
+            // One empty line between them is not enough to part them.
+            if chunk_far(a, a1, na) && chunk_far(b, b1, nb) { break }
+            i += 1
+            edits.push(list[i])
+            let (a2, b2) = chunk_to(list[i], a, b)
+            a1 = a2
+            b1 = b2
+        }
+        out.push(Chunk { a0, a1: if a1 > a0 { a1 } else { a0 }, b0, b1: if b1 > b0 { b1 } else { b0 }, edits })
+        i += 1
+    }
+    out
+}
+
+fn chunk_from(e: Edit, a: Text, b: Text) -> (u64, u64) {
+    let (x, y) = (a.line_at(e.from_a), b.line_at(e.from_b))
+    if a.to(x) == e.from_a && b.to(y) == e.from_b && e.from_a < a.s.len() && e.from_b < b.s.len() { (x + 1, y + 1) } else { (x, y) }
+}
+
+fn chunk_to(e: Edit, a: Text, b: Text) -> (u64, u64) {
+    let (x, y) = (a.line_at(e.to_a), b.line_at(e.to_b))
+    if a.from(x) == e.to_a && b.from(y) == e.to_b { (x, y) } else { (x + 1, y + 1) }
+}
+
+fn chunk_far(t: Text, end: u64, next: u64) -> bool {
+    chunk_at(t, next) > chunk_at(t, end) + 1
+}
+
+fn chunk_at(t: Text, line: u64) -> u64 { if line < t.lines() { t.from(line) } else { t.s.len() + 1 } }

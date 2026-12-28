@@ -43,7 +43,7 @@ pub enum PartJob {
     Sheet { j: sheet.Job }
 }
 
-fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     match move job {
         .Act { j } => act.run(move j, d, at, { move m => say(.Act { m: move m }) })
         .Prefs { j } => prefs.run(move j, d, at, { move m => say(.Prefs { m: move m }) })
@@ -356,10 +356,28 @@ fn prefs_ask_ai(mut s: Parts, target: Option<front.Target>, c: front.Ctx, mut ou
     out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
 }
 
+fn prefs_help(mut s: Parts, item: front.HelpItem, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.help(mut s.prefs, item, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
 fn fleet_settings(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
     let o = front.Out.new<fleet.Msg, fleet.Job>()
     fleet.settings(mut s.fleet, id, c, mut o)
     out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
+}
+
+fn rail_hide(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<rail.Msg, rail.Job>()
+    rail.hide(mut s.rail, id, c, mut o)
+    out.adopt("rail", move o, { move m => .Rail { m: move m } }, { move j => .Rail { j: move j } })
+}
+
+fn packs_install_metrics(mut s: Parts, addon: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<packs.Msg, packs.Job>()
+    packs.install_metrics(mut s.packs, addon, c, mut o)
+    out.adopt("packs", move o, { move m => .Packs { m: move m } }, { move j => .Packs { j: move j } })
 }
 
 fn banner_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.banner(s.act, c, mut v) } }

@@ -1,0 +1,119 @@
+/// The tabs together: dock.spec.ts, and the store of dock.test.ts.
+namespace dock
+
+fn d_out() -> front.Out<Msg, Job> { front.Out.new<Msg, Job>() }
+
+fn on_cluster(id: str) -> front.Ctx { front.Ctx { cluster: id.clone(), win: 1 } }
+
+fn opened(mut s: State, pane: front.Pane, cluster: str) -> front.Out<Msg, Job> { let o = d_out(); open(mut s, pane, on_cluster(cluster), mut o); o }
+
+fn pod_logs(name: str) -> front.Pane { .PodLogs { pod: a_pod(name), container: "", previous: false } }
+
+/// The pod of the tab was read: its log starts.
+fn pod_read(mut s: State, n: u64) -> front.Out<Msg, Job> {
+    let o = d_out()
+    on(mut s, .Log { n, m: .Opened { containers: [("app", false)] } }, on_cluster("a"), mut o)
+    o
+}
+
+fn count_said(o: front.Out<Msg, Job>) -> Vec<(str, u64)> {
+    let last: Vec<(str, u64)> = []
+    for w in o.wants { if w is .Tabs { list } { last = list.clone() } }
+    last
+}
+
+test "a pod's logs open once, a shell of it beside them, and closing one ends only its streams" {
+    let s = State {}
+    let o = opened(mut s, pod_logs("web-1"), "a")
+    assert s.tabs.len() == 1 && o.jobs.any({ j => j.stream == "t1/pod" && j.cluster == .Some("a") }) && count_said(o) == [("a", 1u64)].to_vec()
+    let _ = opened(mut s, pod_logs("web-2"), "a")
+    let _ = opened(mut s, .Shell { pod: a_pod("web-1"), container: "" }, "a")
+    assert s.tabs.len() == 3 && s.active == 2
+    let o = opened(mut s, pod_logs("web-1"), "a")
+    assert s.tabs.len() == 3 && s.active == 0 && o.jobs.is_empty()
+    let o = d_out()
+    on(mut s, .Close { n: 1 }, on_cluster("a"), mut o)
+    assert s.tabs.len() == 2 && s.active == 0 && s.tabs[0].n == 2 && o.stops.contains("t1/lines") && !o.stops.contains("t2/lines") && count_said(o) == [("a", 2u64)].to_vec()
+    on(mut s, .Close { n: 99 }, on_cluster("a"), mut d_out())
+    assert s.tabs.len() == 2
+}
+
+test "each local shell is a new tab, and none counts for the cluster" {
+    let s = State {}
+    for _ in 0..2u64 { let _ = opened(mut s, .LocalShell { ns: "" }, "a") }
+    assert s.tabs.len() == 2 && s.active == 1 && s.tabs[0].spec.pane is .LocalShell { ns } && ns == "default"
+    assert count_said(opened(mut s, .LocalShell { ns: "x" }, "a")).is_empty()
+}
+
+test "tabs stay when the window shows another cluster, and go with their own" {
+    let s = State {}
+    let _ = opened(mut s, pod_logs("web-1"), "a")
+    tell(mut s, .Cluster, on_cluster("b"), mut d_out())
+    assert s.tabs.len() == 1
+    // The same name on the other cluster is another pod.
+    let o = opened(mut s, pod_logs("web-1"), "b")
+    assert s.tabs.len() == 2 && count_said(o) == [("a", 1u64), ("b", 1u64)].to_vec()
+    // What the first asks for still goes to its own cluster.
+    let o = d_out()
+    on(mut s, .Log { n: 1, m: .Opened { containers: [("app", false)] } }, on_cluster("b"), mut o)
+    assert o.jobs.len() == 2 && !o.jobs.any({ j => j.cluster != .Some("a") })
+    let o = d_out()
+    tell(mut s, .Gone { cluster: "a" }, on_cluster("b"), mut o)
+    assert s.tabs.len() == 1 && s.tabs[0].cluster == "b" && s.active == 0
+}
+
+test "the dock hides to its tabs, and comes back with what is opened" {
+    let s = State {}
+    let o = d_out()
+    on(mut s, .Toggle, on_cluster("a"), mut o)
+    assert o.wants.is_empty()
+    let _ = opened(mut s, pod_logs("web-1"), "a")
+    on(mut s, .Double { n: 1 }, on_cluster("a"), mut d_out())
+    assert s.maximized && s.expanded()
+    on(mut s, .Toggle, on_cluster("a"), mut d_out())
+    assert !s.expanded() && !s.maximized && s.tabs[0].log[0].hidden
+    let _ = opened(mut s, pod_logs("web-1"), "a")
+    assert s.expanded() && !s.tabs[0].log[0].hidden
+    on(mut s, .Maximize, on_cluster("a"), mut d_out())
+    on(mut s, .Close { n: 1 }, on_cluster("a"), mut d_out())
+    assert !s.maximized && !s.expanded()
+}
+
+test "no more than ten logs run at once" {
+    let s = State {}
+    for i in 1..MAX_LOG_STREAMS + 1 {
+        let _ = opened(mut s, pod_logs("web-$i"), "a")
+        assert pod_read(mut s, i).jobs.any({ j => j.stream == "t$i/lines" })
+    }
+    let _ = opened(mut s, pod_logs("one-more"), "a")
+    let o = pod_read(mut s, 11)
+    assert !o.jobs.any({ j => j.stream == "t11/lines" && !o.stops.contains("t11/lines") })
+    assert s.tabs[10].log[0].shown[0].line.text == "Could not start log stream: Too many log streams: 10 are already open. Close a log tab to open another."
+    // One that ended makes room.
+    on(mut s, .Log { n: 3, m: .Done }, on_cluster("a"), mut d_out())
+    let o = d_out()
+    on(mut s, .Log { n: 11, m: .Timestamps }, on_cluster("a"), mut o)
+    assert o.jobs.any({ j => j.stream == "t11/lines" }) && s.tabs[10].log[0].live
+}
+
+test "a shell that exits closes its tab, one that breaks off stays" {
+    let s = State {}
+    for name in ["web-1", "web-2"] { let _ = opened(mut s, .Shell { pod: a_pod(name), container: "" }, "a") }
+    on(mut s, .Term { n: 1, m: .Over { exited: false } }, on_cluster("a"), mut d_out())
+    on(mut s, .Term { n: 2, m: .Over { exited: true } }, on_cluster("a"), mut d_out())
+    assert s.tabs.len() == 1 && s.tabs[0].n == 1 && s.active == 0
+}
+
+test "closing a log's menu gives the keys back to what opened it" {
+    let s = State {}
+    let _ = opened(mut s, pod_logs("web-1"), "a")
+    s.tabs[0].log[0].options = true
+    s.tabs[0].log[0].pick = .Some(.Since)
+    let o = d_out()
+    on(mut s, .Log { n: 1, m: .Shut }, on_cluster("a"), mut o)
+    assert o.focus == .Some(menu_ids(1)[3]) && s.tabs[0].log[0].options
+    // Without a layout the options are taken to be in the second row.
+    let o = d_out()
+    on(mut s, .Log { n: 1, m: .Shut }, on_cluster("a"), mut o)
+    assert o.focus == .Some(menu_ids(1)[6]) && !s.tabs[0].log[0].options
+}

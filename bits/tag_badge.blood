@@ -1,0 +1,113 @@
+/// Newer tags of an image, in a cell: the badge a check leaves on the Image column, and what is said about a check.
+namespace bits
+
+/// How far the newest suggestion is from the running tag.
+@derive(Eq, Copy, Ord)
+pub enum Step { Patch, Minor, Major }
+
+pub fn Step.name(s: Step) -> str { match s { .Patch => "patch", .Minor => "minor", .Major => "major" } }
+
+/// `↑7.0.6`, or a quiet `?` when the registry failed (`step` is `None`). `tip` is what the check found, a line per image.
+@derive(Eq)
+pub struct TagBadge { text: str, step: Option<Step>, tip: str }
+
+pub fn step_tags(r: tags.TagReport, s: Step) -> tags.TagGroup { match s { .Patch => r.patch.clone(), .Minor => r.minor.clone(), .Major => r.major.clone() } }
+
+/// The steps a report has newer tags in, the nearest first.
+pub fn steps_of(r: tags.TagReport) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for s in [Step.Patch, Step.Minor, Step.Major] { if !step_tags(r, s).tags.is_empty() { out.push(s) } }
+    out
+}
+
+/// What the results of a check are kept by: the reference without its digest when it has a tag. One that does not parse is its own key.
+pub fn tag_key(image: str) -> str { tags.image_key(image) ?? image.trim() }
+
+/// `mongo:7.0.1` of a full reference.
+pub fn short_ref(image: str) -> str {
+    let key = tag_key(image)
+    let at = key.rfind("/") ?? return key
+    key[at + 1..].clone()
+}
+
+/// The registry an image names, as the user knows it.
+pub fn registry_of(image: str) -> str { tags.shown_registry(tags.image_host(image) ?? "docker.io") }
+
+fn result_line(image: str, r: tags.TagCheckResult) -> str {
+    let name = short_ref(image)
+    if !r.error.is_empty() { return "$name: could not check ${if r.report.registry.is_empty() { registry_of(image) } else { tags.shown_registry(r.report.registry) }}. ${r.error}" }
+    let parts: Vec<str> = []
+    for s in steps_of(r.report) {
+        let g = step_tags(r.report, s)
+        let shown: Vec<str> = []
+        for i in 0..std.num.min(g.tags.len(), 3) { shown.push(g.tags[i].tag.clone()) }
+        parts.push("${s.name()} ${base.join(shown, ", ")}${if g.tags.len() > 3 || g.more > 0 { ", …" } else { "" }}")
+    }
+    if !parts.is_empty() { "$name: newer ${base.join(parts, "; ")}" } else if r.report.version.is_empty() { "$name: the tag is not a version" } else { "$name: no newer version" }
+}
+
+/// The badge of a row whose containers run `refs`: the first one with a newer tag gives it, named when the cell shows another.
+pub fn tag_badge(refs: Vec<str>, results: std.Map<str, tags.TagCheckResult>) -> Option<TagBadge> {
+    let lines: Vec<str> = []
+    let badge = ""
+    let step: Option<Step> = .None
+    let failed = false
+    for i in 0..refs.len() {
+        let r = results.lookup(tag_key(refs[i])) ?? continue
+        lines.push(result_line(refs[i], r))
+        failed = failed || !r.error.is_empty()
+        if !r.error.is_empty() || !badge.is_empty() { continue }
+        let steps = steps_of(r.report)
+        if steps.is_empty() { continue }
+        let tag = step_tags(r.report, steps[0]).tags[0].tag.clone()
+        step = .Some(steps[0])
+        let short = short_ref(refs[i])
+        badge = if i == 0 { "↑$tag" } else { "↑${short[..short.find(":") ?? short.len()]}:$tag" }
+    }
+    if badge.is_empty() && failed { badge = "?" }
+    if badge.is_empty() { .None } else { .Some(TagBadge { text: badge, step, tip: base.join(lines, "\n") }) }
+}
+
+/// The badge itself: [[Step]] in its colour, a failure muted.
+pub fn badge_color(b: TagBadge, t: look.Theme) -> ui.Color { match b.step { .Some(.Patch) => t.green, .Some(.Minor) => t.amber, .Some(.Major) => t.red, .None => t.muted } }
+
+/// The note beside the button after a check.
+pub fn check_note(asked: u64, failed: u64, skipped: u64) -> str {
+    let out = "Checked $asked image${if asked == 1 { "" } else { "s" }}"
+    if failed > 0 { out = "$out, $failed could not be checked" }
+    if skipped > 0 { out = "$out, $skipped more not asked (at most $asked per check)" }
+    out
+}
+
+/// The Workloads overview's line after a check: for each workload its steps, and whether an image could not be checked. `""` before
+/// one, and with nothing newer and nothing failed.
+pub fn overview_line(workloads: Vec<(Vec<Step>, bool)>) -> str {
+    let parts: Vec<str> = []
+    let all = workloads.len()
+    for s in [Step.Patch, .Minor, .Major] {
+        let n = workloads.filter({ (w: (Vec<Step>, bool)) -> bool => w.0.contains(s) }).len()
+        if n == 0 { continue }
+        parts.push(if parts.is_empty() { "$n workload${if n == 1 { " has" } else { "s have" }} newer ${s.name()} tags" } else { "$n newer ${s.name()}" })
+    }
+    let failed = workloads.filter({ (w: (Vec<Step>, bool)) -> bool => w.1 }).len()
+    if parts.is_empty() && failed < all { parts.push("No newer tags for the $all workload${if all == 1 { "" } else { "s" }} checked") }
+    if failed > 0 { parts.push("$failed could not be checked") }
+    base.join(parts, " · ")
+}
+
+/// The registries still to answer, by the names the user knows, sorted.
+pub fn waiting_on(images: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in images { if !out.contains(registry_of(i)) { out.push(registry_of(i)) } }
+    out.sort()
+    out
+}
+
+/// The button while a check runs, and its tip.
+pub fn check_label(done: u64, total: u64) -> str { if total > 0 { "Checking $done/$total…" } else { "Checking…" } }
+
+pub fn check_tip(done: u64, total: u64, waiting: Vec<str>) -> str {
+    if total == 0 { return "Checking the images shown" }
+    let head = "Checked $done of $total images"
+    if !waiting.is_empty() && done < total { "$head, waiting for ${base.join(waiting, ", ")}" } else { head }
+}

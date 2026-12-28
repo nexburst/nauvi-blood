@@ -1,0 +1,251 @@
+/// The numbers and words of the overview: capacity, cards, headline, Problem groups, Warning groups.
+namespace home
+
+/// The overview fits one screen however big the cluster is.
+const GROUPS_SHOWN: u64 = 5
+const WARNINGS_SHOWN: u64 = 5
+const NAMESPACES_SHOWN: u64 = 5
+/// Pods listed in a Problem group that is open.
+const GROUP_PODS: u64 = 10
+
+fn raw_percent(used: u64, total: u64) -> u64 { if total == 0 { 0 } else { (used.to_f64() / total.to_f64() * 100.0 + 0.5).floor().to_u64() } }
+
+/// 100 at most.
+fn percent(used: u64, total: u64) -> u64 { std.num.min(100u64, raw_percent(used, total)) }
+
+/// "s" for more than one.
+fn s_of(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// One bar of the capacity: what is requested of what the nodes can allocate, the limits, and the use when it is known.
+@derive(Eq)
+struct Bar {
+    label: str
+    /// "1.2 / 8 requested (15%)".
+    text: str
+    percent: u64
+    /// "900m used (11%)", or `""`.
+    usage: str = ""
+    limits: str = ""
+    /// Where the limits reach, 0 to 100.
+    limit_at: Option<u64> = .None
+    /// The limits add up to more than can be allocated.
+    over: bool = false
+    /// Some running containers have no limit: the limits are no ceiling.
+    partial: bool = false
+}
+
+fn Bar.high(b: Bar) -> bool { b.percent > 90 }
+
+fn unlimited_text(n: u64) -> str { "$n container${s_of(n)} without a limit" }
+
+fn resource_bar(label: str, r: bits.Resource, used: u64, limits: u64, total: u64, usage: Option<u64>, free: u64) -> Bar {
+    let p = percent(used, total)
+    Bar {
+        label: label.clone(), text: "${r.show(used.to_f64())} / ${r.show(total.to_f64())} requested ($p%)", percent: p
+        usage: match usage { .Some(u) => "${r.show(u.to_f64())} used (${percent(u, total)}%)", .None => "" }
+        limits: if limits == 0 { "no limits" } else { "${r.show(limits.to_f64())} limits (${raw_percent(limits, total)}%)${if free > 0 { " · ${unlimited_text(free)}" } else { "" }}" }
+        limit_at: if limits > 0 && total > 0 { .Some(percent(limits, total)) } else { .None }
+        over: total > 0 && limits > total, partial: free > 0
+    }
+}
+
+fn capacity_bars(k: insight.Capacity) -> Vec<Bar> {
+    let (cpu, memory): (Option<u64>, Option<u64>) = if k.metrics { (.Some(k.cpu_usage_millicores), .Some(k.memory_usage_bytes)) } else { (.None, .None) }
+    let p = percent(k.pods, k.pods_allocatable)
+    [
+        resource_bar("CPU", .Cpu, k.cpu_requests_millicores, k.cpu_limits_millicores, k.cpu_allocatable_millicores, cpu, k.cpu_unlimited_containers)
+        resource_bar("Memory", .Memory, k.memory_requests_bytes, k.memory_limits_bytes, k.memory_allocatable_bytes, memory, k.memory_unlimited_containers)
+        Bar { label: "Pods", text: "${k.pods} / ${k.pods_allocatable} ($p%)", percent: p }
+    ]
+}
+
+@derive(Eq)
+struct Card {
+    label: str
+    value: u64
+    /// It needs attention.
+    alert: bool = false
+    tip: str
+    /// The status the Pods table is narrowed to.
+    status: str
+    /// Failed and Succeeded at 0 are words in the line under the cards.
+    quiet: bool = false
+}
+
+fn pod_cards(p: insight.PodCounts) -> Vec<Card> {
+    [
+        Card { label: "Running", value: p.running, tip: "Running, without a waiting error", status: "Running" }
+        Card { label: "Pending", value: p.pending, tip: "Pending (scheduling, pulling, starting)", status: "Pending" }
+        Card { label: "Errors", value: p.waiting_errors, alert: p.waiting_errors > 0, tip: "A container waits on an error: CrashLoopBackOff, ImagePullBackOff, …", status: bits.NEEDS_ATTENTION }
+        Card { label: "Failed", value: p.failed, alert: p.failed > 0, tip: "Phase Failed (including evicted pods)", status: "Failed", quiet: p.failed == 0 }
+        Card { label: "Succeeded", value: p.succeeded, tip: "Completed (Jobs)", status: "Succeeded", quiet: p.succeeded == 0 }
+    ]
+}
+
+/// "18 of 20 pods · 340 restarts"; a pod without an owner has only its restarts.
+fn group_counts(g: insight.ProblemGroup) -> str {
+    let parts: Vec<str> = []
+    if !g.owner_kind.is_empty() {
+        let of = std.num.max(g.owner_pods, g.count)
+        parts.push("${g.count} of $of pod${s_of(of)}")
+    }
+    if g.restarts > 0 { parts.push("${g.restarts} restart${if g.restarts == 1 { "" } else { "s" }}") }
+    base.join(parts, " · ")
+}
+
+/// "See all 166 problem pods →", `""` when the rows hold them all.
+fn see_all_problems(p: insight.PodCounts) -> str {
+    let shown: u64 = 0
+    for i in 0..std.num.min(p.groups.len(), GROUPS_SHOWN) { shown += p.groups[i].count }
+    if p.problems_total <= shown && p.groups_total <= GROUPS_SHOWN { "" } else { "See all ${p.problems_total} problem pods →" }
+}
+
+/// What the footer counts.
+fn overview_count(pods: Option<insight.PodCounts>, nodes: Option<insight.NodeCounts>) -> str {
+    let parts: Vec<str> = []
+    if pods is .Some(p) { parts.push("${p.total} pods") }
+    if nodes is .Some(n) { parts.push("${n.total} nodes") }
+    base.join(parts, ", ")
+}
+
+/// How the cluster is, in plain words, and whether all is calm.
+fn headline(problems: Option<u64>, cluster: str) -> (str, bool) {
+    let .Some(n) = problems else { return ("Pods are not visible here", true) }
+    if n == 0 { return (if cluster.is_empty() { "No problems" } else { "No problems in $cluster" }, true) }
+    ("$n pod${if n == 1 { " needs" } else { "s need" }} a look", false)
+}
+
+/// The line above it: the cluster and what it covers.
+fn kicker(cluster: str, namespaces: Vec<str>) -> str {
+    let n = namespaces.len()
+    let scope = if n == 0 { "all namespaces" } else { "namespace${s_of(n)} ${front.join_names(namespaces.map({ x => base.single_line(x) }))}" }
+    if cluster.is_empty() { scope } else { "${base.single_line(cluster)} · $scope" }
+}
+
+/// The badges the overview's counts give: view, count, scope.
+fn overview_badges(o: insight.Overview) -> Vec<(str, u64, str)> {
+    let out: Vec<(str, u64, str)> = []
+    if o.pods is .Some(p) { out.push(("v1/pods", p.problems_total, if p.ns is .Some(ns) { "in $ns" } else { "across all namespaces" })) }
+    if o.nodes is .Some(n) { out.push(("v1/nodes", if n.total > n.ready { n.total - n.ready } else { 0 }, "")) }
+    out
+}
+
+/// "CrashLoopBackOff · 6 restarts".
+fn problem_line(p: insight.ProblemPod) -> str { if p.restarts <= 0 { p.reason.clone() } else { "${p.reason} · ${p.restarts} restart${if p.restarts == 1 { "" } else { "s" }}" } }
+
+/// The object an event is about, if the cluster serves its kind.
+fn event_target(c: front.Ctx, e: insight.EventInfo) -> Option<front.Target> {
+    if e.object_kind.is_empty() || e.object_name.is_empty() { return .None }
+    let k = c.kind_of(if e.object_api_version.is_empty() { "v1" } else { e.object_api_version }, e.object_kind)?
+    .Some(front.Target { ns: if k.resource.namespaced { e.object_namespace.clone() } else { "" }, name: e.object_name.clone(), kind: k.resource.clone() })
+}
+
+fn pod_target(ns: str, name: str) -> front.Target { front.Target { kind: res.ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true }, ns: ns.clone(), name: name.clone() } }
+
+/// What a Problem group names: its workload, or the lone pod.
+fn group_target(c: front.Ctx, g: insight.ProblemGroup) -> Option<front.Target> {
+    if !g.owner_kind.is_empty() { return sheet.owner_target(c.kinds, "${g.owner_kind}/${g.owner_name}", g.ns) }
+    if g.pods.is_empty() || !c.kinds.any({ k => k.id == "v1/pods" }) { return .None }
+    .Some(pod_target(g.pods[0].ns, g.pods[0].name))
+}
+
+fn group_name(g: insight.ProblemGroup) -> str { if !g.owner_name.is_empty() { g.owner_name.clone() } else if g.pods.is_empty() { "" } else { g.pods[0].name.clone() } }
+
+// ---- Warning groups ----
+
+/// Warning events with one reason on the objects of one owner.
+@derive(Eq)
+struct Warnings {
+    /// The reason and the owner, or the object.
+    key: str
+    reason: str
+    /// Newest first; never empty.
+    events: Vec<insight.EventInfo>
+    /// How many objects they are about.
+    objects: u64 = 0
+    owner_kind: str = ""
+    owner_name: str = ""
+    /// How often it happened.
+    count: i64 = 0
+    /// When it last did, Unix seconds.
+    time: i64
+}
+
+fn object_key(e: insight.EventInfo) -> str { "${e.object_kind}/${e.object_namespace}/${e.object_name}" }
+
+/// The group with the newest event first.
+fn group_warnings(events: Vec<insight.EventInfo>) -> Vec<Warnings> {
+    let sorted = events.clone()
+    sorted.sort_by({ (a: insight.EventInfo, b: insight.EventInfo) -> std.Ordering => match b.time.cmp(a.time) { .Equal => a.key.cmp(b.key), o => o } })
+    let out: Vec<Warnings> = []
+    for e in sorted {
+        let owned = !e.owner_kind.is_empty() && !e.owner_name.is_empty()
+        let key = "${e.reason}|${if owned { "${e.owner_kind}/${e.object_namespace}/${e.owner_name}" } else { object_key(e) }}"
+        let i = out.find_index({ g => g.key == key }) ?? out.len()
+        if i == out.len() { out.push(Warnings { key, reason: e.reason.clone(), events: [], owner_kind: if owned { e.owner_kind.clone() } else { "" }, owner_name: if owned { e.owner_name.clone() } else { "" }, time: e.time }) }
+        out[i].events.push(e.clone())
+        out[i].count += std.num.max(1i64, e.count)
+    }
+    for i in 0..out.len() { out[i].objects = out[i].objects_of().len() }
+    out
+}
+
+/// The newest event of each object.
+fn Warnings.objects_of(g: Warnings) -> Vec<insight.EventInfo> {
+    let out: Vec<insight.EventInfo> = []
+    for e in g.events { if !out.any({ o => object_key(o) == object_key(e) }) { out.push(e.clone()) } }
+    out
+}
+
+/// "Pod web-5d8f-abc", "3 pods of Deployment web".
+fn Warnings.subject(g: Warnings) -> str {
+    let e = g.events[0]
+    if g.objects > 1 { "${g.objects} ${e.object_kind.lower()}s of ${g.owner_kind} ${g.owner_name}" } else { "${e.object_kind} ${e.object_name}".trim() }
+}
+
+fn Warnings.words(g: Warnings) -> str { panel.reason_words(g.reason, g.events[0].message) }
+
+/// The newest message in one line, `""` when it says it well enough itself.
+fn Warnings.summary(g: Warnings) -> str { panel.event_summary(g.reason, strip_pod_ids(g.events[0].message)) }
+
+/// "212×", `""` for once.
+fn times_text(n: i64) -> str { if n > 1 { "$n×" } else { "" } }
+
+/// Without the `_namespace(uid)` the kubelet writes after the name of a pod.
+fn strip_pod_ids(message: str) -> str {
+    let .Some(p) = code.Pattern.read("([a-z0-9][a-z0-9.-]*)_[a-z0-9][a-z0-9-]*\\([0-9a-f]{8}-[0-9a-f-]{27}\\)", true) else { return message.clone() }
+    let out = ""
+    let at: u64 = 0
+    while p.find(message, at) is .Some(f) {
+        let (a, b) = f.spans[0] ?? (0u64, 0u64)
+        let (x, y) = f.spans[1] ?? (0u64, 0u64)
+        if b <= at { break }
+        out.push(message[at..a])
+        out.push(message[x..y])
+        at = b
+    }
+    out.push(message[at..message.len()])
+    out
+}
+
+// ---- What Ask AI is asked about ----
+
+/// A kind by its name alone, for the words of a prompt, when the cluster does not serve it.
+fn loose_target(kind: str, ns: str, name: str) -> front.Target { front.Target { kind: res.ResourceRef { group: "", version: "", kind: kind.clone(), plural: "", namespaced: true }, ns: ns.clone(), name: name.clone() } }
+
+fn problem_ai(c: front.Ctx, g: insight.ProblemGroup) -> front.AiObject {
+    let of = if g.owner_kind.is_empty() { 1 } else { std.num.max(g.owner_pods, g.count) }
+    let target = group_target(c, g) ?? loose_target(if g.owner_kind.is_empty() { "Pod" } else { g.owner_kind }, g.ns, group_name(g))
+    front.AiObject { target, issue: g.reason.clone(), how: .Problem { count: g.count, of, restarts: std.num.max(0i64, g.restarts).to_u64() } }
+}
+
+fn warning_ai(c: front.Ctx, g: Warnings) -> front.AiObject {
+    let e = g.events[0].clone()
+    let many = g.objects > 1 && !g.owner_kind.is_empty()
+    let target = if many { sheet.owner_target(c.kinds, "${g.owner_kind}/${g.owner_name}", e.object_namespace) ?? loose_target(g.owner_kind, e.object_namespace, g.owner_name) } else { event_target(c, e) ?? loose_target(e.object_kind, e.object_namespace, e.object_name) }
+    front.AiObject { target, issue: g.reason.clone(), how: .Warning { times: std.num.max(0i64, g.count).to_u64(), objects: if many { g.objects } else { 1 }, object_kind: e.object_kind } }
+}
+
+fn workload_ai(c: front.Ctx, p: insight.ProblemWorkload) -> front.AiObject {
+    front.AiObject { target: workload_target(c, p.group, p.kind, p.ns, p.name) ?? loose_target(p.kind, p.ns, p.name), issue: p.reason.clone(), how: .Workload }
+}

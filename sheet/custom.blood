@@ -1,0 +1,53 @@
+/// The columns a user adds to a table: from a label, an annotation or a field path. Their cells come with the rows of the watch, so
+/// a new one starts the watch over; `res` checks them.
+namespace sheet
+
+pub const SOURCES: [res.CustomSource; 3] = [.Label, .Annotation, .Field]
+
+fn source_label(s: res.CustomSource) -> str { match s { .Label => "Label", .Annotation => "Annotation", .Field => "Field path" } }
+
+fn source_hint(s: res.CustomSource) -> str {
+    match s { .Label => "app.kubernetes.io/version", .Annotation => "deployment.kubernetes.io/revision", .Field => ".spec.priorityClassName" }
+}
+
+/// What a custom column is read from: "Label: app".
+fn custom_text(c: res.CustomColumn) -> str { "${source_label(c.source)}: ${c.value.trim()}" }
+
+/// A new id, unique among `list`.
+fn new_custom_id(list: Vec<res.CustomColumn>) -> str {
+    let n = list.len() + 1
+    while list.any({ c => c.id == "c$n" }) { n += 1 }
+    "c$n"
+}
+
+/// Those that apply here: of a CRD's kind only what was added in this context.
+fn custom_for(list: Vec<res.CustomColumn>, crd: bool, context: str) -> Vec<res.CustomColumn> {
+    if crd { list.filter({ c => c.context.is_empty() || c.context == context }) } else { list.clone() }
+}
+
+/// Changes when the rows have to be read again, not with a name.
+fn custom_mark(list: Vec<res.CustomColumn>) -> str { base.join(list.map({ c => "${c.id}\t${source_label(c.source)}\t${c.value.trim()}" }), "\n") }
+
+/// The kind with its custom columns after its own. One that is not valid (the settings file was edited) is left out.
+fn with_custom(kind: res.ResourceKind, list: Vec<res.CustomColumn>) -> res.ResourceKind {
+    let out = kind.clone()
+    for c in list { if (try res.custom_column_defs(kind.resource, [c.clone()])) is .Ok(defs) { for d in defs { out.columns.push(d.clone()) } } }
+    out
+}
+
+/// What is wrong with the value of a column, `""` for nothing.
+fn source_error(source: res.CustomSource, value: str, r: res.ResourceRef) -> str {
+    match try res.custom_column_defs(r, [res.CustomColumn { id: "x", label: "x", source, value: value.clone() }]) {
+        .Ok(_) => ""
+        .Err(e) => e.message().replace("Column \"x\": ", "")
+    }
+}
+
+/// What is wrong with a column being added or edited, among the names of the `others`.
+fn custom_error(c: res.CustomColumn, others: Vec<str>, r: res.ResourceRef) -> str {
+    let label = c.label.trim()
+    if label.is_empty() { return "Give the column a name." }
+    if base.chars_len(label) > res.MAX_CUSTOM_LABEL { return "The name is too long: at most ${res.MAX_CUSTOM_LABEL} characters." }
+    if others.any({ o => std.text.lower(o.trim()) == std.text.lower(label) }) { return "The table already has a column named \"$label\"." }
+    source_error(c.source, c.value, r)
+}

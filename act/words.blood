@@ -1,0 +1,129 @@
+/// What the confirmations say: the exact objects, what happens to them, and the lines of a drain.
+namespace act
+
+/// A name from the cluster: one line, a space for each control or bidi character, at the longest a Kubernetes name can be.
+fn shown(name: str) -> str {
+    let out = ""
+    for x in name.chars() {
+        let one = ""
+        one.push_scalar(x)
+        out.push(if base.single_line(one).is_empty() { " " } else { one })
+    }
+    base.one_line(out, 253)
+}
+
+fn target_label(t: front.Target) -> str { if t.ns.is_empty() { shown(t.name) } else { "${shown(t.ns)}/${shown(t.name)}" } }
+
+/// How many names a confirmation lists before "and N more".
+const LISTED: u64 = 8
+
+fn list_targets(all: Vec<front.Target>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(all.len(), LISTED) { out.push(target_label(all[i])) }
+    if all.len() > LISTED { out.push("…and ${all.len() - LISTED} more") }
+    out
+}
+
+/// Whether an action asks first. A restart replaces every pod of the workload: it asks too.
+fn needs_dialog(a: res.ActionDef, count: u64) -> bool { a.destructive || a.input != .None || count > 1 || a.id == .Restart }
+
+/// Scaling to 0 stops the workload.
+fn is_destructive(a: res.ActionDef, replicas: Option<i32>) -> bool { a.destructive || a.id == .Scale && replicas is .Some(n) && res.scale_is_destructive(n) }
+
+fn verb_of(a: res.ActionId) -> str {
+    match a {
+        .Delete => "Delete", .ForceDelete => "Force delete", .Scale => "Scale", .Restart => "Restart", .Cordon => "Cordon", .Uncordon => "Uncordon", .Drain => "Drain"
+        .Trigger => "Trigger", .Suspend => "Suspend", .Resume => "Resume", .PortForward => "Port forward", .Debug => "Debug", .NodeShell => "Shell", .Attach => "Attach", .Evict => "Evict"
+    }
+}
+
+@derive(Eq)
+struct Copy {
+    title: str
+    /// The sentence above the objects.
+    lead: str = ""
+    warning: str = ""
+    button: str
+}
+
+fn confirm_copy(a: res.ActionDef, kind: str, count: u64, replicas: Option<i32>, name: str) -> Copy {
+    let noun = if count == 1 { kind.clone() } else { "$count ${kind}s" }
+    let verb = verb_of(a.id)
+    match a.id {
+        // What happens to it is [[delete_lead]]'s, once the owners are known.
+        .Delete => Copy { title: if count == 1 { "Delete ${kind_noun(kind)} ${shown(name)}?" } else { "Delete $count ${kind_noun(kind)}s?" }, button: if count == 1 { "Delete" } else { "Delete $count" } }
+        .ForceDelete => Copy {
+            title: "Force delete $noun", button: "Force delete", lead: "This removes the pod from the API immediately, with a grace period of 0:"
+            warning: "Its containers may keep running on the node, and a StatefulSet pod may be replaced while the old one is still alive. Use this only for pods stuck terminating."
+        }
+        .Evict => Copy {
+            title: "Evict $noun", button: "Evict", lead: "This asks the API server to evict the pod, as a node drain does:"
+            warning: "A PodDisruptionBudget that would be violated blocks the eviction. A pod without a controller is not recreated."
+        }
+        .Drain => Copy {
+            title: "Drain $noun", button: "Drain", lead: "This cordons the node, then evicts its pods (DaemonSet and mirror pods are left alone):"
+            warning: "Pods without a controller are not recreated elsewhere. Evictions blocked by a PodDisruptionBudget are retried until the timeout."
+        }
+        .Scale => Copy {
+            title: "Scale $noun", lead: "Set the number of replicas of:"
+            warning: if replicas == .Some(0) { "Scaling to 0 stops every pod of this workload until it is scaled up again." } else { "" }
+            button: match replicas { .Some(n) => "Scale to $n", .None => "Scale" }
+        }
+        _ => Copy { title: "$verb $noun", lead: "$verb:", button: verb }
+    }
+}
+
+/// A kind as a word in a sentence: "pod" for Pod, but "ConfigMap" stays as it is.
+fn kind_noun(kind: str) -> str {
+    for i in 1..kind.len() { if kind.byte(i) < 'a' || kind.byte(i) > 'z' { return kind.clone() } }
+    if kind.len() > 1 { std.text.lower(kind) } else { kind.clone() }
+}
+
+/// What controls an object. `Unknown` while it is read, and when that failed.
+@derive(Eq)
+pub enum Owner { Unknown, Nobody, By { kind: str, name: str } }
+
+/// The controller among the owner references of an object.
+fn owner_of(j: base.Json) -> Owner {
+    for o in j.items(j.at(j.root(), ["metadata", "ownerReferences"])) { if j.flag(o, ["controller"]) { return .By { kind: j.text(o, ["kind"]), name: j.text(o, ["name"]) } } }
+    .Nobody
+}
+
+/// What a delete does: the owner makes new ones, or they are gone for good. "Permanently" only when it is known that nothing owns them;
+/// `""` while that is not known.
+fn delete_lead(owners: Vec<Owner>, kind: str) -> str {
+    if owners.is_empty() || owners.any({ o => o == .Unknown }) { return "" }
+    let noun = kind_noun(kind)
+    if owners.len() == 1 {
+        return match owners[0] {
+            .By { kind: k, name } => match k {
+                "ReplicaSet" | "StatefulSet" | "DaemonSet" | "ReplicationController" | "Deployment" => "Its $k ${shown(name)} creates a replacement."
+                _ => "Its owner, ${shown(k)} ${shown(name)}, may create a replacement."
+            }
+            _ => "Nothing owns this $noun, so it is deleted permanently."
+        }
+    }
+    let owned = owners.filter({ o => o != .Nobody }).len()
+    if owned == 0 { return "Nothing owns these ${noun}s, so they are deleted permanently." }
+    if owned == owners.len() { return "Each has an owner that may create a replacement." }
+    "$owned of them ${if owned == 1 { "has" } else { "have" }} an owner that may create a replacement; the other ${if owners.len() - owned == 1 { "is" } else { "${owners.len() - owned} are" }} deleted permanently."
+}
+
+/// One line of a drain, and whether it is bad news.
+fn drain_line(e: res.DrainEvent) -> (str, bool) {
+    match e {
+        .Cordoned { node } => ("Node $node cordoned", false)
+        .Planned { to_evict, skipped, unmanaged } => ("$to_evict pods to evict, $skipped skipped${if unmanaged > 0 { " ($unmanaged without a controller will not be recreated)" } else { "" }}", false)
+        .Evicted { ns, name } => ("Evicted $ns/$name", false)
+        .WaitingOnPdb { ns, name, .. } => ("$ns/$name: blocked by a PodDisruptionBudget, retrying", true)
+        .Failed { ns, name, error } => ("$ns/$name: failed. $error", true)
+    }
+}
+
+fn drain_summary(s: res.DrainSummary) -> str {
+    let still = if s.still_terminating > 0 { ", ${s.still_terminating} still terminating" } else { "" }
+    "${s.evicted} evicted, ${s.failed} failed, ${s.skipped} skipped$still.${if s.complete() { " The node stays cordoned until you uncordon it." } else { "" }}"
+}
+
+/// The start-up offer to delete node shell pods left behind.
+fn leftover_text(n: u64) -> str { if n == 1 { "A node shell pod from an earlier session is still running." } else { "$n node shell pods from earlier sessions are still running." } }

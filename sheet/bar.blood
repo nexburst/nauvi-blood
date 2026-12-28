@@ -1,0 +1,456 @@
+/// The toolbar's state and what its controls do: the filter and its saved searches, the namespaces, the columns, and saving as CSV.
+namespace sheet
+
+pub struct Bar {
+    field: ui.TextField = ui.TextField {}
+    /// The saved searches show under the filter; the keyboard is on `lit`.
+    offers: bool = false
+    lit: Option<u64> = .None
+    typing: bool = false
+    picker: bool = false
+    query: ui.TextField = ui.TextField {}
+    /// The option of the picker the arrows are on.
+    at: Option<u64> = .None
+    chooser: bool = false
+    find: ui.TextField = ui.TextField {}
+    draft: Option<Draft> = .None
+    /// A column that is dragged, and the place it would land.
+    held: Option<(str, u64)> = .None
+    /// Beside "Export CSV" for a while.
+    note: str = ""
+    note_tip: str = ""
+    note_bad: bool = false
+    note_n: u64 = 0
+    save: Option<SaveBox> = .None
+}
+
+/// A custom column being added (`id` empty) or edited.
+pub struct Draft {
+    id: str = ""
+    label: ui.TextField = ui.TextField {}
+    source: res.CustomSource = .Label
+    value: ui.TextField = ui.TextField {}
+    /// The sources to choose from are open.
+    from: bool = false
+    /// Add was pressed: say what is wrong.
+    tried: bool = false
+}
+
+pub struct SaveBox {
+    path: ui.TextField = ui.TextField {}
+    /// There is a file already: the button replaces it.
+    exists: bool = false
+    error: str = ""
+    busy: bool = false
+}
+
+pub enum BarMsg {
+    Clear
+    Type { change: ui.FieldChange }
+    Typing { on: bool }
+    Left
+    Arrow { down: bool, alt: bool }
+    Enter
+    Escape
+    PickSearch { i: u64 }
+    StarSearch { i: u64 }
+    ForgetSearch { i: u64 }
+    Case
+    Regex
+    Star
+    Faults
+    AnyStatus
+    Picker { on: bool }
+    PickType { change: ui.FieldChange }
+    PickNone
+    PickArrow { down: bool }
+    PickEnter
+    Ns { ns: str }
+    AllNs
+    AddNs
+    Chooser { on: bool }
+    FindType { change: ui.FieldChange }
+    FindNone
+    Col { key: str }
+    ColMove { key: str, by: i64 }
+    ColHold { key: str, over: u64 }
+    /// The pointer also moves over a handle nobody holds.
+    ColOver { over: u64 }
+    ColDrop
+    DraftNew
+    DraftEdit { id: str }
+    DraftLabel { change: ui.FieldChange }
+    DraftValue { change: ui.FieldChange }
+    DraftFrom { on: bool }
+    DraftSource { source: res.CustomSource }
+    DraftShut
+    DraftSave
+    ColRemove { id: str }
+    Reset
+    Export
+    SaveTo { path: str }
+    SaveType { change: ui.FieldChange }
+    SaveGo
+    SaveShut
+    Saved { note: str, error: str }
+    NoteEnd { n: u64 }
+    Create
+}
+
+/// How long the note of a saved table stays.
+const NOTE_MS: u64 = 8000
+
+fn has_filter(c: front.Ctx) -> bool { c.view != front.WORKLOADS && !(c.view == front.CATALOG || c.view == "overview" || c.view == front.FORWARDS || c.view == front.WELCOME) }
+
+fn bar_id() -> ui.Id { front.root().child("page").child("main").child("sheet").child("part").child("sheet").child("bar") }
+fn filter_id() -> ui.Id { bar_id().child("filter").child("in").child("box").child("field") }
+fn over_id() -> ui.Id { front.root().child("part").child("sheet") }
+/// Taking the keyboard from the filter: the rows have it then.
+fn rows_id() -> ui.Id { front.root().child("page").child("main").child("sheet").child("view").child("part").child("sheet").child("table") }
+
+/// The filter box shows the filter of the window.
+fn sync_bar(mut s: State, c: front.Ctx) { if s.bar.field.value != c.search { s.bar.field.set(c.search) } }
+
+fn shut_bar(mut s: State) -> bool {
+    let open = s.bar.offers || s.bar.picker || s.bar.chooser || s.bar.save.is_some() || s.checks.asking.is_some()
+    s.bar.offers = false
+    s.bar.picker = false
+    s.bar.chooser = false
+    s.bar.draft = .None
+    s.bar.held = .None
+    s.bar.save = .None
+    s.checks.asking = .None
+    open
+}
+
+fn now_search(c: front.Ctx) -> desk.SavedSearch { desk.SavedSearch { text: c.search.clone(), regex: c.regex, match_case: c.match_case } }
+
+fn keep_searches(h: Option<desk.SearchHistory>, mut out: front.Out<Msg, Job>) { if h is .Some(x) { out.want(.Settings { patch: desk.SettingsPatch { searches: .Some(x.normalized()) } }) } }
+
+fn remember(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) { if !s.box.error.starts_with("Invalid") { keep_searches(bits.remember_search(c.settings.searches, now_search(c)), mut out) } }
+
+fn use_search(x: desk.SavedSearch, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if x.regex != c.regex || x.match_case != c.match_case { out.want(.SearchHow { regex: x.regex, match_case: x.match_case }) }
+    out.want(.Search { text: x.text.clone() })
+    keep_searches(bits.remember_search(c.settings.searches, x), mut out)
+}
+
+/// Back from the filter to its first row, the filter kept.
+fn to_rows(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    remember(s, c, mut out)
+    s.bar.offers = false
+    if s.rows.len() > 0 && !s.kind.is_empty() {
+        let key = s.rows.key(0).to_owned()
+        focus(mut s, key, true, c)
+    }
+    out.focus = .Some(rows_id())
+}
+
+fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Clear => {
+            s.bar.field = ui.TextField {}
+            out.want(.Search { text: "" })
+            out.focus = .Some(filter_id())
+        }
+        .Type { change } => {
+            let was = s.bar.field.value.clone()
+            let _ = s.bar.field.apply_change(change)
+            if s.bar.field.value != was {
+                s.bar.offers = true
+                s.bar.lit = .None
+                out.want(.Search { text: s.bar.field.value.clone() })
+            }
+        }
+        .Typing { on } => {
+            s.bar.typing = on
+            // A press on a saved search takes the keyboard for a moment: it must still be there.
+            if !on { out.after(200, .Bar { m: .Left }) }
+        }
+        .Left => if !s.bar.typing {
+            remember(s, c, mut out)
+            s.bar.offers = false
+        }
+        .Arrow { down, alt } => {
+            let n = bits.suggestions(c.settings.searches, now_search(c)).len()
+            if !s.bar.offers || n == 0 {
+                if down && !alt { to_rows(mut s, c, mut out); return }
+                s.bar.offers = n > 0
+                s.bar.lit = if n == 0 { .None } else { .Some(if down { 0 } else { n - 1 }) }
+                return
+            }
+            s.bar.lit = .Some(if down { match s.bar.lit { .Some(i) => (i + 1) % n, .None => 0 } } else { match s.bar.lit { .Some(i) => (i + n - 1) % n, .None => n - 1 } })
+        }
+        .Enter => {
+            let list = bits.suggestions(c.settings.searches, now_search(c))
+            if s.bar.offers && s.bar.lit is .Some(i) { if i < list.len() {
+                use_search(list[i].0, c, mut out)
+                s.bar.offers = false
+                return
+            } }
+            to_rows(mut s, c, mut out)
+        }
+        .Escape => if s.bar.offers && !bits.suggestions(c.settings.searches, now_search(c)).is_empty() { s.bar.offers = false } else { to_rows(mut s, c, mut out) }
+        .PickSearch { i } => {
+            let list = bits.suggestions(c.settings.searches, now_search(c))
+            if i < list.len() { use_search(list[i].0, c, mut out) }
+            s.bar.offers = false
+            out.focus = .Some(filter_id())
+        }
+        .StarSearch { i } => {
+            let list = bits.suggestions(c.settings.searches, now_search(c))
+            if i < list.len() { keep_searches(bits.toggle_star(c.settings.searches, list[i].0), mut out) }
+            out.focus = .Some(filter_id())
+        }
+        .ForgetSearch { i } => {
+            let list = bits.suggestions(c.settings.searches, now_search(c))
+            if i < list.len() { keep_searches(.Some(bits.forget_search(c.settings.searches, list[i].0)), mut out) }
+            out.focus = .Some(filter_id())
+        }
+        .Case => out.want(.SearchHow { regex: c.regex, match_case: !c.match_case })
+        .Regex => out.want(.SearchHow { regex: !c.regex, match_case: c.match_case })
+        .Star => keep_searches(bits.toggle_star(c.settings.searches, now_search(c)), mut out)
+        .Faults => out.want(.Only { status: if c.only == NEEDS_ATTENTION { "" } else { NEEDS_ATTENTION } })
+        .AnyStatus => out.want(.Only { status: "" })
+        .Create => out.want(.Create { yaml: "" })
+
+        .Picker { on } => {
+            shut_bar(mut s)
+            s.bar.picker = on
+            s.bar.at = .None
+            s.bar.query = ui.TextField {}
+            // Namespaces made since the start show up while it is open.
+            if on {
+                out.want(.NamespacesAgain)
+                out.focus = .Some(over_id().child("picker").child("place").child("box").child("top").child("query"))
+            } else { out.focus = .Some(rows_id()) }
+        }
+        .PickType { change } => {
+            let _ = s.bar.query.apply_change(change)
+            s.bar.at = .None
+        }
+        .PickNone => {
+            s.bar.query = ui.TextField {}
+            s.bar.at = .None
+            out.focus = .Some(over_id().child("picker").child("place").child("box").child("top").child("query"))
+        }
+        .PickArrow { down } => {
+            let n = options(s, c).len()
+            if n > 0 { s.bar.at = .Some(match s.bar.at { .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }, .None => if down { 0 } else { n - 1 } }) }
+        }
+        .PickEnter => {
+            let list = options(s, c)
+            let typed = s.bar.query.value.trim().clone()
+            if s.bar.at is .Some(i) { if i < list.len() { pick_ns(list[i], c, mut out) } }
+            else if addable(s, c) { add_ns(typed, c, mut out); s.bar.query = ui.TextField {} }
+            else if list.contains(typed) { pick_ns(typed, c, mut out); s.bar.query = ui.TextField {} }
+            else if list.len() == 1 { pick_ns(list[0], c, mut out); s.bar.query = ui.TextField {} }
+        }
+        .Ns { ns } => pick_ns(ns, c, mut out)
+        .AllNs => out.want(.Namespaces { list: [] })
+        .AddNs => {
+            add_ns(s.bar.query.value.trim().clone(), c, mut out)
+            s.bar.query = ui.TextField {}
+        }
+
+        .Chooser { on } => {
+            if on { open_chooser(mut s, mut out) } else { let _ = shut_bar(mut s) }
+        }
+        .FindType { change } => { let _ = s.bar.find.apply_change(change) }
+        .FindNone => {
+            s.bar.find = ui.TextField {}
+            out.focus = .Some(chooser_box().child("top").child("find"))
+        }
+        .Col { key } => if s.cols.find({ x => x.key == key }) is .Some(col) { save_kind(s, toggle_column(c.settings.kind(s.kind), col), mut out) }
+        .ColMove { key, by } => {
+            let (listed, _) = chooser_lists(s, c)
+            let .Some(at) = listed.find_index({ x => x.key == key }) else { return }
+            let to = at.to_i64() + by
+            if to < 0 || to >= listed.len().to_i64() { return }
+            let keys = keys_in_order(s, c)
+            let next = keys.find_index({ k => k == listed[to.to_u64()].key }) ?? return
+            let k = c.settings.kind(s.kind)
+            k.order = move_key(keys, key, next.to_i64() - (keys.find_index({ x => x == key }) ?? next).to_i64())
+            save_kind(s, k, mut out)
+        }
+        .ColHold { key, over } => s.bar.held = .Some((key, over))
+        .ColOver { over } => if s.bar.held is .Some(h) { s.bar.held = .Some((h.0.clone(), over)) }
+        .ColDrop => if std.mem.replace(mut s.bar.held, .None) is .Some(h) {
+            let (listed, _) = chooser_lists(s, c)
+            let keys = keys_in_order(s, c)
+            let rest = keys.filter({ k => k != h.0 })
+            let to = if h.1 < listed.len() {
+                if listed[h.1].key == h.0 { return }
+                rest.find_index({ k => k == listed[h.1].key }) ?? 0
+            } else { (rest.find_index({ k => k == listed[listed.len() - 1].key }) ?? rest.len()) + 1 }
+            let k = c.settings.kind(s.kind)
+            k.order = move_to(keys, h.0, to)
+            if k.order != keys { save_kind(s, k, mut out) }
+        }
+        .DraftNew => {
+            s.bar.draft = .Some(Draft {})
+            out.focus = .Some(chooser_box().child("label"))
+        }
+        .DraftEdit { id } => if c.settings.kind(s.kind).custom.find({ x => x.id == id }) is .Some(x) {
+            let d = Draft { id: x.id.clone(), source: x.source }
+            d.label.set(x.label)
+            d.value.set(x.value)
+            s.bar.draft = .Some(d)
+            out.focus = .Some(chooser_box().child("label"))
+        }
+        .DraftLabel { change } => if s.bar.draft is .Some(d) { let n = d.clone(); let _ = n.label.apply_change(change); s.bar.draft = .Some(n) }
+        .DraftValue { change } => if s.bar.draft is .Some(d) { let n = d.clone(); let _ = n.value.apply_change(change); s.bar.draft = .Some(n) }
+        .DraftFrom { on } => if s.bar.draft is .Some(d) { s.bar.draft = .Some(Draft { from: on, ..d.clone() }) }
+        .DraftSource { source } => if s.bar.draft is .Some(d) { s.bar.draft = .Some(Draft { source, from: false, ..d.clone() }) }
+        .DraftShut => s.bar.draft = .None
+        .DraftSave => {
+            let .Some(d) = s.bar.draft.clone() else { return }
+            if !draft_error(s, d).is_empty() { s.bar.draft = .Some(Draft { tried: true, ..d }); return }
+            let k = c.settings.kind(s.kind)
+            let x = res.CustomColumn { id: d.id.clone(), label: d.label.value.trim().clone(), source: d.source, value: d.value.value.trim().clone() }
+            if k.custom.find_index({ y => y.id == d.id }) is .Some(i) {
+                x.context = k.custom[i].context.clone()
+                k.custom[i] = x
+            } else {
+                x.id = new_custom_id(k.custom)
+                x.context = if s.how.kind.crd { c.context_name(c.cluster) } else { "" }
+                k.custom.push(x)
+            }
+            save_kind(s, k, mut out)
+            s.bar.draft = .None
+        }
+        .ColRemove { id } => {
+            let k = c.settings.kind(s.kind)
+            let key = "custom:$id"
+            k.custom = k.custom.filter({ x => x.id != id })
+            k.hidden = k.hidden.filter({ x => x != key })
+            k.order = k.order.filter({ x => x != key })
+            save_kind(s, k, mut out)
+        }
+        .Reset => {
+            let k = c.settings.kind(s.kind)
+            save_kind(s, desk.KindSettings { hidden: [], shown: [], order: [], widths: Map.new(), ..k }, mut out)
+        }
+
+        .Export => if s.synced {
+            shut_bar(mut s)
+            out.run(.SavePlace { name: csv_name(s.how.kind.label, c.context_name(c.cluster), c.now_ms) })
+        }
+        .SaveTo { path } => {
+            let b = SaveBox {}
+            b.path.set(path)
+            s.bar.save = .Some(b)
+            out.focus = .Some(over_id().child("save").child("place").child("dialog").child("path"))
+        }
+        .SaveType { change } => if s.bar.save is .Some(b) {
+            let n = SaveBox { exists: false, error: "", ..b.clone() }
+            let _ = n.path.apply_change(change)
+            s.bar.save = .Some(n)
+        }
+        .SaveGo => if s.bar.save is .Some(b) { if !b.busy {
+            let rows: Vec<res.ResourceRow> = []
+            for i in 0..s.rows.len() { rows.push(s.rows.row(i).to_owned()) }
+            out.run(.Save { path: b.path.value.clone(), text: table_csv(s.shown, rows, s.data, s.how.kind), rows: rows.len(), replace: b.exists })
+            s.bar.save = .Some(SaveBox { busy: true, ..b.clone() })
+        } }
+        .SaveShut => s.bar.save = .None
+        .Saved { note, error } => {
+            if note.is_empty() && error.is_empty() {
+                if s.bar.save is .Some(b) { s.bar.save = .Some(SaveBox { exists: true, busy: false, ..b.clone() }) }
+                return
+            }
+            let path = match s.bar.save { .Some(b) => b.path.value.clone(), .None => "" }
+            s.bar.save = .None
+            s.bar.note_bad = !error.is_empty()
+            s.bar.note = if error.is_empty() { note } else { "Could not export: $error" }
+            s.bar.note_tip = if error.is_empty() { path } else { s.bar.note.clone() }
+            s.bar.note_n += 1
+            out.after(NOTE_MS, .Bar { m: .NoteEnd { n: s.bar.note_n } })
+        }
+        .NoteEnd { n } => if n == s.bar.note_n { s.bar.note = "" }
+    }
+}
+
+// ---- Namespaces ----
+
+/// The namespaces to choose from: those of the cluster, or, when they may not be listed, those known here.
+fn all_options(c: front.Ctx) -> Vec<str> {
+    if !c.namespaces_forbidden { return c.namespaces.map({ n => n.name.clone() }) }
+    let out = c.known.clone()
+    for ns in c.selected { if !out.contains(ns) { out.push(ns.clone()) } }
+    out.sort()
+    out
+}
+
+fn options(s: State, c: front.Ctx) -> Vec<str> { filter_namespaces(all_options(c), s.bar.query.value) }
+
+/// A namespace typed by a user who may not list them.
+fn addable(s: State, c: front.Ctx) -> bool {
+    let typed = s.bar.query.value.trim().clone()
+    c.namespaces_forbidden && !typed.is_empty() && !all_options(c).contains(typed)
+}
+
+fn pick_ns(ns: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !c.selected.contains(ns) && c.selected.len() >= MAX_NAMESPACES { return }
+    out.want(.Namespaces { list: toggle_ns(c.selected, ns) })
+}
+
+fn add_ns(ns: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { if !ns.is_empty() && !c.selected.contains(ns) { pick_ns(ns, c, mut out) } }
+
+// ---- Columns ----
+
+fn toggle_column(k: desk.KindSettings, col: Column) -> desk.KindSettings {
+    let out = k.clone()
+    if col.key == "name" { return out }
+    let list = if col.default_hidden { out.shown.clone() } else { out.hidden.clone() }
+    let next = if list.contains(col.key) { list.filter({ x => x != col.key }) } else { let l = list; l.push(col.key.clone()); l }
+    if col.default_hidden { out.shown = next } else { out.hidden = next }
+    out
+}
+
+/// Whether the user changed which columns show, their order or widths.
+fn columns_changed(k: desk.KindSettings, cols: Vec<Column>) -> bool { !k.widths.is_empty() || cols.any({ x => column_on(k, x) == x.default_hidden }) || order_changed(cols.map({ x => x.key.clone() }), k.order) }
+
+fn hidden_count(s: State, c: front.Ctx) -> u64 {
+    let k = c.settings.kind(s.kind)
+    choices(s).filter({ x => !x.default_hidden && !column_on(k, x) }).len()
+}
+
+/// The columns there are: not Vulns while image security is off.
+fn choices(s: State) -> Vec<Column> { s.cols.filter({ x => x.kind != .Vulns || s.data.security }) }
+
+fn keys_in_order(s: State, c: front.Ctx) -> Vec<str> {
+    let cols = choices(s)
+    in_order(cols.map({ x => x.key.clone() }), c.settings.kind(s.kind).order).map({ i => cols[i].key.clone() })
+}
+
+/// The columns of the table in order, and the extra ones that are off; both as the search box narrows them.
+fn chooser_lists(s: State, c: front.Ctx) -> (Vec<Column>, Vec<Column>) {
+    let k = c.settings.kind(s.kind)
+    let cols = choices(s)
+    let q = std.text.lower(s.bar.find.value.trim())
+    let (listed, more): (Vec<Column>, Vec<Column>) = ([], [])
+    for i in in_order(cols.map({ x => x.key.clone() }), k.order) {
+        let x = cols[i].clone()
+        if !q.is_empty() && !std.text.lower(x.label).contains(q) && !x.key.contains(q) { continue }
+        if x.default_hidden && !column_on(k, x) { more.push(x) } else { listed.push(x) }
+    }
+    (listed, more)
+}
+
+fn chooser_box() -> ui.Id { over_id().child("chooser").child("place").child("box") }
+
+fn open_chooser(mut s: State, mut out: front.Out<Msg, Job>) {
+    shut_bar(mut s)
+    s.bar.chooser = true
+    s.bar.find = ui.TextField {}
+    if choices(s).len() >= FIND_FROM { out.focus = .Some(chooser_box().child("top").child("find")) }
+}
+
+/// From this many columns on there is a box to find one.
+const FIND_FROM: u64 = 9
+
+fn draft_error(s: State, d: Draft) -> str {
+    let mine = "custom:${d.id}"
+    custom_error(res.CustomColumn { id: d.id.clone(), label: d.label.value.clone(), source: d.source, value: d.value.value.clone() }, s.cols.filter({ x => x.key != mine }).map({ x => x.label.clone() }), s.how.kind.resource)
+}

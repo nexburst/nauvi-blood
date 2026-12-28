@@ -1,0 +1,427 @@
+/// The sidebar: a filter, the clusters of every kubeconfig source, and inside the open ones their kinds. A column beside the
+/// sheet, or called with G over it.
+namespace rail
+
+/// Where the filter's field is, to give it the keyboard.
+fn lens_id(c: front.Ctx) -> ui.Id {
+    let page = front.root()
+    let at = if c.column { page.child("page").child("main").child("part").child("rail") } else { page.child("part").child("rail").child("float") }
+    at.child("column").child("head").child("find").child("lens")
+}
+
+/// The kinds over the sheet, beside the berths, down to the dock.
+fn summoned(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let left = BERTH_W + 1.0 + if hotbar_items(c).is_empty() { 0.0 } else { 48.0 }
+    let bottom = match c.rect(front.root().child("page").child("main")) { .Some(r) => c.h - r.y - r.h, .None => 27.0 }
+    v.row("float", ui.Box { h: .Fill, pad: ui.Insets { left, top: 40.0, bottom }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Summon { on: false })
+        v.col("column", ui.Box { w: .Fixed { pt: 319.0 }, h: .Fill, style: v.style(ui.Style { blocks_input: true, bg: .Some(t.bg_sunken), shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, fade_enter: true, ..ui.Style.plain() }) }) { mut v => sidebar(s, c, mut v) }
+        look.rule(mut v, "edge", t.border_strong, false)
+        v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_sunken.with_alpha(0.55)), ..ui.Style.plain() }) })
+        v.on_click(.Summon { on: false })
+        v.decorative()
+    }
+}
+
+fn sidebar(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let filter = s.lens.value.trim().lower()
+    let w: f32 = if c.column { 219.0 } else { 319.0 }
+    v.row("head", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: if c.column { ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 8.0 } } else { ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 10.0 } } }) { mut v => lens(s, c, mut v) }
+    if !c.column { look.rule(mut v, "line", t.border, true) }
+    let first = !c.column && filter.is_empty() && !c.badges.is_empty()
+    if first { needs_look(c, w, mut v) }
+    v.scroll("body", ui.Box { h: .Fill, pad: if c.column { ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 16.0 } } else { ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 20.0 } } }) { mut v =>
+        if c.contexts.is_empty() { kinds(s, c, filter, w - 16.0, mut v) } else { clusters(s, c, filter, w - 16.0, mut v) }
+    }
+}
+
+fn lens(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.row("find", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets { left: 8.0, right: 6.0 }, ..ui.Style.plain() }) }) { mut v =>
+        look.icon(mut v, "icon", .Search, 14.0, t.muted)
+        let size = if c.column { look.BASE } else { look.MD }
+        let st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(0.0), color: .Some(if s.lens.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), font: ui.Font.sized(size, look.REGULAR), ..ui.Style.plain() })
+        v.text_field("lens", if c.column { "Filter kinds…" } else { "Find a kind: po, deploy…" }, s.lens, ui.FieldSpec { h: .Fixed { pt: 28.0 }, font: .Some(ui.Font.sized(size, look.REGULAR)), style: st }, { move change => .Lens { change: move change } })
+        v.on_key(.Enter, ui.Mods {}, .LensEnter)
+        v.on_key(.Escape, ui.Mods {}, .LensEscape)
+        if c.column && !s.lens.value.is_empty() {
+            quiet(mut v, t, "clear", .Close, 20.0, 12.0, "Clear the filter", "Clear the filter (Escape)", .LensClear)
+        }
+    }
+    if c.column { quiet(mut v, t, "narrow", .SidebarCollapse, 30.0, 16.0, "Collapse the sidebar", "Collapse the sidebar to icons", .Column { on: false }) } else {
+        look.button(mut v, t, "pin", "Keep open", "Pin as column", look.ButtonSpec {}, .Column { on: true })
+        look.tip(mut v, "Keep the kinds as a column beside the sheet")
+    }
+}
+
+/// A square button that is only its icon.
+fn quiet(mut v: ui.View<Msg>, t: look.Theme, key: str, i: look.Icon, box: f32, size: f32, name: str, title: str, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed { pt: box }, h: .Fixed { pt: box }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(name)
+        look.tip(mut v, title)
+        look.icon(mut v, "icon", i, size, t.muted)
+    }
+}
+
+/// What needs a look comes first while nothing is typed; Enter takes its first line.
+fn needs_look(c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.col("quick", ui.Box { h: .Hug, gap: 1.0, pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+        v.row("title", ui.Box { h: .Hug, pad: ui.Insets { left: 8.0, bottom: 4.0 } }) { mut v => v.text("t", "Needs a look", v.style(look.ink(look.SM, look.SEMIBOLD, t.muted))) }
+        let i: u64 = 0
+        for view in c.badges.keys() {
+            let .Some(b) = c.badges.lookup(view) else { continue }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 9.0, style: v.style(ui.Style { bg: if i == 0 { .Some(t.accent_soft) } else { .None }, hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.Go { view: view.clone() })
+                look.icon(mut v, "icon", front.view_icon(view, c.kinds), 16.0, t.red)
+                v.text("label", look.cut(mut v, c.view_name(view), w - 130.0, ui.Font.sized(look.BASE, look.REGULAR)), v.style(look.ink(look.BASE, look.REGULAR, t.red)))
+                v.space()
+                v.text("n", "${b.count}", v.style(look.ink(look.XS, look.MONO_SEMIBOLD, t.red)))
+                if c.kinds.find({ k => k.id == view }) is .Some(k) && !k.short_names.is_empty() { v.text("code", k.short_names[0], v.style(look.ink(look.XS, look.MONO, t.muted))) }
+            }
+            i = i + 1
+        }
+    }
+    v.col("every", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0 }, gap: 10.0 }) { mut v =>
+        look.rule(mut v, "line", t.border, true)
+        v.text("t", "All ${c.kinds.len()} kinds", v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))
+    }
+}
+
+fn clusters(s: State, c: front.Ctx, filter: str, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let all = by_source(listed(c))
+    for i in 0..all.len() {
+        let g = all[i].clone()
+        let name = source_name(c.settings, g.path)
+        let closed = s.closed_sources.contains(g.path)
+        v.col_ix(i, ui.Box { h: .Hug, gap: 1.0, pad: ui.Insets { top: if i == 0 { 0.0 } else { 10.0 } } }) { mut v =>
+            v.row("source", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0), hover_color: .Some(t.text), ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.FoldSource { path: g.path.clone() })
+                v.describe_click_label("${if closed { "Expand" } else { "Collapse" }} $name")
+                look.tip(mut v, base.multi_line(if name == default_source_name(g.path) { g.title } else { "$name\n${g.title}" }))
+                chevron(mut v, !closed, look.mix(t.muted, 0.7, t.bg_sunken))
+                v.text("name", look.cut(mut v, name, w - 30.0, ui.Font.sized(look.SM, look.SEMIBOLD)), v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))
+            }
+            on_right(mut v, "source", { x, y, from => .SourceMenu { path: g.path.clone(), x, y, from } })
+            if !closed { for k in 0..g.contexts.len() { v.col_ix(k, ui.Box { h: .Hug }) { mut v => cluster(s, c, g.contexts[k], filter, w, mut v) } } }
+        }
+    }
+}
+
+/// Points down while open, right while closed.
+fn chevron(mut v: ui.View<Msg>, open: bool, ink: ui.Color) { look.icon(mut v, "chevron", if open { .ChevronDown } else { .ChevronRight }, 12.0, ink) }
+
+fn cluster(s: State, c: front.Ctx, x: contexts.ContextInfo, filter: str, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let id = x.name.clone()
+    let here = id == c.cluster
+    let n = s.node(id)
+    let state = s.dot(c, id)
+    let open = s.is_open(c, id)
+    let hidden = hidden_in(c, id)
+    let label = c.label(id)
+    let font = ui.Font.sized(look.BASE, if here { look.SEMIBOLD } else { look.REGULAR })
+    // The name wraps onto a second line rather than losing its end.
+    let room = w - 40.0 - if hidden { 48.0 } else { 0.0 }
+    let two = v.measure_text(label, font) > room
+    let h: f32 = if two { 44.0 } else { 27.0 }
+    v.stack("row", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        v.row("line", ui.Box { h: .Fill }) { mut v =>
+            v.row("fold", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.Fold { id: id.clone() })
+                v.describe_click_label("${if open { "Collapse" } else { "Expand" }} $label")
+                look.tip(mut v, if open { "Collapse" } else if here { "Expand" } else { "Expand: connects in the background" })
+                chevron(mut v, open, look.mix(t.muted, 0.7, t.bg_sunken))
+            }
+            let ink = if here { t.text } else { t.muted }
+            v.row("name", ui.Box { h: .Fill, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 2.0, right: 6.0 }, ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.Show { id: id.clone(), view: "" })
+                v.describe_click_label(if here { "$label, shown" } else { label })
+                let is = if state == .Idle && n.state == .Connected && !here { "Disconnected while idle: it connects again when used" } else { n.state.text(here) }
+                look.tip(mut v, "${bits.cluster_full(c, id)}: $is${if here && state != .Connected { " (${c.status.text})" } else { "" }}")
+                cluster_dot(mut v, state, here, t, bits.cluster_color(c, id))
+                if two { v.text_box("text", two_lines(mut v, label, room, font), .Fixed { pt: room }, .Fixed { pt: 34.0 }, v.style(ui.Style { font, color: .Some(ink), ..ui.Style.plain() })) } else { v.text("text", label, v.style(ui.Style { font, color: .Some(ink), ..ui.Style.plain() })) }
+                if hidden {
+                    v.row("tag", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 3.0, pad: ui.Insets.xy(4.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("t", "hidden", v.style(look.ink(10.0, look.REGULAR, t.muted))) }
+                    look.tip(mut v, "Hidden in nauvi: unhide it in the catalog")
+                }
+            }
+            on_right(mut v, "name", { x, y, from => .ClusterMenu { id: id.clone(), x, y, from } })
+        }
+        // Over the end of the row, so they take no room from the name.
+        v.row("over", ui.Box { h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
+            v.row("acts", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_sunken), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+                quiet(mut v, t, "window", .External, 23.0, 13.0, "Open $label in new window", "Open in new window", .Want { w: .NewWindow { id: id.clone() } })
+                if !here && !hidden { eye(mut v, t, "Hide $label", .Dialog { kind: .Hide { id: id.clone() } }) }
+                if !here && n.state is .Connected | .Failed { quiet(mut v, t, "leave", .Close, 23.0, 11.0, "Disconnect $label", "Disconnect: stops its logs, terminals and forwards in this window", .Leave { id: id.clone() }) }
+            }
+        }
+    }
+    if !open { return }
+    v.col("body", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+        let wide = w - 4.0
+        if here {
+            if c.trouble.lookup(id) is .Some(why) { connecting(mut v, t, id, why, x.server, wide, c.error.contains(front.RETRY_STOPPED)) }
+            kinds(s, c, filter, wide, mut v)
+        } else { background(s, n, x, wide, t, c, mut v) }
+    }
+}
+
+/// The dot of the tree; the cluster shown has a ring around it.
+fn cluster_dot(mut v: ui.View<Msg>, state: NodeState, here: bool, t: look.Theme, own: Option<ui.Color>) {
+    if !here {
+        state_dot(mut v, "dot", state, 8.0, t, own)
+        return
+    }
+    // The ring needs 3.5 points around the dot, which the row's paddings give.
+    v.stack("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } }) { mut v =>
+        let (ink, full) = dot_color(t, state)
+        let fill: Option<ui.Color> = if state != .Failed && own.is_some() { own } else if full { .Some(ink) } else { .None }
+        v.canvas_static("ring", ui.Size { w: 8.0, h: 8.0 }) { mut g =>
+            circle(mut g, 4.0, 4.0, 6.75, 1.5, look.mix(t.accent, 0.6, t.bg_sunken))
+            if fill is .Some(k) { disc(mut g, 4.0, 4.0, 4.0, k) }
+            circle(mut g, 4.0, 4.0, 3.25, 1.5, ink)
+        }
+    }
+}
+
+/// An eye with a line through it.
+fn eye(mut v: ui.View<Msg>, t: look.Theme, name: str, move msg: Msg) {
+    v.row("hide", ui.Box { w: .Fixed { pt: 23.0 }, h: .Fixed { pt: 23.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(name)
+        look.tip(mut v, "Hide in nauvi: your kubeconfig is not changed")
+        v.canvas_static("icon", ui.Size { w: 13.0, h: 13.0 }) { mut g =>
+            let k: f32 = 13.0 / 24.0
+            let st = ui.canvas.StrokeStyle { width: 1.1, ink: t.muted, caps: ui.CAP_ROUND }
+            g.quad_bezier(pt(2.0, 12.0, k, 0.0), pt(12.0, -1.0, k, 0.0), pt(22.0, 12.0, k, 0.0), st)
+            g.quad_bezier(pt(2.0, 12.0, k, 0.0), pt(12.0, 25.0, k, 0.0), pt(22.0, 12.0, k, 0.0), st)
+            circle(mut g, 12.0 * k, 12.0 * k, 4.0 * k, 1.1, t.muted)
+            g.line(pt(3.0, 3.5, k, 0.0), pt(20.5, 21.0, k, 0.0), st)
+        }
+    }
+}
+
+/// Text cut so that it takes two lines of `w`.
+fn two_lines(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str { look.cut(mut v, s, w * 1.85, font) }
+
+fn note(mut v: ui.View<Msg>, key: str, s: str, w: f32, ink: ui.Color) {
+    v.row(key, ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => bits.code_text(mut v, "t", s, w - 16.0, look.SM, ink, 17.0, false) }
+}
+
+/// Why the last attempt failed, which one comes next, and a button for now.
+fn connecting(mut v: ui.View<Msg>, t: look.Theme, id: str, trouble: str, server: str, w: f32, stopped: bool) {
+    let at = trouble.find(" ") ?? 0
+    let failed = std.num.parse_u64(trouble[..at]) ?? 0
+    v.col("trouble", ui.Box { h: .Hug, align: .Start, gap: 2.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+        bits.code_text(mut v, "why", front.connect_reason(trouble[at..].trim(), server), w - 16.0, look.SM, t.error_text, 17.0, false)
+        look.tip(mut v, base.multi_line(trouble[at..].trim()))
+        v.text("next", if stopped { front.RETRY_STOPPED } else { "Retrying (attempt ${failed + 1})…" }, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        v.describe_live_polite()
+        gap(mut v, "g3", 2.0)
+        look.button(mut v, t, "now", "Retry now", "Retry now", look.ButtonSpec {}, .RetryNode { id: id.clone() })
+    }
+}
+
+/// The body of a cluster the window does not show.
+fn background(s: State, n: Node, x: contexts.ContextInfo, w: f32, t: look.Theme, c: front.Ctx, mut v: ui.View<Msg>) {
+    let id = x.name.clone()
+    match n.state {
+        .Consent => consent(n, c, id, w, mut v)
+        .Failed => {
+            note(mut v, "why", base.multi_line(n.error), w, t.error_text)
+            v.row("again", ui.Box { h: .Hug, pad: ui.Insets { left: 8.0, bottom: 6.0 } }) { mut v => look.button(mut v, t, "retry", "Retry", "Retry", look.ButtonSpec {}, .Connect { id: id.clone() }) }
+        }
+        .Connected => if n.kinds is .Some(list) {
+            let quick = own_line("overview", "")
+            kind_line(c, quick, LineAt { id: id.clone(), w, pad: 8.0 }, mut v)
+            for g in plain_sections(list) {
+                let key = "$id/${g.id}"
+                let open = s.turned.contains(key)
+                v.row("s-${g.id}", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+                    v.on_click(.Turn { key })
+                    chevron(mut v, open, look.mix(t.muted, 0.7, t.bg_sunken))
+                    v.text("t", g.title, v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))
+                }
+                if open { for l in g.common { kind_line(c, l, LineAt { id: id.clone(), w, pad: 20.0 }, mut v) } }
+            }
+        } else { note(mut v, "wait", "Connecting…", w, t.muted) }
+        _ => if n.failed > 0 { connecting(mut v, t, id, "${n.failed} ${n.error}", x.server, w, false) } else { note(mut v, "wait", "Connecting…", w, t.muted) }
+    }
+}
+
+/// Asks before the login command of an added kubeconfig runs: the command as it is, and who uses it.
+fn consent(n: Node, c: front.Ctx, id: str, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let many = n.ask.len() > 1
+    let inner = w - 22.0
+    v.col("ask", ui.Box { h: .Hug, pad: ui.Insets { top: 4.0, right: 4.0, bottom: 8.0 } }) { mut v =>
+        v.col("box", ui.Box { h: .Hug, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.all(9.0), ..ui.Style.plain() }) }) { mut v =>
+            v.text_box("who", look.fold(mut v, "${base.single_line(n.source)} logs in by running ${if many { "these commands" } else { "this command" }} on this computer, as you:", inner, ui.Font.sized(look.SM, look.REGULAR)), .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            for i in 0..n.ask.len() {
+                let x = n.ask[i].clone()
+                v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                    // The command stays as it is, hidden characters shown as what they are not: spaces.
+                    look.command(mut v, t, "code", base.multi_line(x.command), inner)
+                    let names: Vec<str> = []
+                    let files: Vec<str> = []
+                    for u in x.contexts {
+                        names.push(base.single_line(u))
+                        if c.info(u) is .Some(info) { for f in info.local_files { if !files.contains(f) { files.push(f.clone()) } } }
+                    }
+                    say(mut v, "used", look.fold(mut v, "Used by ${base.join(names, ", ")}", inner, ui.Font.sized(look.SM, look.REGULAR)), look.SM, t.muted)
+                    if !files.is_empty() { say(mut v, "files", look.fold(mut v, "Also sends local files: ${base.single_line(base.join(files, ", "))}", inner, ui.Font.sized(look.SM, look.REGULAR)), look.SM, t.text) }
+                }
+            }
+            say(mut v, "note", "Allow ${if many { "them" } else { "it" }} only if you trust where this kubeconfig came from. nauvi remembers your answer for this source.", look.SM, t.muted)
+            v.col("buttons", ui.Box { h: .Hug, align: .Start, gap: 8.0 }) { mut v =>
+                look.button(mut v, t, "yes", "Allow and connect", "Allow and connect", look.ButtonSpec { kind: .Primary }, .Allow { id: id.clone(), yes: true })
+                look.button(mut v, t, "no", "Don't run", "Don't run", look.ButtonSpec {}, .Allow { id: id.clone(), yes: false })
+            }
+        }
+    }
+}
+
+/// Where a line is drawn: the cluster it is of, how wide, how far in, and the key of a pinned copy.
+struct LineAt { id: str, w: f32, pad: f32 = 8.0, pin: u64 = 0 }
+
+fn kind_line(c: front.Ctx, l: Line, at: LineAt, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let mine = at.id == c.cluster
+    let copy = at.pin > 0
+    let open = mine && c.view == l.view
+    let on = open && !copy
+    let denied = mine && l.kind is .Some(k) && c.denied.contains(k.id)
+    let badge: Option<front.Badge> = if mine { c.badges.lookup(l.view) } else { .None }
+    let font = ui.Font.sized(look.BASE, if open { look.SEMIBOLD } else { look.REGULAR })
+    let end: f32 = if badge is .Some(b) { 21.0 + "${b.count}".len().to_f32() * 6.3 } else if l.count > 0 { 21.0 + "${l.count}".len().to_f32() * 6.6 } else { 0.0 } + if copy { 19.0 } else { 0.0 }
+    let room = at.w - at.pad - 33.0 - end
+    let two = v.measure_text(l.label, font) > room
+    let faint = denied || !l.absent.is_empty()
+    let bg = if on { t.accent_soft } else { t.bg_sunken }
+    let ink = if faint { look.mix(t.text, 0.4, bg) } else { t.text }
+    let st = ui.Style { bg: if on { .Some(t.accent_soft) } else { .None }, hover_bg: if faint { .None } else if on { .Some(t.accent_soft) } else { .Some(t.bg_hover) }, radius: 6.0, pad: ui.Insets { right: 8.0 }, ..ui.Style.plain() }
+    v.row("${if copy { "pin/" } else { "" }}${l.view}", ui.Box { h: .Fixed { pt: if two { 44.0 } else { 26.0 } }, align: .Center, style: v.style(st) }) { mut v =>
+        if l.can_open(c) || !mine { v.on_click(if mine { .Go { view: l.view.clone() } } else { .Show { id: at.id.clone(), view: l.view.clone() } }) }
+        v.describe_click_label("${l.label}${if copy { " (pinned)" } else { "" }}")
+        look.tip(mut v, if !l.absent.is_empty() { l.absent.clone() } else if l.kind is .Some(k) {
+            if denied { c.denied_reason(k) } else if mine { "${k.label}: ${k.resource.kind} (${if k.resource.group.is_empty() { "" } else { "${k.resource.group}/" }}${k.resource.version})" } else { k.label.clone() }
+        } else { l.label.clone() })
+        v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: if two { 32.0 } else { 14.0 } }, style: v.style(ui.Style { bg: if on { .Some(t.accent) } else { .None }, radius: 1.0, ..ui.Style.plain() }) })
+        gap(mut v, "g4", at.pad - 2.0)
+        look.icon(mut v, "icon", l.icon, 16.0, if open { t.accent } else if faint { look.mix(t.muted, 0.4, bg) } else { t.muted })
+        gap(mut v, "g5", 9.0)
+        if two { v.text_box("label", two_lines(mut v, l.label, room, font), .Fixed { pt: room }, .Fixed { pt: 36.0 }, v.style(ui.Style { font: ui.Font { line_height: 18.0, ..font }, color: .Some(ink), ..ui.Style.plain() })) } else { v.text("label", l.label, v.style(ui.Style { font, color: .Some(ink), ..ui.Style.plain() })) }
+        v.space()
+        if badge is .Some(b) {
+            count_mark(mut v, "problems", b.count, b.live, t)
+            look.tip(mut v, badge_title(b, l.label, c.now_ms))
+        } else if l.count > 0 {
+            v.row("count", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("n", "${l.count}", v.style(look.ink(look.XS, look.MONO, t.muted))) }
+        }
+        if copy {
+            gap(mut v, "g6", 9.0)
+            v.text("key", "${at.pin}", v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(0.7), inherit_hover: true, ..look.ink(look.XS, look.MONO, t.muted) }))
+        }
+    }
+    if mine && l.absent.is_empty() && front.can_pin(l.view) { on_right(mut v, "${if copy { "pin/" } else { "" }}${l.view}", { x, y, from => .LineMenu { view: l.view.clone(), label: l.label.clone(), x, y, from } }) }
+}
+
+/// The red count of what needs attention; hollow once nobody watches.
+fn count_mark(mut v: ui.View<Msg>, key: str, n: u64, live: bool, t: look.Theme) {
+    let scale = look.swell(look.stir(mut v, "stir/$key", n, 0.6), 0.18)
+    let st = if live { ui.Style { scale, bg: .Some(t.red), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() } } else { ui.Style { scale, border_w: 1.0, border: .Some(t.red), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() } }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: v.style(st) }) { mut v => v.text("n", "$n", v.style(look.ink(10.5, look.MONO_SEMIBOLD, if live { t.bg_sunken } else { t.red }))) }
+}
+
+/// The kinds of the cluster shown: the overview and what is pinned, then each section.
+fn kinds(s: State, c: front.Ctx, filter: str, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let set = c.settings
+    let at = LineAt { id: c.cluster.clone(), w }
+    v.col("kinds", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+        let any = matches(filter, ["overview", "cluster overview"])
+        if any { kind_line(c, own_line("overview", ""), at, mut v) }
+        let pinned = pinned_lines(c, filter)
+        if !pinned.is_empty() {
+            any = true
+            let open = !filter.is_empty() || !set.collapsed_sections.contains("pinned")
+            section_head(c, "pinned", "Pinned", open, problems_in(c, pinned), mut v)
+            for l in pinned {
+                if !open && c.view != l.view { continue }
+                kind_line(c, l, LineAt { pin: (c.berths.find_index({ b => b == l.view }) ?? 0) + 2, ..at.clone() }, mut v)
+            }
+        }
+        for sec in sections(c, filter) {
+            any = true
+            let open = !filter.is_empty() || !set.collapsed_sections.contains(sec.id)
+            let more_open = !filter.is_empty() || set.open_more_sections.contains(sec.id)
+            let all = sec.common.clone()
+            for l in sec.more { all.push(l.clone()) }
+            for g in sec.groups { for l in g.1 { all.push(l.clone()) } }
+            section_head(c, sec.id, sec.title, open, problems_in(c, all), mut v)
+            // The view on screen is never hidden away.
+            for l in sec.common { if open || l.view == c.view { kind_line(c, l, at, mut v) } }
+            for l in sec.more { if open && more_open || l.view == c.view { kind_line(c, l, at, mut v) } }
+            let rest = sec.more.filter({ l => l.view != c.view || more_open })
+            if open && filter.is_empty() && !rest.is_empty() { more_line(c, sec, more_open, rest, mut v) }
+            for g in sec.groups {
+                if !open {
+                    for l in g.1 { if l.view == c.view { kind_line(c, l, at, mut v) } }
+                    continue
+                }
+                let key = "${sec.id}/${g.0}"
+                let starts = !filter.is_empty() || g.1.any({ l => l.view == c.view })
+                let unfolded = starts != s.turned.contains(key)
+                v.col(key, ui.Box { h: .Hug }) { mut v =>
+                    v.row("head", ui.Box { h: .Fixed { pt: 25.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 10.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
+                        v.on_click(.Turn { key })
+                        look.tip(mut v, g.0)
+                        chevron(mut v, unfolded, look.mix(t.muted, 0.7, t.bg_sunken))
+                        v.text("t", look.cut(mut v, if g.0.is_empty() { "core" } else { g.0 }, w - 40.0, ui.Font.sized(look.SM, look.REGULAR)), v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                    }
+                    if unfolded { for l in g.1 { kind_line(c, l, LineAt { pad: 22.0, ..at.clone() }, mut v) } }
+                }
+            }
+        }
+        if !c.kinds_loaded { v.row("wait", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 12.0) }) { mut v => v.text("t", "Discovering…", v.style(look.ink(look.SM, look.REGULAR, t.muted))) } } else if !any {
+            v.row("none", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 12.0) }) { mut v => say(mut v, "t", "No kind matches “${s.lens.value.trim()}”.", look.SM, t.muted) }
+        }
+    }
+}
+
+fn section_head(c: front.Ctx, id: str, title: str, open: bool, problems: u64, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.col("head/$id", ui.Box { h: .Hug, pad: ui.Insets { top: 6.0, bottom: 1.0 } }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 6.0, right: 8.0 } }) { mut v =>
+            v.on_click(.FoldSection { id: id.clone() })
+            v.describe_click_label("${if open { "Collapse" } else { "Expand" }} $title")
+            look.tip(mut v, "${if open { "Collapse" } else { "Expand" }} $title")
+            chevron(mut v, open, look.mix(t.muted, 0.7, t.bg_sunken))
+            v.text("t", title, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.SM, look.SEMIBOLD, t.muted) }))
+            v.space()
+            if !open && problems > 0 {
+                count_mark(mut v, "problems", problems, true, t)
+                look.tip(mut v, "$problems in $title need a look")
+            }
+        }
+    }
+}
+
+fn more_line(c: front.Ctx, sec: Section, open: bool, rest: Vec<Line>, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.row("more/${sec.id}", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 33.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(.MoreOf { id: sec.id.clone() })
+        look.tip(mut v, if open { "Show only the common kinds of ${sec.title}" } else { "Show every kind of ${sec.title}" })
+        v.text("t", if open { "Fewer" } else { "${rest.len()} more" }, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        let hidden = if open { 0 } else { problems_in(c, rest) }
+        if hidden > 0 {
+            v.space()
+            count_mark(mut v, "problems", hidden, true, t)
+        }
+    }
+}

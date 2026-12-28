@@ -1,28 +1,277 @@
 /// Port-forwards: the view, the dialog, and the ones that run.
 namespace fwd
 
-pub struct State {}
+/// Who started one, and so where its end is told.
+@derive(Eq)
+enum How {
+    /// The view: in its row.
+    Hand
+    /// The details of an object: in a line above the view. `made`: it was saved for this, and is forgotten if it never starts.
+    Quick { made: bool }
+    Dialog { made: bool, seq: u64 }
+    /// The app, when it connected to the cluster.
+    Auto
+}
 
-pub enum Msg { Nothing }
+/// A forward that starts or runs in this window.
+@derive(Eq)
+struct Run {
+    f: desk.SavedForward
+    cluster: str
+    how: How
+    up: bool = false
+    remote_port: u16 = 0
+    local: u16 = 0
+    status: shell.ForwardStatus = shell.ForwardStatus {}
+}
 
-pub enum Job { Nothing }
+@derive(Eq)
+pub enum Then { Quick, Dialog { seq: u64 } }
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+/// The dialog of a new forward, and to edit a saved one.
+struct Dialog {
+    seq: u64
+    target: shell.ForwardTarget
+    /// The saved one it edits, `""`: a new one. While it runs, saving starts it over.
+    edit: str = ""
+    restart: bool = false
+    remote: ui.TextField = ui.TextField {}
+    local: ui.TextField = ui.TextField {}
+    https: bool = false
+    browser: bool = false
+    /// The user set `browser`: the port no longer picks it.
+    touched: bool = false
+    auto: bool = false
+    busy: bool = false
+    error: str = ""
+    /// The TCP ports of a Service, and the lit one while their list is open.
+    ports: Vec<shell.ServicePortInfo> = []
+    menu: Option<u64> = .None
+}
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub struct State {
+    runs: Vec<Run> = []
+    /// The clusters whose automatic ones were started since they connected, and how many of those did not start.
+    begun: Vec<str> = []
+    lost: u64 = 0
+    /// Why a saved one did not start, by id.
+    bad: std.Map<str, str> = std.Map.new()
+    /// Those that run in any window.
+    away: Vec<str> = []
+    dialog: Option<Dialog> = .None
+    seq: u64 = 0
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub enum Msg {
+    Kept { f: desk.SavedForward, then: Then }
+    NotKept { error: str, then: Then }
+    Up { id: str, remote_port: u16, local: u16, status: shell.ForwardStatus }
+    Now { id: str, status: shell.ForwardStatus }
+    Down { id: str, error: str }
+    Ports { seq: u64, list: Vec<shell.ServicePortInfo> }
+    Away { ids: Vec<str> }
+    Start { id: str }
+    Stop { id: str }
+    Edit { id: str }
+    Delete { id: str }
+    Want { w: front.Want }
+    Dialog { m: DialogMsg }
+    Focus { id: ui.Id }
+}
+
+pub enum DialogMsg {
+    Close
+    Remote { change: ui.FieldChange }
+    Local { change: ui.FieldChange }
+    Https
+    Browser
+    Auto
+    /// Open the list of ports, or shut it.
+    Menu
+    Step { by: i64 }
+    Pick { i: u64 }
+    Shut
+    Go
+}
+
+fn stream(id: str) -> str { "run/$id" }
+
+/// Of the cluster shown.
+fn State.here(s: State, c: front.Ctx) -> Vec<Row> { rows_of(c.settings.saved_forwards(c.cluster), s.runs.filter({ r => r.up && r.cluster == c.cluster })) }
+
+/// The ones that run on the other clusters of the window.
+fn State.others(s: State, c: front.Ctx) -> Vec<Run> { s.runs.filter({ r => r.up && r.cluster != c.cluster }) }
+
+fn State.starting(s: State, id: str) -> bool { s.runs.any({ r => r.f.id == id && !r.up }) }
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Kept { f, then } => match then {
+            .Quick => s.launch(f, c.cluster, .Quick { made: true }, mut out)
+            .Dialog { seq } => s.saved(f, seq, c, mut out)
+        }
+        .NotKept { error, then } => match then {
+            .Quick => bad_start(error, mut out)
+            .Dialog { seq } => if !s.back(seq, error) { bad_start(error, mut out) }
+        }
+        .Up { id, remote_port, local, status } => if s.runs.find_index({ r => r.f.id == id }) is .Some(i) {
+            s.runs[i].up = true
+            s.runs[i].remote_port = remote_port
+            s.runs[i].local = local
+            s.runs[i].status = status
+            let r = s.runs[i].clone()
+            let url = url_of(r.f.https, "$local")
+            if r.how is .Dialog { seq, .. } && s.dialog is .Some(b) && b.seq == seq { s.shut(mut out) }
+            if r.f.open_in_browser && r.how is .Hand | .Dialog { .. } { out.want(.Browse { url: url.clone() }) }
+            if r.how is .Quick { .. } | .Dialog { .. } { started(r, mut out) }
+            s.count_lost(mut out)
+        }
+        .Now { id, status } => if s.runs.find_index({ r => r.f.id == id }) is .Some(i) { s.runs[i].status = status }
+        .Down { id, error } => s.down(id, error, c, mut out)
+        .Ports { seq, list } => if s.dialog is .Some(now) && now.seq == seq {
+            let b = now.clone()
+            b.ports = list
+            if b.remote.value.is_empty() && !b.ports.is_empty() { b.remote.set("${b.ports[0].port}") }
+            // The list takes the place of the field, and its keyboard unless the user went on.
+            let had = c.settings.saved_forward(c.cluster, b.edit)
+            if b.listed() && b.local.value == (if had is .Some(f) { f.local_port } else { "" }) { out.focus = .Some(field_id("remote", "pick")) }
+            b.follow(c)
+            s.dialog = .Some(b.clone())
+        }
+        .Away { ids } => s.away = ids
+        .Start { id } => if c.settings.saved_forward(c.cluster, id) is .Some(f) && !s.runs.any({ r => r.f.id == id }) { s.launch(f, c.cluster, .Hand, mut out) }
+        .Stop { id } => s.stop(id, mut out)
+        .Edit { id } => if c.settings.saved_forward(c.cluster, id) is .Some(f) { s.open(f, c, mut out) }
+        .Delete { id } => if c.settings.saved_forward(c.cluster, id) is .Some(f) {
+            s.stop(id, mut out)
+            let _ = s.bad.remove(id)
+            out.run(.Drop { id })
+            out.want(.Notice { level: .Success, text: "Deleted the port-forward to ${label(f.target)}:${f.remote}", actions: [] })
+        }
+        .Want { w } => out.want(w)
+        .Dialog { m } => s.on_dialog(m, c, mut out)
+        .Focus { id } => out.focus = .Some(id)
+    }
+    s.publish(c, mut out)
+}
+
+fn bad_start(error: str, mut out: front.Out<Msg, Job>) { out.want(.Notice { level: .Error, text: "Could not start port-forward: $error", actions: [] }) }
+
+fn started(r: Run, mut out: front.Out<Msg, Job>) {
+    let url = url_of(r.f.https, "${r.local}")
+    out.want(.Notice { level: .Success, text: "Forwarding $url → ${label(r.f.target)}:${r.f.remote}", actions: [("Open", .Browse { url }), ("Port Forwards", .Go { view: front.FORWARDS })] })
+}
+
+/// Its job goes on whatever the window shows, until it is stopped or its cluster is disconnected.
+fn State.launch(mut s: State, f: desk.SavedForward, cluster: str, how: How, mut out: front.Out<Msg, Job>) {
+    let id = f.id.clone()
+    s.runs = s.runs.filter({ r => r.f.id != id })
+    s.runs.push(Run { f: f.clone(), cluster: cluster.clone(), how: how.clone() })
+    let _ = s.bad.remove(id)
+    let auto = how is .Auto
+    out.keep(front.Started {
+        job: .Run { f: f.clone(), auto }, stream: stream(id), cluster: .Some(cluster.clone())
+        change: if auto { Option<str>.None } else if how is .Quick { .. } { .Some("Start a port-forward to ${label(f.target)} port ${f.remote}") } else { .Some("Start a saved port-forward") }
+        refused: .Some(.Down { id, error: "Cancelled: nothing was started" })
+    })
+}
+
+fn State.stop(mut s: State, id: str, mut out: front.Out<Msg, Job>) {
+    s.runs = s.runs.filter({ r => r.f.id != id })
+    out.stop(stream(id))
+}
+
+/// One ended by itself, or never started.
+fn State.down(mut s: State, id: str, error: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(r) = s.runs.find({ r => r.f.id == id }) else { return }
+    s.runs = s.runs.filter({ r => r.f.id != id })
+    if r.up || r.how is .Hand | .Auto {
+        if !error.is_empty() {
+            s.bad.insert(id.clone(), error.clone())
+            if !r.up && r.how is .Auto { s.lost += 1 }
+        }
+        s.count_lost(mut out)
+        return
+    }
+    // A new one that never started is not kept; an edit is.
+    if r.how is .Quick { made: true } | .Dialog { made: true, .. } { out.keep(front.Started { job: .Drop { id: id.clone() }, cluster: .Some(r.cluster.clone()) }) } else { s.bad.insert(id.clone(), error.clone()) }
+    if !(r.how is .Dialog { seq, .. } && s.back(seq, error)) { bad_start(error, mut out) }
+}
+
+/// The dialog, if it is still that one, says what went wrong and can be used again.
+fn State.back(mut s: State, seq: u64, error: str) -> bool {
+    let .Some(b) = s.dialog.clone() else { return false }
+    if b.seq != seq { return false }
+    b.busy = false
+    b.error = error.clone()
+    s.dialog = .Some(b)
+    true
+}
+
+/// Once the last automatic one started or failed: one line for all that failed.
+fn State.count_lost(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.lost == 0 || s.runs.any({ r => r.how is .Auto && !r.up }) { return }
+    out.want(.Notice { level: .Error, text: if s.lost == 1 { "A saved port-forward did not start: see Network → Port Forwards." } else { "${s.lost} saved port-forwards did not start: see Network → Port Forwards." }, actions: [] })
+    s.lost = 0
+}
+
+/// What the rest of the window knows of them.
+fn State.publish(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let list = s.runs.filter({ r => r.up }).map({ r => front.Forward { id: r.f.id.clone(), cluster: r.cluster.clone(), target: r.f.target.clone(), remote: r.f.remote.clone(), local: r.local, error: r.status.last_error.clone(), https: r.f.https } })
+    if list != c.forwards { out.want(.Forwards { list }) }
+    if c.view != front.FORWARDS { return }
+    let text = count_text(s.here(c), s.away)
+    if text != c.count { out.want(.Count { text }) }
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Cluster => s.shut(mut out)
+        .Gone { cluster } => {
+            s.runs = s.runs.filter({ r => r.cluster != cluster })
+            s.begun = s.begun.filter({ x => x != cluster })
+        }
+        // The namespaces are there: connected. Once each time, the ones that start by themselves.
+        .Namespaces => if c.ready && !c.cluster.is_empty() && !s.begun.contains(c.cluster) {
+            s.begun.push(c.cluster.clone())
+            s.bad = std.Map.new()
+            for f in c.settings.saved_forwards(c.cluster) { if f.auto_start && !s.runs.any({ r => r.f.id == f.id }) { s.launch(f, c.cluster, .Auto, mut out) } }
+        }
+        _ => ()
+    }
+    if e is .Cluster | .View { if c.view == front.FORWARDS && !c.cluster.is_empty() { out.stream("away", .Away) } else { out.stop("away") } }
+    if !(e is .Closing) { s.publish(c, mut out) }
+}
 
 pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
 
-/// Ask which port to forward.
-pub fn ask(mut _s: State, _target: front.Target, _port: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+/// `80`, or `9000:80` with the port here first: remote and local.
+fn parse_pair(port: str) -> (str, str) fails { kube.Error } {
+    let cut = (try port.find(":")).ok()
+    let local = if cut is .Some(i) { parse_local(port[..i])? } else { "" }
+    (parse_remote(if cut is .Some(i) { port[i + 1..] } else { port })?, local)
+}
 
+/// See [[front.Want.AskForward]].
+pub fn ask(mut s: State, target: front.Target, port: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(kind) = kind_of(target) else { bad_start("${target.kind.kind} objects have no ports to forward", mut out); return }
+    let to = shell.ForwardTarget { kind, r#namespace: target.ns.clone(), name: target.name.clone() }
+    if port.is_empty() { s.open(desk.SavedForward { id: "", target: to, remote: "", local_port: "", https: false, open_in_browser: false, auto_start: false }, c, mut out); return }
+    if port.starts_with("-") {
+        for r in s.runs.filter({ r => r.cluster == c.cluster && r.f.target == to && r.f.remote == port[1..] }) { s.stop(r.f.id, mut out) }
+        s.publish(c, mut out)
+        return
+    }
+    let (remote, local) = match move (try parse_pair(port)) { .Ok(x) => x, .Err(e) => { bad_start(e.message(), mut out); return } }
+    // It runs already: say where.
+    if s.runs.find({ r => r.cluster == c.cluster && r.f.target == to && r.f.remote == remote && (local.is_empty() || local == "${r.local}" || local == r.f.local_port) }) is .Some(r) {
+        if r.up { started(r, mut out) }
+        return
+    }
+    if desk.matching_forward(c.settings.saved_forwards(c.cluster), to, remote, desk.parse_local_port(local) ?? .None) is .Some(f) { s.launch(f, c.cluster, .Quick { made: false }, mut out); return }
+    out.run(.Keep { f: desk.SavedForward { id: "", target: to, remote, local_port: local, https: false, open_in_browser: false, auto_start: false }, then: .Quick })
+}
 
 pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
-
 pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
-
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

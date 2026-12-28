@@ -1,0 +1,40 @@
+# The panel of a pod: containers, mounts, the environment and its hidden values.
+# On the kind cluster, after `kubectl apply -f play/panel.yaml` (delete the namespace nbp-panel afterwards):
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/panel-pod.txt nauvi://CONTEXT/core/v1/Pod/nbp-panel/rich
+size 1280 2300
+quiet
+wait 800
+quiet
+
+shot target/play/panel-pod-01-pod.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/notes
+quiet
+shot target/play/panel-pod-02-annotations.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/notes
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/mounts
+quiet
+shot target/play/panel-pod-02b-mounts.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/mounts
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/env
+quiet
+wait 800
+quiet
+shot target/play/panel-pod-03-env.png
+# One value at a time; closing the list drops it.
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/list/row-env-2/tools/reveal
+quiet
+wait 500
+quiet
+shot target/play/panel-pod-04-env-revealed.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/list/row-env-6/tools/fold
+quiet
+shot target/play/panel-pod-05-env-unfolded.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/env
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/container--app/env
+quiet
+wait 800
+quiet
+shot target/play/panel-pod-06-env-hidden-again.png

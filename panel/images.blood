@@ -1,0 +1,114 @@
+/// The newer tags of an image, asked of its registry when the user wants it, and "Use tag", which opens the YAML with one of them.
+namespace panel
+
+struct TagBox {
+    asking: bool = false
+    /// The registries the user is asked to allow first.
+    consent: Vec<str> = []
+    error: str = ""
+    report: Option<tags.TagReport> = .None
+    /// Why "Use tag" could not open the YAML.
+    use_error: str = ""
+}
+
+pub enum TagMsg {
+    /// Ask for the tags of an image: the first click asks before a registry is contacted.
+    Start { image: str, image_id: str }
+    Allow { image: str, image_id: str, always: bool }
+    Again { image: str, image_id: str }
+    Hide
+    Use { container: str, init: bool, image: str }
+}
+
+fn on_tag(mut s: State, key: str, move m: TagMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Hide => { let _ = s.tags.remove(key) }
+        .Start { image, image_id } => {
+            s.tags.insert(key.clone(), TagBox { asking: true })
+            out.run(s.ask(.Tags { key: key.clone(), image, image_id, again: false, ask: true, allow: [] }))
+        }
+        .Allow { image, image_id, always } => {
+            let hosts = (s.tags.lookup(key) ?? TagBox {}).consent
+            if always { out.want(.Settings { patch: desk.SettingsPatch { registry_tags: .Some(true) } }) }
+            s.tags.insert(key.clone(), TagBox { asking: true })
+            out.run(s.ask(.Tags { key: key.clone(), image, image_id, again: false, ask: false, allow: hosts.clone() }))
+        }
+        .Again { image, image_id } => {
+            let b = s.tags.lookup(key) ?? TagBox {}
+            b.asking = true
+            b.error = ""
+            s.tags.insert(key.clone(), move b)
+            out.run(s.ask(.Tags { key: key.clone(), image, image_id, again: true, ask: false, allow: [] }))
+        }
+        .Use { container, init, image } => {
+            let Some(t) = s.of.clone() else { return }
+            if t.kind.is("batch", "Job") { s.use_error(key, "A Job's pod template cannot be changed."); return }
+            s.use_error(key, "")
+            let edit = ImageEdit { target: t.clone(), container, init, image, kept: c.kept }
+            if t.is_pod() { out.run(s.ask(.Owner { edit: move edit, key: key.clone() })) } else { use_image(mut s, move edit, mut out) }
+        }
+    }
+}
+
+fn State.use_error(mut s: State, key: str, why: str) {
+    if s.tags.lookup(key) is .Some(b) { let n = b.clone(); n.use_error = why.clone(); s.tags.insert(key.clone(), move n) }
+}
+
+/// Opens the YAML of the edit's object; the edit waits here for it.
+fn use_image(mut s: State, move edit: ImageEdit, mut out: front.Out<Msg, Job>) {
+    let target = edit.target.clone()
+    s.image = .Some(move edit)
+    out.want(.Open { target, tab: "yaml" })
+}
+
+fn got_owner(mut s: State, move edit: ImageEdit, key: str, move r: Result<tags.WorkloadName, str>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move r {
+        // What has no template to change is said as the server's side put it.
+        .Err(e) => s.use_error(key, e)
+        .Ok(w) => {
+            let Some(k) = c.kinds.find({ k => k.resource.group == w.group && k.resource.kind == w.kind }) else {
+                s.use_error(key, "This cluster does not serve ${w.kind}, which sets this pod's images.")
+                return
+            }
+            let ns = edit.target.ns.clone()
+            edit.target = front.Target { kind: k.resource.clone(), ns, name: w.name.clone() }
+            use_image(mut s, move edit, mut out)
+        }
+    }
+}
+
+// ---- What the box says ----
+
+/// The groups of newer tags, with a title and a hint. `other` tags cannot be used from here.
+struct TagSection { id: str, title: str, hint: str, group: tags.TagGroup }
+
+fn tag_sections(r: tags.TagReport) -> Vec<TagSection> {
+    let all: Vec<TagSection> = [
+        TagSection { id: "patch", title: "Newer patch", hint: "safe to update", group: r.patch.clone() }
+        TagSection { id: "minor", title: "Newer minor", hint: "new features", group: r.minor.clone() }
+        TagSection { id: "major", title: "Newer major", hint: "may break things", group: r.major.clone() }
+        TagSection { id: "other", title: "Not versions", hint: "", group: r.other.clone() }
+    ]
+    all.filter({ x => !x.group.tags.is_empty() })
+}
+
+/// The day of an RFC 3339 time, `""` if it is none.
+fn tag_day(updated: str) -> str { if rx("^\\d{4}-\\d{2}-\\d{2}", updated, true).is_some() { updated[0..10].clone() } else { "" } }
+
+/// What there is to say when nothing newer is listed.
+fn empty_text(r: tags.TagReport) -> str {
+    if r.version.is_empty() { return "The tag ${if r.tag.is_empty() { "(none)" } else { r.tag }} is not a version, so there is nothing to compare it with." }
+    if !r.patch.tags.is_empty() || !r.minor.tags.is_empty() || !r.major.tags.is_empty() { return "" }
+    if r.variant.is_empty() { "No newer versions." } else { "No newer versions with the variant ${r.variant}." }
+}
+
+/// `1,234 tags on Docker Hub`, and whether the list was cut.
+fn count_text(r: tags.TagReport) -> str {
+    let digits = "${r.tag_count}"
+    let n = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { n.push(",") }
+        n.push(digits[i..i + 1])
+    }
+    "$n tag${if r.tag_count == 1 { "" } else { "s" }}${if r.truncated { " read (the list is longer)" } else { "" }} on ${tags.shown_registry(r.registry)}"
+}

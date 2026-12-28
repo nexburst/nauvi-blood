@@ -68,6 +68,20 @@ pub fn Ctx.trouble_title(c: Ctx) -> Option<str> {
     if c.status.ok is .Some(false) && !c.status.text.starts_with("Not allowed") { .Some(c.status.text.clone()) } else { Option<str>.None }
 }
 
+/// Whether the row of `name` passes the filter for sure. Of a regular expression that is not told here.
+pub fn Ctx.search_keeps(c: Ctx, name: str) -> bool {
+    let typed = c.search.trim()
+    if c.search.is_empty() { return true }
+    if c.regex { return false }
+    if typed.is_empty() || typed == "!" { return true }
+    let not = typed.starts_with("!")
+    let needle = if not { typed[1..].trim().clone() } else { typed.clone() }
+    (if c.match_case { name.contains(needle) } else { (try name.find_fold_from(needle, 0)) is .Ok(_) }) != not
+}
+
+/// The view shows that the cluster is out of reach, in place of the banner.
+pub fn Ctx.adrift(c: Ctx) -> bool { c.out_of_reach && c.trouble_title().is_some() }
+
 /// The two sides of the first `by`.
 fn split2(s: str, by: str) -> Option<(str, str)> {
     let i = (try s.find(by)).ok()?

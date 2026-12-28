@@ -1,0 +1,487 @@
+/// A terminal of the dock: the screen that `vt` keeps, what is typed and pointed at, and the search in its output.
+namespace dock
+
+pub struct Term {
+    /// The name of its wire ([[desk.Desk.open_wire]]).
+    wire: str
+    pane: front.Pane
+    vt: vt.Terminal
+    /// The rows on screen, as they were after the last change.
+    snap: vt.Snapshot
+    id: ui.Id
+    /// The pane around it, where the search is.
+    bar: ui.Id
+    grid: Grid = Grid {}
+    /// The session was asked for, runs, or is over.
+    began: bool = false
+    live: bool = false
+    over: bool = false
+    /// The container the shell is in.
+    container: str = ""
+    /// Of the Ask AI session, while `nauvi show` may use it.
+    token: str = ""
+    /// Output not yet said to be taken.
+    taken: u64 = 0
+    focused: bool = false
+    dim: bool = false
+    beat: u64 = 0
+    /// Text of an input method, not chosen yet.
+    marked: str = ""
+    press: Press = .No
+    at: Spot = Spot {}
+    /// Of a row, what the wheel moved so far.
+    roll: f32 = 0.0
+    find: Find
+    kubectl: bits.KubectlBar = bits.KubectlBar {}
+    used: str = ""
+}
+
+/// The size of the pane, of a cell, and how many of them fit.
+@derive(Eq, Copy)
+pub struct Grid { w: f32 = 0.0, h: f32 = 0.0, size: f32 = 12.0, cw: f32 = 7.224609, lh: f32 = 14.0, cols: u64 = 0, rows: u64 = 0 }
+
+@derive(Copy)
+struct Spot { x: f32 = 0.0, y: f32 = 0.0 }
+
+/// What the pressed button does.
+enum Press {
+    No
+    /// It selects, from this cell, word or line on, by the same.
+    Pick { a: (u64, f32), b: (u64, f32), clicks: u32 }
+    /// The program wants the mouse.
+    App { button: vt.MouseButton }
+}
+
+struct Find {
+    open: bool = false
+    query: ui.TextField = ui.TextField {}
+    case: bool = false
+    hits: Vec<vt.SearchMatch> = []
+    at: Option<u64> = .None
+    /// New output waits to be searched.
+    due: bool = false
+}
+
+pub enum TermMsg {
+    /// Of the screen: pointer, wheel, keys, typed text, focus.
+    In { e: ui.InputEvent }
+    Link { uri: str }
+    Query { change: ui.FieldChange }
+    Step { ahead: bool }
+    Case
+    /// The search goes away.
+    Shut
+    Kube { what: bits.KubectlDo }
+    Beat { n: u64 }
+    /// The pointer is held beyond an edge while it selects.
+    Pull
+    Took
+    Again
+    /// From its jobs.
+    Inside { container: str }
+    Opened { kubectl: Option<str>, token: str }
+    Data { b: Vec<u8> }
+    Over { exited: bool }
+    Failed { text: str }
+    Looked { m: bits.KubectlMatch, error: str }
+    Fetched { m: bits.KubectlMatch, error: str }
+}
+
+const PAD_X: f32 = 12.0
+const PAD_Y: f32 = 8.0
+/// Room at the right for the mark of where the screen is in the output.
+const SLIDER: f32 = 14.0
+const SCROLLBACK: u64 = 1_000
+const BLINK: u64 = 600
+const TAKE_AFTER: u64 = 5
+const SEARCH_AFTER: u64 = 200
+const INKS: [u32; 16] = [0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf, 0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec]
+
+fn vt_rgb(x: u32) -> vt.Rgb { vt.Rgb.new((x >> 16).to_u8(), (x >> 8 & 0xff).to_u8(), (x & 0xff).to_u8()) }
+
+pub fn Term.open(wire: str, pane: front.Pane, n: u64) -> Term {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 24, cols: 80 }, scrollback: .Lines(SCROLLBACK) })
+    let ansi = [vt_rgb(0); 16]
+    for i in 0..16u64 { ansi[i] = vt_rgb(INKS[i]) }
+    t.set_palette(vt.Palette { base_ansi: ansi, base_fg: vt_rgb(0xffffff), base_bg: vt_rgb(PAPER), base_cursor: vt_rgb(0xffffff), overrides: [], fg_override: .None, bg_override: .None, cursor_override: .None })
+    Term { wire: wire.clone(), pane: pane.clone(), vt: t, snap: vt.Snapshot.empty(), id: screen_id(n), bar: pane_of(n), find: Find {} }
+}
+
+/// What a protected cluster asks about.
+fn change_of(pane: front.Pane) -> str {
+    match pane {
+        .Shell { pod, .. } => "Open a shell in pod ${pod.key()}"
+        .Attach { pod, .. } => "Attach to pod ${pod.key()}"
+        .Debug { pod, .. } => "Add a debug container to pod ${pod.key()}"
+        .NodeShell { node, .. } => "Open a root shell on node $node"
+        .AskAi { .. } => "Start your AI CLI in a local terminal with this cluster's kubeconfig"
+        _ => "Open a local terminal with this cluster's kubeconfig"
+    }
+}
+
+/// Fits the screen to its pane; the session begins with the first size that is known.
+pub fn Term.fit(mut t: Term, w: f32, h: f32, size: u32, mut out: front.Out<TermMsg, TermJob>) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let z = size.to_f32()
+    let g = Grid { w, h, size: z, cw: z * 0.60205078, lh: (z * 1.1640625).ceil() }
+    g.cols = std.num.max((w - 2.0 * PAD_X - SLIDER) / g.cw, 2.0f32).to_u64()
+    g.rows = std.num.max((h - 2.0 * PAD_Y) / g.lh, 1.0f32).to_u64()
+    let same = g.cols == t.grid.cols && g.rows == t.grid.rows
+    t.grid = g
+    if !same {
+        t.vt.resize(g.rows, g.cols)
+        t.look()
+        t.send_size(mut out)
+        if t.find.open { t.find_all(mut out) }
+    }
+    if !t.began {
+        t.began = true
+        out.jobs.push(front.Started { job: .Start { wire: t.wire.clone(), pane: t.pane.clone(), cols: g.cols, rows: g.rows }, stream: "shell", change: .Some(change_of(t.pane)), refused: .Some(TermMsg.Failed { text: "Cancelled: nothing was opened." }) })
+        if t.is_local() { out.stream("look", .Look) }
+    }
+}
+
+fn Term.is_local(t: Term) -> bool { t.pane is .LocalShell { .. } | .AskAi { .. } }
+
+fn Term.send_size(t: Term, mut out: front.Out<TermMsg, TermJob>) { if t.live { out.feeds.push((t.wire.clone(), .Size { cols: t.grid.cols.to_u16(), rows: t.grid.rows.to_u16() })) } }
+
+fn Term.look(mut t: Term) { vt.build_snapshot_into(t.vt, mut t.snap) }
+
+/// Bytes for the program.
+fn Term.send(t: Term, b: [u8], mut out: front.Out<TermMsg, TermJob>) { if t.live && b.len() > 0 { out.feeds.push((t.wire.clone(), .Bytes { b: std.slice.to_vec(b) })) } }
+
+/// What the program wrote, or the app about it.
+fn Term.write(mut t: Term, b: [u8], mut out: front.Out<TermMsg, TermJob>) {
+    t.vt.feed(b)
+    let events: Vec<vt.Event> = []
+    t.vt.drain_events(mut events)
+    for e in events { if e is .Reply(x) { t.send(x.view_of(), mut out) } }
+    t.look()
+    if t.find.open && !t.find.due { t.find.due = true; out.after(SEARCH_AFTER, .Again) }
+}
+
+fn Term.say(mut t: Term, s: str, mut out: front.Out<TermMsg, TermJob>) { t.write(std.bytes.of_str(s).view_of(), mut out) }
+
+/// The cursor shows, and blinks from now.
+fn Term.wake(mut t: Term, mut out: front.Out<TermMsg, TermJob>) {
+    t.beat += 1
+    t.dim = false
+    if t.focused { out.after(BLINK, .Beat { n: t.beat }) }
+}
+
+/// True: the tab closes.
+pub fn on_term(mut t: Term, move m: TermMsg, c: front.Ctx, mut out: front.Out<TermMsg, TermJob>) -> bool {
+    match move m {
+        .In { e } => t.took(e, c.settings.k9s_keys, mut out)
+        .Link { uri } => {
+            // Only an AI program may lead somewhere in the app: a pod's output must not.
+            let to = if t.pane is .AskAi { .. } && app_link(uri).is_some() { app_link(uri) } else { web_link(uri) }
+            if to is .Some(url) { out.want(.Browse { url: url.clone() }) }
+            out.focus = .Some(t.id)
+        }
+        .Query { change } => { let was = t.find.query.value.clone(); let _ = t.find.query.apply_change(change); if t.find.query.value != was { t.find_first(mut out) } }
+        .Step { ahead } => t.step(ahead)
+        .Case => { t.find.case = !t.find.case; t.find_first(mut out); out.focus = .Some(t.field_id()) }
+        .Shut => { t.find.open = false; t.find.hits = []; t.find.at = .None; out.focus = .Some(t.id) }
+        .Kube { what } => match what {
+            .Download => { t.kubectl.busy = true; t.kubectl.error = ""; out.stream("look", .Fetch) }
+            .New => out.want(.Dock { pane: .LocalShell { ns: c.ns() } })
+            .Dismiss => { t.kubectl.dismissed = true; out.focus = .Some(t.id) }
+        }
+        .Beat { n } => if n == t.beat && t.focused { t.dim = !t.dim; out.after(BLINK, .Beat { n }) }
+        .Pull => if t.press is .Pick { .. } && (t.at.y < 0.0 || t.at.y > t.grid.h) { t.drag_to(t.at.x, t.at.y); out.after(50, .Pull) }
+        .Took => { out.feeds.push((t.wire.clone(), .Took { n: t.taken })); t.taken = 0 }
+        .Again => { t.find.due = false; if t.find.open { t.find_all(mut out) } }
+        .Inside { container } => t.container = container
+        .Opened { kubectl, token } => {
+            t.live = true
+            t.token = token
+            if kubectl is .Some(v) { t.used = v.clone() }
+            // The pane may have another size by now.
+            t.send_size(mut out)
+            if t.focused { t.tell_focus(mut out) }
+        }
+        .Data { b } => {
+            t.write(b.view_of(), mut out)
+            if t.taken == 0 { out.after(TAKE_AFTER, .Took) }
+            t.taken += b.len()
+        }
+        .Over { exited } => {
+            t.live = false
+            t.over = true
+            t.token = ""
+            if closes_tab(t.pane, exited) { return true }
+            t.say(CLOSED_NOTE, mut out)
+        }
+        .Failed { text } => { t.live = false; t.over = true; t.say("\r\n\x1b[31mCould not open terminal: ${term_text(text)}\x1b[0m\r\n", mut out) }
+        .Looked { m, error } => t.kubectl.looked(m, error, t.used)
+        .Fetched { m, error } => t.kubectl.fetched(m, error)
+    }
+    false
+}
+
+/// What an Ask AI terminal is told about its `nauvi show`.
+pub fn Term.refused(mut t: Term, token: str, line: str, mut out: front.Out<TermMsg, TermJob>) { if !t.token.is_empty() && t.token == token { t.say("\r\n${term_note(line)}", mut out) } }
+
+pub fn Term.pasted(mut t: Term, text: str, mut out: front.Out<TermMsg, TermJob>) {
+    if !t.live || text.is_empty() { return }
+    t.vt.clear_selection()
+    t.vt.scroll(.Bottom)
+    t.look()
+    // The end mark inside the text would end the paste early, and the rest would be typed.
+    t.send(t.vt.encode_paste(text.replace("\x1b[201~", "").replace("\u{9b}201~", "")).view_of(), mut out)
+}
+
+fn Term.tell_focus(t: Term, mut out: front.Out<TermMsg, TermJob>) { if t.vt.modes().focus_events { t.send(t.vt.encode_focus(t.focused).view_of(), mut out) } }
+
+// ---- Keys ----
+
+/// What the app does with a key itself.
+enum Own { Copy, Paste, All, Up, Down, Word { back: bool } }
+
+fn own_key(k: ui.KeyIn, m: ui.Mods, mac: bool, picked: bool) -> Option<Own> {
+    if m.shift && !m.cmd && !m.ctrl && !m.opt { match k { .PageUp => return .Some(.Up), .PageDown => return .Some(.Down), .Insert => return .Some(.Paste), _ => () } }
+    if mac && m.opt && !m.cmd && !m.ctrl { match k { .Left => return .Some(.Word { back: true }), .Right => return .Some(.Word { back: false }), _ => () } }
+    let ch: u32 = if k is .Char { ch } { ch } else { return .None }
+    let held = if mac { m.cmd && !m.ctrl && !m.opt } else { m.ctrl && m.shift && !m.opt }
+    if !held { return .None }
+    match ch { 'c' | 'C' => if picked { .Some(.Copy) } else { .None }, 'v' | 'V' => .Some(.Paste), 'a' | 'A' => if mac { .Some(.All) } else { .None }, _ => .None }
+}
+
+/// A key as the program gets it; `None`: not for it.
+fn vt_key(k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<vt.KeyEvent> {
+    // The command key is the app's or the system's.
+    if m.cmd { return .None }
+    let key: vt.Key = match k {
+        .Enter => .Enter, .Tab => .Tab, .Backspace => .Backspace, .Escape => .Escape, .Insert => .Insert, .Delete => .Delete, .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown, .F { n } => .F(n), .Space => .Char(' ')
+        // With the option key a Mac types other signs: those arrive as text.
+        .Char { ch } => if m.ctrl || m.opt && !mac { .Char(ch) } else { return .None }
+        _ => return .None
+    }
+    .Some(vt.KeyEvent { key, mods: vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl }, text: if k is .Space && !m.ctrl { " " } else { "" } })
+}
+
+/// Whether a key goes to the terminal; the others are shortcuts of the app.
+pub fn Term.takes(t: Term, k: ui.KeyIn, m: ui.Mods, k9s: bool) -> bool {
+    if front.command_of(k, m, k9s) is .Some((b, _)) && b.in_terminal { return false }
+    own_key(k, m, front.on_mac(), t.vt.selection().is_some()).is_some() || vt_key(k, m, front.on_mac()).is_some()
+}
+
+/// Typing shows the newest rows and drops the selection.
+fn Term.type_in(mut t: Term, b: [u8], mut out: front.Out<TermMsg, TermJob>) {
+    if b.len() == 0 { return }
+    t.vt.clear_selection()
+    t.vt.scroll(.Bottom)
+    t.look()
+    t.send(b, mut out)
+    t.wake(mut out)
+}
+
+fn Term.took(mut t: Term, e: ui.InputEvent, _k9s: bool, mut out: front.Out<TermMsg, TermJob>) {
+    let mac = front.on_mac()
+    match e.kind {
+        .Focus => { t.focused = true; t.tell_focus(mut out); t.wake(mut out) }
+        .Blur => { t.focused = false; t.marked = ""; t.press = .No; t.tell_focus(mut out) }
+        .Text { text } => { t.marked = ""; t.type_in(std.bytes.of_str(text).view_of(), mut out) }
+        .Composing { text, .. } => { t.marked = text.clone(); t.wake(mut out) }
+        .Key { key, .. } => {
+            if own_key(key, e.mods, mac, t.vt.selection().is_some()) is .Some(own) {
+                match own {
+                    .Copy => out.want(.Copy { text: t.vt.selected_text(), what: "" })
+                    .Paste => out.want(.Paste { to: t.id })
+                    .All => t.pick(0, 0.0, t.vt.total_rows() - 1, t.grid.cols.to_f32())
+                    .Up => { t.vt.scroll(.PageUp); t.look() }
+                    .Down => { t.vt.scroll(.PageDown); t.look() }
+                    .Word { back } => t.type_in(if back { [27, 'b'] } else { [27, 'f'] }, mut out)
+                }
+            } else if vt_key(key, e.mods, mac) is .Some(k) { t.type_in(t.vt.encode_key(k, if mac { .None } else { .Both }).view_of(), mut out) }
+        }
+        .Down { button, clicks } => {
+            t.focused = true
+            t.wake(mut out)
+            if t.wants_mouse(e.mods, mac) {
+                let b: vt.MouseButton = match button { .Left => .Left, .Right => .Right, .Middle => .Middle }
+                t.press = .App { button: b }
+                t.point(b, .Press, e, mut out)
+            } else if button is .Left {
+                let (row, col) = t.spot(e.x, e.y)
+                let old = t.vt.selection()
+                if e.mods.shift && old is .Some(s) { let from = (s.anchor.abs_row, s.anchor.col.to_f32()); t.press = .Pick { a: from, b: from, clicks: 1 }; t.drag_to(e.x, e.y) } else {
+                    t.vt.clear_selection()
+                    let by = (std.num.max(clicks, 1) - 1) % 3 + 1
+                    let (a, b) = t.unit(row, col, by)
+                    t.press = .Pick { a, b, clicks: by }
+                    if clicks > 1 { t.drag_to(e.x, e.y) }
+                }
+            }
+        }
+        .Move => match t.press {
+            .Pick { .. } => {
+                let was = t.at.y < 0.0 || t.at.y > t.grid.h
+                t.at = Spot { x: e.x, y: e.y }
+                t.drag_to(e.x, e.y)
+                if !was && (e.y < 0.0 || e.y > t.grid.h) { out.after(50, .Pull) }
+            }
+            .App { button } => t.point(button, .Move, e, mut out)
+            .No => if t.wants_mouse(e.mods, mac) { t.point(.None, .Move, e, mut out) }
+        }
+        .Up { .. } | .Cancel => {
+            if t.press is .App { button } { t.point(button, .Release, e, mut out) }
+            t.press = .No
+            t.at = Spot {}
+        }
+        .Wheel { dy, .. } => {
+            t.roll += dy / t.grid.lh
+            let n = t.roll.to_i64()
+            if n == 0 { return }
+            t.roll -= n.to_f32()
+            let up = n < 0
+            let times = std.num.min(n.abs().to_u64(), 100)
+            if t.wants_mouse(e.mods, mac) { for _ in 0..times { t.point(if up { .WheelUp } else { .WheelDown }, .Press, e, mut out) } } else if t.vt.is_alt_screen() {
+                // A pager without the mouse gets the arrow keys.
+                for _ in 0..times { t.send(t.vt.encode_key(vt.KeyEvent { key: if up { .Up } else { .Down } }, .None).view_of(), mut out) }
+            } else { t.vt.scroll(.Delta(0 - n)); t.look() }
+        }
+        _ => ()
+    }
+}
+
+// ---- The pointer ----
+
+/// The program asked for the mouse; shift, or option on a Mac, selects anyway.
+fn Term.wants_mouse(t: Term, m: ui.Mods, mac: bool) -> bool { t.live && !(t.vt.modes().mouse_tracking is .None) && !(if mac { m.opt } else { m.shift }) }
+
+/// The row on screen and the column, with its part, under a point.
+fn Term.cell(t: Term, x: f32, y: f32) -> (u64, f32) {
+    let row = std.num.min(std.num.max((y - PAD_Y) / t.grid.lh, 0.0f32).to_u64(), t.grid.rows - 1)
+    (row, std.num.min(std.num.max((x - PAD_X) / t.grid.cw, 0.0f32), t.grid.cols.to_f32()))
+}
+
+/// The first row on screen, counted from the oldest kept.
+fn Term.top(t: Term) -> u64 { t.vt.total_rows() - t.grid.rows - t.vt.viewport_offset() }
+
+fn Term.spot(t: Term, x: f32, y: f32) -> (u64, f32) { let (row, col) = t.cell(x, y); (t.top() + row, col) }
+
+fn Term.point(t: Term, b: vt.MouseButton, a: vt.MouseAction, e: ui.InputEvent, mut out: front.Out<TermMsg, TermJob>) {
+    let (row, col) = t.cell(e.x, e.y)
+    let col = std.num.min(col.to_u64(), t.grid.cols - 1)
+    t.send(t.vt.encode_mouse(vt.MouseEvent { button: b, action: a, mods: vt.KeyMods { shift: e.mods.shift, alt: e.mods.opt, ctrl: e.mods.ctrl }, col, row }).view_of(), mut out)
+}
+
+/// Selects the cells between two edges, the columns counted in halves; nothing between them, nothing selected.
+fn Term.pick(mut t: Term, r0: u64, c0: f32, r1: u64, c1: f32) {
+    let (a, b) = ((r0, c0.round().to_u64()), (r1, c1.round().to_u64()))
+    if a == b { t.vt.clear_selection(); return }
+    let back = b.0 < a.0 || b.0 == a.0 && b.1 < a.1
+    let (lo, hi) = if back { (b, a) } else { (a, b) }
+    let cols = t.grid.cols
+    let first = if lo.1 >= cols { vt.AbsPoint.new(lo.0 + 1, 0) } else { vt.AbsPoint.new(lo.0, lo.1) }
+    let last = if hi.1 == 0 { vt.AbsPoint.new(hi.0 - 1, cols - 1) } else { vt.AbsPoint.new(hi.0, hi.1 - 1) }
+    if last.abs_row < first.abs_row || last.abs_row == first.abs_row && last.col < first.col { t.vt.clear_selection(); return }
+    t.vt.set_selection(vt.Selection { anchor: first, focus: last, kind: .Char })
+}
+
+/// What stands in a cell of the screen; the second half of a wide sign is that sign.
+fn Term.sign(t: Term, row: u64, col: u64) -> str {
+    let c = t.vt.cell(row, col)
+    if c.width() is .WideTail && col > 0 { return t.sign(row, col - 1) }
+    let many = t.vt.grapheme_at(row, col)
+    if !many.is_empty() || c.codepoint() == 0 { return many }
+    let one = ""
+    one.push_scalar(c.codepoint())
+    one
+}
+
+/// The word or the line at a place on screen, as a range of columns over rows.
+fn Term.unit(t: Term, row: u64, col: f32, clicks: u32) -> ((u64, f32), (u64, f32)) {
+    if clicks == 1 { return ((row, col), (row, col)) }
+    if clicks == 3 {
+        let p = vt.AbsPoint.new(row, 0)
+        let screen = t.lines_of(vt.Selection { anchor: p, focus: p, kind: .Line })
+        return ((screen.0, 0.0), (screen.1, t.grid.cols.to_f32()))
+    }
+    let cells: Vec<str> = []
+    for i in 0..t.grid.cols { cells.push(t.sign(row - t.top(), i)) }
+    let (a, b) = word_at(cells, col.to_u64())
+    ((row, a.to_f32()), (row, b.to_f32()))
+}
+
+fn Term.lines_of(t: Term, s: vt.Selection) -> (u64, u64) { (if t.vt.is_alt_screen() { t.vt.alt.selection_line_range(s) } else { t.vt.primary.selection_line_range(s) }) ?? (s.anchor.abs_row, s.anchor.abs_row) }
+
+/// The word around a cell: up to a space, a bracket or a quote.
+fn word_at(cells: Vec<str>, i: u64) -> (u64, u64) {
+    if i >= cells.len() { return (i, i) }
+    let parts = is_break(cells[i])
+    let (a, b) = (i, i + 1)
+    while a > 0 && is_break(cells[a - 1]) == parts && (!parts || cells[a - 1] == cells[i]) { a -= 1 }
+    while b < cells.len() && is_break(cells[b]) == parts && (!parts || cells[b] == cells[i]) { b += 1 }
+    (a, b)
+}
+
+fn is_break(s: str) -> bool { s.is_empty() || " ()[]{}',\"`".contains(s) }
+
+fn Term.drag_to(mut t: Term, x: f32, y: f32) {
+    let .Pick { a, b, clicks } = t.press else { return }
+    // Beyond an edge it scrolls along.
+    if y < 0.0 { t.vt.scroll(.Delta(1)) } else if y > t.grid.h { t.vt.scroll(.Delta(-1)) }
+    let (row, col) = t.spot(x, y)
+    let (p, q) = t.unit(row, col, clicks)
+    if lies_before(p, a) { t.pick(b.0, b.1, p.0, p.1) } else { t.pick(a.0, a.1, if lies_before(q, b) { b.0 } else { q.0 }, if lies_before(q, b) { b.1 } else { q.1 }) }
+    t.look()
+}
+
+fn lies_before(a: (u64, f32), b: (u64, f32)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+
+// ---- The search ----
+
+fn Term.field_id(t: Term) -> ui.Id { t.bar.child("find-at").child("bar").child("find") }
+
+/// The shortcut: the search opens with what is selected, or with its last text, or takes the keys again.
+pub fn Term.find_open(mut t: Term, mut out: front.Out<TermMsg, TermJob>) {
+    let q = initial_query(t.vt.selected_text())
+    if !q.is_empty() { t.find.query = ui.TextField { value: q } }
+    t.find.open = true
+    t.find.query.select_all()
+    out.focus = .Some(t.field_id())
+    t.find_all(mut out)
+    if t.find.at.is_none() && !t.find.hits.is_empty() { t.show(0) }
+}
+
+/// Finds the matches again; the one shown is the one selected.
+fn Term.find_all(mut t: Term, mut out: front.Out<TermMsg, TermJob>) {
+    let _ = out
+    let q = t.find.query.value
+    t.find.hits = if q.is_empty() { [] } else if t.find.case { t.vt.find_all(q) } else if t.vt.is_alt_screen() { vt.search_find_all_icase(t.vt.alt, q) } else { vt.search_find_all_icase(t.vt.primary, q) }
+    let on = t.vt.selection()
+    t.find.at = if on is .Some(s) { t.find.hits.find_index({ h => h.abs_row == s.anchor.abs_row && h.start_col == s.anchor.col }) } else { .None }
+}
+
+/// Another text or case: the match at or after the one shown, else the first.
+fn Term.find_first(mut t: Term, mut out: front.Out<TermMsg, TermJob>) {
+    let from: (u64, u64) = if t.vt.selection() is .Some(s) { (s.anchor.abs_row, s.anchor.col) } else { (0, 0) }
+    t.vt.clear_selection()
+    t.find_all(mut out)
+    if t.find.hits.is_empty() { t.look(); return }
+    t.show(t.find.hits.find_index({ h => h.abs_row > from.0 || h.abs_row == from.0 && h.start_col >= from.1 }) ?? 0)
+}
+
+fn Term.step(mut t: Term, ahead: bool) {
+    let n = t.find.hits.len()
+    if n == 0 { return }
+    t.show(match t.find.at { .Some(i) => if ahead { (i + 1) % n } else { (i + n - 1) % n }, .None => if ahead { 0 } else { n - 1 } })
+}
+
+fn Term.show(mut t: Term, i: u64) {
+    let h = t.find.hits[i]
+    t.find.at = .Some(i)
+    t.vt.set_selection(vt.Selection { anchor: vt.AbsPoint.new(h.abs_row, h.start_col), focus: vt.AbsPoint.new(h.abs_row, std.num.max(h.end_col, 1) - 1), kind: .Char })
+    // In the middle, unless it is on screen already.
+    let top = t.top()
+    if h.abs_row < top || h.abs_row >= top + t.grid.rows {
+        let half = t.grid.rows / 2
+        let want = if h.abs_row > half { h.abs_row - half } else { 0 }
+        t.vt.scroll(.Delta(top.to_i64() - want.to_i64()))
+    }
+    t.look()
+}

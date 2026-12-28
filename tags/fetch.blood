@@ -1,0 +1,32 @@
+/// One file over HTTPS, from hosts the caller names.
+namespace tags
+
+/// The body of `url`, at most `cap` bytes, within `secs`. Redirects are followed only over HTTPS and to one of `hosts`.
+/// `proxy`: the one to go through, if any.
+pub fn fetch_https(url: str, hosts: Vec<str>, cap: u64, secs: u64, proxy: Option<kube.ClusterProxy> = .None) -> Vec<u8> needs { RegistryIo } fails { kube.Error } {
+    let at = Uri.parse(url) ?? fail kube.said("Not a URL: $url")
+    let until = kube.deadline_in(secs * 1000)
+    for _ in 0..MAX_REDIRECTS + 1 {
+        if !hosts.contains(at.authority) { fail kube.said("${host_of(at)} is not a host nauvi downloads this from") }
+        web_check(at, false)?
+        let w = web_open(RegistryHosts {}, until, proxy)
+        let got = try web_once(mut w, "GET", at, [], cap, until)
+        web_close(w)
+        let reply = match move got { .Ok(r) => r, .Err(e) => fail e }
+        if is_ok_status(reply.status) { return reply.body }
+        if reply.status < 300 || reply.status >= 400 { fail kube.said("${host_of(at)} answered with HTTP ${reply.status}") }
+        at = match resolve_location(at, reply_header(reply, "location") ?? "") {
+            .Some(u) => u.clone()
+            .None => fail kube.said("${host_of(at)} answered with a redirect nauvi cannot follow")
+        }
+    }
+    fail kube.said("${host_of(at)} redirected too many times")
+}
+
+/// Whether `remote` is an update for `current`. A stable version is not offered a pre-release; a pre-release is offered the next one
+/// and the final release. `None`: one of them is no version.
+pub fn is_newer(current: str, remote: str) -> Option<bool> {
+    let a = (try semver.Version.parse(current.strip_prefix("v") ?? current)).ok()?
+    let b = (try semver.Version.parse(remote.strip_prefix("v") ?? remote)).ok()?
+    .Some(b.cmp(a) == .Greater && (b.pre.is_empty() || !a.pre.is_empty()))
+}

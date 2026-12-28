@@ -1,0 +1,257 @@
+/// A log tab from its first line to its last: LogBuffer of logs.test.ts, logSearch.test.ts and the log*.spec.ts of the original.
+namespace dock
+
+fn an_out() -> front.Out<LogMsg, LogJob> { front.Out.new<LogMsg, LogJob>() }
+
+fn a_log() -> Log { Log { wire: "log/1/1", pod: .Some(a_pod("web-1")), container: "app", containers: [("init", true), ("app", false), ("sidecar", false)], ready: true, geo: Geo { h: 180.0 } } }
+
+fn read_all(texts: Vec<str>) -> Vec<Line> { texts.map({ x => Line.read(x, 0) }) }
+
+/// Sends a message, and answers the search it asks for as the job does.
+fn give(mut l: Log, move m: LogMsg) -> front.Out<LogMsg, LogJob> {
+    let o = an_out()
+    on_log(mut l, move m, front.Ctx {}, mut o)
+    let k: u64 = 0
+    while k < o.jobs.len() {
+        if o.jobs[k].job is .Search { gen, from, fresh, texts, query, except } {
+            let hits: Vec<Option<Vec<(u32, u32)>>> = texts.map({ t => find_hits(query, t) })
+            let hidden: Vec<bool> = if none(except) { [] } else { texts.map({ t => find_hits(except, t).is_some() }) }
+            on_log(mut l, .Found { gen, from, fresh, hits, hidden, slow: .No }, front.Ctx {}, mut o)
+        }
+        k += 1
+    }
+    o
+}
+
+fn lines(mut l: Log, texts: Vec<str>) { let _ = give(mut l, .Lines { lines: read_all(texts), tags: [], bytes: 0 }) }
+
+/// Types in the filter and lets the pause go by.
+fn look_for(mut l: Log, text: str) { l.filter = ui.TextField { value: text.clone() }; l.typed += 1; let n = l.typed; let _ = give(mut l, .Typed { n }) }
+fn leave_out(mut l: Log, text: str) { l.exclude = ui.TextField { value: text.clone() }; l.typed += 1; let n = l.typed; let _ = give(mut l, .Typed { n }) }
+
+fn seen_in(l: Log) -> Vec<str> { l.shown.map({ x => x.line.text.clone() }) }
+
+test "only the newest lines are kept, and their numbers go on" {
+    let l = a_log()
+    let many: Vec<str> = []
+    for i in 0..LOG_BUFFER_MAX + LOG_BUFFER_MAX / 10 { many.push("$i") }
+    lines(mut l, many)
+    assert l.count() == 55_000 && l.dropped == 0
+    lines(mut l, ["last"])
+    assert l.count() == LOG_BUFFER_MAX && l.dropped == 5_001 && l.lines[0].text == "5001" && l.lines[LOG_BUFFER_MAX - 1].text == "last"
+    assert l.shown.len() == LOG_BUFFER_MAX && l.shown[0].line.text == "5001" && l.index(l.shown[7].id) == .Some(7) && l.index(0).is_none()
+    // A search over what is kept, and over what comes later.
+    look_for(mut l, "5499")
+    assert seen_in(l).slice(0, 6) == ["5499", "15499", "25499", "35499", "45499", "54990"].to_vec() && seen_in(l).len() == 15
+    let had = l.matches.len()
+    lines(mut l, ["no", "x5499"])
+    assert l.matches.len() == had + 1 && l.count() == LOG_BUFFER_MAX + 2
+    let _ = give(mut l, .Clear)
+    assert l.count() == 0 && l.shown.is_empty()
+    lines(mut l, ["a 5499", "b"])
+    assert seen_in(l) == ["a 5499"].to_vec()
+}
+
+const LINES: [str; 10] = ["l1 GET /health 200", "l2 start", "l3 ERROR db timeout", "l4 retry", "l5 GET /health 200", "l6 idle", "l7 idle", "l8 idle", "l9 ERROR db down", "l10 GET /health 200"]
+
+/// The numbers of the lines that show.
+fn numbers(l: Log) -> str { base.join(l.shown.map({ x => if x.how is .Sep { "--" } else { std.text.split(x.line.text.clone(), " ")[0].clone() } }), " ").replace("l", "") }
+
+fn around(mut l: Log, n: u64) { l.pick = .Some(.Around); let _ = give(mut l, .Choose { i: place(AROUND[..], n) ?? 0 }) }
+
+test "exclude hides lines, with or without a filter, in either mode" {
+    let l = a_log()
+    lines(mut l, LINES[..].to_vec())
+    leave_out(mut l, "health")
+    assert numbers(l) == "2 3 4 6 7 8 9"
+    look_for(mut l, "l1")
+    assert l.shown.is_empty() && l.matches.is_empty()
+    look_for(mut l, "db")
+    assert numbers(l) == "3 9"
+    let _ = give(mut l, .Highlight)
+    assert numbers(l) == "2 3 4 6 7 8 9" && l.matches.len() == 2
+    lines(mut l, ["l11 GET /health 200", "l12 ERROR db again"])
+    assert l.shown.len() == 8 && l.matches.len() == 3
+    // Both boxes follow the two switches.
+    leave_out(mut l, "HEALTH")
+    assert l.shown.len() == 8
+    let _ = give(mut l, .Case)
+    assert l.shown.len() == 12
+    let _ = give(mut l, .Case)
+    let _ = give(mut l, .Regex)
+    leave_out(mut l, "idle|retry")
+    assert l.shown.len() == 8
+    leave_out(mut l, "(idle")
+    assert l.except_error.starts_with("Invalid exclude regex: ") && l.shown.len() == 8
+    leave_out(mut l, "")
+    assert l.except_error.is_empty() && l.shown.len() == 12
+}
+
+test "context around the matches, with -- between groups that are apart" {
+    let l = a_log()
+    lines(mut l, LINES[..].to_vec())
+    look_for(mut l, "ERROR")
+    assert numbers(l) == "3 9"
+    around(mut l, 1)
+    assert numbers(l) == "2 3 4 -- 8 9 10" && l.matches.len() == 2 && l.shown.filter({ x => x.how is .Context }).len() == 4
+    around(mut l, 2)
+    assert numbers(l) == "1 2 3 4 5 -- 7 8 9 10"
+    // Hidden lines are gone before the context is taken: grep -v, then -C.
+    leave_out(mut l, "health")
+    assert numbers(l) == "2 3 4 6 7 8 9" && l.options_set() == 2
+    leave_out(mut l, "")
+    around(mut l, 1)
+    for x in ["l11 ERROR mid", "l12 after", "l13 gone", "l14 before", "l15 ERROR late"] { lines(mut l, [x.clone()]) }
+    assert numbers(l) == "2 3 4 -- 8 9 10 11 12 -- 14 15"
+    let _ = give(mut l, .Highlight)
+    assert l.shown.len() == 15 && !l.shown.any({ x => x.how is .Context })
+}
+
+test "only warnings and errors" {
+    let l = a_log()
+    lines(mut l, ["{\"level\":\"info\"}", "{\"level\":\"error\"}", "level=warn x", "plain"])
+    let _ = give(mut l, .WarnOnly)
+    assert l.shown.len() == 2 && l.options_set() == 1
+    lines(mut l, ["{\"level\":\"debug\"}", "{\"severity\":\"ERROR\"}"])
+    assert l.shown.len() == 3
+    let _ = give(mut l, .WarnOnly)
+    assert l.shown.len() == 6
+}
+
+test "at a match the view stays while the oldest lines go" {
+    let l = a_log()
+    let many: Vec<str> = []
+    for i in 0..54_000u64 { many.push(if i % 1000 == 0 { "line $i hit" } else { "line $i" }) }
+    lines(mut l, many)
+    let _ = give(mut l, .Highlight)
+    look_for(mut l, "hit")
+    assert l.matches.len() == 54
+    let _ = give(mut l, .Step { ahead: false })
+    let (id, y) = (l.current ?? 0, l.y)
+    let more: Vec<str> = []
+    for i in 54_000..56_000u64 { more.push(if i % 1000 == 0 { "line $i hit" } else { "line $i" }) }
+    lines(mut l, more)
+    let (a, b) = l.in_view()
+    assert l.matches.len() == 50 && l.current == .Some(id) && l.shown[l.index(id) ?? 0].line.text == "line 53000 hit" && l.shown[a].id <= id && id <= l.shown[b].id && l.y < y
+}
+
+test "a wrong regular expression says so and keeps the last good search" {
+    let l = a_log()
+    lines(mut l, ["GET 200", "GET 500"])
+    let _ = give(mut l, .Regex)
+    look_for(mut l, "5\\d\\d")
+    assert seen_in(l) == ["GET 500"].to_vec() && l.error.is_empty()
+    look_for(mut l, "(5")
+    assert l.error == "Invalid regex: missing )" && seen_in(l) == ["GET 500"].to_vec()
+    leave_out(mut l, "[")
+    assert l.except_error.starts_with("Invalid exclude regex: ")
+    // One that takes too long is given up, and all lines show again.
+    let o = an_out()
+    on_log(mut l, .Found { gen: l.gen, from: 0, fresh: true, hits: [], hidden: [], slow: .Query }, front.Ctx {}, mut o)
+    assert l.error == bits.SLOW && seen_in(l).len() == 2
+    // An answer to an older question changes nothing.
+    on_log(mut l, .Found { gen: 0, from: 0, fresh: true, hits: [], hidden: [], slow: .No }, front.Ctx {}, mut o)
+    assert seen_in(l).len() == 2
+}
+
+test "stepping goes round, and stops following" {
+    let l = a_log()
+    let many: Vec<str> = []
+    for i in 0..100u64 { many.push(if i % 40 == 0 { "hit $i" } else { "line $i" }) }
+    lines(mut l, many)
+    let _ = give(mut l, .Highlight)
+    look_for(mut l, "hit")
+    let _ = give(mut l, .Step { ahead: false })
+    let last = l.current
+    assert last.is_some() && !l.follow
+    let _ = give(mut l, .Step { ahead: true })
+    assert l.current == .Some(l.matches[0]) && l.current != last
+    let _ = give(mut l, .Step { ahead: false })
+    assert l.current == .Some(l.matches[2])
+}
+
+test "paused lines wait, and show on resume" {
+    let l = a_log()
+    lines(mut l, ["one"])
+    let _ = give(mut l, .Follow)
+    assert l.paused
+    lines(mut l, ["two"])
+    assert seen_in(l) == ["one"].to_vec() && l.count() == 2
+    let _ = give(mut l, .Follow)
+    assert !l.paused && l.follow && seen_in(l) == ["one", "two"].to_vec()
+    // Those of a tab that does not show wait too.
+    l.hidden = true
+    lines(mut l, ["three"])
+    assert seen_in(l).len() == 2
+    l.hidden = false
+    l.update(mut an_out())
+    assert seen_in(l).len() == 3
+}
+
+test "a run that ended is not followed and has an end; one that is gone has only a sentence" {
+    let l = a_log()
+    let o = give(mut l, .Previous)
+    assert l.previous && !l.follow && o.jobs.any({ j => j.stream == "lines" && j.job is .Follow { o, .. } && o.previous && o.container == "app" })
+    lines(mut l, ["FATAL"])
+    let _ = give(mut l, .Done)
+    assert seen_in(l) == ["FATAL", "[end of the previous run]"].to_vec()
+    let _ = give(mut l, .Previous)
+    let _ = give(mut l, .Previous)
+    let _ = give(mut l, .Failed { text: "gone" })
+    let _ = give(mut l, .Done)
+    assert seen_in(l) == ["gone"].to_vec()
+    let _ = give(mut l, .Previous)
+    assert !l.previous && l.follow
+    let _ = give(mut l, .Failed { text: "container not found" })
+    let _ = give(mut l, .Done)
+    assert seen_in(l) == ["container not found", "[stream ended]"].to_vec()
+}
+
+test "the containers offered, and what one asks for" {
+    let l = a_log()
+    assert l.choices(.Container) == ["All containers", "init (init)", "app", "sidecar"].to_vec() && l.picked(.Container) == 2
+    l.pick = .Some(.Container)
+    let o = give(mut l, .Choose { i: 0 })
+    assert l.all() && o.jobs.any({ j => j.job is .Follow { all, o, .. } && all && o.container.is_empty() && o.tail_lines == .Some(200) })
+    let _ = give(mut l, .Lines { lines: [Line.read("GET /healthz 200", 1), Line.read("synced", 2)], tags: [("web-1", "app"), ("web-1", "sidecar")], bytes: 0 })
+    assert l.label(1).0 == "[app]" && l.label(2).0 == "[sidecar]"
+    // The filter finds the container too.
+    look_for(mut l, "sidecar")
+    assert seen_in(l) == ["synced"].to_vec()
+    let one = Log { containers: [("app", false)], ..a_log() }
+    assert one.choices(.Container) == ["app"].to_vec()
+    // The panel may ask for one before the pod was read, or for one that is not there.
+    let new = Log { wire: "w", pod: .Some(a_pod("web-1")), asked: .Some(("sidecar", true)) }
+    let _ = give(mut new, .Opened { containers: [("app", false), ("sidecar", false)] })
+    assert new.container == "sidecar" && new.previous
+    let gone = Log { wire: "w", pod: .Some(a_pod("web-1")), asked: .Some(("old", false)) }
+    let _ = give(mut gone, .Opened { containers: [("app", false)] })
+    assert gone.container == "app"
+}
+
+test "a workload's pods start and end" {
+    let l = Log { wire: "w", workload: .Some(a_deploy("Deployment")), ready: true }
+    let _ = give(mut l, .Pod { pod: "web-2", container: "app", live: true, text: "+ web-2/app started", bad: false })
+    let _ = give(mut l, .Pod { pod: "web-1", container: "app", live: true, text: "+ web-1/app started", bad: false })
+    let _ = give(mut l, .Pod { pod: "web-2", container: "app", live: false, text: "- web-2/app pod deleted", bad: false })
+    assert l.choices(.Pod) == ["All pods (2)", "web-1", "web-2 (ended)"].to_vec() && l.choices(.Container) == ["All containers", "app"].to_vec()
+    let _ = give(mut l, .Lines { lines: [Line.read("a", 1), Line.read("b", 2)], tags: [("web-1", "app"), ("web-2", "app")], bytes: 0 })
+    l.pick = .Some(.Pod)
+    let _ = give(mut l, .Choose { i: 1 })
+    assert seen_in(l) == ["a"].to_vec()
+}
+
+test "the text saved: what shows if something narrows it, with its header" {
+    let l = a_log()
+    lines(mut l, ["\x1b[31mERROR\x1b[0m x", "ok"])
+    let o = give(mut l, .Download)
+    assert o.jobs[0].job is .Save { name, text } && name.starts_with("web-1_app_") && name.ends_with(".log") && text.ends_with("\n\x1b[31mERROR\x1b[0m x\nok\n") && text.contains("# Lines:      2\n")
+    // Text typed a moment ago counts: it is searched first.
+    l.filter = ui.TextField { value: "ok" }
+    let o = give(mut l, .Download)
+    assert o.jobs[0].job is .Search { .. } && o.jobs[1].job is .Save { text, .. } && !text.contains("ERROR") && text.contains("# Lines:      1 of 2")
+}
+
+test "a file name is only a name" {
+    for (name, want) in [("web-1_app.log", "web-1_app.log"), ("evil.desktop", "evil.desktop.log"), ("../../.bashrc", "log.._.._.bashrc.log"), ("", "log.log"), ("é ü/a", "____a.log"), (".log", "log.log")] { assert log_file_name(name) == want }
+}

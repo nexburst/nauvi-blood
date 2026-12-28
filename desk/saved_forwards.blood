@@ -54,3 +54,22 @@ pub fn matching_forward(saved: Vec<SavedForward>, target: shell.ForwardTarget, r
     let local = local_port_text(local)
     saved.find({ f => f.target == target && f.remote == remote && f.local_port == local })
 }
+
+/// Keeps `f` for the context `ctx`, a new one under an id that no start of the app had before. The file follows. Every window is
+/// told `Event.Settings`.
+pub fn Desk.keep_forward(d: Desk, ctx: str, f: SavedForward) -> SavedForward needs { std.sys.Clock } fails { kube.Error } {
+    let id = d.new_id("fwd-${std.sys.Clock.wall().ns / 1_000_000}")
+    let got = d.settings.with { mut k =>
+        let got = try k.now.keep_forward(ctx, f, id)
+        if got is .Ok(_) { k.changes = k.changes + 1 }
+        got
+    }
+    got?
+}
+
+pub fn Desk.drop_forward(d: Desk, ctx: str, id: str) {
+    d.settings.with { mut k =>
+        k.now.drop_forward(ctx, id)
+        k.changes = k.changes + 1
+    }
+}

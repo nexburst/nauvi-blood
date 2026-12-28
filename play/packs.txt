@@ -1,0 +1,71 @@
+# Helm releases, on the kind cluster, up to the dry run of an upgrade: nothing is changed there. The charts are in packs-charts.txt.
+# It needs a release nbh-packs/web with two revisions of scripts/test-cluster/charts/demo-chart (of the original), and a scratch
+# helm configuration whose repository "example" serves that chart from 127.0.0.1:
+#   helm package -d REPO CHART; helm repo index REPO; python3 -m http.server 18231 --bind 127.0.0.1 -d REPO
+#   export HELM_CONFIG_HOME=/some/scratch/config HELM_CACHE_HOME=/some/scratch/cache HELM_DATA_HOME=/some/scratch/data
+#   helm repo add example http://127.0.0.1:18231
+#   helm --kubeconfig KIND install web example/demo-chart -n nbh-packs --create-namespace; helm --kubeconfig KIND upgrade web example/demo-chart -n nbh-packs --set greeting=bye
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/packs.txt
+size 1280 800
+wait 1200
+quiet
+key cmd+k
+text Helm releases
+quiet
+key enter
+wait 1500
+quiet
+shot target/play/packs-01-releases.png
+click 544 66
+text zzz
+wait 300
+quiet
+shot target/play/packs-02-none.png
+key cmd+a
+key backspace
+wait 300
+quiet
+# A release: what it is, its values, manifest, history with the changes, resources.
+tap root/page/main/sheet/view/part/packs/releases/rows/nbh-packs_web
+wait 800
+quiet
+shot target/play/packs-03-release.png
+key cmd+2
+wait 300
+quiet
+shot target/play/packs-04-values.png
+key cmd+3
+wait 300
+quiet
+shot target/play/packs-05-manifest.png
+key cmd+4
+wait 800
+quiet
+shot target/play/packs-06-history.png
+key cmd+5
+wait 300
+quiet
+shot target/play/packs-07-resources.png
+# The questions: a rollback, an uninstall that wants the name typed, an upgrade with its dry run.
+tap root/page/main/part/packs/release/in/bar/do/rollback
+wait 500
+quiet
+shot target/play/packs-08-rollback.png
+key escape
+quiet
+tap root/page/main/part/packs/release/in/bar/do/uninstall
+wait 300
+quiet
+shot target/play/packs-09-uninstall.png
+key escape
+quiet
+tap root/page/main/part/packs/release/in/bar/do/upgrade
+wait 1500
+quiet
+shot target/play/packs-10-upgrade.png
+tap root/part/packs/deploy/place/dialog/buttons/preview
+wait 2500
+quiet
+shot target/play/packs-11-upgrade-dry-run.png
+key escape
+quiet

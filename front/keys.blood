@@ -142,13 +142,15 @@ pub fn Key.input(k: Key, mac: bool) -> (ui.KeyIn, ui.Mods) {
 }
 
 /// Declares every shortcut on the root of the window. Fields and dialogs come first: what a focused field types never gets here.
-pub fn bind_keys<Msg>(mut v: ui.View<Msg>, k9s: bool, send: (Command, u64) -> Msg) {
+/// `held`: a control has the keyboard, and Enter and Space press it.
+pub fn bind_keys<Msg>(mut v: ui.View<Msg>, k9s: bool, held: bool, send: (Command, u64) -> Msg) {
     let mac = on_mac()
     for b in keymap() {
         for i in 0..b.keys.len() {
             let k = b.keys[i].clone()
             if k.live(mac, k9s) && k.key != "ContextMenu" {
                 let (key, mods) = k.input(mac)
+                if held && (key == .Enter || key == .Space) && mods == (ui.Mods {}) { continue }
                 v.key(key, mods, send(b.command, i))
                 // Signs such as `?` and `:` are typed with shift on many keyboards.
                 if !k.shift && k.key.len() == 1 && !k.cmd && !k.ctrl && !k.alt && !is_word(k.key) && k.key != " " {

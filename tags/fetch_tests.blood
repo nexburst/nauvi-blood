@@ -1,0 +1,22 @@
+namespace tags
+
+test "a newer release is one, a pre-release only for a pre-release" {
+    for (a, b, want) in [("0.5.0", "0.5.1", true), ("0.5.0", "0.5.0", false), ("0.5.0", "0.4.9", false), ("0.5.0", "0.6.0-1", false), ("0.6.0-1", "0.6.0-2", true), ("0.6.0-1", "0.6.0", true), ("0.5.0", "v0.10.0", true)] {
+        assert is_newer(a, b) == .Some(want)
+    }
+    assert is_newer("0.5.0", "soon").is_none()
+}
+
+test "a file is only fetched over https from the hosts named" {
+    provide { std.sys.Host } {
+    for url in ["http://dl.k8s.io/x", "https://evil.example/x", "nonsense"] { assert (try fetch_https(url, ["dl.k8s.io"], 100, 1)).is_err() }
+    }
+}
+
+test "a file fetched through a proxy asks the proxy, and an answer that refuses keeps its password out of the message" {
+    provide { std.sys.Host } {
+        let p = kube.ClusterProxy { url: kube.ProxyUrl.parse("http://someone:hush@127.0.0.1:1")? }
+        let said = match try fetch_https("https://dl.k8s.io/x", ["dl.k8s.io"], 100, 2, .Some(p)) { .Ok(_) => "fetched", .Err(e) => e.message() }
+        assert said.starts_with("Cannot reach dl.k8s.io") && said.contains("tunnel") && !said.contains("hush")
+    }
+}

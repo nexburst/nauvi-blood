@@ -15,7 +15,13 @@ Package {
         Dep { name: "images", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
         Dep { name: "tags", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
         Dep { name: "helm", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "bits", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "code", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
         Dep { name: "look" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "vt" }
+        Dep { name: "pty", allow_ffi: true }
     ]
+    // Only so that the tests may provide the pty of the package `pty`.
+    ffi: Ffi { symbols: ["blood_pty_*"] }
 }

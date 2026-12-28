@@ -1,0 +1,400 @@
+/// The Overview tab: what the object is, how it does, what belongs to it, what happened to it.
+namespace panel
+
+fn notices(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    if c.ai_shown is .Some(a) && a.same(t) {
+        v.row("by-ai", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(PAD, 5.0), style: v.style(ui.Style.plain().with_bg(look.mix(th.accent, 0.07, th.bg_raised))) }) { mut v =>
+            v.text("t", "Opened by Ask AI", v.style(look.ink(look.SM, look.REGULAR, th.muted)))
+            v.describe_live_polite()
+            if c.can_back { link(mut v, th, "back", "Back", "", "", look.SM, .Back) }
+        }
+        look.rule(mut v, "by-ai-line", th.border, true)
+    }
+    if !c.verdict.is_empty() && !s.deleted {
+        v.row("verdict", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 7.0), style: v.style(ui.Style.plain().with_bg(look.mix(th.red, 0.08, th.bg_raised))) }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(th.red), radius: 3.5, ..ui.Style.plain() }) })
+            para(mut v, "t", c.verdict, look.BASE, look.SEMIBOLD, th.red, w - 2.0 * PAD - 15.0)
+        }
+        look.rule(mut v, "verdict-line", th.border, true)
+    }
+    let kind = t.kind.kind.clone()
+    let say = if s.deleted && s.info.is_none() { "This $kind was deleted. There is nothing left to show." } else if s.deleted { "This $kind was deleted. Showing its last known state." } else if s.info.is_some() { s.watch_error.clone() } else { "" }
+    if !say.is_empty() {
+        v.col("notice", ui.Box { h: .Hug, pad: ui.Insets.xy(PAD, 8.0) }) { mut v => para(mut v, "t", say, look.SM, if s.deleted { look.SEMIBOLD } else { look.REGULAR }, if s.deleted { th.red } else { th.amber }, w - 2.0 * PAD) }
+        look.rule(mut v, "notice-line", th.border, true)
+    }
+}
+
+fn overview(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    let Some(d) = s.info else {
+        if s.deleted { return }
+        if s.load_error.is_empty() { para(mut v, "loading", "Loading…", look.BASE, look.REGULAR, th.muted, w) } else {
+            para(mut v, "error", "Could not load ${if t.is_pod() { "pod " } else { "" }}details: ${s.load_error}", look.BASE, look.REGULAR, th.error_text, w)
+        }
+        return
+    }
+    if t.is_pod() {
+        let p = d.pod
+        if s.why is .Some(x) { pod_why_box(s, x, d, c, mut v, w) }
+        meta(s, d, c, mut v, w)
+        usage(s, t, c, mut v, w)
+        h3(mut v, th, "containers", "Containers", "")
+        if p.containers.is_empty() { muted(mut v, th, "no-containers", "No containers.", w) }
+        for x in p.containers { container_card(s, x, c, mut v, w) }
+        if s.why.is_some() { events(s, c, mut v, w) }
+        related_groups(s, c, mut v, w)
+        conditions(d, th, mut v, w)
+        if s.why.is_none() { events(s, c, mut v, w) }
+        return
+    }
+    if s.around.data is .Some(r) { if !r.summary.is_empty() || !r.facts.is_empty() || !r.groups.is_empty() { bits.kind_summary(mut v, th, r, s.around.asking, .Related) } }
+    meta(s, d, c, mut v, w)
+    if has_usage(t.kind) { usage(s, t, c, mut v, w) }
+    if has_template(t.kind) { workload_images(s, c, mut v, w) }
+    if t.kind.is("", "Service") { service_ports(s, t, c, mut v, w) }
+    if has_data(t.kind) { data_view(s, t, c, mut v, w) }
+    related_groups(s, c, mut v, w)
+    conditions(d, th, mut v, w)
+    events(s, c, mut v, w)
+}
+
+// ---- What it is ----
+
+fn meta(s: State, d: res.ResourceDetail, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    v.col("meta", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        pair(mut v, t, "kind", "Kind", look.BASE, 90.0, 12.0, w) { mut v, w => flow(mut v, "t", [base_bit("${d.kind} ", t.text), base_bit("(${d.api_version})", t.muted)], w, 0) }
+        meta_token(mut v, t, "Name", d.name, w)
+        if !d.ns.is_empty() { meta_token(mut v, t, "Namespace", d.ns, w) }
+        pair(mut v, t, "age", "Age", look.BASE, 90.0, 12.0, w) { mut v, w =>
+            let age = bits.age(d.created, c.now_ms)
+            if age.is_empty() { age = d.age.clone() }
+            let made = if d.created > 0 { " (${bits.date_time(c, d.created * 1000)})" } else { "" }
+            flow(mut v, "t", [base_bit(if age.is_empty() { "—" } else { age }, t.text), base_bit(made, t.muted)], w, 0)
+        }
+        if d.kind == "Pod" && d.api_version == "v1" {
+            let p = d.pod
+            pair(mut v, t, "phase", "Phase", look.BASE, 90.0, 12.0, w) { mut v, w =>
+                let ink = if !c.verdict.is_empty() { t.amber } else { bits.phase_color(p.phase, t) ?? t.text }
+                flow(mut v, "t", [base_bit(p.phase, ink), base_bit(if p.reason.is_empty() { "" } else { " (${p.reason})" }, t.muted)], w, 0)
+            }
+            if !p.message.is_empty() { meta_text(mut v, t, "Message", p.message, w) }
+            meta_token(mut v, t, "Node", p.node, w)
+            meta_text(mut v, t, "Pod IPs", base.join(p.pod_ips, ", "), w)
+            if !p.host_ip.is_empty() { meta_token(mut v, t, "Host IP", p.host_ip, w) }
+            meta_text(mut v, t, "QoS", p.qos_class, w)
+            if !p.priority_class.is_empty() { meta_token(mut v, t, "Priority", p.priority_class, w) }
+            meta_token(mut v, t, "Service acct", p.service_account, w)
+        }
+        pair(mut v, t, "uid", "UID", look.BASE, 90.0, 12.0, w) { mut v, w => token(mut v, "t", d.uid, d.uid, look.SM, ui.FACE_MONO, t.text, w) }
+    }
+    if !d.owners.is_empty() {
+        h3(mut v, t, "owned", "Owned by", "")
+        for i in 0..d.owners.len() {
+            let o = d.owners[i].clone()
+            v.row("owner$i", ui.Box { h: .Hug, align: .Center, gap: 4.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                if c.kind_of(o.api_version, o.kind) is .Some(k) {
+                    // Owners live in the object's namespace, or in none.
+                    let to = front.Target { kind: k.resource.clone(), ns: if k.resource.namespaced { d.ns.clone() } else { "" }, name: o.name.clone() }
+                    link(mut v, t, "to", look.cut(mut v, "${o.kind}/${base.single_line(o.name)}", w - 80.0, ui.Font.sized(look.BASE, look.REGULAR)), "", "", look.BASE, .Open { t: to })
+                } else { token(mut v, "to", "${o.kind}/${o.name}", "", look.BASE, look.REGULAR, t.text, w - 80.0) }
+                if o.controller { v.text("c", "(controller)", v.style(look.ink(look.BASE, look.REGULAR, t.muted))) }
+            }
+        }
+    }
+    if !d.labels.items.is_empty() {
+        h3(mut v, t, "labels", "Labels", "")
+        chips(mut v, t, "label-list", d.labels.items.map({ x => "${x.0}=${x.1}" }), w)
+    }
+    if !d.annotations.items.is_empty() {
+        let open = s.unfolded.contains("annotations")
+        gap(mut v, "notes-gap", 12.0)
+        fold(mut v, t, "notes", "Annotations (${d.annotations.items.len()})", open, look.BASE, .Fold { key: "annotations" })
+        if open {
+            gap(mut v, "notes-top", 8.0)
+            for i in 0..d.annotations.items.len() {
+                let (k, x) = d.annotations.items[i].clone()
+                v.col("note$i", ui.Box { h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    muted(mut v, t, "k", k, w)
+                    if k == LAST_APPLIED { last_applied(s, x, t, mut v, w) } else { annotation(mut v, t, x, w) }
+                }
+            }
+        }
+    }
+    if !d.finalizers.is_empty() {
+        h3(mut v, t, "finalizers", "Finalizers", "")
+        chips(mut v, t, "finalizer-list", d.finalizers, w)
+    }
+}
+
+fn base_bit(s: str, ink: ui.Color) -> Bit { Bit { s: s.clone(), ink, size: look.BASE } }
+
+fn meta_token(mut v: ui.View<Msg>, t: look.Theme, label: str, value: str, w: f32) {
+    pair(mut v, t, label, label, look.BASE, 90.0, 12.0, w) { mut v, w => token(mut v, "t", if value.is_empty() { "—" } else { value.clone() }, value, look.BASE, look.REGULAR, t.text, w) }
+}
+
+fn meta_text(mut v: ui.View<Msg>, t: look.Theme, label: str, value: str, w: f32) {
+    pair(mut v, t, label, label, look.BASE, 90.0, 12.0, w) { mut v, w => para(mut v, "t", if value.is_empty() { "—" } else { value.clone() }, look.BASE, look.REGULAR, t.text, w) }
+}
+
+/// The value of an annotation: six lines, more of it scrolls.
+fn annotation(mut v: ui.View<Msg>, t: look.Theme, s: str, w: f32) {
+    let list: Vec<Bit> = [Bit { s: s.clone(), ink: t.text, face: ui.FACE_MONO }]
+    let lines = wrapped(mut v, list, w)
+    if lines.len() <= 5 { flow_lines(mut v, "v", list, lines, w, 0); return }
+    v.scroll("v", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 72.0 } }) { mut v => flow_lines(mut v, "t", list, lines, w, 0) }
+}
+
+/// kubectl's copy of the object: it repeats all of it, so it is folded away.
+fn last_applied(s: State, value: str, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let open = s.unfolded.contains("last-applied")
+    v.row("last", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("t", "last-applied-configuration · ${applied_size(value)} ·", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        link(mut v, t, "show", if open { "Hide" } else { "Show" }, "", "", look.SM, .Fold { key: "last-applied" })
+    }
+    if !open { return }
+    if value.contains(res.MASK) { gap(mut v, "g", 4.0); muted(mut v, t, "hidden", "Values that look like secrets are hidden (••••).", w) }
+    let text = value.clone()
+    if (try base.Json.parse_text(value)) is .Ok(j) { text = res.pretty_json(j, j.root()) }
+    gap(mut v, "g2", 4.0)
+    let lines: Vec<str> = []
+    let wide: f32 = 0.0
+    let font = ui.Font.sized(look.SM, ui.FACE_MONO)
+    for l in text.lines() { lines.push(l.clone()); wide = std.num.max(wide, v.measure_text(l, font)) }
+    let line = line_of(look.SM)
+    let tall = lines.len().to_f32() * line + 14.0
+    v.scroll("json", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: std.num.min(tall, 240.0) }, pad: ui.Insets.xy(9.0, 7.0), style: v.style(code_frame(t, t.bg_hover, 4.0)) }) { mut v =>
+        v.col("all", ui.Box { w: .Fixed { pt: std.num.max(wide, w - 18.0) }, h: .Hug }) { mut v =>
+            for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: line }, align: .Center }) { mut v => v.text("t", lines[i], v.style(look.ink(look.SM, ui.FACE_MONO, t.text))) } }
+        }
+    }
+}
+
+// ---- Tables ----
+
+/// How wide the columns of a small table are: as wide as what is in them. What is left goes to all of them, as a browser does it.
+fn table_widths(mut v: ui.View<Msg>, head: Vec<str>, rows: Vec<Vec<str>>, w: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let all: f32 = 0.0
+    for i in 0..head.len() {
+        let x = v.measure_text(head[i], ui.Font.sized(look.SM, look.MEDIUM))
+        for r in rows { if i < r.len() { x = std.num.max(x, v.measure_text(base.single_line(r[i]), ui.Font.sized(look.SM, look.REGULAR))) } }
+        out.push((x + 20.0).ceil())
+        all = all + out[i]
+    }
+    if all < w { for i in 0..out.len() { out[i] = out[i] + (w - all) * out[i] / all } }
+    out
+}
+
+fn table_head(mut v: ui.View<Msg>, t: look.Theme, head: Vec<str>, widths: Vec<f32>) {
+    v.row("head", ui.Box { h: .Fixed { pt: 31.0 }, align: .Center }) { mut v =>
+        for i in 0..head.len() { v.row_ix(i, ui.Box { w: .Fixed { pt: widths[i] }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", head[i], v.style(look.ink(look.SM, look.MEDIUM, t.muted))) } }
+    }
+    look.rule(mut v, "head-line", t.border, true)
+}
+
+/// A box for a table that may be wider than the panel: then it scrolls sideways.
+fn wide_box(mut v: ui.View<Msg>, key: str, widths: Vec<f32>, tall: f32, w: f32, body: (mut ui.View<Msg>) -> ()) {
+    let all: f32 = 0.0
+    for x in widths { all = all + x }
+    if all <= w + 1.0 { v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v => body(mut v) }; return }
+    v.scroll(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: tall + 8.0 } }) { mut v => v.col("wide", ui.Box { w: .Fixed { pt: all }, h: .Hug }) { mut v => body(mut v) } }
+}
+
+fn related_groups(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let Some(r) = s.around.data else {
+        if !s.around.error.is_empty() { wrong(mut v, t, "related-error", "Could not load related objects: ${s.around.error}", w) }
+        return
+    }
+    for n in 0..r.groups.len() {
+        let g = r.groups[n].clone()
+        h3(mut v, t, "group$n", g.title, if g.error.is_empty() { "(${g.items.len()})" } else { "" })
+        if !g.error.is_empty() { wrong(mut v, t, "why$n", g.error, w); continue }
+        if g.items.is_empty() { muted(mut v, t, "none$n", "None.", w); continue }
+        let kind: Option<res.ResourceKind> = if is_object_group(g) { c.kind_of(g.api_version, g.kind) } else { .None }
+        let widths = table_widths(mut v, g.columns, g.items.map({ i => i.cells.clone() }), w)
+        let tall = 32.0 + 32.0 * g.items.len().to_f32()
+        wide_box(mut v, "table$n", widths, tall, w) { mut v =>
+            table_head(mut v, t, g.columns, widths)
+            for i in 0..g.items.len() {
+                let item = g.items[i].clone()
+                let st = ui.Style { hover_bg: if kind.is_some() { .Some(t.bg_hover) } else { .None }, ..ui.Style.plain() }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 31.0 }, align: .Center, style: v.style(st) }) { mut v =>
+                    if kind is .Some(k) {
+                        v.on_click(.Open { t: front.Target { kind: k.resource.clone(), ns: if k.resource.namespaced { item.ns.clone() } else { "" }, name: item.name.clone() } })
+                        v.describe_pane_title("Open ${g.kind} ${item.name}")
+                        look.tip(mut v, "Open ${g.kind} ${item.name}")
+                    }
+                    for x in 0..item.cells.len() {
+                        let ink = if kind.is_some() && x == g.name_column.to_u64() { t.accent } else { related_color(if x < g.columns.len() { g.columns[x] } else { "" }, item.cells[x], t) ?? t.text }
+                        v.row("c$x", ui.Box { w: .Fixed { pt: if x < widths.len() { widths[x] } else { 80.0 } }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            v.text("t", base.single_line(item.cells[x]), v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(look.SM, look.REGULAR) }, color: .Some(ink), ..ui.Style.plain() }))
+                        }
+                    }
+                }
+                look.rule(mut v, "line$i", t.border, true)
+            }
+        }
+    }
+}
+
+fn conditions(d: res.ResourceDetail, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    if d.conditions.is_empty() { return }
+    h3(mut v, t, "conditions", "Conditions", "")
+    let head: Vec<str> = ["Type", "Status", "Reason", "Since"]
+    let rows = d.conditions.map({ x => { let r: Vec<str> = [x.kind.clone(), x.status.clone(), x.reason.clone(), x.age.clone()]; r } })
+    let widths = table_widths(mut v, head, rows, w)
+    wide_box(mut v, "condition-list", widths, 32.0 + 32.0 * rows.len().to_f32(), w) { mut v =>
+        table_head(mut v, t, head, widths)
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 31.0 }, align: .Center }) { mut v =>
+                look.tip(mut v, d.conditions[i].message)
+                for x in 0..4u64 {
+                    let ink = if x == 1 && rows[i][1] == "True" { t.green } else if x == 1 && rows[i][1] == "False" { t.amber } else { t.text }
+                    v.row("c$x", ui.Box { w: .Fixed { pt: widths[x] }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", base.single_line(rows[i][x]), v.style(look.ink(look.SM, look.REGULAR, ink))) }
+                }
+            }
+            look.rule(mut v, "line$i", t.border, true)
+        }
+    }
+}
+
+/// How many lines of an event's message show before "Show all".
+const EVENT_LINES: u64 = 6
+
+fn events(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    v.col("events", ui.Box { h: .Hug }) { mut v =>
+        h3(mut v, t, "h", "Events", "")
+        if s.events.is_empty() { muted(mut v, t, "none", "No events.", w); return }
+        let why = (w * 0.32).round()
+        let widths: Vec<f32> = [74.0, why, w - 74.0 - why]
+        table_head(mut v, t, ["Type", "Reason", "Message"], widths)
+        for i in 0..s.events.len() {
+            let x = s.events[i].clone()
+            v.row_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                v.col("type", ui.Box { w: .Fixed { pt: widths[0] }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", x.e.kind, v.style(look.ink(look.SM, look.REGULAR, if x.e.kind == "Warning" { t.amber } else { t.text }))) }
+                v.col("reason", ui.Box { w: .Fixed { pt: widths[1] }, h: .Hug, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    look.tip(mut v, x.e.reason)
+                    para(mut v, "t", x.reason, look.SM, look.REGULAR, t.text, widths[1] - 20.0)
+                    para(mut v, "seen", bits.event_times(x.e.count, x.e.time, c.now_ms, x.e.age), look.XS, look.REGULAR, t.muted, widths[1] - 20.0)
+                }
+                let w = widths[2] - 20.0
+                v.col("message", ui.Box { w: .Fixed { pt: widths[2] }, h: .Hug, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    if !x.summary.is_empty() { para(mut v, "sum", x.summary, look.SM, look.SEMIBOLD, t.text, w) }
+                    let key = "event ${x.e.kind} ${x.e.reason} ${x.e.message}"
+                    let open = s.unfolded.contains(key)
+                    let quiet = !x.summary.is_empty()
+                    let text: Vec<Bit> = [Bit { s: x.e.message.trim().clone(), ink: if quiet { t.muted } else { t.text }, size: if quiet { look.XS } else { look.SM } }]
+                    let lines = wrapped(mut v, text, w)
+                    let long = lines.len() > EVENT_LINES
+                    v.col("m", ui.Box { h: .Hug }) { mut v =>
+                        if long && !open { look.tip(mut v, x.e.message) }
+                        flow_lines(mut v, "t", text, lines, w, if open { 0 } else { EVENT_LINES })
+                    }
+                    if long { link(mut v, t, "more", if open { "Show less" } else { "Show all" }, "", "", look.XS, .Fold { key }) }
+                }
+            }
+            look.rule(mut v, "line$i", t.border, true)
+        }
+    }
+}
+
+// ---- Usage ----
+
+fn usage(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    if c.own().hide_metrics {
+        h3(mut v, th, "usage", "Usage", "")
+        v.row("hidden", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("t", "Metrics hidden for this cluster —", v.style(look.ink(look.SM, look.REGULAR, th.muted)))
+            link(mut v, th, "to", "Settings", "", "", look.SM, .MetricsSettings)
+        }
+        return
+    }
+    let node = t.kind.is("", "Node")
+    let empty = if s.usage.data is .Some(u) { u.history.samples.is_empty() } else { false }
+    v.row("usage", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 14.0, bottom: 8.0 } }) { mut v =>
+        v.text("t", "Usage", v.style(look.ink(look.BASE, look.BOLD, th.text)))
+        v.describe_heading()
+        if s.usage.data is .Some(u) {
+            if empty {
+                let subject = if t.is_pod() { "this pod" } else if node { "this node" } else { "the pods of this ${t.kind.kind}" }
+                token(mut v, "empty", "No usage data yet", "metrics-server has no sample for $subject, or is not installed.${if u.note.is_empty() { "" } else { "\n\n${u.note}" }}", look.SM, look.REGULAR, th.muted, w - 200.0)
+            }
+            v.space()
+            if !u.prometheus.is_empty() {
+                v.row("ranges", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                    let all: [insight.UsageRange; 4] = [.Live, .Hour, .SixHours, .Day]
+                    for r in all {
+                        let on = r == s.usage.range
+                        let name = if r == .Live { "Live" } else { r.label() }
+                        v.row(r.label(), ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(if on { th.accent } else { th.border }), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+                            v.on_click(.Range { r })
+                            v.describe_switch(on)
+                            v.describe_pane_title(name)
+                            look.tip(mut v, "Show the last $name")
+                            v.text("t", name, v.style(look.ink(look.XS, look.REGULAR, if on { th.text } else { th.muted })))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(u) = s.usage.data else {
+        muted(mut v, th, "usage-wait", if s.usage.error.is_empty() { "Loading…" } else { "Could not load usage: ${s.usage.error}" }, w)
+        gap(mut v, "usage-gap", 8.0)
+        return
+    }
+    if empty { return }
+    let (line, details) = u.source(c)
+    let open = s.unfolded.contains("usage")
+    v.row("source", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        token(mut v, "line", line, line, look.SM, look.REGULAR, th.muted, if details.is_empty() { w } else { w - 50.0 })
+        if !details.is_empty() { link(mut v, th, "details", "Details", "", "", look.SM, .Fold { key: "usage" }) }
+    }
+    if open {
+        for i in 0..details.len() { v.col("detail$i", ui.Box { h: .Hug, pad: ui.Insets { bottom: 4.0 } }) { mut v => muted(mut v, th, "t", details[i], w) } }
+        if !details.is_empty() { gap(mut v, "details-gap", 4.0) }
+    }
+    let name = if node { "node" } else if t.is_pod() { "pod" } else { "pods" }
+    let lines: Vec<bits.ChartLine> = [bits.ChartLine { name, samples: u.history.samples.clone() }]
+    // One container is the pod itself; more get a line each.
+    if u.history.containers.len() > 1 { for x in u.history.containers { lines.push(bits.ChartLine { name: x.name.clone(), samples: x.samples.clone() }) } }
+    bits.usage_chart(c, mut v, "cpu", "CPU", .Cpu, lines, bits.ref_lines(u.reference, .Cpu), w, 90.0)
+    bits.usage_chart(c, mut v, "memory", "Memory", .Memory, lines, bits.ref_lines(u.reference, .Memory), w, 90.0)
+}
+
+// ---- Ports ----
+
+/// The forward of this object's port that runs, if any.
+fn forward_of(t: front.Target, c: front.Ctx, port: str) -> Option<front.Forward> { mine(t, c).find({ f => f.remote == port }) }
+
+/// The port-forwards of this object that run.
+fn mine(t: front.Target, c: front.Ctx) -> Vec<front.Forward> { c.forwards.filter({ f => f.cluster == c.cluster && forward_to(f.target, t) }) }
+
+fn service_ports(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    h3(mut v, th, "ports", "Ports", "")
+    if !s.ports_error.is_empty() { wrong(mut v, th, "ports-error", "Could not load the ports: ${s.ports_error}", w); return }
+    let list = s.ports ?? []
+    if list.is_empty() { muted(mut v, th, "no-ports", "No ports.", w); return }
+    for i in 0..list.len() {
+        let p = list[i].clone()
+        v.row("port$i", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+            v.text("t", "${p.port}${if p.name.is_empty() { "" } else { "/${p.name}" }} → ${p.target_port}", v.style(look.ink(look.SM, ui.FACE_MONO, th.text)))
+            v.text("proto", p.protocol, v.style(look.ink(look.BASE, look.REGULAR, th.muted)))
+            v.space()
+            if forward_of(t, c, "${p.port}") is .Some(f) {
+                look.button(mut v, th, "open", f.url(), "", look.ButtonSpec {}, .Browse { url: f.url() })
+                v.describe_pane_title("Open ${f.url()}")
+            } else if p.protocol == "TCP" {
+                look.button(mut v, th, "forward", "Forward", "", look.ButtonSpec { disabled: s.deleted }, .Forward { port: "${p.port}", local: "" })
+                v.describe_pane_title("Forward port ${p.port}")
+            }
+        }
+    }
+}

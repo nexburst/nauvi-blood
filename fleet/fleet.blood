@@ -1,28 +1,276 @@
-/// The catalog of clusters: sources, checks, settings and dialogs of a cluster.
+/// The catalog of clusters: where they come from, which answer, and the settings of each. No login command of an added kubeconfig
+/// runs before the user allowed it.
 namespace fleet
 
-pub struct State {}
+/// Clusters checked at once.
+const CHECKS_AT_ONCE: u64 = 4
 
-pub enum Msg { Nothing }
+pub struct State {
+    /// The catalog is on screen.
+    open: bool = false
+    find: ui.TextField = ui.TextField {}
+    /// Lists the hidden clusters too.
+    with_hidden: bool = false
+    adding: bool = false
+    form: home.SourceForm = home.SourceForm {}
+    prompt: Option<Prompt> = .None
+    /// What went wrong with a source.
+    error: str = ""
+    /// The source to remove, before the user confirms it.
+    removing: Option<contexts.SourceInfo> = .None
+    menu: Option<Menu> = .None
+    /// The last check of each context; `None`: it runs.
+    checks: std.Map<str, Option<contexts.ContextCheck>> = std.Map.new()
+    /// Checks that wait, and whether the user asked for them.
+    queue: Vec<(str, bool)> = []
+    running: u64 = 0
+    /// Checked once the answer about their command is kept.
+    then: Vec<(str, bool)> = []
+    /// The contexts known so far: new ones are checked. `None`: none were read yet.
+    known: Option<Vec<str>> = .None
+    page: Option<Page> = .None
+}
 
-pub enum Job { Nothing }
+/// The question about login commands: `form` holds the source and its commands. `asked`: the context the user chose Check on
+/// (`""`: adding a source asked); only that one may send local files once they are allowed.
+pub struct Prompt { form: home.SourceForm, asked: str = "" }
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+pub enum Msg {
+    Find { change: ui.FieldChange }
+    FindNone
+    WithHidden
+    Add
+    Form { m: home.SourceMsg }
+    CheckAll
+    /// The user asks for a check of this one.
+    Check { id: str }
+    Commands { id: str, source: str, list: Vec<desk.ExecCommand> }
+    Checked { check: contexts.ContextCheck }
+    Pin { id: str }
+    Open { id: str }
+    NewWindow { id: str }
+    Settings { id: str }
+    Hide { id: str }
+    Unhide { id: str }
+    AskRemove { path: str }
+    Keep
+    Remove
+    Removed { error: str }
+    More { id: str, from: ui.Id }
+    MenuStep { by: i64 }
+    MenuPick { i: u64 }
+    MenuClose
+    Page { m: PageMsg }
+}
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub enum Job {
+    Form { j: home.SourceJob }
+    Commands { id: str, source: str }
+    Check { id: str, asked: bool }
+    Remove { path: str }
+    Proxy { id: str }
+    SetProxy { id: str, url: Option<str>, local: bool, ca: Option<str> }
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub fn run(move job: Job, d: desk.Desk, _at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Form { j } => home.source_run(move j, d, { move m => say(.Form { m: move m }) })
+        .Commands { id, source } => say(.Commands { list: d.exec_commands(source), id, source })
+        .Check { id, asked } => say(.Checked { check: d.check_context(id, asked) })
+        .Remove { path } => say(.Removed { error: if (try d.remove_source(path)) is .Err(e) { e.message() } else { "" } })
+        .Proxy { id } => match (try d.proxy(id)) {
+            .Ok(info) => say(.Page { m: .Proxy { id, info, saved: false } })
+            .Err(e) => say(.Page { m: .ProxyFailed { id, error: e.message() } })
+        }
+        .SetProxy { id, url, local, ca } => match (try d.set_proxy(id, url, local, ca)) {
+            .Ok(info) => say(.Page { m: .Proxy { id, info, saved: true } })
+            .Err(e) => say(.Page { m: .ProxyFailed { id, error: e.message() } })
+        }
+    }
+}
+
+/// A job of no cluster: it goes on whichever one is shown.
+fn go(mut out: front.Out<Msg, Job>, move job: Job) { out.keep(front.Started { cluster: .Some(""), job: move job }) }
+
+fn catalog_id() -> ui.Id { front.root().child("page").child("main").child("sheet").child("view").child("part").child("fleet").child("catalog").child("all") }
+
+fn State.check(mut s: State, ids: Vec<(str, bool)>, mut out: front.Out<Msg, Job>) {
+    for (id, asked) in ids { if !s.queue.any({ q => q.0 == id }) { s.queue.push((id.clone(), asked)) } }
+    s.pump(mut out)
+}
+
+fn State.pump(mut s: State, mut out: front.Out<Msg, Job>) {
+    while s.running < CHECKS_AT_ONCE && !s.queue.is_empty() {
+        let .Ok((id, asked)) = (try s.queue.remove(0)) else { return }
+        s.checks.insert(id.clone(), .None)
+        s.running = s.running + 1
+        go(mut out, .Check { id, asked })
+    }
+}
+
+fn unasked(ids: Vec<str>) -> Vec<(str, bool)> { ids.map({ id => (id.clone(), false) }) }
+
+fn State.ask(mut s: State, source: str, ask: Vec<desk.ExecCommand>, asked: str, mut out: front.Out<Msg, Job>) {
+    s.prompt = .Some(Prompt { form: home.SourceForm { source: source.clone(), ask: ask.clone(), ..home.SourceForm {} }, asked: asked.clone() })
+    // The safe answer has the keyboard: Enter never allows by accident.
+    out.focus = .Some(catalog_id().child("prompt").child("ask").child("buttons").child("no"))
+}
+
+fn State.form_focus(s: State, mut out: front.Out<Msg, Job>) {
+    let form = catalog_id().child("form").child("add")
+    out.focus = .Some(if s.form.paste { form.child("yaml").child("ed").child("ed").child("text") } else { form.child("path-field") })
+}
+
+fn State.on_form(mut s: State, move m: home.SourceMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match m {
+        .Cancel => { s.adding = false; s.form = home.SourceForm {}; return }
+        .Added { source, ask } => {
+            s.adding = false
+            s.form = home.SourceForm {}
+            out.want(.Contexts)
+            if !ask.is_empty() { s.ask(source, ask, "", mut out) }
+            return
+        }
+        .Failed { error } => s.error = error.clone()
+        .Add => s.error = ""
+        .Answer { .. } => {
+            let .Some(p) = std.mem.replace(mut s.prompt, .None) else { return }
+            s.then = []
+            for e in p.form.ask { for id in e.contexts { s.then.push((id.clone(), id == p.asked)) } }
+            // The form sends the answer, for the source and the commands it holds.
+            s.prompt = .None
+            let form = p.form.clone()
+            let o = front.Out.new<home.SourceMsg, home.SourceJob>()
+            form.on(move m, c, mut o)
+            out.adopt("prompt", move o, { move m => .Form { m: move m } }, { move j => .Form { j: move j } })
+            return
+        }
+        .Answered { error } => {
+            let then = std.mem.replace(mut s.then, [])
+            // Refused: the check says so without running anything.
+            if error.is_empty() { s.check(then, mut out) } else { s.error = error.clone() }
+            return
+        }
+        _ => ()
+    }
+    let was = s.form.paste
+    let o = front.Out.new<home.SourceMsg, home.SourceJob>()
+    s.form.on(move m, c, mut o)
+    out.adopt("form", move o, { move m => .Form { m: move m } }, { move j => .Form { j: move j } })
+    if s.form.paste != was { s.form_focus(mut out) }
+}
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Find { change } => { let _ = s.find.apply_change(change) }
+        .FindNone => s.find.set("")
+        .WithHidden => s.with_hidden = !s.with_hidden
+        .Add => {
+            s.adding = !s.adding
+            if s.adding { s.form = home.SourceForm {}; s.form_focus(mut out) }
+        }
+        .Form { m } => s.on_form(move m, c, mut out)
+        .CheckAll => s.check(unasked(c.contexts.map({ x => x.name.clone() })), mut out)
+        .Check { id } => {
+            let .Some(x) = c.info(id) else { return }
+            if x.source.is_empty() || x.login_command.is_empty() { s.check([(id, true)], mut out) } else { go(mut out, .Commands { id, source: x.source.clone() }) }
+        }
+        .Commands { id, source, list } => {
+            let ask = commands_to_ask(list, [id.clone()])
+            if ask.is_empty() { s.check([(id, true)], mut out) } else { s.ask(source, ask, id, mut out) }
+        }
+        .Checked { check } => {
+            s.running = if s.running > 0 { s.running - 1 } else { 0 }
+            s.checks.insert(check.name.clone(), .Some(check.clone()))
+            s.pump(mut out)
+        }
+        .Pin { id } => out.want(.Settings { patch: desk.SettingsPatch { favourites: .Some(toggle_favourite(c.settings.favourites, id)), ..desk.SettingsPatch {} } })
+        .Open { id } => out.want(.Cluster { id, view: "" })
+        .NewWindow { id } => out.want(.NewWindow { id })
+        .Settings { id } => settings(mut s, id, c, mut out)
+        .Hide { id } => out.want(.Hide { id })
+        .Unhide { id } => out.want(.Settings { patch: desk.SettingsPatch { hidden_contexts: .Some(rail.set_hidden(c.settings.hidden_contexts, id, false)), ..desk.SettingsPatch {} } })
+        .AskRemove { path } => s.removing = if c.sources.find({ x => x.path == path }) is .Some(x) { .Some(x.clone()) } else { .None }
+        .Keep => s.removing = .None
+        .Remove => if s.removing is .Some(x) {
+            s.error = ""
+            go(mut out, .Remove { path: x.path.clone() })
+            s.removing = .None
+        }
+        .Removed { error } => if error.is_empty() { out.want(.Contexts) } else { s.error = move error }
+        .More { id, from } => {
+            // A click on the button of an open menu closes it.
+            if s.menu is .Some(m) && m.from == from { s.menu = .None } else {
+                s.menu = .Some(Menu { title: display_name(id, c.settings.context(id).display_name), items: s.actions(id, c), from })
+                out.want(.Watch { part: "fleet", ids: [from] })
+            }
+        }
+        .MenuStep { by } => if s.menu is .Some(m) {
+            let next = m.clone()
+            next.step(by)
+            s.menu = .Some(next)
+        }
+        .MenuPick { i } => {
+            let .Some(m) = std.mem.replace(mut s.menu, .None) else { return }
+            if !m.from.is_none() { out.focus = .Some(m.from) }
+            if i < m.items.len() && !m.items[i].off { on(mut s, m.items[i].act.clone(), c, mut out) }
+        }
+        .MenuClose => {
+            if s.menu is .Some(m) { out.focus = .Some(m.from) }
+            s.menu = .None
+        }
+        .Page { m } => s.on_page(move m, c, mut out)
+    }
+}
+
+/// What the menu of a row offers.
+fn State.actions(s: State, id: str, c: front.Ctx) -> Vec<Choice> {
+    let out: Vec<Choice> = [
+        Choice { label: "Open in new window", act: .NewWindow { id: id.clone() } }
+        Choice { label: "Check connection", act: .Check { id: id.clone() }, off: s.checks.lookup(id) is .Some(.None) }
+        Choice { label: "Settings…", act: .Settings { id: id.clone() } }
+    ]
+    if c.settings.hidden_contexts.contains(id) { out.push(Choice { label: "Unhide", act: .Unhide { id: id.clone() } }) } else {
+        let here = id == c.cluster
+        out.push(Choice { label: if here { "Hide… (shown here)" } else { "Hide…" }, act: .Hide { id: id.clone() }, off: here })
+    }
+    if c.info(id) is .Some(x) && !x.source.is_empty() { out.push(Choice { label: "Remove source…", act: .AskRemove { path: x.source.clone() }, danger: true }) }
+    out
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if e is .Contexts {
+        let ids = c.contexts.map({ x => x.name.clone() })
+        // Those a source brought in just now.
+        if s.known is .Some(known) { s.check(unasked(checked_on_open(c.contexts.filter({ x => !known.contains(x.name) }))), mut out) }
+        s.known = .Some(ids)
+    } else if s.known.is_none() && !c.contexts.is_empty() { s.known = .Some(c.contexts.map({ x => x.name.clone() })) }
+    let here = c.view == front.CATALOG && c.ready
+    if s.adding { code.tell(mut s.form.yaml, e, c) }
+    if s.open && !here {
+        // It starts from scratch next time; the checks and a question not answered stay.
+        s.open = false
+        s.find = ui.TextField {}
+        s.with_hidden = false
+        s.adding = false
+        s.removing = .None
+        s.menu = .None
+    }
+    if !here { return }
+    if !s.open {
+        s.open = true
+        s.check(unasked(checked_on_open(c.contexts)), mut out)
+    } else if !(e is .Contexts | .Settings | .View | .Cluster) { return }
+    out.want(.Count { text: count_text(c.contexts.len(), hidden_count(c)) })
+}
 
 pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
 
-/// Open the settings of a cluster.
-pub fn settings(mut _s: State, _id: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
-
-
 pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
-
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
 pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if s.page is .Some(p) { draw_page(p, c, mut v) }
+    if s.menu is .Some(m) { draw_menu(m, c, mut v) }
+}

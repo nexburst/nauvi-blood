@@ -1,0 +1,331 @@
+/// The status line: the cluster shown, how much is listed, the last twelve hours, when it was read, and what runs elsewhere.
+/// Under the problem pill: the pods it counts, and the watch log.
+namespace rail
+
+const WAKE_HOURS: u64 = 12
+
+/// The moment the wake line ends at: the last update, not the clock, so that it stands still between them.
+fn wake_now(c: front.Ctx) -> i64 { if c.watch.last_seen > 0 { c.watch.last_seen } else { c.now_ms } }
+
+/// How wide a cluster's label is in the footer.
+fn label_w(c: front.Ctx, id: str, mut v: ui.View<Msg>) -> f32 { v.measure_text(c.label(id), ui.Font.sized(look.XS, look.MONO)) + if bits.cluster_color(c, id).is_some() { 12.0 } else { 0.0 } }
+
+fn footer(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let mono = look.ink(look.XS, look.MONO, t.muted)
+    let version = c.versions.lookup(c.cluster) ?? ""
+    let time = bits.status_time(c)
+    let others: Vec<(str, Running)> = []
+    for (id, r) in running_by_cluster(c) { if id != c.cluster { others.push((id.clone(), r)) } }
+    // The wake line takes what the texts leave.
+    let left = c.w - 36.0 - v.measure_text(time, mono.font) - 16.0
+    if !c.cluster.is_empty() { left = left - label_w(c, c.cluster, mut v) - 16.0 - if version.is_empty() { 0.0 } else { v.measure_text(version, mono.font) + 6.0 } }
+    if !c.count.is_empty() { left = left - v.measure_text(c.count, mono.font) - 16.0 }
+    if !others.is_empty() {
+        left = left - v.measure_text("Also running:", mono.font) - 16.0
+        for (id, r) in others { left = left - 28.0 - label_w(c, id, mut v) - v.measure_text(r.short(), mono.font) }
+    }
+    v.col("bar", ui.Box { h: .Hug, style: v.style(ui.Style.plain().with_bg(t.bg_sunken)) }) { mut v =>
+        look.rule(mut v, "edge", t.border, true)
+        v.row("line", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 16.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            if !c.cluster.is_empty() {
+                v.row("here", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    bits.cluster_label(c, mut v, "label", c.cluster, "Shown: ${c.label(c.cluster)}", look.ink(look.XS, look.MONO, t.text))
+                    if !version.is_empty() {
+                        v.text("version", version, v.style(mono))
+                        look.tip(mut v, "Kubernetes version of the cluster")
+                    }
+                }
+            }
+            if !c.count.is_empty() {
+                v.text("count", c.count, v.style(mono))
+                v.describe_live_polite()
+            }
+            wake(s, c, std.num.max(180.0f32, left), mut v)
+            v.text("time", time, v.style(ui.Style { color: .Some(if c.status.ok is .Some(false) { t.amber } else { t.muted }), ..mono }))
+            if !others.is_empty() {
+                v.row("others", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("also", "Also running:", v.style(mono))
+                    for i in 0..others.len() {
+                        let (id, r) = others[i].clone()
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, gap: 4.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+                            bits.cluster_label(c, mut v, "label", id, "${r.text()} on ${c.label(id)}, not shown in this window", look.ink(look.XS, look.MONO, t.text))
+                            v.text("what", r.short(), v.style(mono))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Calm hours run level in teal, rough ones dip in amber, and every problem that cleared is a knot of brass where it happened.
+fn wake(s: State, c: front.Ctx, room: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let now = wake_now(c)
+    let hours = c.watch.recent_hours(now, WAKE_HOURS)
+    let knots = c.watch.recent_knots(now, WAKE_HOURS)
+    let rough = hours.filter({ h => h.1 is .Some(true) }).len()
+    let caption = "Problem pods, last ${WAKE_HOURS}h"
+    let w = room - 8.0 - v.measure_text(caption, ui.Font.sized(look.XS, look.REGULAR))
+    let cell = w / WAKE_HOURS.to_f32()
+    let at = (now - hours[0].0).to_f32() / (WAKE_HOURS.to_i64() * 3_600_000).to_f32()
+    v.stack("wake", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(.Wake)
+        v.describe_click_label("Problem pods, last $WAKE_HOURS hours: $rough hours with some, ${knots.len()} cleared. Open the watch log")
+        look.tip(mut v, "Problem pods on this cluster, the last $WAKE_HOURS hours:\nteal line: none\namber dip: some\nbrass diamond: a problem pod cleared\ngrey: the Overview was not open\nClick for the watch log.")
+        v.row("in", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("caption", caption, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+            v.stack("line", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 14.0 } }) { mut v =>
+                v.canvas_static("water", ui.Size { w, h: 14.0 }) { mut g =>
+                    for i in 0..hours.len() {
+                        let x = i.to_f32() * cell
+                        g.line(ui.canvas.Pt.new(x + 0.5, 0.0), ui.canvas.Pt.new(x + 0.5, 14.0), ui.canvas.StrokeStyle { width: 1.0, ink: t.border })
+                        let (y, high, ink): (f32, f32, ui.Color) = match hours[i].1 { .Some(true) => (11.0, 2.0, t.amber), .Some(false) => (6.5, 1.0, t.accent), .None => (6.5, 1.0, t.border) }
+                        g.line(ui.canvas.Pt.new(x + 1.0, y), ui.canvas.Pt.new(x + cell, y), ui.canvas.StrokeStyle { width: high, ink })
+                    }
+                    for (_, x) in knots {
+                        diamond(mut g, x * w, 6.5, 7.8, t.bg_sunken)
+                        diamond(mut g, x * w, 6.5, 4.95, t.brass)
+                    }
+                    let x = std.num.min(1.0f32, at) * w
+                    g.line(ui.canvas.Pt.new(x + 0.5, 1.0), ui.canvas.Pt.new(x + 0.5, 13.0), ui.canvas.StrokeStyle { width: 1.0, ink: t.text })
+                }
+                v.row("marks", ui.Box { h: .Hug }) { mut v =>
+                    for i in 0..4u64 { v.row_ix(i, ui.Box { h: .Hug, pad: ui.Insets { left: 3.0 } }) { mut v => v.text("h", "${bits.hhmm(c, hours[i * 3].0)[..2]}h", v.style(ui.Style { font: ui.Font { line_height: 6.0, ..ui.Font.sized(9.0, look.MONO) }, color: .Some(t.muted), ..ui.Style.plain() })) } }
+                }
+            }
+            v.on_input({ move e =>
+                if e.kind is .Down { button: .Left, .. } { return .Send(.Wake) }
+                let what = ""
+                if e.kind is .Move { for (k, x) in knots { if (e.x - x * w).abs() <= 5.0 { what = "${k.key} cleared ${bits.hhmm(c, k.at)}" } } }
+                if e.kind is .Move | .Leave && what != s.told { .Send(.Told { what }) } else { .Pass }
+            })
+        }
+        if !s.told.is_empty() { v.row("told", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_sunken), blocks_input: false, ..ui.Style.plain() }) }) { mut v => v.text("t", s.told, v.style(look.ink(look.XS, look.MONO, t.brass))) } }
+    }
+}
+
+fn diamond(mut g: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    let (a, b) = (ui.canvas.Pt.new(x - r, y), ui.canvas.Pt.new(x + r, y))
+    g.tri_solid(a, ui.canvas.Pt.new(x, y - r), b, ink, 0u32)
+    g.tri_solid(a, b, ui.canvas.Pt.new(x, y + r), ink, 0u32)
+}
+
+fn watch_panel(s: State, c: front.Ctx, log: bool, turn: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(460.0f32, c.w - 24.0)
+    let seen = seen_here(c)
+    v.stack("panel", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Panel { log: .None })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(.Panel { log: .None })
+        v.decorative()
+        v.row("place", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 45.0, right: 12.0 } }) { mut v =>
+            v.col("box", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 10.0, style: v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 6.0, pad: ui.Insets { left: 15.0, top: 11.0, right: 15.0, bottom: 13.0 }
+                shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, fade_enter: true, enter_dy: -4.0, ..ui.Style.plain()
+            }) }) { mut v =>
+                v.col("tabs", ui.Box { h: .Hug }) { mut v =>
+                    v.row("row", ui.Box { h: .Fixed { pt: 26.0 }, gap: 4.0 }) { mut v =>
+                        panel_tab("problems", "Problem pods${if seen is .Some(x) && x.total > 0 { " (${x.total})" } else { "" }}", "", !log, false, t, mut v)
+                        panel_tab("log", "Watch log", "How long the cluster stayed without problem pods, and the insignia", log, true, t, mut v)
+                    }
+                    look.rule(mut v, "under", t.border, true)
+                }
+                if log { if c.watch.last_seen == 0 { say(mut v, "none", "The watch log of this cluster starts when the Overview is open.", look.BASE, t.muted) } else { watch_log(c, seen, turn, w - 30.0, mut v) } } else { problems_list(c, seen, w - 30.0, mut v) }
+            }
+        }
+    }
+}
+
+fn panel_tab(key: str, label: str, title: str, on: bool, log: bool, t: look.Theme, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+        v.on_click(.Panel { log: .Some(log) })
+        v.describe_radio(on)
+        look.tip(mut v, title)
+        v.row("t", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", label, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.SM, look.MEDIUM, if on { t.text } else { t.muted }) })) }
+        v.rect("line", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(ui.Style { bg: if on { .Some(t.accent) } else { .None }, ..ui.Style.plain() }) })
+    }
+}
+
+fn aside(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str) { v.row(key, ui.Box { h: .Hug, pad: ui.Insets.xy(4.0, 6.0) }) { mut v => say(mut v, "t", s, look.BASE, t.muted) } }
+
+fn problems_list(c: front.Ctx, seen: Option<front.Seen>, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let known = c.kinds.any({ k => k.id == "v1/pods" })
+    v.scroll("list", ui.Box { h: .Hug, max_h: 340.0, gap: 2.0 }) { mut v =>
+        match seen {
+            .None => aside(mut v, t, "none", "The Overview lists the problem pods of this cluster. Open it to see them.")
+            .Some(x) => {
+                if x.problems.is_empty() { aside(mut v, t, "none", "No pod needs a look right now.") }
+                for p in x.problems { problem_row(p, known, w, t, mut v) }
+                if x.total > x.problems.len() { aside(mut v, t, "more", "And ${x.total - x.problems.len()} more on the Overview.") }
+                if !x.live { v.row("as-of", ui.Box { h: .Hug, pad: ui.Insets { left: 4.0, top: 4.0 } }) { mut v => v.text("t", "As of ${bits.hhmm(c, x.at)}${bits.zone_suffix(c)}, when the Overview was last open.", v.style(look.ink(look.XS, look.REGULAR, t.muted))) } }
+            }
+        }
+    }
+    v.row("foot", ui.Box { h: .Hug, justify: .End }) { mut v =>
+        let label = if seen.is_some() { "Show on the Overview" } else { "Open the Overview" }
+        look.button(mut v, t, "overview", label, label, look.ButtonSpec { kind: if seen.is_some() { .Plain } else { .Primary } }, .Go { view: "overview" })
+    }
+}
+
+fn problem_row(p: insight.ProblemPod, known: bool, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let error = is_error(p)
+    let ink = if error { t.red } else { t.amber }
+    let key = "${p.ns}/${p.name}"
+    let logs = known && p.status != "Pending"
+    let room = w - 34.0 - if logs { 76.0 } else { 0.0 }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 10.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(4.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+        bits.glyph(mut v, "state", if error { .Error } else { .Pending }, 16.0, ink)
+        v.col("what", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            v.row("name", ui.Box { h: .Hug }) { mut v =>
+                if known { v.on_click(.PanelOpen { ns: p.ns.clone(), name: p.name.clone() }) }
+                v.describe_click_label("Open $key")
+                look.tip(mut v, "Open $key")
+                let ns = "${p.ns}/"
+                v.text("ns", ns, v.style(look.ink(look.BASE, look.REGULAR, t.muted)))
+                let left = room - v.measure_text(ns, ui.Font.sized(look.BASE, look.REGULAR))
+                v.text("n", look.cut(mut v, p.name, left, ui.Font.sized(look.BASE, look.MEDIUM)), v.style(ui.Style { hover_color: .Some(t.accent), inherit_hover: true, ..look.ink(look.BASE, look.MEDIUM, t.text) }))
+            }
+            v.text("why", look.cut(mut v, problem_line(p), room, ui.Font.sized(look.SM, look.REGULAR)), v.style(look.ink(look.SM, look.REGULAR, ink)))
+        }
+        if logs {
+            look.button(mut v, t, "logs", "Logs", "Logs of $key", look.ButtonSpec { icon: .Some(.Logs) }, .PanelLogs { ns: p.ns.clone(), name: p.name.clone() })
+            look.tip(mut v, "Logs of $key")
+        }
+    }
+}
+
+fn watch_log(c: front.Ctx, seen: Option<front.Seen>, turn: f32, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let l = c.watch
+    let now = c.now_ms
+    let calm = l.calm_since != 0
+    v.row("log", ui.Box { h: .Hug, align: .Center, gap: 18.0, pad: ui.Insets.xy(2.0, 4.0) }) { mut v =>
+        sonar(seen, t, t.bg_raised, 150.0, turn, mut v)
+        v.col("words", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Hug, justify: .SpaceBetween }) { mut v =>
+                v.text("title", "Watch log", v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))
+                v.text("today", "${l.cleared_today} cleared today", v.style(look.ink(look.SM, look.SEMIBOLD, t.brass)))
+                look.tip(mut v, "Problem pods that left the list today")
+            }
+            v.row("streak", ui.Box { h: .Hug, align: .End, gap: 8.0 }) { mut v =>
+                v.text("value", front.streak_text(if calm { l.calm_for(now) } else { l.best_calm }), v.style(look.ink(26.0, look.MONO_SEMIBOLD, if calm { t.accent } else { t.muted })))
+                v.row("caption", ui.Box { h: .Hug, pad: ui.Insets { bottom: 7.0 } }) { mut v => say(mut v, "t", if calm { "with no problem pods" } else { "longest time with no problem pods" }, look.SM, t.muted) }
+            }
+            v.row("hours", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                let hours = l.recent_hours(now, WAKE_HOURS)
+                for i in 0..hours.len() {
+                    let (start, mark) = hours[i]
+                    let (bg, word) = match mark { .Some(true) => (look.mix(t.amber, 0.6, t.bg_raised), "rough"), .Some(false) => (look.mix(t.accent, 0.55, t.bg_raised), "calm"), .None => (t.bg_hover, "not watched") }
+                    v.rect("h$i", ui.Box { h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { bg: .Some(bg), radius: 2.0, ..ui.Style.plain() }) })
+                    look.tip(mut v, "${bits.hhmm(c, start)[..2]}:00: $word")
+                }
+            }
+            let all = front.insignia()
+            v.row("insignia", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                for b in all {
+                    let got = l.badges.contains(b.id)
+                    let (n, words) = l.progress(b.id, now)
+                    v.row(b.id, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v => v.canvas_static("plate", ui.Size { w: 30.0, h: 30.0 }) { mut g => plate(mut g, b.id, got, n, t) } }
+                    v.describe_image("${b.title}${if got { ", earned" } else { ", $words" }}")
+                    look.tip(mut v, if got { "${b.title}: earned" } else { "${b.title}: ${b.how} ($words)" })
+                }
+            }
+            if all.find({ b => b.id == c.earned }) is .Some(b) { next_line("Earned ", b.title, ": ${b.how.lower()}.", w - 172.0, t, mut v) } else if all.find({ b => !l.badges.contains(b.id) }) is .Some(b) {
+                next_line("Next: ", b.title, ", ${b.how.lower()} (${l.progress(b.id, now).1}).", w - 172.0, t, mut v)
+            }
+        }
+    }
+}
+
+/// A sentence with one brass name in it, wrapped by words.
+fn next_line(before: str, name: str, after: str, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let words: Vec<(str, bool)> = []
+    for (part, brass) in [(before.clone(), false), (name.clone(), true), (after.clone(), false)] { for x in part.trim().split(" ") { if !x.is_empty() { words.push((x.clone(), brass)) } } }
+    let lines: Vec<Vec<(str, bool)>> = [[]]
+    let used: f32 = 0.0
+    for (x, brass) in words {
+        let wide = v.measure_text(x, ui.Font.sized(look.SM, if brass { look.SEMIBOLD } else { look.REGULAR })) + 3.4
+        let apart = !x.starts_with(",") && !x.starts_with(":")
+        if used + wide > w && apart {
+            lines.push([])
+            used = 0.0
+        }
+        used = used + wide
+        let i = lines.len() - 1
+        lines[i].push((x.clone(), brass))
+    }
+    v.col("note", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Hug }) { mut v =>
+                for k in 0..lines[i].len() {
+                    let (x, brass) = lines[i][k].clone()
+                    if k > 0 && !x.starts_with(",") && !x.starts_with(":") { gap(mut v, "g7", 3.4) }
+                    v.text("w$k", x, v.style(look.ink(look.SM, if brass { look.SEMIBOLD } else { look.REGULAR }, if brass { t.brass } else { t.muted })))
+                }
+            }
+        }
+    }
+}
+
+/// One of the [[front.insignia]]: a glyph on a six-sided plate, whose edge fills in as it gets closer.
+fn plate(mut g: ui.canvas.Ctx, id: str, got: bool, near: f32, t: look.Theme) {
+    let k: f32 = 30.0 / 24.0
+    let six: [(f32, f32); 6] = [(12.0, 1.8), (20.8, 6.9), (20.8, 17.1), (12.0, 22.2), (3.2, 17.1), (3.2, 6.9)]
+    let fill = if got { t.brass_soft } else { t.bg_hover }
+    for i in 1..5u64 { g.tri_solid(pt(six[0].0, six[0].1, k, 0.0), pt(six[i].0, six[i].1, k, 0.0), pt(six[i + 1].0, six[i + 1].1, k, 0.0), fill, 0u32) }
+    let edge = ui.canvas.StrokeStyle { width: k, ink: if got { t.brass } else { t.border_strong }, caps: ui.CAP_ROUND }
+    let meter = ui.canvas.StrokeStyle { width: 1.4 * k, ink: look.mix(t.brass, 0.7, t.bg_hover), caps: ui.CAP_ROUND }
+    for i in 0..6u64 {
+        let (a, b) = (six[i], six[(i + 1) % 6])
+        g.line(pt(a.0, a.1, k, 0.0), pt(b.0, b.1, k, 0.0), edge)
+    }
+    if !got {
+        for i in 0..6u64 {
+            let part = std.num.min(1.0f32, near * 6.0 - i.to_f32())
+            if part <= 0.0 { break }
+            let (a, b) = (six[i], six[(i + 1) % 6])
+            g.line(pt(a.0, a.1, k, 0.0), pt(a.0 + (b.0 - a.0) * part, a.1 + (b.1 - a.1) * part, k, 0.0), meter)
+        }
+    }
+    let ink = if got { t.brass } else { look.mix(t.muted, 0.55, t.bg_hover) }
+    let st = ui.canvas.StrokeStyle { width: 1.4 * k, ink, caps: ui.CAP_ROUND }
+    match id {
+        "first-light" => {
+            g.line(pt(5.0, 15.0, k, 0.0), pt(19.0, 15.0, k, 0.0), st)
+            g.arc(pt(12.0, 15.0, k, 0.0), 4.0 * k, 3.14159, TURN, st)
+            g.line(pt(12.0, 7.0, k, 0.0), pt(12.0, 9.0, k, 0.0), st)
+            g.line(pt(7.0, 9.5, k, 0.0), pt(8.2, 10.7, k, 0.0), st)
+            g.line(pt(17.0, 9.5, k, 0.0), pt(15.8, 10.7, k, 0.0), st)
+        }
+        "steady-hand" => {
+            g.line(pt(12.0, 6.0, k, 0.0), pt(12.0, 18.0, k, 0.0), st)
+            g.line(pt(9.0, 8.0, k, 0.0), pt(15.0, 8.0, k, 0.0), st)
+            g.cubic_bezier(pt(6.5, 13.0, k, 0.0), pt(6.5, 19.6, k, 0.0), pt(17.5, 19.6, k, 0.0), pt(17.5, 13.0, k, 0.0), st)
+            g.line(pt(6.5, 13.0, k, 0.0), pt(5.5, 14.0, k, 0.0), st)
+            g.line(pt(17.5, 13.0, k, 0.0), pt(18.5, 14.0, k, 0.0), st)
+            circle(mut g, 12.0 * k, 5.0 * k, 1.4 * k, 1.4 * k, ink)
+        }
+        "calm-hour" => {
+            circle(mut g, 12.0 * k, 12.0 * k, 6.0 * k, 1.4 * k, ink)
+            g.line(pt(12.0, 8.5, k, 0.0), pt(12.0, 12.0, k, 0.0), st)
+            g.line(pt(12.0, 12.0, k, 0.0), pt(14.5, 13.5, k, 0.0), st)
+        }
+        "clear-decks" => {
+            g.cubic_bezier(pt(5.0, 14.0, k, 0.0), pt(7.0, 15.5, k, 0.0), pt(9.0, 15.5, k, 0.0), pt(12.0, 14.0, k, 0.0), st)
+            g.cubic_bezier(pt(12.0, 14.0, k, 0.0), pt(15.0, 12.5, k, 0.0), pt(17.0, 12.5, k, 0.0), pt(19.0, 14.0, k, 0.0), st)
+            g.line(pt(8.5, 10.5, k, 0.0), pt(10.7, 12.5, k, 0.0), st)
+            g.line(pt(10.7, 12.5, k, 0.0), pt(15.5, 8.0, k, 0.0), st)
+        }
+        _ => {
+            g.arc(pt(12.6, 12.2, k, 0.0), 6.0 * k, 0.69, 5.02, st)
+            g.quad_bezier(pt(17.5, 16.0, k, 0.0), pt(12.0, 13.0, k, 0.0), pt(14.5, 6.5, k, 0.0), st)
+            let star = ui.canvas.StrokeStyle { width: k, ink, caps: ui.CAP_ROUND }
+            g.line(pt(17.5, 6.8, k, 0.0), pt(17.5, 9.2, k, 0.0), star)
+            g.line(pt(16.3, 8.0, k, 0.0), pt(18.7, 8.0, k, 0.0), star)
+        }
+    }
+}

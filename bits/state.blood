@@ -1,0 +1,107 @@
+/// One glyph per state, in every table: "running" is one icon and one colour everywhere.
+namespace bits
+
+/// A state as a table shows it.
+@derive(Copy, Eq, std.Show)
+pub enum State { Ok, Done, Idle, Pending, Warning, Error, Failed, Unknown }
+
+@derive(Copy, Eq, std.Show)
+pub enum Tone { Ok, Warn, Bad, Muted }
+
+/// How a container or a workload stands. Each has its own shape, so it does not rest on colour alone.
+@derive(Copy, Eq, std.Show)
+pub enum Stand { Ok, Warn, Bad, Done, Unknown }
+
+pub fn Tone.color(tone: Tone, t: look.Theme) -> ui.Color { match tone { .Ok => t.green, .Warn => t.amber, .Bad => t.red, .Muted => t.muted } }
+
+pub fn State.icon(s: State) -> look.Icon {
+    match s { .Ok => .Ok, .Done => .Check, .Idle => .Idle, .Pending => .Pending, .Warning => .Warning, .Error => .Error, .Failed => .Failed, .Unknown => .Help }
+}
+
+pub fn State.tone(s: State) -> Tone { match s { .Ok | .Done => .Ok, .Idle | .Unknown => .Muted, .Pending | .Warning => .Warn, .Error | .Failed => .Bad } }
+
+pub fn Stand.tone(s: Stand) -> Tone { match s { .Ok => .Ok, .Warn => .Warn, .Bad => .Bad, .Done | .Unknown => .Muted } }
+
+pub fn Stand.state(s: Stand) -> State { match s { .Ok => .Ok, .Warn => .Pending, .Bad => .Failed, .Done => .Idle, .Unknown => .Unknown } }
+
+/// The state of a status word (`Running`, `CrashLoopBackOff`). `None`: no glyph.
+pub fn phase_state(phase: str) -> Option<State> {
+    match phase {
+        "Succeeded" | "Complete" | "Completed" => .Some(.Done)
+        "Running" | "Active" | "Bound" | "Normal" => .Some(.Ok)
+        "Pending" | "Terminating" | "Released" | "ContainerCreating" => .Some(.Pending)
+        "Warning" => .Some(.Warning)
+        "Failed" | "Lost" => .Some(.Failed)
+        // A replaced or removed Helm revision: done with, like a workload scaled down.
+        "Superseded" | "Uninstalled" => .Some(.Idle)
+        "Unknown" => .Some(.Unknown)
+        "Error" | "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" => .Some(.Error)
+        _ => .None
+    }
+}
+
+/// The colour of a status word, `None` for that of the text around it.
+pub fn phase_color(phase: str, t: look.Theme) -> Option<ui.Color> {
+    match phase {
+        "Running" | "Active" | "Bound" | "Succeeded" | "Complete" | "Normal" => .Some(t.green)
+        "Pending" | "Terminating" | "Released" | "Warning" | "ContainerCreating" => .Some(t.amber)
+        "Failed" | "Lost" | "Error" | "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" => .Some(t.red)
+        _ => .None
+    }
+}
+
+/// The glyph, 14 pt in a table, in the colour of its cell.
+pub fn glyph<Msg>(mut v: ui.View<Msg>, key: str, s: State, size: f32, color: ui.Color) { look.icon(mut v, key, s.icon(), size, color) }
+
+/// How a workload's Status word stands (`Running`, `Scaling`, `Scaled down`...).
+pub fn rollout_stand(word: str) -> Stand {
+    match word {
+        "Running" => .Ok
+        "Scaled down" | "No nodes" | "Paused" => .Done
+        "Scaling" | "Updating" | "Terminating" => .Warn
+        "Failed" => .Bad
+        _ => .Unknown
+    }
+}
+
+/// To sort by: `Failed` highest, `Running` lowest, no status below everything.
+pub fn rollout_rank(word: str) -> i64 {
+    match word { "" => -1, "Running" => 0, "Paused" => 2, "Scaling" => 3, "Updating" => 4, "Terminating" => 5, "Failed" => 6, _ => 1 }
+}
+
+/// The tip of the word: why (the row's problem) or what it means.
+pub fn rollout_title(word: str, problem: str) -> str {
+    if word.is_empty() { return "" }
+    if !problem.is_empty() { return "$word: $problem" }
+    let means = match word {
+        "Running" => "every wanted pod is there and ready"
+        "Scaled down" => "zero replicas wanted"
+        "No nodes" => "no node runs this DaemonSet's pods"
+        "Paused" => "the rollout is paused"
+        "Scaling" => "fewer or more pods than wanted, or not all ready yet"
+        "Updating" => "a rollout is replacing pods of an older revision"
+        "Terminating" => "being deleted"
+        "Failed" => "the rollout is stuck: past its deadline, or a pod could not be created"
+        _ => return word.clone()
+    }
+    "$word: $means"
+}
+
+/// The status word a node's Ready cell is coloured as: amber when cordoned, red when not ready.
+pub fn node_phase(ready: str) -> str { if !ready.starts_with("True") { "Failed" } else if ready.contains("SchedulingDisabled") { "Pending" } else { "" } }
+
+/// The stripe of a row that needs attention, in the colour of its own status: red for an error or when the status says nothing
+/// about it, amber while it waits. `None`: nothing is wrong with it.
+pub fn row_stripe(kind: res.ResourceKind, row: res.ResourceRow) -> Option<Tone> {
+    if row.problem.is_empty() { return .None }
+    let node = kind.resource.is("", "Node")
+    for i in 0..std.num.min(kind.columns.len(), row.cells.len()) {
+        let state: Option<State> = match kind.columns[i].kind {
+            .Rollout => .Some(rollout_stand(row.cells[i]).state())
+            .Status => phase_state(row.cells[i])
+            _ => if node && kind.columns[i].key == "ready" { phase_state(node_phase(row.cells[i])) } else { Option<State>.None }
+        }
+        if state is .Some(s) { return .Some(if s.tone() == .Bad { Tone.Bad } else { Tone.Warn }) }
+    }
+    .Some(.Bad)
+}

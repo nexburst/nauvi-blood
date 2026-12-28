@@ -1,25 +1,500 @@
-/// The panel of an object: its tabs, its YAML editor, its data.
+/// The panel of an object: what it is and how it does, its YAML, what is known of its images. It follows the object while it is open.
 namespace panel
 
-pub struct State {}
+@derive(Eq, Copy)
+pub enum Tab { Overview, Yaml, Security }
 
-pub enum Msg { Nothing }
+/// The objects around this one, as last read. One question at a time; what is asked meanwhile is asked after it.
+struct Around { data: Option<res.Related> = .None, error: str = "", asking: bool = false, again: bool = false, soon: bool = false }
 
-pub enum Job { Nothing }
+struct Usage { data: Option<bits.UsageView> = .None, error: str = "", range: insight.UsageRange = .Hour, turn: u64 = 0 }
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+/// An answer to give before the panel drops edits that are not saved.
+@derive(Eq, Copy)
+pub enum Drop { Data, Yaml { reveal: bool } }
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+/// An event with its words, which take patterns to find.
+struct EventLine { e: res.RelatedEvent, reason: str, summary: str }
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub struct State {
+    /// The object shown, how often one was opened before it, and the number of this opening.
+    of: Option<front.Target> = .None
+    opened: u64 = 0
+    turn: u64 = 0
+    tab: Tab = .Overview
+    slide: Slide = Slide {}
+    info: Option<res.ResourceDetail> = .None
+    deleted: bool = false
+    load_error: str = ""
+    watch_error: str = ""
+    why: Option<PodWhy> = .None
+    /// The table's verdict it was read with.
+    verdict: str = ""
+    events: Vec<EventLine> = []
+    around: Around = Around {}
+    usage: Usage = Usage {}
+    /// Why an action is not allowed, by its right.
+    refused: Map<str, str> = Map.new()
+    /// More is open here, with the keyboard on this entry.
+    more: bool = false
+    lit: u64 = 0
+    drop: u64 = 0
+    /// What was folded open.
+    unfolded: std.Set<str> = std.Set.new()
+    /// The containers whose environment is open.
+    envs: Map<str, EnvBox> = Map.new()
+    env_gen: u64 = 0
+    /// How many variables a container has, once its list was read.
+    env_counts: Map<str, u64> = Map.new()
+    data: DataBox = DataBox {}
+    yaml: YamlBox = YamlBox {}
+    ports: Option<Vec<shell.ServicePortInfo>> = .None
+    ports_error: str = ""
+    images: Vec<tags.ContainerImage> = []
+    images_error: str = ""
+    images_soon: bool = false
+    /// The Available tags that are open.
+    tags: Map<str, TagBox> = Map.new()
+    /// The image to change once the YAML of its object is open.
+    image: Option<ImageEdit> = .None
+    found: bits.Findings = no_findings()
+    /// The fields of the port-forward row, and what is wrong with them.
+    remote: ui.TextField = ui.TextField { value: "80" }
+    local: ui.TextField = ui.TextField {}
+    port_error: str = ""
+    /// The question before edits are dropped is open.
+    asked: Option<Drop> = .None
+    /// Edits not saved, as the window was told.
+    unsaved: bool = false
+}
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+pub enum Msg {
+    Got { turn: u64, g: Got }
+    Pick { tab: Tab }
+    Close
+    Back
+    Slide { dy: f32 }
+    ToEvents
+    Do { a: Do }
+    /// The keyboard goes to this button.
+    Focus { id: ui.Id }
+    /// `drop`: how many buttons the bar had no room for.
+    More { drop: u64 }
+    /// The menu: to the next entry or the one before, to an end, choose one, close it.
+    Step { by: Option<i64>, last: bool }
+    Choose { i: u64 }
+    Shut
+    /// Fold something open or shut.
+    Fold { key: str }
+    Open { t: front.Target }
+    View { id: str }
+    Logs { container: str, previous: bool }
+    Related
+    /// The object changed a moment ago: what hangs on it is read again.
+    Soon { turn: u64, images: bool }
+    Range { r: insight.UsageRange }
+    Poll { turn: u64, n: u64 }
+    MetricsSettings
+    Env { container: str, m: EnvMsg }
+    Data { m: DataMsg }
+    Yaml { m: YamlMsg }
+    Tag { key: str, m: TagMsg }
+    Remote { change: ui.FieldChange }
+    Local { change: ui.FieldChange }
+    Forward { port: str, local: str }
+    /// The port-forward row.
+    ForwardTyped
+    Browse { url: str }
+    Unforward { port: str }
+    Findings { image: str }
+    /// Give up the edits or keep them.
+    Dropped { yes: bool }
+}
 
+const RELATED_DELAY_MS: u64 = 500
+const USAGE_EVERY_MS: u64 = 20_000
 
-pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+/// Where the panel lies in the window.
+fn home() -> ui.Id { front.root().child("page").child("main").child("panel").child("body").child("part").child("panel").child("panel") }
 
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn view_id() -> ui.Id { home().child("view") }
+fn all_id() -> ui.Id { view_id().child("scroll").child("all") }
+fn more_id() -> ui.Id { home().child("top").child("bar").child("more") }
+fn events_id() -> ui.Id { all_id().child("overview").child("events") }
+
+fn no_findings() -> bits.Findings { bits.Findings.of([], desk.ImageSecuritySettings {}) }
+
+fn State.ask(s: State, move ask: Ask) -> Job { Job { turn: s.turn, t: s.of.clone() ?? front.Target { kind: secret_ref(), ns: "", name: "" }, ask: move ask } }
+
+// ---- Opening ----
+
+/// Shows what the window says is open, from the start.
+fn open(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let image = move std.mem.replace<Option<ImageEdit>>(mut s.image, .None)
+    if image is .Some(e) { if e.kept != c.kept { image = .None } }
+    if c.target is .Some(t) && s.of is .Some(was) && t.same(was) && s.info.is_some() && !s.deleted {
+        // The object shown was opened again: what was typed stays.
+        s.opened = c.opened
+        let tab: Tab = if c.tab == "yaml" { .Yaml } else { .Overview }
+        if image is .Some(e) { if tab == .Yaml && e.target.same(t) { s.image = move image } }
+        if s.tab == tab { if tab == .Yaml && s.yaml.loaded { take_image(mut s) } } else { pick(mut s, tab, c, mut out) }
+        if tab == .Yaml { out.focus = .Some(editor_id()) }
+        return
+    }
+    let turn = s.turn + 1
+    out.stop("live")
+    if s.unsaved { out.want(.Unsaved { part: "panel", on: false }) }
+    s = State { opened: c.opened, turn }
+    let Some(t) = c.target else {
+        // Opening an object of another kind closes the panel first.
+        s.image = move image
+        out.want(.Watch { part: "panel", ids: [] })
+        return
+    }
+    s.of = .Some(t.clone())
+    if c.tab == "yaml" {
+        s.tab = .Yaml
+        // An edit waits for this opening of its object only.
+        if image is .Some(e) { if e.target.same(t) { s.image = move image } }
+    }
+    out.want(.Watch { part: "panel", ids: [home(), view_id(), all_id(), events_id(), more_id()] })
+    out.stream("live", s.ask(.Live))
+    around(mut s, mut out)
+    let ids: Vec<str> = []
+    for a in panel_actions(t.kind, actions_of(t, c), false) { if !a.right.is_empty() { ids.push(a.right.clone()) } }
+    out.run(s.ask(.Access { ids }))
+    if has_findings(t.kind) { find(s, c, mut out) }
+    enter(mut s, c, mut out)
+    if s.tab == .Yaml { out.focus = .Some(editor_id()) }
+}
+
+/// What a tab needs when it comes on screen.
+fn enter(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let Some(t) = s.of else { return }
+    match s.tab {
+        .Overview => {
+            if has_usage(t.kind) && !c.own().hide_metrics { poll(mut s, mut out) }
+            if has_template(t.kind) { out.run(s.ask(.Images)) }
+            if t.kind.is("", "Service") { out.run(s.ask(.Ports)) }
+            if has_data(t.kind) { out.run(s.ask(.Data)) }
+        }
+        .Yaml => {
+            // YAML wants the room, unless the kinds stay beside the sheet anyway.
+            if !c.column { out.want(.Wide { on: true }) }
+            if !s.yaml.loaded { load_yaml(mut s, mut out) } else { take_image(mut s) }
+        }
+        .Security => ()
+    }
+}
+
+/// Leaving a tab drops what was revealed, and all but the edits.
+fn leave(mut s: State) {
+    match s.tab {
+        .Overview => {
+            s.usage.turn += 1
+            s.envs = Map.new()
+            s.tags = Map.new()
+            s.data.rest()
+        }
+        .Yaml => if s.yaml.dirty() { s.yaml.rest() } else { s.yaml = YamlBox { h: s.yaml.h } }
+        .Security => ()
+    }
+}
+
+fn pick(mut s: State, tab: Tab, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.tab == tab { return }
+    leave(mut s)
+    s.tab = tab
+    s.slide.y = 0.0
+    enter(mut s, c, mut out)
+}
+
+fn actions_of(t: front.Target, c: front.Ctx) -> Vec<res.ActionDef> { if c.kinds.find({ k => k.resource.group == t.kind.group && k.resource.kind == t.kind.kind }) is .Some(k) { k.actions.clone() } else { [] } }
+
+fn has_usage(r: res.ResourceRef) -> bool { r.is("", "Pod") || r.is("", "Node") || is_workload(r) }
+
+/// The kinds with a pod template.
+fn has_template(r: res.ResourceRef) -> bool { is_workload(r) || r.is("batch", "CronJob") }
+
+fn has_findings(r: res.ResourceRef) -> bool { r.is("", "Pod") || has_template(r) }
+
+fn has_data(r: res.ResourceRef) -> bool { r.is("", "Secret") || r.is("", "ConfigMap") }
+
+fn State.tabs(s: State) -> Vec<(Tab, str)> {
+    let out: Vec<(Tab, str)> = [(.Overview, "Overview"), (.Yaml, "YAML")]
+    if !s.images_found().is_empty() { out.push((.Security, "Security")) }
+    out
+}
+
+/// What the listing of image vulnerabilities says of the workload's images.
+fn State.images_found(s: State) -> Vec<bits.Found> { if s.of is .Some(t) { if has_template(t.kind) { return s.found.of_workload(t.kind.kind, t.ns, t.name) } }; [] }
+
+fn find(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) { if c.settings.image_security_enabled(c.cluster) { out.run(s.ask(.Findings { kinds: c.kinds.clone(), namespaces: c.selected.clone() })) } }
+
+fn around(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.around.asking { s.around.again = true; return }
+    s.around.asking = true
+    out.run(s.ask(.Related))
+}
+
+fn poll(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.usage.turn += 1
+    out.run(s.ask(.Usage { range: s.usage.range }))
+    out.after(USAGE_EVERY_MS, .Poll { turn: s.turn, n: s.usage.turn })
+}
+
+// ---- What happens ----
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    happened(mut s, move m, c, mut out)
+    flag(mut s, mut out)
+}
+
+/// Tells the window whether there are edits to lose.
+fn flag(mut s: State, mut out: front.Out<Msg, Job>) {
+    let dirty = s.data.dirty() || s.yaml.dirty()
+    if dirty != s.unsaved {
+        s.unsaved = dirty
+        out.want(.Unsaved { part: "panel", on: dirty })
+    }
+}
+
+fn happened(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    // "Use tag" waits for its object to open; the user who goes on here instead does not want it any more.
+    if !(m is .Got { .. } || m is .Soon { .. } || m is .Poll { .. } || m is .Slide { .. }) && s.image is .Some(e) && s.of is .Some(t) && !e.target.same(t) { s.image = .None }
+    match move m {
+        .Got { turn, g } => if turn == s.turn { got(mut s, move g, c, mut out) }
+        .Pick { tab } => pick(mut s, tab, c, mut out)
+        .Close => out.want(.ClosePanel)
+        .Back => out.want(.Back { back: true })
+        .Slide { dy } => roll(mut s, dy, c)
+        .ToEvents => if c.rect(events_id()) is .Some(e) { if c.rect(all_id()) is .Some(a) { roll(mut s, s.slide.y - (e.y - a.y), c) } }
+        .Focus { id } => out.focus = .Some(id)
+        .Do { a } => act(mut s, a, c, mut out)
+        .More { drop } => if s.more { s.more = false } else {
+            s.more = true
+            s.drop = drop
+            step(mut s, .None, false, c)
+        }
+        .Step { by, last } => step(mut s, by, last, c)
+        .Choose { i } => {
+            let all = s.menu(c)
+            if i < all.len() && s.denied(all[i], c).is_empty() { s.more = false; act(mut s, all[i].act, c, mut out) }
+        }
+        .Shut => { s.more = false; out.focus = .Some(more_id()) }
+        .Fold { key } => if s.unfolded.contains(key) { let _ = s.unfolded.remove(key) } else { let _ = s.unfolded.insert(move key) }
+        .Open { t } => out.want(.Open { target: move t, tab: "" })
+        .View { id } => out.want(.Go { view: move id })
+        .Logs { container, previous } => if s.of is .Some(t) { if !s.deleted { out.want(.Dock { pane: .PodLogs { pod: t.clone(), container, previous } }) } }
+        .Related => around(mut s, mut out)
+        .Soon { turn, images } => if turn == s.turn {
+            if images {
+                s.images_soon = false
+                if s.tab == .Overview { out.run(s.ask(.Images)) }
+            } else { s.around.soon = false; around(mut s, mut out) }
+        }
+        .Range { r } => if r != s.usage.range { s.usage.range = r; poll(mut s, mut out) }
+        .Poll { turn, n } => if turn == s.turn && n == s.usage.turn && !c.own().hide_metrics { poll(mut s, mut out) }
+        .MetricsSettings => out.want(.ClusterSettings { id: c.cluster.clone() })
+        .Env { container, m } => on_env(mut s, container, move m, mut out)
+        .Data { m } => on_data(mut s, move m, c, mut out)
+        .Yaml { m } => on_yaml(mut s, move m, c, mut out)
+        .Tag { key, m } => on_tag(mut s, key, move m, c, mut out)
+        .Remote { change } => { let _ = s.remote.apply_change(change) }
+        .Local { change } => { let _ = s.local.apply_change(change) }
+        .Forward { port, local } => forward(mut s, port, local, mut out)
+        .ForwardTyped => forward(mut s, s.remote.value.clone(), s.local.value.clone(), mut out)
+        .Browse { url } => out.want(.Browse { url: move url })
+        .Unforward { port } => if s.of is .Some(t) { out.want(.AskForward { target: t.clone(), port: "-$port" }) }
+        .Findings { image } => { out.want(.Go { view: front.SECURITY }); out.want(.Search { text: move image }) }
+        .Dropped { yes } => {
+            let was = move std.mem.replace<Option<Drop>>(mut s.asked, .None)
+            if yes { match was {
+                .Some(.Data) => { s.data.drop(); s.data.clear(); out.run(s.ask(.Data)) }
+                .Some(.Yaml { reveal }) => { s.yaml.revealed = reveal; load_yaml(mut s, mut out) }
+                .None => ()
+            } }
+        }
+    }
+}
+
+/// Scrolls by `dy`, kept within what is there.
+fn roll(mut s: State, dy: f32, c: front.Ctx) {
+    s.slide.view = (c.rect(view_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }).h
+    s.slide.all = (c.rect(all_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }).h
+    s.slide.to(s.slide.y - dy)
+}
+
+fn act(mut s: State, a: Do, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let Some(t) = s.of.clone() else { return }
+    if s.deleted { return }
+    match a {
+        .Logs => out.want(.Dock { pane: if t.is_pod() { .PodLogs { pod: t.clone(), container: "", previous: false } } else { .WorkloadLogs { target: t.clone() } } })
+        .Shell => out.want(.Dock { pane: .Shell { pod: t.clone(), container: s.shell_container() } })
+        .Edit => { pick(mut s, .Yaml, c, mut out); out.focus = .Some(editor_id()) }
+        .Link => match try contexts.object_link(c.cluster, t.kind, t.ns, t.name) {
+            .Ok(url) => {
+                out.want(.Copy { text: url, what: "" })
+                out.want(.Notice { level: .Info, text: "Copied the link to ${t.kind.kind} ${base.single_line(t.name)}", actions: [] })
+            }
+            .Err(e) => out.want(.Notice { level: .Error, text: e.message(), actions: [] })
+        }
+        .AskAi => out.want(.AskAi { target: .Some(t.clone()) })
+        .AddAi => if c.ai_offered() && c.ai_refused(t).is_empty() {
+            let list = c.ai_list()
+            list.push(front.AiObject { target: t.clone() })
+            out.want(.AiList { list })
+        }
+        .Act { id } => out.want(.Act { action: id, targets: [t.clone()] })
+    }
+}
+
+/// A terminal opens in the first container that stays; `""` while it is not known.
+fn State.shell_container(s: State) -> str {
+    if s.info is .Some(d) { if d.pod.containers.find({ x => x.kind == .Regular }) is .Some(x) { return x.name.clone() } }
+    ""
+}
+
+/// Asks for a port-forward: `port` of the object, on the port `local` of this computer or any that is free.
+fn forward(mut s: State, port: str, local: str, mut out: front.Out<Msg, Job>) {
+    let Some(t) = s.of.clone() else { return }
+    s.port_error = port_problem(port, local)
+    if !s.port_error.is_empty() || s.deleted { return }
+    s.remote.set(port.trim())
+    out.want(.AskForward { target: t, port: if local.trim().is_empty() { port.trim() } else { "${local.trim()}:${port.trim()}" } })
+}
+
+/// Why these cannot be forwarded; `""`: they can.
+fn port_problem(remote: str, local: str) -> str {
+    let (r, l) = (remote.trim(), local.trim())
+    if r.is_empty() { return "Enter the remote port: a number or a port name." }
+    if rx("^\\d+$$", r, true).is_some() {
+        let n = r.parse_u64() ?? 99_999
+        if n < 1 || n > 65535 { return "The remote port must be between 1 and 65535." }
+    } else if r.len() > 15 || rx("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$$", r, true).is_none() || rx("[a-z]", r, true).is_none() || r.contains("--") {
+        return "\"$r\" is neither a port number nor a port name."
+    }
+    if !l.is_empty() && (rx("^\\d+$$", l, true).is_none() || (l.parse_u64() ?? 99_999) > 65535) { return "The local port must be a number between 0 and 65535, or empty." }
+    ""
+}
+
+// ---- Answers ----
+
+fn got(mut s: State, move g: Got, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move g {
+        .Detail { d } => {
+            // The first one only starts it: what hangs on the object was asked when the panel opened.
+            let changed = s.info is .Some(was) && was != d
+            s.deleted = false
+            s.load_error = ""
+            s.watch_error = ""
+            s.info = .Some(move d)
+            words(mut s, c)
+            if changed {
+                if !s.around.soon { s.around.soon = true; out.after(RELATED_DELAY_MS, .Soon { turn: s.turn, images: false }) }
+                if s.of is .Some(t) { if has_template(t.kind) && !s.images_soon { s.images_soon = true; out.after(RELATED_DELAY_MS, .Soon { turn: s.turn, images: true }) } }
+            }
+        }
+        .LoadError { why, gone } => { s.load_error = move why; s.deleted = gone }
+        .Deleted => { s.deleted = true; s.watch_error = ""; s.why = .None }
+        .WatchError { why } => s.watch_error = move why
+        .Related { r } => {
+            s.around.asking = false
+            match move r {
+                .Ok(x) => { s.around.data = .Some(move x); s.around.error = "" }
+                .Err(e) => s.around.error = move e
+            }
+            if s.around.again { s.around.again = false; around(mut s, mut out) }
+        }
+        .Access { list } => for a in list { if !a.allowed { s.refused.insert(a.id.clone(), if a.reason.is_empty() { "Not allowed to change this object." } else { a.reason.clone() }) } }
+        .Env { container, gen, r } => got_env(mut s, container, gen, move r)
+        .EnvValue { container, gen, row, name, r } => got_env_value(mut s, container, gen, row, name, move r)
+        .Data { r, then } => got_data(mut s, move r, then)
+        .Value { key, to, r } => got_value(mut s, key, to, move r, mut out)
+        .Patched { r, keys } => got_patched(mut s, move r, keys)
+        .Yaml { r, latest } => got_yaml(mut s, move r, latest, c, mut out)
+        .Applied { r, moved, dry } => got_applied(mut s, move r, move moved, dry, c, mut out)
+        .Usage { r, range } => if range == s.usage.range { match move r {
+            .Ok(x) => { s.usage.data = .Some(move x); s.usage.error = "" }
+            .Err(e) => s.usage.error = move e
+        } }
+        .Ports { r } => match move r { .Ok(x) => { s.ports = .Some(move x); s.ports_error = "" }, .Err(e) => s.ports_error = move e }
+        .Images { r } => match move r { .Ok(x) => { s.images = move x; s.images_error = "" }, .Err(e) => s.images_error = move e }
+        .Consent { key, hosts } => if s.tags.lookup(key) is .Some(b) { let n = b.clone(); n.asking = false; n.consent = move hosts; s.tags.insert(key.clone(), move n); out.focus = .Some(consent_id(key)) }
+        .Tags { key, r } => if s.tags.lookup(key) is .Some(b) {
+            let n = b.clone()
+            n.asking = false
+            match move r { .Ok(x) => { n.report = .Some(move x); n.error = "" }, .Err(e) => { n.error = move e; n.report = .None } }
+            s.tags.insert(move key, move n)
+        }
+        .Owner { edit, key, r } => got_owner(mut s, move edit, key, move r, c, mut out)
+        .Findings { list } => {
+            s.found = bits.Findings.of(list, c.settings.image_security)
+            if s.tab == .Security && s.images_found().is_empty() { pick(mut s, .Overview, c, mut out) }
+        }
+    }
+}
+
+/// What the panel says about the pod's trouble and the events: read once, as it takes patterns.
+fn words(mut s: State, c: front.Ctx) {
+    s.verdict = c.verdict.clone()
+    let Some(d) = s.info else { return }
+    let list = d.events.map({ e => EventLine { e: e.clone(), reason: reason_words(e.reason, e.message), summary: event_summary(e.reason, e.message) } })
+    let why: Option<PodWhy> = if d.kind == "Pod" && d.api_version == "v1" && !s.deleted { pod_why(d.pod, d.events, c.verdict) } else { .None }
+    s.events = list
+    s.why = why
+}
+
+// ---- What the window says ----
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Cluster => { s.of = .None; s.opened = 0; open(mut s, c, mut out) }
+        .Target => if c.opened != s.opened || c.target != s.of { open(mut s, c, mut out) }
+        .Kinds => if s.of.is_some() && s.refused.is_empty() && s.found.images.is_empty() { if s.of is .Some(t) { if has_findings(t.kind) { find(s, c, mut out) } } }
+        .Settings => if s.of is .Some(t) {
+            if !c.settings.image_security_enabled(c.cluster) { s.found = no_findings() } else if has_findings(t.kind) { find(s, c, mut out) }
+            if s.tab == .Security && s.images_found().is_empty() { pick(mut s, .Overview, c, mut out) }
+            // Metrics were shown again.
+            if s.tab == .Overview && has_usage(t.kind) && !c.own().hide_metrics && s.usage.data.is_none() { poll(mut s, mut out) }
+            if c.own().hide_metrics { s.usage.data = .None; s.usage.turn += 1 }
+        }
+        .Refresh => if s.of.is_some() { around(mut s, mut out) }
+        // The connection is back: follow the object again.
+        .Wake => if s.of.is_some() { out.stream("live", s.ask(.Live)) }
+        .Gone { cluster } => if cluster == c.cluster { s.around.asking = false }
+        .Discard => {
+            s.data.drop()
+            s.yaml.drop()
+            s.unsaved = false
+            out.want(.Unsaved { part: "panel", on: false })
+        }
+        .Tick => {
+            if s.verdict != c.verdict { words(mut s, c) }
+        }
+        .Laid => roll(mut s, 0.0, c)
+        .Pasted { .. } => { pasted(mut s, e, c); flag(mut s, mut out) }
+        _ => ()
+    }
+}
+
+pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    if s.of.is_none() || c.target.is_none() { return false }
+    match k {
+        .Escape => {
+            if s.asked.is_some() { s.asked = .None; return true }
+            if s.more { s.more = false; out.focus = .Some(more_id()); return true }
+            false
+        }
+        .DetailTab => {
+            let all = s.tabs()
+            if ix < all.len() { pick(mut s, all[ix].0, c, mut out) }
+            true
+        }
+        _ => false
+    }
+}
 
 pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

@@ -162,6 +162,156 @@ Written by `scripts/parity_table.py`, which fails when something of the original
 | `workload_logs.rs` | `logs/workload.blood` |  |
 | `workload_usage.rs` | `insight/workload_usage.blood` |  |
 
+## Desktop commands
+
+| Command of `desktop/src/commands/` | Here | Remark |
+|---|---|---|
+| `actions::cmd_bulk_delete` | `act/act.blood`, `res/actions.blood` |  |
+| `actions::cmd_cancel_drain` | `act/act.blood`, `act/dialog.blood` |  |
+| `actions::cmd_check_actions` | `sheet/verbs.blood`, `panel/actions.blood`, `res/action_access.blood` |  |
+| `actions::cmd_drain_node` | `act/act.blood`, `res/drain.blood` |  |
+| `actions::cmd_run_action` | `act/act.blood`, `res/actions.blood` |  |
+| `applications::cmd_applications_start` | `home/apps.blood`, `home/home.blood`, `insight/applications.blood` |  |
+| `applications::cmd_applications_stop` | `home/home.blood` | the feed ends with its stream |
+| `ask_ai::cmd_ask_ai_setup` | `prefs/ask.blood`, `contexts/ask_ai.blood` |  |
+| `ask_ai::cmd_ask_ai_skill_remove` | `prefs/ask.blood`, `contexts/ask_ai_skill.blood` |  |
+| `ask_ai::cmd_ask_ai_start` | `prefs/ask.blood`, `dock/term_job.blood` |  |
+| `autostart::cmd_autostart_enabled` | `prefs/autostart.blood` |  |
+| `autostart::cmd_autostart_set` | `prefs/autostart.blood` |  |
+| `catalog::cmd_add_kubeconfig_source` | `home/sources.blood`, `desk/sources.blood` |  |
+| `catalog::cmd_answer_exec_command` | `rail/dialogs.blood`, `fleet/fleet.blood`, `desk/approvals.blood` |  |
+| `catalog::cmd_check_context` | `fleet/fleet.blood`, `contexts/catalog_check.blood` |  |
+| `catalog::cmd_exec_commands` | `fleet/fleet.blood`, `rail/nodes.blood`, `desk/approvals.blood` |  |
+| `catalog::cmd_kubeconfig_sources` | `desk/sources.blood` |  |
+| `catalog::cmd_paste_kubeconfig` | `home/sources.blood`, `desk/sources.blood` |  |
+| `catalog::cmd_remove_kubeconfig_source` | `rail/nodes.blood`, `fleet/fleet.blood`, `desk/sources.blood` |  |
+| `cluster::cmd_check_access` | `win/jobs.blood`, `res/access.blood` |  |
+| `cluster::cmd_default_namespace` | `win/jobs.blood` |  |
+| `cluster::cmd_discover` | `win/jobs.blood`, `res/discovery.blood` |  |
+| `cluster::cmd_get_metrics` | `sheet/live.blood`, `insight/metrics.blood` |  |
+| `cluster::cmd_list_contexts` | `win/jobs.blood` |  |
+| `cluster::cmd_list_namespaces` | `win/jobs.blood` |  |
+| `cluster::cmd_server_version` | `win/jobs.blood` |  |
+| `cluster::cmd_set_context` | `win/window.blood`, `win/jobs.blood` |  |
+| `clusters::cmd_cluster_connect` | `rail/nodes.blood`, `win/jobs.blood` |  |
+| `clusters::cmd_cluster_disconnect` | `win/window.blood`, `desk/idle.blood` |  |
+| `clusters::cmd_cluster_health` | `win/jobs.blood`, `kube/liveness.blood` |  |
+| `clusters::cmd_cluster_reconnect` | `win/jobs.blood`, `kube/reconnect.blood` |  |
+| `clusters::cmd_cluster_retry_now` | `win/jobs.blood`, `kube/reconnect.blood` |  |
+| `debug::cmd_debug_start` | `act/debug.blood`, `dock/term_job.blood`, `shell/debug.blood` |  |
+| `debug::cmd_node_shell_cleanup` | `act/act.blood`, `shell/node_shell.blood` |  |
+| `debug::cmd_node_shell_leftovers` | `act/act.blood`, `shell/node_shell.blood` |  |
+| `debug::cmd_node_shell_start` | `dock/term_job.blood`, `shell/node_shell.blood` |  |
+| `exec::cmd_attach_start` | `dock/term_job.blood`, `shell/attach.blood` |  |
+| `exec::cmd_exec_ack` | `dock/term_job.blood` | output goes to the screen in this process, so nothing has to say it arrived |
+| `exec::cmd_exec_close` | `dock/term.blood` |  |
+| `exec::cmd_exec_input` | `dock/term.blood`, `dock/term_job.blood` |  |
+| `exec::cmd_exec_resize` | `dock/term.blood`, `dock/term_job.blood` |  |
+| `exec::cmd_exec_start` | `dock/term_job.blood`, `shell/exec.blood` |  |
+| `files::cmd_save_csv` | `sheet/csv.blood`, `sheet/live.blood` |  |
+| `helm::cmd_helm_charts` | `packs/packs.blood`, `helm/releases.blood` |  |
+| `helm::cmd_helm_get` | `packs/releases.blood`, `packs/packs.blood` |  |
+| `helm::cmd_helm_list` | `packs/releases.blood`, `packs/packs.blood` |  |
+| `helm::cmd_helm_rollback` | `packs/releases.blood`, `packs/packs.blood`, `helm/command.blood` |  |
+| `helm::cmd_helm_uninstall` | `packs/releases.blood`, `packs/packs.blood`, `helm/command.blood` |  |
+| `helm::cmd_helm_version` | `packs/packs.blood`, `helm/command.blood` |  |
+| `helm_charts::cmd_helm_chart_show` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_chart_versions` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_install` | `packs/deploy.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_repo_add` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_repo_list` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_repo_remove` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_repo_update` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_search` | `packs/charts.blood`, `packs/packs.blood` |  |
+| `helm_charts::cmd_helm_upgrade` | `packs/deploy.blood`, `packs/packs.blood` |  |
+| `help::cmd_diagnostics` | `prefs/about.blood` |  |
+| `help::cmd_help_open` | `prefs/prefs.blood`, `win/jobs.blood` |  |
+| `help::cmd_log_ui_error` | - | the interface is no other program whose errors have to be handed over |
+| `image_config::cmd_image_config_detail` | `vulns/vulns.blood`, `images/kubescape.blood` |  |
+| `image_config::cmd_image_config_summary` | `vulns/vulns.blood`, `images/kubescape.blood` |  |
+| `image_scan::cmd_image_scan` | `vulns/vulns.blood`, `desk/scanner.blood` |  |
+| `image_scan::cmd_image_scan_cancel` | `vulns/vulns.blood`, `desk/scanner.blood` |  |
+| `image_scan::cmd_image_scanner_approve` | `prefs/security.blood`, `desk/scanner.blood` |  |
+| `image_scan::cmd_image_scanner_forget` | `prefs/security.blood`, `desk/scanner.blood` |  |
+| `image_scan::cmd_image_scanner_status` | `prefs/security.blood`, `desk/scanner.blood` |  |
+| `image_security::cmd_image_security_image` | `vulns/vulns.blood`, `desk/images.blood` |  |
+| `image_security::cmd_image_security_summary` | `vulns/vulns.blood`, `home/images.blood`, `sheet/live.blood`, `desk/images.blood` |  |
+| `image_triage::cmd_image_kev_update` | `desk/images.blood`, `images/kev.blood`, `prefs/security.blood` |  |
+| `image_triage::cmd_image_triage_status` | `vulns/triage.blood`, `images/triage.blood` |  |
+| `kubeconfig_edit::cmd_plan_context_removal` | `rail/nodes.blood`, `rail/dialogs.blood`, `desk/edit.blood`, `contexts/edit.blood` |  |
+| `kubeconfig_edit::cmd_remove_context_from_kubeconfig` | `rail/nodes.blood`, `desk/edit.blood`, `contexts/edit_write.blood` |  |
+| `kubectl::cmd_kubectl_download` | `bits/kubectl_offer.blood`, `contexts/kubectl_download.blood` |  |
+| `kubectl::cmd_kubectl_match` | `bits/kubectl_offer.blood`, `contexts/kubectl_download.blood` |  |
+| `links::cmd_check_link` | `win/links.blood`, `contexts/links.blood` |  |
+| `links::cmd_object_link` | `sheet/menus.blood`, `panel/panel.blood`, `contexts/links.blood` |  |
+| `links::cmd_take_link` | `win/links.blood`, `desk/link.blood`, `desk/instance.blood` |  |
+| `local_shell::cmd_local_shell_ack` | - | as `exec::cmd_exec_ack` |
+| `local_shell::cmd_local_shell_close` | `dock/term.blood` |  |
+| `local_shell::cmd_local_shell_input` | `dock/term.blood`, `dock/term_job.blood` |  |
+| `local_shell::cmd_local_shell_resize` | `dock/term.blood`, `dock/term_job.blood` |  |
+| `local_shell::cmd_local_shell_start` | `dock/term_job.blood`, `shell/terminal.blood`, `shell/shell_kubeconfig.blood` |  |
+| `logs::cmd_log_ack` | - | lines go to the view in this process; it takes a bounded number of them per turn |
+| `logs::cmd_save_logs` | `dock/log_job.blood` |  |
+| `logs::cmd_stop_logs` | `dock/log.blood` |  |
+| `logs::cmd_stream_pod_all_logs` | `dock/log_job.blood`, `logs/follow.blood` |  |
+| `logs::cmd_stream_pod_logs` | `dock/log_job.blood`, `logs/follow.blood` |  |
+| `logs::cmd_stream_workload_logs` | `dock/log_job.blood`, `logs/workload.blood` |  |
+| `metrics_addons::cmd_metrics_addon_access` | `packs/packs.blood`, `helm/addons.blood` |  |
+| `metrics_addons::cmd_metrics_addon_install` | `packs/packs.blood`, `packs/deploy.blood`, `helm/addons.blood` |  |
+| `metrics_addons::cmd_metrics_addons` | `home/home.blood`, `helm/addons.blood` |  |
+| `overview::cmd_overview_start` | `home/home.blood`, `home/overview.blood`, `insight/overview.blood` |  |
+| `overview::cmd_overview_stop` | `home/home.blood` | the feed ends with its stream |
+| `overview::cmd_overview_usage` | `home/home.blood`, `insight/usage.blood` |  |
+| `pod_env::cmd_pod_env` | `panel/env.blood`, `panel/live.blood`, `res/pod_env.blood` |  |
+| `pod_env::cmd_reveal_pod_env` | `panel/env.blood`, `panel/live.blood`, `res/pod_env.blood` |  |
+| `portforward::cmd_portforward_autostart` | `fwd/fwd.blood`, `fwd/job.blood` |  |
+| `portforward::cmd_portforward_delete` | `fwd/job.blood`, `desk/saved_forwards.blood` |  |
+| `portforward::cmd_portforward_elsewhere` | `fwd/job.blood`, `shell/forward_session.blood` |  |
+| `portforward::cmd_portforward_list` | `fwd/fwd.blood` |  |
+| `portforward::cmd_portforward_list_all` | `fwd/fwd.blood` |  |
+| `portforward::cmd_portforward_save` | `fwd/job.blood`, `desk/saved_forwards.blood` |  |
+| `portforward::cmd_portforward_saved` | `fwd/fwd.blood`, `desk/saved_forwards.blood` |  |
+| `portforward::cmd_portforward_start` | `fwd/job.blood`, `shell/forward.blood` |  |
+| `portforward::cmd_portforward_start_saved` | `fwd/job.blood`, `shell/forward.blood` |  |
+| `portforward::cmd_portforward_stop` | `fwd/fwd.blood` |  |
+| `portforward::cmd_service_ports` | `fwd/job.blood`, `shell/forward_resolve.blood` |  |
+| `prometheus::cmd_node_disk_usage` | `sheet/live.blood`, `insight/disk.blood` |  |
+| `prometheus::cmd_prometheus_status` | `insight/prometheus.blood`, `bits/chart.blood` |  |
+| `proxy::cmd_get_cluster_proxy` | `fleet/fleet.blood`, `desk/proxies.blood` |  |
+| `proxy::cmd_set_cluster_proxy` | `fleet/fleet.blood`, `desk/proxies.blood` |  |
+| `registry_tags::cmd_pod_template_owner` | `panel/images.blood`, `panel/live.blood`, `tags/workload.blood` |  |
+| `registry_tags::cmd_registry_tags` | `panel/images.blood`, `panel/live.blood`, `tags/tags.blood` |  |
+| `registry_tags::cmd_registry_tags_allow` | `desk/learned.blood`, `sheet/checks.blood`, `panel/images.blood` |  |
+| `registry_tags::cmd_registry_tags_check` | `sheet/checks.blood`, `sheet/live.blood` |  |
+| `registry_tags::cmd_registry_tags_plan` | `sheet/checks.blood`, `sheet/live.blood` |  |
+| `registry_tags::cmd_workload_images` | `panel/live.blood`, `tags/workload_images.blood` |  |
+| `resources::cmd_apply_manifests` | `act/create.blood`, `act/manifests.blood`, `act/act.blood` |  |
+| `resources::cmd_apply_resource_yaml` | `panel/yaml_edit.blood`, `panel/live.blood`, `res/apply.blood` |  |
+| `resources::cmd_delete_resource` | `act/act.blood`, `res/actions.blood` |  |
+| `resources::cmd_describe_resource` | `panel/live.blood`, `prefs/prefs.blood`, `res/describe.blood` |  |
+| `resources::cmd_get_data_entries` | `panel/data.blood`, `panel/live.blood`, `res/data.blood` |  |
+| `resources::cmd_get_related` | `panel/live.blood`, `res/related.blood` |  |
+| `resources::cmd_get_resource_detail` | `panel/live.blood`, `res/detail.blood` |  |
+| `resources::cmd_get_resource_yaml` | `panel/yaml.blood`, `panel/live.blood` |  |
+| `resources::cmd_patch_data` | `panel/data_edit.blood`, `panel/live.blood`, `res/data.blood` |  |
+| `resources::cmd_reveal_data_value` | `panel/data.blood`, `panel/live.blood`, `res/data.blood` |  |
+| `settings::cmd_get_settings` | `desk/settings_file.blood`, `desk/settings.blood` |  |
+| `settings::cmd_set_context_mode` | `win/jobs.blood`, `shell/context_mode.blood` |  |
+| `settings::cmd_update_settings` | `win/jobs.blood`, `desk/settings_file.blood` |  |
+| `updater::cmd_update_check` | `prefs/updates.blood` |  |
+| `updater::cmd_update_install` | `prefs/updates.blood` | opens the page of the release: there is no signed update to install here |
+| `usage::cmd_usage_history` | `panel/live.blood`, `insight/usage.blood` |  |
+| `watch::cmd_detail_watch` | `panel/live.blood`, `res/detail_watch.blood` |  |
+| `watch::cmd_watch_start` | `sheet/live.blood`, `res/watch.blood` |  |
+| `watch::cmd_watch_stop` | `sheet/sheet.blood` |  |
+| `window::cmd_discard_and_close` | `win/window.blood` |  |
+| `window::cmd_open_window` | `win/run.blood`, `win/window.blood` |  |
+| `window::cmd_set_unsaved` | `win/window.blood`, `front/front.blood` |  |
+| `window::cmd_set_zoom` | `win/run.blood` |  |
+| `workload_usage::cmd_workload_usage_history` | `panel/live.blood`, `insight/workload_usage.blood` |  |
+| `workloads::cmd_workloads_start` | `home/home.blood`, `home/workloads.blood`, `insight/workloads.blood` |  |
+| `workloads::cmd_workloads_stop` | `home/home.blood` | the feed ends with its stream |
+
 ## Known differences
 
 What still differs from the original on purpose or because Blood 0.0.25 cannot do it. Bugs of the original that are fixed here are in `BUGS.md`.

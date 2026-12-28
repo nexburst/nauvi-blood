@@ -1,0 +1,132 @@
+/// The notifications of this window, newest first, and the tips of the first few starts.
+namespace prefs
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// "14:03:27" today, "Nov 15 14:03" on another day.
+fn note_time(c: front.Ctx, at: i64) -> str {
+    if bits.same_day(c, at, c.now_ms) { return bits.hhmmss(c, at) }
+    let d = bits.clock(c, at)
+    "${MONTHS[d.date.month.to_u64() - 1]} ${d.date.day.to_u64()} ${bits.hhmm(c, at)}"
+}
+
+/// "Pod demo/web-1", "Node kind-control-plane".
+fn note_target(t: front.Target) -> str { "${t.kind.kind} ${t.key()}" }
+
+/// Why its object cannot be opened; `""`: it can, or there is none.
+fn note_problem(c: front.Ctx, n: front.Note) -> str {
+    let .Some(t) = n.target else { return "" }
+    if n.cluster != c.cluster { return "This was in context ${c.context_name(n.cluster)}: switch to it to open the object." }
+    if c.kinds.any({ k => k.resource.group == t.kind.group && k.resource.kind == t.kind.kind }) { "" } else { "This cluster does not serve ${t.kind.kind} objects." }
+}
+
+fn open_note(c: front.Ctx, id: u64, mut out: front.Out<Msg, Job>) {
+    let .Some(n) = c.notes.find({ n => n.id == id }) else { return }
+    let .Some(t) = n.target else { return }
+    if !note_problem(c, n).is_empty() { return }
+    if !t.ns.is_empty() && !c.selected.is_empty() && !c.selected.contains(t.ns) { out.want(.Namespaces { list: [t.ns.clone()] }) }
+    out.want(.Bell { on: false })
+    out.want(.Open { target: t.clone(), tab: "" })
+}
+
+fn draw_notes(c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let most = std.num.min(480.0f32, c.room.h + c.room.y - 91.0)
+    // Below the header, at the right; a press anywhere else puts it away.
+    v.stack("notes", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Want { w: .Bell { on: false } })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_input({ move e => match e.kind { .Down { .. } => .Send(.Want { w: .Bell { on: false } }), _ => .Pass } })
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 46.0, right: 12.0 } }) { mut v =>
+            let frame = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 6.0, shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, clip_children: true, fade_enter: true, ..ui.Style.plain() })
+            v.col("card", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, style: frame }) { mut v =>
+                v.row("head", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+                    v.text("t", "Notifications", v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
+                    v.describe_heading()
+                    v.space()
+                    look.button(mut v, t, "clear", "Clear all", "Clear all", look.ButtonSpec { disabled: c.notes.is_empty() }, .Want { w: .ClearNotes })
+                    look.icon_button(mut v, t, "x", .Close, "Close notifications", false, .Want { w: .Bell { on: false } })
+                }
+                look.rule(mut v, "line", t.border, true)
+                if c.notes.is_empty() {
+                    v.col("empty", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 24.0) }) { mut v => say(mut v, "t", "No notifications yet. Results of actions, errors and warnings this window shows are kept here.", look.BASE, t.muted) }
+                } else {
+                    let tall: f32 = 0.0
+                    for n in c.notes { tall = tall + note_height(mut v, n) }
+                    v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(tall, most - 78.0) } }) { mut v => for n in c.notes { note(c, n, mut v) } }
+                    v.row("foot", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 8.0) }) { mut v => v.text("t", "The last 200 of this window, until it closes.", v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+                }
+            }
+        }
+    }
+}
+
+const NOTE_W: f32 = 326.0
+
+fn note_lines(mut v: ui.View<Msg>, text: str) -> f32 {
+    let n: f32 = 0.0
+    for l in base.multi_line(text).split("\n") { n = n + std.num.max(1.0f32, (v.measure_text(l, ui.Font.sized(look.BASE, look.REGULAR)) / (NOTE_W - 8.0)).ceil()) }
+    n
+}
+
+fn note_height(mut v: ui.View<Msg>, n: front.Note) -> f32 { 21.0 + 18.0 + 4.0 + note_lines(mut v, n.text) * 19.0 + if n.target.is_some() { 21.0 } else { 0.0 } }
+
+fn note(c: front.Ctx, n: front.Note, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let (word, bar, ink) = match n.level { .Success => ("DONE", t.green, t.green), .Info => ("INFO", t.accent, t.muted), .Warning => ("WARNING", t.amber, t.amber), .Error => ("ERROR", t.red, t.error_text) }
+    v.col_ix(n.id, ui.Box { h: .Fixed { pt: note_height(mut v, n) } }) { mut v =>
+        v.row("row", ui.Box { h: .Fill }) { mut v =>
+            v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(bar)) })
+            v.col("body", ui.Box { h: .Fill, pad: ui.Insets { left: 13.0, top: 10.0, right: 16.0 } }) { mut v =>
+                v.row("meta", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("level", word, v.style(look.ink(look.XS, look.SEMIBOLD, ink)))
+                    v.text("time", note_time(c, n.at), v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                    if n.count > 1 {
+                        v.row("count", ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("n", "×${n.count}", v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+                        look.tip(mut v, "Shown ${n.count} times in a row")
+                    }
+                    v.space()
+                    if !n.cluster.is_empty() { bits.cluster_label(c, mut v, "cluster", n.cluster, "On ${c.context_name(n.cluster)}", look.ink(look.XS, look.REGULAR, t.muted)) }
+                }
+                room(mut v, "gap", 4.0)
+                bits.code_text(mut v, "text", base.multi_line(n.text), NOTE_W, look.BASE, t.text, 19.0, false)
+                if n.target is .Some(o) {
+                    let why = note_problem(c, n)
+                    room(mut v, "gap2", 4.0)
+                    link(mut v, t, "open", note_target(o), look.SM, !why.is_empty(), .OpenNote { id: n.id })
+                    look.tip(mut v, if why.is_empty() { "Open its details" } else { why })
+                }
+            }
+        }
+        look.rule(mut v, "line", t.border, true)
+    }
+}
+
+/// A few keys on one line, closed for good with the mark.
+fn draw_tips(c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.row("tips", ui.Box { h: .Hug, align: .Center, gap: 16.0, style: v.style(ui.Style { bg: .Some(look.mix(t.accent, 0.06, t.bg)), pad: ui.Insets { left: 16.0, top: 5.0, right: 8.0, bottom: 5.0 }, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.text("label", "Tip", v.style(look.ink(look.SM, look.SEMIBOLD, t.accent)))
+        for (k, what) in tips(front.on_mac()) {
+            v.row(what, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                key_cap(mut v, "k", k, look.XS, ui.Insets.xy(5.0, 0.0), t.border_strong, .Some(t.bg), t.text)
+                v.text("t", what, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            }
+        }
+        v.space()
+        v.row("x", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(.HideTips)
+            v.describe_click_label("Hide the tips")
+            look.tip(mut v, "Hide the tips for good")
+            look.icon(mut v, "icon", .Close, 14.0, t.muted)
+        }
+    }
+    look.rule(mut v, "tips-line", t.border, true)
+}
+
+fn tips(mac: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (command, what) in [(front.Command.Chart, "every kind"), (.Palette, "go anywhere"), (.FocusFilter, "filter the table"), (.Help, "all shortcuts")] { out.push((front.hint(command, mac, false).split(" or ")[0].clone(), what.clone())) }
+    out
+}

@@ -1,0 +1,319 @@
+/// The panel beside the lists: the findings of an image and what to do about them, or the checks a workload fails.
+namespace vulns
+
+const PANEL: f32 = 420.0
+/// What its text has.
+const TEXT_W: f32 = 387.0
+
+pub fn side(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if !s.on || c.view != front.SECURITY { return }
+    if s.picked() is .Some(r) { panel(mut v, c.theme, "Image", r.row.image) { mut v => image_body(s, r, c, mut v) } }
+    if s.picked_config() is .Some(r) { panel(mut v, c.theme, r.row.target.kind, r.row.target.name) { mut v => config_body(s, r, c.theme, mut v) } }
+}
+
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let .Some(m) = s.menu else { return }
+    // Where the control lies is known a frame after it was asked for.
+    let .Some(at) = c.rect(pick_id(m.of)) else { return }
+    let now = s.chosen(m.of, c)
+    let all = s.choices(m.of, c)
+    let items: Vec<look.Item> = []
+    for i in 0..all.len() { items.push(look.Item { label: all[i].clone(), checked: i == now }) }
+    look.menu_keyed(mut v, c.theme, "choices", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, items, m.lit, .Shut, { i => .Choose { i } }, { by => .Step { by } })
+}
+
+fn panel(mut v: ui.View<Msg>, t: look.Theme, kind: str, name: str, body: (mut ui.View<Msg>) -> ()) {
+    v.row("panel", ui.Box { w: .Fixed { pt: PANEL }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.bg_raised)) }) { mut v =>
+        look.rule(mut v, "edge", t.border, false)
+        v.col("in", ui.Box { h: .Fill }) { mut v =>
+            v.row("header", ui.Box { h: .Hug, min_h: 42.0, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                v.col("title", ui.Box { h: .Hug }) { mut v =>
+                    flow(mut v, "t", [Run { s: kind.clone(), ink: Ink { size: look.BASE, face: look.SEMIBOLD, color: t.muted } }, Run { s: name.clone(), ink: Ink { size: look.BASE, face: look.SEMIBOLD, color: t.text } }], TEXT_W - 31.0)
+                    v.describe_heading()
+                }
+                v.row("close", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    v.on_click(.Close)
+                    v.describe_click_label("Close details")
+                    look.tip(mut v, "Close (Esc)")
+                    v.text("x", "✕", v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.MD, look.REGULAR, t.muted) }))
+                }
+            }
+            look.rule(mut v, "rule", t.border, true)
+            v.scroll("body", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => body(mut v) } }
+        }
+    }
+}
+
+fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { para(mut v, key, base.multi_line(s), size, look.REGULAR, color, TEXT_W) }
+
+fn heading(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color) {
+    v.text(key, s, v.style(inked(look.SM, look.SEMIBOLD, color)))
+    v.describe_heading()
+    gap(mut v, "$key-g", 6.0)
+}
+
+/// Text behind a bar in the colour of how bad it is.
+fn barred(mut v: ui.View<Msg>, key: str, color: ui.Color, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(color)) })
+        v.col("in", ui.Box { h: .Hug }) { mut v => body(mut v) }
+    }
+}
+
+fn verdict_line(mut v: ui.View<Msg>, t: look.Theme, a: bits.Alarm, s: str) {
+    barred(mut v, "verdict", match a { .Critical => t.red, .High => t.amber, .Neutral => t.border_strong }) { mut v => para(mut v, "t", s, look.BASE, look.MEDIUM, t.text, TEXT_W - 13.0) }
+}
+
+/// Something that opens under its title.
+fn fold(mut v: ui.View<Msg>, t: look.Theme, s: State, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    let open = s.open.contains(key)
+    gap(mut v, "$key-above", 12.0)
+    v.row("$key-title", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
+        v.on_click(.Fold { key: key.clone() })
+        v.describe_switch(open)
+        v.describe_click_label(title)
+        v.canvas_static(if open { "down" } else { "right" }, ui.Size { w: 13.0, h: 10.0 }) { mut c =>
+            if open { c.tri_solid(ui.canvas.Pt.new(0.0, 1.0), ui.canvas.Pt.new(8.6, 1.0), ui.canvas.Pt.new(4.3, 8.6), t.muted, 0u32) } else { c.tri_solid(ui.canvas.Pt.new(0.0, 0.7), ui.canvas.Pt.new(7.6, 5.0), ui.canvas.Pt.new(0.0, 9.3), t.muted, 0u32) }
+        }
+        v.text("t", title, v.style(inked(look.BASE, look.REGULAR, t.muted)))
+    }
+    if !open { return }
+    gap(mut v, "$key-g", 8.0)
+    v.col(key, ui.Box { h: .Hug }) { mut v => body(mut v) }
+}
+
+fn link(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, v.style(inked(look.SM, look.REGULAR, t.accent)))
+    }
+}
+
+/// Names and what they are, under a line.
+fn facts(mut v: ui.View<Msg>, t: look.Theme, list: Vec<(str, Vec<Run>)>) {
+    gap(mut v, "facts-above", 16.0)
+    look.rule(mut v, "facts-rule", t.border, true)
+    gap(mut v, "facts-g", 12.0)
+    let first: f32 = 0.0
+    for x in list { first = std.num.max(first, wide(mut v, x.0, look.BASE, look.REGULAR)) }
+    v.col("facts", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        for x in list { v.row(x.0, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            v.row("k", ui.Box { w: .Fixed { pt: first }, h: .Hug }) { mut v => v.text("t", x.0, v.style(inked(look.BASE, look.REGULAR, t.muted))) }
+            flow(mut v, "v", x.1, TEXT_W - first - 12.0)
+        } }
+    }
+}
+
+fn plain(s: str, color: ui.Color) -> Vec<Run> { [Run { s: s.clone(), ink: Ink { size: look.BASE, face: look.REGULAR, color } }] }
+
+fn mono(s: str, color: ui.Color) -> Vec<Run> { [Run { s: s.clone(), ink: Ink { size: look.SM, face: look.MONO, color } }] }
+
+fn source_runs(from: str, old: bool, t: look.Theme) -> Vec<Run> {
+    let out = plain(from, t.text)
+    if old { for r in plain("(more than 7 days old)", t.amber) { out.push(r.clone()) } }
+    out
+}
+
+fn small(s: str, color: ui.Color) -> Run { Run { s: s.clone(), ink: Ink { size: look.SM, face: look.REGULAR, color } } }
+
+// ---- An image ----
+
+fn image_body(s: State, r: ImageRow, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    // Kubescape's summaries do not say which have a fix; the full report does.
+    let says = if s.pics.detail is .Some(d) { bits.verdict(d.image, s.set) } else { r.says.clone() }
+    verdict_line(mut v, t, says.alarm, says.text)
+    if r.row.scanned {
+        if !s.pics.detail_error.is_empty() { gap(mut v, "g0", 13.0); say(mut v, "error", s.pics.detail_error, look.BASE, t.error_text); v.describe_live_polite() }
+        else if s.pics.detail is .Some(d) { findings(s, d, c, mut v) }
+        else { gap(mut v, "g0", 13.0); say(mut v, "reading", "Reading the report…", look.BASE, t.muted) }
+    }
+    if s.set.source.uses_local() && (!r.row.scanned || r.row.source == .LocalScanner) { gap(mut v, "scan-above", 12.0); scan_part(s, r.row, t, mut v) }
+    else if !r.row.scanned {
+        gap(mut v, "why-above", 13.0)
+        say(mut v, "why", if r.row.source == .Kubescape { "Kubescape has not scanned this image yet. It scans new workloads within minutes; if it stays like this, check that its vulnerability scanning is on for this namespace." } else { "No VulnerabilityReport covers this image yet. The Trivy Operator scans new workloads within minutes; if it stays like this, check that the operator watches this namespace." }, look.BASE, t.muted)
+    }
+    let (from, old) = source_text(r.row, s.now)
+    let used = workloads_text(r.row.workloads)
+    let list: Vec<(str, Vec<Run>)> = [("Source", source_runs(from, old, t))]
+    if !r.row.digest.is_empty() { list.push(("Digest", mono(r.row.digest, t.text))) }
+    list.push(("Used by", plain(if used.is_empty() { "No running pod" } else { used }, t.text)))
+    if !r.row.report_name.is_empty() { list.push(("Report", mono("${r.row.report_namespace}/${r.row.report_name}", t.text))) }
+    facts(mut v, t, list)
+}
+
+fn findings(s: State, d: images.ImageDetail, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let kev = d.vulnerabilities.filter({ x => x.exploit.kev })
+    if !kev.is_empty() {
+        gap(mut v, "kev-above", 12.0)
+        barred(mut v, "kev", t.red) { mut v =>
+            heading(mut v, "h", "$KEV_WORDS (${kev.len()})", t.red)
+            v.col("list", ui.Box { h: .Hug, gap: 4.0 }) { mut v => for i in 0..kev.len() {
+                let x = kev[i]
+                let more = epss_text(x)
+                exploit(mut v, t, i, x.id, "${x.package} ${x.installed_version}, ${if x.fixed_version.is_empty() { "no fix yet" } else { "fixed in ${x.fixed_version}" }}${if more.is_empty() { "" } else { ", $more" }}", TEXT_W - 13.0)
+            } }
+        }
+    }
+    let likely = likeliest(d.vulnerabilities).filter({ x => !x.exploit.kev })
+    if !likely.is_empty() {
+        gap(mut v, "epss-above", 12.0)
+        heading(mut v, "epss-h", "Most likely to be exploited (EPSS, from the scanner)", t.muted)
+        v.col("epss", ui.Box { h: .Hug, gap: 4.0 }) { mut v => for i in 0..likely.len() {
+            let x = likely[i]
+            exploit(mut v, t, i, x.id, "${x.package}: ${epss_text(x)}${if x.exploit.risk > 0.0 { ", risk ${tenths(x.exploit.risk)}" } else { "" }}", TEXT_W)
+        } }
+    }
+    let can = d.fix_groups.filter({ g => g.fixable > 0 })
+    if !can.is_empty() {
+        gap(mut v, "do-above", 12.0)
+        heading(mut v, "do-h", "What to do", t.muted)
+        v.col("do", ui.Box { h: .Hug, gap: 8.0 }) { mut v => for i in 0..can.len() { v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            let g = can[i]
+            say(mut v, "t", fix_sentence(g, d.vulnerabilities), look.BASE, t.text)
+            let runs: Vec<Run> = [small("${g.package} ${g.installed_version}:", t.muted)]
+            let shown = std.num.min(g.ids.len(), 6)
+            for k in 0..shown {
+                // The report comes from the cluster: only a web page, never a file of this computer.
+                let page = d.vulnerabilities.find({ x => x.id == g.ids[k] && (x.link.starts_with("https://") || x.link.starts_with("http://")) }).map({ move x => x.link.clone() }) ?? ""
+                runs.push(Run { link: page, ..small(g.ids[k], if page.is_empty() { t.muted } else { t.accent }) })
+                if k + 1 < shown { runs.push(Run { s: ",", ink: Ink { size: look.SM, face: look.REGULAR, color: t.muted, gap: 0.0 } }) }
+            }
+            if g.ids.len() > 6 { runs.push(small("+${g.ids.len() - 6} more", t.muted)) }
+            flow(mut v, "ids", runs, TEXT_W)
+        } } }
+        gap(mut v, "hint-above", 8.0)
+        say(mut v, "hint", "This usually means a newer image tag or a rebuild of the image.", look.SM, t.muted)
+    }
+    let none = d.fix_groups.filter({ g => g.fixable == 0 })
+    if !none.is_empty() {
+        let n: u64 = 0
+        for g in none { n += g.ids.len() }
+        fold(mut v, t, s, "nofix", "No fix yet ($n): nothing to do now") { mut v =>
+            for i in 0..none.len() { v.col_ix(i, ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: if i > 0 { 8.0 } else { 0.0 } } }) { mut v =>
+                let ids = none[i].ids.clone()
+                ids.truncate(6)
+                say(mut v, "t", "${none[i].package} ${none[i].installed_version}", look.BASE, t.text)
+                say(mut v, "ids", "${base.join(ids, ", ")}${if none[i].ids.len() > 6 { " +${none[i].ids.len() - 6} more" } else { "" }}", look.SM, t.muted)
+            } }
+        }
+    }
+    if !d.ignored.is_empty() {
+        fold(mut v, t, s, "ignored", "Ignored (${d.ignored.len()}): not counted") { mut v =>
+            for i in 0..d.ignored.len() { v.col_ix(i, ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: if i > 0 { 8.0 } else { 0.0 } } }) { mut v => ignored(d.ignored[i], d.image, c, mut v) } }
+        }
+    }
+    if !d.vulnerabilities.is_empty() { fold(mut v, t, s, "form", "Ignore a vulnerability…") { mut v => ignore_form(s, c, mut v) } }
+}
+
+fn exploit(mut v: ui.View<Msg>, t: look.Theme, i: u64, id: str, more: str, w: f32) {
+    v.col_ix(i, ui.Box { h: .Hug }) { mut v => flow(mut v, "t", [Run { s: id.clone(), ink: Ink { size: look.SM, face: look.MONO, color: t.text } }, Run { s: more.clone(), ink: Ink { size: look.SM, face: look.REGULAR, color: t.muted, gap: 8.0 } }], w) }
+}
+
+fn ignored(i: images.IgnoredVuln, row: images.ImageVulns, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let x = i.vulnerability
+    let own = own_rule(i, row, c.settings.image_security.ignores, c.cluster)
+    flow(mut v, "what", [Run { s: x.id.clone(), ink: Ink { size: look.SM, face: look.MONO, color: t.text } }, small("${x.package} ${x.installed_version}, ${x.severity.label()}", t.muted)], TEXT_W)
+    let until = if i.expires == 0 { "" } else { ", ${expiry_text(i.expires, c.now_ms / 1000)}" }
+    say(mut v, "why", "${i.reason}${if i.from_file { " (ignore file)" } else { "" }}$until${if own is .Some(r) { " in ${scope_text(r)}" } else { "" }}", look.SM, t.muted)
+    if own is .Some(r) { link(mut v, t, "stop", "Stop ignoring", .Count { rule: r }) }
+}
+
+fn ignore_form(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let half = (TEXT_W - 8.0) / 2.0
+    v.row("one", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        choice(mut v, s, c, "what", "Vulnerability", "Vulnerability to ignore", .What, half)
+        choice(mut v, s, c, "where", "In", "Where to ignore it", .Where, half)
+    }
+    gap(mut v, "g1", 8.0)
+    choice(mut v, s, c, "until", "Until", "How long to ignore it", .Until, half)
+    gap(mut v, "g2", 8.0)
+    v.text("reason-l", "Reason", v.style(inked(look.SM, look.REGULAR, t.muted)))
+    gap(mut v, "g3", 2.0)
+    look.input(mut v, t, "reason", "Not reachable: the image never parses untrusted certificates", s.form.reason, .Fill, 29.0, { move change => .Reason { change: move change } })
+    v.describe_pane_title("Why it is ignored")
+    v.on_key(.Enter, ui.Mods {}, .Ignore)
+    gap(mut v, "g4", 8.0)
+    v.row("acts", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        para(mut v, "t", "It stops counting here; the row says how many are ignored.", look.SM, look.REGULAR, t.muted, TEXT_W - 63.0)
+        look.button(mut v, t, "ignore", "Ignore", "", look.ButtonSpec { disabled: !s.can_ignore(), h: 24.0 }, .Ignore)
+    }
+}
+
+/// A control with a list of choices under its name. Down opens the list.
+fn choice(mut v: ui.View<Msg>, s: State, c: front.Ctx, key: str, label: str, name: str, of: Pick, w: f32) {
+    let t = c.theme
+    let all = s.choices(of, c)
+    let at = s.chosen(of, c)
+    let now = if at < all.len() { all[at].clone() } else { "" }
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("label", label, v.style(inked(look.SM, look.REGULAR, t.muted)))
+        let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+        v.row("pick", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+            v.on_click(.Menu { of })
+            v.on_key(.Down, ui.Mods {}, .Menu { of })
+            v.describe_click_label("$name: $now")
+            line(mut v, "t", now, look.BASE, look.REGULAR, t.text, w - 42.0)
+            look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
+        }
+    }
+}
+
+/// Scan it on this computer, or why that cannot be.
+fn scan_part(s: State, r: images.ImageVulns, t: look.Theme, mut v: ui.View<Msg>) {
+    let aim = Aim.of(r)
+    let who = s.set.scanner.label()
+    let mine = s.scan.now is .Some(x) && x == aim
+    let again = r.scanned && r.source == .LocalScanner
+    let why = not_scannable_text(r)
+    v.col("scan", ui.Box { h: .Hug, gap: 6.0, align: .Start }) { mut v =>
+        if !why.is_empty() { say(mut v, "why", why, look.SM, t.muted) }
+        else if mine {
+            say(mut v, "now", "Scanning with $who… this can take a few minutes for a large image.", look.SM, t.muted)
+            v.describe_live_polite()
+            look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 24.0 }, .StopScan)
+        } else {
+            if !r.scanned { say(mut v, "can", "Not scanned yet. $who on this computer can scan it by its digest.", look.SM, t.muted) }
+            look.button(mut v, t, "go", if again { "Scan again" } else { "Scan with $who" }, "", look.ButtonSpec { kind: if r.scanned { .Plain } else { .Primary }, disabled: s.scan.now.is_some() || !scannable(r), h: 24.0 }, .ScanOne)
+        }
+        if !mine && s.scan.errors.find({ x => x.0 == aim }) is .Some(x) { say(mut v, "error", x.1, look.SM, t.error_text); v.describe_live_polite() }
+    }
+}
+
+// ---- A workload ----
+
+fn config_body(s: State, r: ConfigRow, t: look.Theme, mut v: ui.View<Msg>) {
+    verdict_line(mut v, t, r.says.alarm, r.says.text)
+    let (from, old) = config_source(r.row, s.now)
+    let list: Vec<(str, Vec<Run>)> = [("Source", source_runs(from, old, t)), ("Namespace", plain(r.row.target.ns, t.text))]
+    if !s.conf.detail_error.is_empty() { gap(mut v, "g0", 13.0); say(mut v, "error", s.conf.detail_error, look.BASE, t.error_text); v.describe_live_polite() }
+    else if s.conf.detail is .Some(d) {
+        let (now, lower) = split_checks(d.failed, s.set.min_severity)
+        if !now.is_empty() {
+            gap(mut v, "do-above", 12.0)
+            heading(mut v, "do-h", "What to change", t.muted)
+            v.col("do", ui.Box { h: .Hug, gap: 12.0 }) { mut v => for i in 0..now.len() { check(mut v, t, i, now[i], true) } }
+        }
+        if !lower.is_empty() { fold(mut v, t, s, "lower", "Lower severity (${lower.len()})") { mut v => v.col("list", ui.Box { h: .Hug, gap: 12.0 }) { mut v => for i in 0..lower.len() { check(mut v, t, i, lower[i], false) } } } }
+        list.push(("Passes", plain("${d.passed} ${many(d.passed.to_u64(), "check", "checks")}", t.text)))
+    } else { gap(mut v, "g0", 13.0); say(mut v, "reading", "Reading the report…", look.BASE, t.muted) }
+    list.push(("Report", mono("${r.row.report_namespace}/${r.row.report_name}", t.text)))
+    facts(mut v, t, list)
+}
+
+fn check(mut v: ui.View<Msg>, t: look.Theme, i: u64, x: images.ConfigCheck, whole: bool) {
+    v.col_ix(i, ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        let word = x.severity.label()
+        let ink = match x.severity { .Critical => t.red, .High => t.amber, _ => t.muted }
+        let runs: Vec<Run> = [Run { s: "${word[..1].upper()}${word[1..]}", ink: Ink { size: look.XS, face: look.MEDIUM, color: ink } }, Run { s: if x.title.is_empty() { x.id.clone() } else { x.title.clone() }, ink: Ink { size: look.BASE, face: look.MEDIUM, color: t.text, gap: 7.6 } }]
+        if whole && !x.container.is_empty() { runs.push(Run { s: "· container ${x.container}", ink: Ink { size: look.BASE, face: look.MEDIUM, color: t.muted } }) }
+        flow(mut v, "title", runs, TEXT_W)
+        if !x.remediation.is_empty() { say(mut v, "do", x.remediation, look.BASE, t.text) }
+        if !whole { return }
+        for k in 0..std.num.min(x.messages.len(), 3) { say(mut v, "m$k", x.messages[k], look.SM, t.muted) }
+        if !x.description.is_empty() { say(mut v, "about", "${x.description} (${x.id})", look.SM, t.muted) }
+    }
+}

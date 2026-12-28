@@ -1,0 +1,83 @@
+/// Ignoring a vulnerability, and how likely one is to be exploited: the words, and the rule the form makes.
+namespace vulns
+
+const KEV_WORDS: str = "Known to be exploited in the wild"
+
+/// How long an ignore may last, in days; 0: for good.
+const EXPIRIES: [(i64, str); 4] = [(30, "30 days"), (90, "90 days"), (365, "1 year"), (0, "Never")]
+
+/// "3 Mar 2027", in UTC.
+fn day_text(secs: i64) -> str {
+    let d = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"]
+    "${std.text.parse_u64(d[8..10]) ?? 1} ${names[(std.text.parse_u64(d[5..7]) ?? 1) - 1]} ${d[..4]}"
+}
+
+/// "until 3 Mar 2027"; `""` for never.
+fn expiry_text(expires: i64, now: i64) -> str { if expires == 0 { "" } else if expires <= now { "expired on ${day_text(expires)}" } else { "until ${day_text(expires)}" } }
+
+/// `nginx` for `nginx:1.27`, as it was written.
+fn repo_name(image: str) -> str {
+    let name = image.split("@")[0]
+    let slash = name.rfind("/") ?? 0
+    let colon = name.rfind(":") ?? 0
+    if colon > slash { name[..colon].clone() } else { name.clone() }
+}
+
+fn scope_text(r: images.IgnoreRule) -> str {
+    match r.scope {
+        .Image => "every ${repo_name(r.image)} image"
+        .Workload => "${r.kind} ${r.name} in ${r.ns}"
+        .Namespace => "namespace ${r.ns}"
+        .Everywhere => "everywhere"
+    }
+}
+
+/// Where an ignore of `row` may hold: for its image, its one workload, its one namespace; the last two only in a cluster.
+fn scope_choices(row: images.ImageVulns, cluster: str) -> Vec<(images.IgnoreScope, str)> {
+    let out: Vec<(images.IgnoreScope, str)> = [(.Image, "Every ${repo_name(row.image)} image")]
+    if cluster.is_empty() || row.workloads.is_empty() { return out }
+    let w = row.workloads[0].clone()
+    if row.workloads.all({ x => x.ns == w.ns && x.kind == w.kind && x.name == w.name }) { out.push((.Workload, "${w.kind} ${w.name} only")) }
+    if row.workloads.all({ x => x.ns == w.ns }) { out.push((.Namespace, "Namespace ${w.ns}")) }
+    out
+}
+
+fn make_rule(id: str, scope: images.IgnoreScope, row: images.ImageVulns, reason: str, days: i64, cluster: str, now: i64) -> images.IgnoreRule {
+    let r = images.IgnoreRule { id: id.trim(), scope, reason: reason.trim(), expires: if days > 0 { now + days * DAY } else { 0 }, added: now, ..images.IgnoreRule {} }
+    if scope == .Image { r.image = row.image.clone(); return r }
+    r.context = cluster.clone()
+    if row.workloads.is_empty() { return r }
+    r.ns = row.workloads[0].ns.clone()
+    if scope == .Workload { r.kind = row.workloads[0].kind.clone(); r.name = row.workloads[0].name.clone() }
+    r
+}
+
+/// nauvi's own ignore behind one that is not counted, to end it; one of a file is changed in the file.
+fn own_rule(i: images.IgnoredVuln, row: images.ImageVulns, rules: Vec<images.IgnoreRule>, cluster: str) -> Option<images.IgnoreRule> {
+    if i.from_file { return .None }
+    rules.find({ r => r.id.eq_ignore_ascii_case(i.vulnerability.id) && r.reason == i.reason && r.expires == i.expires && (r.context.is_empty() || r.context == cluster) && r.covers(row, cluster) }).map({ move r => r.clone() })
+}
+
+/// One digit after the point, none when it is 0.
+fn tenths(x: f64) -> str {
+    let n = (x * 10.0).round().to_u64()
+    if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
+}
+
+/// "EPSS 12% (top 5%)": how likely it is to be exploited, as the scanner says.
+fn epss_text(v: images.Vulnerability) -> str {
+    let p = v.exploit.epss
+    if !(p > 0.0) { return "" }
+    let share = if p >= 0.1 { "${(p * 100.0).round().to_u64()}" } else { tenths(p * 100.0) }
+    let q = v.exploit.epss_percentile
+    "EPSS $share%${if q > 0.0 { " (top ${std.num.max(1u64, ((1.0 - q) * 100.0).round().to_u64())}%)" } else { "" }}"
+}
+
+/// The five most likely to be exploited, as the scanner rates them.
+fn likeliest(all: Vec<images.Vulnerability>) -> Vec<images.Vulnerability> {
+    let out = all.filter({ v => v.exploit.epss > 0.0 })
+    out.sort_by({ a, b => if a.exploit.epss > b.exploit.epss { .Less } else if a.exploit.epss < b.exploit.epss { .Greater } else { .Equal } })
+    out.truncate(5)
+    out
+}

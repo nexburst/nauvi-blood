@@ -17,7 +17,7 @@ pub struct Rolled { dy: f32, view: f32 }
 /// `true` when it moved.
 pub fn Roll.on(mut r: Roll, e: Rolled, count: u64, row_h: f32) -> bool {
     r.view = e.view
-    r.to(r.y - e.dy, count, row_h)
+    r.to(r.y + e.dy, count, row_h)
 }
 
 /// Scroll to `y`, kept inside the list.
@@ -46,18 +46,19 @@ pub fn Roll.at(r: Roll, count: u64, row_h: f32, h: f32) -> ui.ListAt {
 }
 
 /// The list itself, as high as what is around it lets it be: `row(v, i)` builds row `i`, `roll` tells the
-/// view about the wheel.
+/// view about the wheel. The engine gives the wheel to the topmost node with an `on_input` of its own only: a row that has one sends
+/// its `.Wheel` on itself. `dy` is positive downwards.
 pub fn rows<Msg>(mut v: ui.View<Msg>, key: str, r: Roll, count: u64, row_h: f32, h: f32, roll: Rolled -> Msg, row: (mut ui.View<Msg>, u64) -> ()) {
     let at = r.at(count, row_h, h)
     v.list(key, ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }, at) { mut v =>
-        v.on_input({ move e =>
-            match e.kind {
-                .Wheel { dy, .. } => .Send(roll(Rolled { dy, view: e.rect.h }))
-                _ => .Pass
-            }
-        })
         for i in at.first..at.end { row(mut v, i) }
     }
+    v.on_input({ move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(roll(Rolled { dy, view: e.rect.h }))
+            _ => .Pass
+        }
+    })
 }
 
 /// `s` cut with an ellipsis so that it is at most `w` points wide.
@@ -72,4 +73,58 @@ pub fn cut<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
         if v.measure_text("${s[0..ends[mid]]}…", font) <= w { lo = mid } else { hi = mid }
     }
     if ends.is_empty() { "" } else { "${s[0..ends[lo]]}…" }
+}
+
+/// `s` with line breaks put in, so that a text box `w` points wide measures as many lines as it paints: the engine measures
+/// breaks at spaces only, macOS also breaks after `/` and `-`, and the last line of a long path would be lost.
+pub fn fold<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
+    fold_with(s, w - 1.0, { move p => v.measure_text(p, font) })
+}
+
+/// A command the user is asked about: all of it, never cut, in a box `w` wide that scrolls when it is long. Each line is drawn by itself:
+/// two lines in one text box are painted as one.
+pub fn command<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: str, w: f32) {
+    v.scroll(key, ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+        let n: u64 = 0
+        for l in fold(mut v, s, w - 16.0, ui.Font.sized(SM, MONO)).split("\n") {
+            v.row_ix(n, ui.Box { h: .Fixed { pt: 15.0 }, align: .Center }) { mut v => v.text("t", l, v.style(ink(SM, MONO, t.text))) }
+            n = n + 1
+        }
+    }
+}
+
+pub fn fold_with(s: str, w: f32, wide: (move str) -> f32) -> str {
+    let out = ""
+    let line: f32 = 0.0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' { out.push(s[from..i + 1]); from = i + 1; line = 0.0; continue }
+        if b != ' ' && b != '/' && b != '-' && i + 1 < s.len() { continue }
+        let piece = s[from..i + 1].clone()
+        from = i + 1
+        let one = wide(piece.clone())
+        // A space at the end of a line hangs over it.
+        let ink = if b == ' ' { wide(piece[0..piece.len() - 1].clone()) } else { one }
+        if line > 0.0 && line + ink > w { out.push("\n"); line = 0.0 }
+        if ink <= w { out.push(piece); line = line + one; continue }
+        for ch in piece.chars() {
+            let c = ""
+            c.push_scalar(ch)
+            let step = wide(c.clone())
+            if line > 0.0 && line + step > w { out.push("\n"); line = 0.0 }
+            out.push(c)
+            line = line + step
+        }
+    }
+    out
+}
+
+test "a long path is folded so that no line is wider than the box and nothing is lost" {
+    let long = "Sends local files: /private/tmp/claude-501/-Users-name--t3-worktrees/abcdefghijklmnopqrstuvwxyz/token --cluster-name prod"
+    let got = fold_with(long, 20.0, { move p => p.len().to_f32() })
+    for l in got.split("\n") { assert l.trim().len() <= 20 }
+    assert got.replace("\n", "") == long
+    assert fold_with("a\nb c", 20.0, { move p => p.len().to_f32() }) == "a\nb c"
+    assert fold_with("", 20.0, { move p => p.len().to_f32() }) == ""
 }

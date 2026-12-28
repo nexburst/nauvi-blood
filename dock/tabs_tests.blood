@@ -1,0 +1,64 @@
+namespace dock
+
+fn a_kind(group: str, kind: str) -> res.ResourceRef { res.ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: "${kind.lower()}s", namespaced: true } }
+fn a_pod(name: str) -> front.Target { front.Target { kind: a_kind("", "Pod"), ns: "demo", name: name.clone() } }
+fn a_deploy(kind: str) -> front.Target { front.Target { kind: a_kind("apps", kind), ns: "demo", name: "web" } }
+fn logs_of(name: str) -> Spec { Spec { pane: .PodLogs { pod: a_pod(name), container: "", previous: false } } }
+
+test "each tab's id and title" {
+    let table: Vec<(Spec, str, str)> = [
+        (logs_of("web-1"), "logs:demo/web-1", "Logs: web-1")
+        (Spec { pane: .WorkloadLogs { target: a_deploy("Deployment") } }, "wlogs:Deployment:demo/web", "Logs: deployment/web")
+        (Spec { pane: .WorkloadLogs { target: a_deploy("StatefulSet") } }, "wlogs:StatefulSet:demo/web", "Logs: statefulset/web")
+        (Spec { pane: .Shell { pod: a_pod("repl"), container: "" } }, "shell:demo/repl", "Shell: repl")
+        (Spec { pane: .Attach { pod: a_pod("repl"), container: "" } }, "attach:demo/repl/", "Attach: repl")
+        (Spec { pane: .Attach { pod: a_pod("repl"), container: "app" } }, "attach:demo/repl/app", "Attach: repl/app")
+        (Spec { pane: .Debug { pod: a_pod("repl"), container: "app", image: "busybox" } }, "debug:demo/repl/app", "Debug: repl")
+        (Spec { pane: .NodeShell { node: "n1", ns: "kube-system" } }, "node:n1", "Node: n1")
+        (Spec { pane: .LocalShell { ns: "demo" }, seq: 1, context: "kind-dev" }, "local:1", "Terminal · kind-dev/demo")
+        (Spec { pane: .LocalShell { ns: "demo" }, seq: 2, context: "kind-dev" }, "local:2", "Terminal · kind-dev/demo")
+        (Spec { pane: .LocalShell { ns: "default" }, seq: 3 }, "local:3", "Terminal")
+        (Spec { pane: .AskAi { ns: "demo", cli: "x", prompt: "", title: "AI: web" }, seq: 4 }, "ai:4", "AI: web")
+    ]
+    for (s, id, title) in table { assert s.id() == id && s.title() == title }
+}
+
+test "what a tab is attached to" {
+    let pod = a_pod("web-1")
+    let table: Vec<(front.Pane, str, u64, str)> = [
+        (.PodLogs { pod: pod.clone(), container: "", previous: false }, "app", 300, "Logs of pod web-1 in namespace demo, container app, from the last 5m")
+        (.PodLogs { pod: pod.clone(), container: "", previous: false }, "*", 0, "Logs of pod web-1 in namespace demo, all containers, from all time")
+        (.WorkloadLogs { target: a_deploy("Deployment") }, "", 0, "Logs of deployment web in namespace demo, all pods, all containers, from all time")
+        (.Shell { pod: pod.clone(), container: "" }, "app", 0, "Shell into pod web-1, container app, in namespace demo")
+        (.Shell { pod: pod.clone(), container: "" }, "", 0, "Shell into pod web-1, default container, in namespace demo")
+        (.Attach { pod: pod.clone(), container: "app" }, "", 0, "Attached to pod web-1, container app, in namespace demo")
+        (.Debug { pod: pod.clone(), container: "app", image: "busybox" }, "", 0, "Debug container busybox in pod web-1, sharing the processes of app, in namespace demo")
+        (.NodeShell { node: "n1", ns: "kube-system" }, "", 0, "Root shell on node n1, through a pod in namespace kube-system")
+        (.LocalShell { ns: "default" }, "", 0, "Shell on this machine, kubectl pointed at context kind-dev, namespace default. Changing the app's namespace does not change it.")
+        (.AskAi { ns: "demo", cli: "x", prompt: "", title: "" }, "", 0, "AI CLI on this machine (then your shell), kubectl pointed at context kind-dev, namespace demo")
+    ]
+    for (pane, container, since, want) in table { assert (Spec { pane: pane.clone(), context: "kind-dev" }).about(container, since) == want }
+    for (since, want) in [(0u64, "all time"), (300u64, "the last 5m"), (3600u64, "the last 1h"), (45u64, "the last 45s")] { assert since_label(since) == want }
+}
+
+test "the namespace of a local shell" {
+    assert shell_ns(["b", "a"], "ctx-ns") == "b"
+    assert shell_ns([], "ctx-ns") == "ctx-ns"
+    assert shell_ns([], "") == "default"
+}
+
+test "the tab shown after one closes" {
+    for (n, active, i, want) in [(3u64, 0u64, 1u64, 0u64), (3u64, 1u64, 1u64, 1u64), (3u64, 2u64, 2u64, 1u64), (3u64, 2u64, 0u64, 1u64), (1u64, 0u64, 0u64, 0u64)] { assert after_close(n, active, i) == want }
+}
+
+test "tabs are labelled when their clusters differ, or are not the one shown" {
+    assert !label_clusters(["a", "a"], "a")
+    assert label_clusters(["a", "b"], "a")
+    assert label_clusters(["b"], "a")
+    assert !label_clusters([], "a")
+}
+
+test "heights" {
+    for (h, most, want) in [(10.0f32, 800.0f32, 120.0f32), (400.4f32, 800.0f32, 400.0f32), (2000.0f32, 800.0f32, 800.0f32), (300.0f32, 50.0f32, 120.0f32)] { assert clamp_height(h, most) == want }
+    for (now, window, want) in [(240.0f32, 800.0f32, 360.0f32), (500.0f32, 800.0f32, 500.0f32), (240.0f32, 300.0f32, 140.0f32)] { assert log_height(now, window) == want }
+}

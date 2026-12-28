@@ -1,0 +1,113 @@
+/// Times, ages and amounts as nauvi writes them.
+namespace bits
+
+/// The wall clock at `ms` in the zone the settings ask for.
+pub fn clock(c: front.Ctx, ms: i64) -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, c.offset(ms)) }
+
+fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "09:05".
+pub fn hhmm(c: front.Ctx, ms: i64) -> str {
+    let d = clock(c, ms)
+    "${pad2(d.time.hour.to_u64())}:${pad2(d.time.minute.to_u64())}"
+}
+
+/// "09:05:03".
+pub fn hhmmss(c: front.Ctx, ms: i64) -> str { "${hhmm(c, ms)}:${pad2(clock(c, ms).time.second.to_u64())}" }
+
+/// "2026-11-16 09:05:03", with " UTC" in UTC.
+pub fn date_time(c: front.Ctx, ms: i64) -> str {
+    let d = clock(c, ms)
+    "${d.date.year}-${pad2(d.date.month.to_u64())}-${pad2(d.date.day.to_u64())} ${hhmmss(c, ms)}${zone_suffix(c)}"
+}
+
+/// Both times fall on the same day.
+pub fn same_day(c: front.Ctx, a: i64, b: i64) -> bool { clock(c, a).date == clock(c, b).date }
+
+/// The time those fields of a clock stand for, in ms: the way back from [[clock]].
+pub fn from_clock(c: front.Ctx, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<i64> {
+    let secs = (try { std.time.parse_rfc3339("${year_text(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}Z")?.ns / 1_000_000_000 } catch { _ => return .None })
+    // The offset depends on the time looked for: ask with the first answer.
+    let first = secs - c.offset(secs * 1000)
+    .Some((secs - c.offset(first * 1000)) * 1000)
+}
+
+fn year_text(y: i64) -> str { if y < 1000 { "0$y" } else { "$y" } }
+
+/// " UTC" after a time shown in UTC.
+pub fn zone_suffix(c: front.Ctx) -> str { if c.settings.time_zone == .Utc { " UTC" } else { "" } }
+
+/// "local time" or "UTC", for hints.
+pub fn zone_name(c: front.Ctx) -> str { if c.settings.time_zone == .Utc { "UTC" } else { "local time" } }
+
+/// The time in the status bar: `Live · last change` while connected, `Stale since` while not, `Updated` for what is loaded once
+/// or polled. `""` before there is data.
+pub fn status_time(c: front.Ctx) -> str {
+    if c.updated_ms == 0 { return "" }
+    let at = hhmmss(c, c.updated_ms)
+    if c.status.ok is .Some(false) { return "Stale since $at" }
+    if c.status.ok is .Some(true) && c.status.text == "Live" { "Live · last change $at" } else { "Updated $at" }
+}
+
+/// The age of something created at `secs` (Unix seconds), as `kubectl get` writes it; `""` when unknown.
+pub fn age(secs: i64, now_ms: i64) -> str { if secs == 0 { "" } else { base.human_duration(now_ms - secs * 1000) } }
+
+/// "Created 2026-11-09 14:02:03".
+pub fn created_at(c: front.Ctx, secs: i64) -> str { if secs == 0 { "" } else { "Created ${date_time(c, secs * 1000)}" } }
+
+/// A duration in a sentence: its two largest units, "45s", "3m 5s", "5m", "8d 14h".
+pub fn duration(ms: i64) -> str {
+    let total = std.num.max(0i64, ms / 1000)
+    let units: [(i64, str); 5] = [(31_536_000, "y"), (86_400, "d"), (3600, "h"), (60, "m"), (1, "s")]
+    for i in 0..5u64 {
+        let size = units[i].0
+        if total < size { continue }
+        let out = "${total / size}${units[i].1}"
+        // From five minutes on, minutes are the smallest unit.
+        if i == 4 || i == 3 && total >= 300 { return out }
+        let rest = total % size / units[i + 1].0
+        return if rest > 0 { "$out $rest${units[i + 1].1}" } else { out }
+    }
+    "0s"
+}
+
+/// How often an event happened and when last: "821 times, last 41s ago". `secs` 0: unknown, then `fallback`, an age, stands in.
+pub fn event_times(count: i64, secs: i64, now_ms: i64, fallback: str) -> str {
+    let ago = if secs > 0 { "${duration(now_ms - secs * 1000)} ago" } else if fallback.is_empty() { "" } else { "$fallback ago" }
+    if count <= 1 { return ago }
+    if ago.is_empty() { "$count times" } else { "$count times, last $ago" }
+}
+
+/// How often ages are drawn again: each second while the newest one still shows seconds.
+pub fn age_every_ms(newest: i64, now_ms: i64) -> i64 { if newest > 0 && now_ms - newest * 1000 < 600_000 { 1000 } else { 15_000 } }
+
+fn no_zeros(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '0' { end = end - 1 }
+    if end > 0 && s.byte(end - 1) == '.' { end = end - 1 }
+    s[..end].clone()
+}
+
+/// "250m" below one core, else cores: "1.5".
+pub fn cpu(millicores: u64) -> str { if millicores < 1000 { "${millicores}m" } else { no_zeros(std.text.fmt_f64_fixed(millicores.to_f64() / 1000.0, 2)) } }
+
+/// "0.25 cores", "1 core": beside [[cpu]]'s "250m" in a tip.
+pub fn cores(millicores: u64) -> str {
+    let n = no_zeros(std.text.fmt_f64_fixed(millicores.to_f64() / 1000.0, 3))
+    if n == "1" { "1 core" } else { "$n cores" }
+}
+
+/// "512 KiB", "5.5 MiB", "900 B": one decimal below 100 of a unit.
+pub fn memory(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes.to_f64()
+    let unit = ""
+    for u in ["KiB", "MiB", "GiB", "TiB", "PiB"] {
+        if value < 1024.0 { break }
+        value = value / 1024.0
+        unit = u.clone()
+    }
+    let one = std.text.fmt_f64_fixed(value, if value < 100.0 { 1 } else { 0 })
+    let text = if one.ends_with(".0") { one[..one.len() - 2].clone() } else { one }
+    "$text $unit"
+}

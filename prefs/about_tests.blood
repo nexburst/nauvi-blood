@@ -1,0 +1,124 @@
+namespace prefs
+
+test "a check for updates says what it found" {
+    assert (Checked.Available { version: "9.0.0" }).summary() == "nauvi 9.0.0 is available (you have ${desk.VERSION})."
+    assert Checked.UpToDate.summary() == "nauvi ${desk.VERSION} is the latest version."
+    assert (Checked.Skipped { why: "Development builds do not check." }).summary() == "Development builds do not check."
+    assert release_page("0.2.0") == "https://github.com/nexburst/nauvi/releases/tag/v0.2.0" && release_page("v0.2.0") == release_page("0.2.0")
+}
+
+test "the banner offers a newer version until it is closed" {
+    let cases: Vec<(Option<Checked>, str, str)> = [
+        (.None, "", ""), (.Some(.Available { version: "0.2.0" }), "", "0.2.0"), (.Some(.Available { version: "0.2.0" }), "0.2.0", "")
+        (.Some(.Available { version: "0.3.0" }), "0.2.0", "0.3.0"), (.Some(.UpToDate), "", ""), (.Some(.Skipped { why: "x" }), "", "")
+    ]
+    for (found, dismissed, want) in cases { assert Updates { found: found.clone(), dismissed: dismissed.clone() }.offered() == want }
+}
+
+test "the banner's text goes on as many lines as it needs" {
+    let w: Vec<f32> = [150.0, 90.0, 180.0]
+    assert lines_of(w, 5.0, 430.0) == [0, 0, 0]
+    assert lines_of(w, 5.0, 429.0) == [0, 0, 1]
+    assert lines_of(w, 5.0, 200.0) == [0, 1, 2]
+    assert lines_of(w, 5.0, 50.0) == [0, 1, 2]
+}
+
+test "the next check is in 12 hours, up to one earlier or later" {
+    let hour = 3_600_000i64
+    assert CHECK_EVERY_MS == 12 * hour
+    assert next_check_in(CHECK_EVERY_MS, 0.0) == 11 * hour && next_check_in(CHECK_EVERY_MS, 0.5) == 12 * hour && next_check_in(CHECK_EVERY_MS, 1.0) == 13 * hour
+    assert next_check_in(12_000, 0.0) == 11_000 && next_check_in(12_000, 1.0) == 13_000
+    assert due_on_wake(0, 5, CHECK_EVERY_MS) && !due_on_wake(1, 12 * hour, CHECK_EVERY_MS) && due_on_wake(1, 12 * hour + 1, CHECK_EVERY_MS)
+}
+
+test "about: the docs of this version, the system and a report without anything personal" {
+    assert docs_url("0.2.0", "") == "https://nexburst.github.io/nauvi/docs/v0.2.0/"
+    assert docs_url("0.2.0-1", "how-to/mcp.html") == "https://nexburst.github.io/nauvi/docs/v0.2.0-1/how-to/mcp.html"
+    assert os_release_name("NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n") == "Ubuntu 24.04.1 LTS"
+    assert os_release_name("NAME=Arch Linux\n") == "Arch Linux" && os_release_name("ID=x\n") == ""
+    assert plist_value("<dict>\n<key>ProductName</key>\n<string>macOS</string>\n<key>ProductVersion</key>\n<string>27.3</string>", "ProductVersion") == "27.3"
+    assert plist_value("<key>Other</key><string>x</string>", "ProductVersion") == "" && plist_value("<key>ProductVersion</key><string>x", "ProductVersion") == ""
+    let f = Facts { os: "macOS 27.3", arch: "aarch64", commit: "ad23411" }
+    for part in [desk.VERSION.clone(), f.commit.clone(), f.os.clone(), f.arch.clone()] { assert f.text().contains(part) }
+    let url = bug_report_url(f)
+    assert url.starts_with("$REPO_URL/issues/new?body=")
+    let body = ""
+    std.enc.push_percent_decode_lossy(mut body, url["$REPO_URL/issues/new?body=".len()..])
+    assert body.contains(f.text())
+}
+
+const MOUNT: str = "/tmp/.mount_nauviX"
+const NAUVI_EXE: str = "/tmp/.mount_nauviX/usr/bin/nauvi-desktop"
+
+test "start at login: the program it starts" {
+    let cases: Vec<(str, str, str, str)> = [
+        (NAUVI_EXE.clone(), "/home/u/Apps/nauvi.AppImage", MOUNT.clone(), "/home/u/Apps/nauvi.AppImage")
+        // Inherited from another AppImage, set by hand, without a mount, inside it, relative, gone.
+        ("/usr/bin/nauvi-desktop", "/home/u/other.AppImage", "/tmp/.mount_other", "/usr/bin/nauvi-desktop")
+        ("/usr/bin/nauvi-desktop", "/home/u/x.AppImage", "", "/usr/bin/nauvi-desktop")
+        (NAUVI_EXE.clone(), "/tmp/.mount_nauviX/AppRun", MOUNT.clone(), NAUVI_EXE.clone()), (NAUVI_EXE.clone(), "nauvi.AppImage", MOUNT.clone(), NAUVI_EXE.clone()), (NAUVI_EXE.clone(), "", MOUNT.clone(), NAUVI_EXE.clone())
+    ]
+    for (e, image, d, want) in cases { assert launch_path(e, image, d) == want }
+    for p in ["/usr/bin/nauvi-desktop", "/home/u/Apps/nauvi_0.1.0-x86_64.AppImage"] { assert exec_problem(p) == "" }
+    for p in ["/home/u/My Apps/nauvi.AppImage", "/home/u/a;rm/nauvi", "/home/u/%f/nauvi", "relative/nauvi", "/a\nExec=x"] { assert exec_problem(p) != "" }
+    assert (run_value("C:\\Program Files\\nauvi\\nauvi.exe") ?? "") == "\"C:\\Program Files\\nauvi\\nauvi.exe\""
+    for bad in ["C:\\a\" evil.exe", ""] { assert (run_value(bad) ?? "refused") == "refused" }
+    assert launch_agent("/Apps/a&b<c>").contains("<array><string>/Apps/a&amp;b&lt;c&gt;</string></array>")
+}
+
+test "start at login: the entry is written, written again and taken away" { provide { std.sys.Host } {
+    let got = try {
+        std.test.with_temp_dir("nauvi-login") { dir =>
+            let path = "$dir/deep/nauvi.entry"
+            put_entry(path, "/usr/bin/nauvi")?
+            put_entry(path, "/opt/nauvi")?
+            let text = std.sys.Fs.read_text(path) ?? ""
+            put_entry(path, "")?
+            put_entry(path, "")?
+            (text, std.sys.Fs.exists(path) ?? true)
+        }?
+    } catch { _ => ("", true) }
+    assert got.0.contains("/opt/nauvi") && !got.0.contains("/usr/bin/nauvi") && !got.1
+} }
+
+const AN_HOUR: i64 = 3_600_000
+
+/// Whether a check was asked at `hour`, and answers it.
+fn asked(mut s: State, mut c: front.Ctx, hour: i64, wake: bool, answer: Option<Checked>) -> bool {
+    c.now_ms = 1_000_000 + hour * AN_HOUR
+    let out = front.Out.new<Msg, Job>()
+    s.tick_updates(c, wake, mut out)
+    let did = !out.jobs.is_empty()
+    if did { s.checked(true, answer.clone(), if answer.is_none() { "Could not check for updates: offline" } else { "" }, c) }
+    let _ = move out
+    did
+}
+
+test "the automatic check: on start, every 12 hours and on a wake, while the setting is on" {
+    let c = front.Ctx {}
+    c.settings.check_updates = true
+    let s = State {}
+    let newer: Option<Checked> = .Some(.Available { version: "9.0.0" })
+    assert asked(mut s, mut c, 0, false, .Some(.UpToDate)) && s.up.offered() == ""
+    assert !asked(mut s, mut c, 10, false, newer) && !asked(mut s, mut c, 11, true, newer)
+    // Offline: quiet, and the next one tries again.
+    assert asked(mut s, mut c, 13, false, .None) && !s.up.announce && s.up.offered() == ""
+    assert asked(mut s, mut c, 26, false, newer) && s.up.offered() == "9.0.0"
+    s.up.dismissed = "9.0.0"
+    assert asked(mut s, mut c, 39, false, newer) && s.up.offered() == ""
+    assert asked(mut s, mut c, 52, false, .Some(.Available { version: "9.1.0" })) && s.up.offered() == "9.1.0"
+    // The machine slept.
+    assert asked(mut s, mut c, 72, true, .Some(.UpToDate)) && !asked(mut s, mut c, 72, true, .Some(.UpToDate))
+    c.settings.check_updates = false
+    assert !asked(mut s, mut c, 130, true, newer)
+    c.settings.check_updates = true
+    assert asked(mut s, mut c, 131, false, newer)
+    // Off and on again soon after a check waits.
+    c.settings.check_updates = false
+    let _ = asked(mut s, mut c, 132, false, newer)
+    c.settings.check_updates = true
+    assert !asked(mut s, mut c, 133, false, newer) && asked(mut s, mut c, 146, false, newer)
+    c.main = false
+    let other = State {}
+    assert !asked(mut other, mut c, 0, true, newer)
+}

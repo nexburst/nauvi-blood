@@ -1,0 +1,82 @@
+# Terminals: a pod's shell with its colours and its search, a flood stopped with Ctrl-C, the local shell, and the tabs.
+# On the kind cluster, after `kubectl apply -f play/dock.yaml` (delete the namespace nbd-play afterwards):
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/dock-terms.txt
+# The local shell takes HOME and SHELL from the run: give a scratch HOME.
+size 1280 800
+quiet
+wait 1000
+key cmd+k
+text ns nbd-play
+quiet
+key enter
+quiet
+key cmd+k
+text pods
+quiet
+key enter
+wait 1200
+quiet
+key /
+key cmd+a
+text endless
+wait 200
+key enter
+quiet
+key j
+key s
+wait 1500
+quiet
+text printf '\033[31mred \033[1;32mbold green \033[0;44mon blue\033[0m \033[38;5;208m208 \033[38;2;90;200;250mrgb\033[0m\n'; echo 'https://example.com/a_(b).'
+key enter
+wait 300
+shot target/play/dock-terms-01-colours.png
+key ctrl+shift+f
+key cmd+f
+wait 150
+text blue
+wait 300
+shot target/play/dock-terms-02-search.png
+key escape
+text vi /etc/passwd
+key enter
+wait 500
+shot target/play/dock-terms-03-vi.png
+text :q!
+key enter
+wait 200
+text yes
+key enter
+wait 1000
+key ctrl+c
+wait 300
+text echo back
+key enter
+wait 300
+shot target/play/dock-terms-04-ctrl-c.png
+
+# This computer's shell, with the kubeconfig of this cluster only.
+key cmd+t
+wait 1500
+text echo $KUBECONFIG
+key enter
+wait 300
+shot target/play/dock-terms-05-local.png
+
+# More tabs than fit, the dock hidden and back, and a shell that ended.
+key cmd+t
+wait 500
+key cmd+t
+wait 500
+key cmd+t
+wait 500
+key cmd+t
+wait 500
+key cmd+t
+wait 700
+text exit 3
+key enter
+wait 500
+shot target/play/dock-terms-06-tabs.png
+tap root/page/part/dock/frame/inner/strip/window/toggle
+wait 300
+shot target/play/dock-terms-07-hidden.png

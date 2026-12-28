@@ -1,0 +1,353 @@
+/// What runs behind a terminal: a session in the cluster, or a program of this computer in a pseudo-terminal.
+namespace dock
+
+pub enum TermJob {
+    Start { wire: str, pane: front.Pane, cols: u64, rows: u64 }
+    /// Whether the user's kubectl suits the cluster.
+    Look
+    Fetch
+}
+
+/// Output said and not taken yet. When there is so much the session is not read: a flood waits at its source, and Ctrl-C is answered at once.
+const IN_FLIGHT: u64 = 2_000_000
+/// Output is gathered for so long, or up to so much, before it is said.
+const GATHER_MS: u64 = 8
+const GATHER: u64 = 65_536
+
+pub fn run_term(move job: TermJob, d: desk.Desk, at: front.At, say: (move TermMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    match move job {
+        .Start { wire, pane, cols, rows } => {
+            let t = Talk { wire, cols: cols.to_u16(), rows: rows.to_u16() }
+            let r = if pane is .LocalShell { .. } | .AskAi { .. } { try local(d, at, pane, t, say) } else { try remote(d, at, pane, t, say) }
+            if std.tasks.scope_cancelled() { return }
+            match r { .Ok(exited) => say(.Over { exited }), .Err(e) => say(.Failed { text: e.message() }) }
+        }
+        .Look => match move (try bits.kubectl_match(d, at.place)) { .Ok(m) => say(.Looked { m, error: "" }), .Err(e) => say(.Looked { m: bits.KubectlMatch {}, error: e.message() }) }
+        .Fetch => match move (try bits.fetch_kubectl(d, at.place)) { .Ok(m) => say(.Fetched { m, error: "" }), .Err(e) => say(.Fetched { m: bits.KubectlMatch {}, error: e.message() }) }
+    }
+}
+
+struct Talk { wire: str, cols: u16, rows: u16 }
+
+fn note(s: str) -> TermMsg { .Data { b: std.bytes.of_str(term_note(s)) } }
+
+// ---- In the cluster ----
+
+/// Whether the shell ended by itself.
+fn remote(d: desk.Desk, at: front.At, pane: front.Pane, t: Talk, say: (move TermMsg) -> ()) -> bool needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, .Change, at.confirm)?
+    d.pin(at.place, .Terminal)
+    defer d.unpin(at.place, .Terminal)
+    let c = d.watching(at.place)?
+    defer c.close()
+    match pane {
+        .Shell { pod, container } => {
+            // The first of its containers, not its init containers; which one is said in the tab. What is wrong with the pod the shell says.
+            let name = if container.is_empty() { let all = (try pod_containers(d, at, pod)).ok() ?? []; if all.is_empty() { "" } else { all[0].name.clone() } } else { container.clone() }
+            say(.Inside { container: name.clone() })
+            let p = shell.exec_pod(mut c, pod.ns, pod.name, name)?
+            serve(move p, d, t, true, say)
+        }
+        .Attach { pod, container } => {
+            let (target, p) = move (try { shell.attach_pod(mut c, pod.ns, pod.name, container)? } catch { e => fail kube.said(shell.describe_attach_error(e)) })
+            say(note(shell.attach_note(pod.name, target, "Closing this tab detaches.")))
+            serve(move p, d, t, false, say)
+        }
+        .Debug { pod, container, image } => {
+            say(note("Adding a debug container ($image)…"))
+            let name = try { shell.add_debug_container(mut c, pod.ns, pod.name, container, image, true, { why => say(note("Debug container: $why")) })? } catch { e => fail kube.said(shell.describe_debug_error(e)) }
+            let p = move (try { shell.attach_process(mut c, pod.ns, pod.name, shell.Streams.interactive(name, true))? } catch { e => fail kube.said(shell.describe_debug_error(e)) })
+            say(note("Attached to $name. If you don't see a prompt, press Enter."))
+            if !serve(move p, d, t, true, say) { return false }
+            // An attach ends well however its process did: the pod knows whether it was killed.
+            if shell.debug_shell_stopped(mut c, pod.ns, pod.name, name) is .Some(why) { say(.Data { b: std.bytes.of_str("\r\n${term_note(why)}") }); return false }
+            true
+        }
+        .NodeShell { node, ns } => {
+            let name = shell.new_node_shell_name(node)
+            say(note("Starting pod $ns/$name on $node…"))
+            let r = try node_session(mut c, d, node, ns, name, t, say)
+            // The pod goes with the session, however that ended.
+            remove_node_shell(d, at, ns, name)
+            match r { .Ok(ended) => ended, .Err(e) => fail kube.said(shell.describe_node_shell_error(e, ns)) }
+        }
+        _ => false
+    }
+}
+
+fn node_session(mut c: kube.Client, d: desk.Desk, node: str, ns: str, name: str, t: Talk, say: (move TermMsg) -> ()) -> bool needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    shell.create_node_shell(mut c, node, ns, name, shell.NODE_SHELL_IMAGE, { why => say(note("Node shell pod: $why")) })?
+    let p = shell.exec_node_shell(mut c, ns, name, true)?
+    say(note("Shell on $node. The pod is deleted when this tab closes."))
+    serve(move p, d, t, false, say)
+}
+
+// A stopped job has no network left, except in what it defers: these run to their end also when the tab closes or the app quits.
+
+fn remove_node_shell(d: desk.Desk, at: front.At, ns: str, name: str) needs { kube.Online, std.tasks.Tasks } {
+    defer if (try delete_node_shell(d, at, ns, name)) is .Err(e) { d.log(.Warn, "node shell pod $ns/$name was not deleted: ${e.message()}") }
+}
+
+fn end_shell(mut p: shell.Process) needs { kube.Online, std.tasks.Tasks } {
+    defer { let _ = p.end_shell() }
+}
+
+fn end_program(move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    defer { let _ = p.close() }
+}
+
+fn delete_node_shell(d: desk.Desk, at: front.At, ns: str, name: str) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    shell.delete_node_shell(mut c, ns, name)?
+}
+
+/// Runs a session to its end and says how that was. When the tab closes first and `ends`, the shell is told to exit: without its
+/// connection it would go on in the container.
+fn serve(move p: shell.Process, d: desk.Desk, t: Talk, ends: bool, say: (move TermMsg) -> ()) -> bool needs { kube.Online, std.tasks.Tasks } {
+    d.open_wire(t.wire, (try p.waker()).ok())
+    let _ = try p.resize(t.cols, t.rows)
+    say(.Opened { kubectl: .None, token: "" })
+    // A connection that broke ends like one that was closed.
+    let _ = try talk(mut p, d, t.wire, say)
+    let shut = std.tasks.scope_cancelled()
+    if shut && ends { end_shell(mut p) }
+    d.close_wire(t.wire)
+    let status = p.status.clone()
+    p.close()
+    if status is .Some(s) && s.status == "Failure" {
+        if s.stopped_note() is .Some(why) { say(.Data { b: std.bytes.of_str("\r\n${term_note(why)}") }) } else if !s.message.is_empty() { say(.Data { b: std.bytes.of_str("\r\n${term_text(s.message)}\r\n") }) }
+    }
+    !shut && shell.exited_on_its_own(status)
+}
+
+fn talk(mut p: shell.Process, d: desk.Desk, wire: str, say: (move TermMsg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.NetError } {
+    let flight: u64 = 0
+    let got: Vec<u8> = []
+    let since: u64 = 0
+    while true {
+        for f in d.fed(wire) {
+            match f {
+                .Bytes { b } => p.write(b)?
+                .Size { cols, rows } => p.resize(cols, rows)?
+                .Took { n } => flight = if n > flight { 0 } else { flight - n }
+            }
+        }
+        if !got.is_empty() && (got.len() >= GATHER || std.sys.Clock.now() >= since + GATHER_MS * 1_000_000) { flight += got.len(); say(.Data { b: std.mem.replace<Vec<u8>>(mut got, []) }) }
+        if flight >= IN_FLIGHT {
+            let _ = p.socket.flush()?
+            if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { return }
+            continue
+        }
+        match p.next(if got.is_empty() { 0 } else { kube.deadline_in(1) })? {
+            .Stdout { bytes } | .Stderr { bytes } => {
+                if got.is_empty() { since = std.sys.Clock.now() }
+                got.append_cloned(bytes)
+            }
+            .Ended => { if !got.is_empty() { say(.Data { b: move got }) }; return }
+            .Quiet => if !got.is_empty() { flight += got.len(); say(.Data { b: std.mem.replace<Vec<u8>>(mut got, []) }) }
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+// ---- On this computer ----
+
+/// What is started: `env` on top of the app's own.
+struct Start { program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)> }
+
+/// The user's login shell.
+fn user_shell(path: str) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() {
+        for name in ["pwsh", "powershell"] { if contexts.find_program(name, path) is .Some(p) { return (p.clone(), ["-NoLogo"]) } }
+        return (std.sys.Env.var("COMSPEC") ?? "cmd.exe", [])
+    }
+    let own = std.sys.Env.var("SHELL") ?? ""
+    let usual = if std.os.macos() { "/bin/zsh" } else { "/bin/bash" }
+    (if !own.is_empty() { own } else if std.sys.Fs.exists(usual) ?? false { usual } else { "/bin/sh" }, ["-l"])
+}
+
+/// The cluster's context alone, as it was read when its login command was checked: kubectl in the terminal sees no other, and none of the
+/// user's files.
+fn only_context(a: desk.Approved) -> kube.Kubeconfig needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    if a.flat()? is .Some(kc) { return kc.clone() }
+    let kc = try { if a.target.kubeconfig is .Some(file) { kube.Kubeconfig.read(file)? } else { kube.Kubeconfig.read_default()? } } catch { e => fail kube.said("cannot read the kubeconfig: ${kube.kubeconfig_error_text(e, a.target.kubeconfig)}") }
+    contexts.flatten_context(kc, a.target.context, a.target.kubeconfig ?? "the kubeconfig")?
+}
+
+fn local(d: desk.Desk, at: front.At, pane: front.Pane, t: Talk, say: (move TermMsg) -> ()) -> bool needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { kube.Error } {
+    d.allow(at.place, .Change, at.confirm)?
+    d.pin(at.place, .LocalShell)
+    defer d.unpin(at.place, .LocalShell)
+    let id = at.place.cluster
+    let ns = if pane is .LocalShell { ns } | .AskAi { ns, .. } { ns.clone() } else { "" }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let a = try { d.approved(id)? } catch { e => fail kube.said(e.message()) }
+    let (program, args) = user_shell(path)
+    let set = d.settings().context(id).shell_cwd.trim()
+    let cwd = contexts.expand_home(if set.is_empty() { "~" } else { set })
+    if !set.is_empty() && !is_folder(cwd) { fail kube.said("The local shell's working directory set for $id is not a folder: $set. Change it in the cluster's settings.") }
+    let made = shell.flat_shell_kubeconfig(only_context(a)?, ns)?
+    let file = shell.TempFile.create(.Yaml, made.yaml)?
+    defer file.remove()
+    let s = Start { program, args, cwd: if is_folder(cwd) { cwd } else { "" }, env: [("TERM", "xterm-256color"), ("KUBECONFIG", file.path.clone())] }
+    let kubectl = bits.terminal_kubectl(d, at.place)
+    if kubectl is .Some((_, dir)) { s.env.push(("PATH", contexts.path_with_first(dir, path))) }
+    let version = if kubectl is .Some((v, _)) { v.clone() } else { "" }
+    if pane is .AskAi { cli, prompt, .. } { return ask_ai(d, at, cli, prompt, move s, !set.is_empty(), path, made, version, t, say)? }
+    say(.Data { b: std.bytes.of_str(local_intro(made.context, made.r#namespace, version)) })
+    run_here(d, s, "the shell", t, version, "", say)?
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(x) => x.kind == .Dir, .Err(_) => false } }
+
+fn run_here(d: desk.Desk, s: Start, what: str, t: Talk, kubectl: str, token: str, say: (move TermMsg) -> ()) -> bool needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { kube.Error } {
+    let how = pty.SpawnOptions { cwd: s.cwd.clone(), env: .Overlay { set: s.env.clone(), unset: [] }, size: pty.WinSize.new(t.rows, t.cols) }
+    let p = move (try { pty.Pty.spawn(s.program, s.args, how)? } catch { e => fail kube.said("cannot start $what ${s.program}: ${kube.io_text(e)}") })
+    let r = try talk_here(mut p, d, t.wire, kubectl, token, say)
+    let shut = std.tasks.scope_cancelled()
+    end_program(move p)
+    if r is .Err(e) && !shut { fail kube.said("cannot read from the terminal: ${kube.io_text(e)}") }
+    !shut
+}
+
+/// How long the output of a program that ended is still read: something it left running may keep the terminal open.
+const LAST_WORDS_MS: u64 = 500
+/// How often a quiet terminal is asked whether its program ended although something else keeps it open.
+const ALIVE_NS: u64 = 1_000_000_000
+
+fn talk_here(mut p: pty.Pty, d: desk.Desk, wire: str, kubectl: str, token: str, say: (move TermMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let fd = p.wait_handle().as_raw_fd() ?? fail std.sys.io(.Invalid, "terminal")
+    // ponytail: Windows has no descriptor to wait for; a read_within loop would do there once the app runs on it.
+    let _ = try std.os.fcntl_nonblocking(fd, true)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let one = std.sys.Token { raw: 1 }
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poll, fd, one, read)?
+    d.open_wire(wire, .Some(poll.waker(std.sys.Token { raw: 0 })?))
+    defer d.close_wire(wire)
+    say(.Opened { kubectl: .Some(kubectl.clone()), token: token.clone() })
+    let (flight, sent) = (0u64, 0u64)
+    // Typed and not taken by the program yet.
+    let todo: Vec<u8> = []
+    let writes = false
+    let events: Vec<std.sys.PollEvent> = []
+    let end: Option<u64> = .None
+    while true {
+        for f in d.fed(wire) {
+            match f {
+                .Bytes { b } => todo.append_cloned(b)
+                .Size { cols, rows } => p.resize(pty.WinSize.new(rows, cols))?
+                .Took { n } => flight = if n > flight { 0 } else { flight - n }
+            }
+        }
+        while sent < todo.len() {
+            match try p.write_some(todo[sent..std.num.min(sent + 1_024, todo.len())]) {
+                .Ok(n) => sent += n
+                .Err(e) => { if !(e.kind is .WouldBlock) { sent = todo.len() }; break }
+            }
+        }
+        if sent == todo.len() { todo.clear(); sent = 0 }
+        if todo.is_empty() == writes { writes = !writes; std.sys.Poll.modify(mut poll, fd, one, if writes { read.with(.Writable) } else { read })? }
+        if flight >= IN_FLIGHT {
+            if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { return }
+            continue
+        }
+        let got = std.bytes.Bytes.new()
+        let since = std.sys.Clock.now()
+        while got.len() < GATHER && std.sys.Clock.now() < since + GATHER_MS * 1_000_000 {
+            // A program that writes on is gathered into a few big pieces.
+            match try p.read_within(mut got, std.time.millis(if got.is_empty() { 0 } else { 1 })) { .Ok(n) => if n == 0 { break }, .Err(e) => { if !(e.kind is .TimedOut | .WouldBlock) { fail e.clone() }; break } }
+        }
+        let some = !got.is_empty()
+        if some { flight += got.len(); say(.Data { b: got.into_vec() }) }
+        if p.is_eof() || std.tasks.scope_cancelled() { return }
+        if some { continue }
+        if end is .Some(by) { if std.sys.Clock.now() > by { return } } else if p.try_wait().is_some() { end = .Some(kube.deadline_in(LAST_WORDS_MS)); continue }
+        events.clear()
+        if (try std.sys.Poll.wait(mut poll, mut events, .Some(if end.is_some() { 20_000_000 } else { ALIVE_NS }))) is .Err(e) { if std.tasks.scope_cancelled() { return }; fail e.clone() }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+// ---- Ask AI ----
+
+/// The program behind an id, how to start it, and its name.
+fn ai_program(cli: str, command: str, path: str) -> (contexts.AiCli, str, str) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    if cli == contexts.CUSTOM_CLI {
+        let words = contexts.split_command(command)?
+        let first = words.try_remove(0) ?? fail kube.said("The AI command is empty")
+        return (contexts.AiCli.Custom { args: words }, contexts.custom_program(first, path)?, "The AI command")
+    }
+    let known = contexts.known_clis().find({ k => k.id == cli }) ?? fail kube.said("Ask AI does not know the CLI ${kube.debug_text(cli)}")
+    let at = contexts.find_program(known.id, path) ?? fail kube.said("${known.label} (${known.id}) is not on PATH. Install it (${known.install}), or pick another CLI in Settings, AI.")
+    (contexts.AiCli.known(cli) ?? fail kube.said("Ask AI does not know the CLI ${kube.debug_text(cli)}"), at, known.label)
+}
+
+/// Ask AI's own folder, that only the user can open: these programs read through the folder they start in, so never the home folder.
+fn ai_folder(d: desk.Desk) -> str needs { std.sys.Fs } fails { kube.Error } {
+    if d.dir.is_empty() { fail kube.said("cannot find the app's data folder") }
+    let dir = std.path.join(d.dir, "ask-ai")
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    // Not a link: what it leads to would be read.
+    let ok = match try std.sys.Fs.lstat(dir) { .Ok(x) => x.kind == .Dir, .Err(_) => false }
+    if !ok { fail kube.said("Cannot create Ask AI's folder $dir: ${if made is .Err(e) && !(e.kind is .Exists) { kube.io_text(e) } else { "it is not a folder" }}. Set a working directory in the cluster's settings to run it there.") }
+    dir
+}
+
+/// The skill for the program, or else the same guidance in its first prompt.
+fn give_skill(d: desk.Desk, cli: str, prompt: str, mut a: AiStart) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let home = contexts.expand_home("~")
+    let place = contexts.home_for_cli(cli) ?? return contexts.with_guidance(prompt)
+    if !std.path.is_abs(home) { a.skill_error = "Cannot find your home folder for the nauvi skill"; return contexts.with_guidance(prompt) }
+    let root = contexts.skills_root(place, home, std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "")
+    match try contexts.install_skill(root, desk.VERSION) {
+        .Ok(done) => {
+            a.skill = match done { .New => "new", .Updated => "updated", .Unchanged => "current" }
+            a.skill_path = std.path.join(root, contexts.SKILL_NAME)
+            if !(done is .Unchanged) { d.log(.Info, "Ask AI: wrote the nauvi skill for ${place.label} at ${a.skill_path}") }
+            prompt.clone()
+        }
+        .Err(e) => {
+            d.log(.Warn, "Ask AI: ${e.message()}")
+            a.skill_error = e.message()
+            contexts.with_guidance(prompt)
+        }
+    }
+}
+
+fn drop_file(f: Option<shell.TempFile>) needs { std.sys.Fs } { if f is .Some(x) { x.remove() } }
+
+/// The nauvi CLI, unless it is this app, which would open a window.
+fn has_nauvi(path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let at = contexts.find_program("nauvi", path) ?? return false
+    let me = (try std.sys.Process.self_path()).ok() ?? return true
+    (std.sys.Fs.resolve(at) ?? at) != (std.sys.Fs.resolve(me) ?? me)
+}
+
+/// The program where the shell would run, and the shell after it.
+fn ask_ai(d: desk.Desk, at: front.At, cli: str, prompt: str, move s: Start, set: bool, path: str, made: shell.ShellKubeconfig, kubectl: str, t: Talk, say: (move TermMsg) -> ()) -> bool
+    needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { kube.Error } {
+    let now = d.settings()
+    let (kind, program, label) = ai_program(cli, now.ask_ai_command, path)?
+    if !set { s.cwd = ai_folder(d)? }
+    let a = AiStart { label: label.clone(), skill: "prompt", nauvi: has_nauvi(path), cwd: s.cwd.clone(), cwd_set: set }
+    let text = contexts.session_prompt(give_skill(d, cli, contexts.clean_prompt(prompt), mut a), a.nauvi)
+    let file: Option<shell.TempFile> = if kind is .Custom { .. } { .Some(shell.TempFile.create(.Text, text)?) } else { .None }
+    defer drop_file(file)
+    let go = contexts.ai_launch(kind, program, text, if file is .Some(f) { .Some(f.path.clone()) } else { .None })
+    // On Windows the tab ends with the program.
+    if !std.os.windows() { go = contexts.then_shell(go, s.program, "\n\x1b[90m$label exited. This is your shell; kubectl still uses context ${term_line(made.context)}, namespace ${term_line(made.r#namespace)}.\x1b[0m\n") }
+    s.program = go.program.clone()
+    s.args = go.args.clone()
+    s.env.append_cloned(go.env)
+    s.env.push((contexts.LINK_CONTEXT_ENV, at.place.cluster.clone()))
+    s.env.push((contexts.LINK_KUBE_CONTEXT_ENV, made.context.clone()))
+    let token = if now.ask_ai_open_views { d.grant_show(at.place)? } else { "" }
+    defer d.revoke_show(token)
+    if !token.is_empty() && (try std.sys.Process.self_path()) is .Ok(me) { s.env.push((contexts.SHOW_SESSION_ENV, token.clone())); s.env.push((contexts.SHOW_APP_ENV, me.clone())) }
+    d.log(.Info, "Ask AI: starting $label at ${at.place.cluster} (skill: ${a.skill})")
+    say(.Data { b: std.bytes.of_str(ai_intro(a, made.context, made.r#namespace, kubectl)) })
+    run_here(d, s, label, t, kubectl, token, say)?
+}

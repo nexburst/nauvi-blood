@@ -1,0 +1,42 @@
+namespace bits
+
+fn linux() -> Result<contexts.Platform, str> { .Ok(contexts.Platform { os: "linux", arch: "amd64" }) }
+fn release(s: str) -> contexts.KubeVersion { contexts.KubeVersion.parse(s) ?? contexts.KubeVersion { major: 0, minor: 0, patch: 0 } }
+
+test "which kubectl to offer" {
+    let m = match_of(.Ok(release("v1.31.2+k3s1")), .Some(release("v1.28.0")), linux(), false)
+    assert m == KubectlMatch { server: "v1.31.2", installed: "v1.28.0", skew: true, url: "https://dl.k8s.io/release/v1.31.2/bin/linux/amd64/kubectl" }
+    assert !match_of(.Ok(release("v1.31.2")), .Some(release("v1.30.0")), linux(), false).skew
+    let none = match_of(.Ok(release("v1.31.2")), .None, linux(), true)
+    assert none.skew && none.downloaded && none.installed.is_empty()
+    // A (hostile) cluster that says it is ancient: no address, and why.
+    let old = match_of(.Ok(release("v1.10.0")), .Some(release("v1.31.0")), linux(), true)
+    assert old.skew && !old.downloaded && old.url.is_empty() && old.server == "v1.10.0" && old.note.contains("v1.10.0") && old.note.contains("1.27 or newer")
+    // Close enough to the user's own: nothing to say.
+    let near = match_of(.Ok(release("v1.25.3")), .Some(release("v1.25.0")), linux(), false)
+    assert !near.skew && near.url.is_empty() && near.note.is_empty()
+    assert match_of(.Ok(release("v1.27.0")), .None, linux(), false).url == "https://dl.k8s.io/release/v1.27.0/bin/linux/amd64/kubectl"
+    let denied = match_of(.Err("cannot read the API server's version: forbidden"), .None, linux(), false)
+    assert denied.server.is_empty() && denied.url.is_empty() && !denied.skew && denied.note.contains("forbidden")
+    let odd = match_of(.Ok(release("v1.31.2")), .None, .Err("kubectl downloads are not offered for riscv64 CPUs."), false)
+    assert odd.url.is_empty() && odd.note.contains("riscv64")
+}
+
+test "what the bar above a local terminal says" {
+    let base = KubectlMatch { server: "v1.31.2", installed: "v1.28.0", skew: true, url: "https://dl.k8s.io/release/v1.31.2/bin/linux/amd64/kubectl" }
+    assert kubectl_offer(base, "") is .Offer { version, text, .. } && version == "v1.31.2" && text.starts_with("Your kubectl v1.28.0 is more than one minor version") && text.contains("dl.k8s.io") && text.contains("SHA-256")
+    assert kubectl_offer(KubectlMatch { installed: "", ..base.clone() }, "") is .Offer { text, .. } && text.starts_with("No kubectl was found")
+    assert kubectl_offer(KubectlMatch {}, "") is .Nothing
+    assert kubectl_offer(KubectlMatch { skew: false, ..base.clone() }, "") is .Nothing
+    assert kubectl_offer(KubectlMatch { downloaded: true, ..base.clone() }, "v1.31.2") is .Nothing
+    assert kubectl_offer(KubectlMatch { downloaded: true, ..base.clone() }, "") is .Ready { .. }
+    assert kubectl_offer(KubectlMatch { note: "forbidden" }, "") == .Note { text: "No matching kubectl to offer: forbidden" }
+    assert kubectl_intro("").is_empty() && kubectl_intro("v1.31.2").contains("kubectl v1.31.2")
+    let b = KubectlBar {}
+    b.looked(base, "", "")
+    b.busy = true
+    b.fetched(KubectlMatch {}, "It was not saved.")
+    assert !b.busy && b.error == "It was not saved." && b.done.is_empty()
+    b.fetched(base, "")
+    assert b.error.is_empty() && b.done.starts_with("kubectl v1.31.2 was downloaded")
+}

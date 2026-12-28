@@ -1,0 +1,143 @@
+/// The Workloads overview: each kind with its states, the workloads with problems, the warnings.
+namespace home
+
+fn draw_workloads(s: State, o: insight.WorkloadsOverview, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = c.room.w - 48.0
+    v.scroll("workloads", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0, bottom: 28.0 } }) { mut v =>
+        let (title, calm) = workloads_headline(o.problems_total, c.label(c.cluster))
+        deck(mut v, c, kicker(c.label(c.cluster), c.selected), title, calm, false, w)
+        if !o.notes.is_empty() { v.col("notes", ui.Box { h: .Hug }) { mut v => note_list(mut v, t, o.notes) }; gap(mut v, "notes-gap", 16.0) }
+        if c.tag_news.lookup(c.cluster) is .Some(news) {
+            v.row("tags", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.canvas_static("up", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
+                    let st = ui.canvas.StrokeStyle { width: 1.1, ink: t.accent, caps: ui.CAP_ROUND }
+                    g.line(ui.canvas.Pt.new(6.0, 9.75), ui.canvas.Pt.new(6.0, 2.25), st)
+                    g.line(ui.canvas.Pt.new(3.0, 5.25), ui.canvas.Pt.new(6.0, 2.25), st)
+                    g.line(ui.canvas.Pt.new(6.0, 2.25), ui.canvas.Pt.new(9.0, 5.25), st)
+                }
+                v.text("t", news, v.style(inked(look.SM, look.REGULAR, t.text)))
+                v.text("from", "· from the last Check for updates", v.style(inked(look.SM, look.REGULAR, t.muted)))
+            }
+            gap(mut v, "tags-gap", 12.0)
+        }
+        look.rule(mut v, "top", t.border, true)
+        for i in 0..o.kinds.len() { v.col("kind-${o.kinds[i].group}-${o.kinds[i].kind}", ui.Box { h: .Hug }) { mut v => kind_row(o.kinds[i], c, mut v, w) } }
+        gap(mut v, "ledger-gap", 24.0)
+        let half = if w >= 900.0 { (w - 24.0) / 2.0 } else { w }
+        if w >= 900.0 { v.row("body", ui.Box { h: .Hug, gap: 24.0 }) { mut v => ledger(s, o, c, mut v, half) } } else { v.col("body", ui.Box { h: .Hug, gap: 24.0 }) { mut v => ledger(s, o, c, mut v, half) } }
+    }
+}
+
+fn ledger(s: State, o: insight.WorkloadsOverview, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    v.col("problems", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        look.section(mut v, c.theme, "head", "Problem workloads", if o.problems_total > 0 { "${o.problems_total}" } else { "" })
+        problem_workloads(o, c, mut v, w)
+    }
+    v.col("warnings", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        look.section(mut v, c.theme, "head", "Warning groups", "")
+        warning_groups(s, o.events, WARNINGS_SHOWN, c, mut v, w)
+    }
+}
+
+/// A kind's name and count, a bar of its states, then the states in words; the ones at zero step back.
+fn kind_row(k: insight.KindCounts, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let kind = workload_kind(c.kinds, k.group, k.kind)
+    let title = if kind is .Some(x) { x.label.clone() } else { "${k.kind}s" }
+    let font = ui.Font.sized(look.SM, look.REGULAR)
+    let mono = ui.Font.sized(look.SM, look.MONO_SEMIBOLD)
+    let widths: Vec<f32> = []
+    for s in k.statuses { widths.push(v.measure_text(s.status.name(), font).ceil() + v.measure_text("${s.count}", mono).ceil() + 28.0) }
+    v.stack("row", ui.Box { h: .Hug }) { mut v =>
+        v.row("cells", ui.Box { h: .Hug, min_h: 33.0, align: .Center, gap: 20.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.row("head", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, align: .Baseline, justify: .SpaceBetween, pad: ui.Insets { left: 8.0 } }) { mut v =>
+                if kind is .Some(x) { link(mut v, "name", title, "", "Open ${x.label}", look.BASE, look.SEMIBOLD, t.accent, 150.0, .Want { w: .Go { view: x.id.clone() } }) } else { line(mut v, "name", title, look.BASE, look.SEMIBOLD, t.text, 150.0) }
+                v.text("total", "${k.total}", v.style(inked(look.LG, look.MONO_SEMIBOLD, t.text)))
+            }
+            v.row("bar", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 3.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                v.describe_image(base.join(k.statuses.map({ s => "${s.count} ${s.status.name()}" }), ", "))
+                for i in 0..k.statuses.len() {
+                    let n = k.statuses[i].count
+                    if n > 0 { v.rect("seg$i", ui.Box { w: .Fixed { pt: 200.0 * n.to_f32() / std.num.max(1u64, k.total).to_f32() }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style.plain().with_bg(look_of(k.statuses[i].status).color(t))) }) }
+                }
+            }
+            v.col("legend", ui.Box { h: .Hug }) { mut v =>
+                for (a, b) in bits.flow_rows(widths, 6.0, w - 458.0) {
+                    v.row_ix(a, ui.Box { h: .Hug, gap: 6.0 }) { mut v => for i in a..b {
+                        let (name, n) = (k.statuses[i].status.name(), k.statuses[i].count)
+                        let off = n == 0 || kind.is_none()
+                        let st = ui.Style { hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, opacity: if off { look.faded(t, 0.45) } else { 1.0 }, pad: ui.Insets.xy(4.0, 0.0), ..ui.Style.plain() }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0, style: v.style(st) }) { mut v =>
+                            if kind is .Some(x) {
+                                if !off { v.on_click(.Want { w: .GoOnly { view: x.id.clone(), status: name.clone() } }) }
+                                look.tip(mut v, "Show the $name ${x.label}")
+                            }
+                            dot(mut v, if off { t.muted } else { look_of(k.statuses[i].status).color(t) })
+                            v.text("name", name, v.style(inked(look.SM, look.REGULAR, if off { t.muted } else { t.text })))
+                            v.text("n", "$n", v.style(inked(look.SM, look.MONO_SEMIBOLD, if off { t.muted } else { t.text })))
+                        }
+                    } }
+                }
+            }
+        }
+        if needs_attention(k) { v.rect("alert", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.red)) }) }
+    }
+    look.rule(mut v, "rule", t.border, true)
+}
+
+fn dot(mut v: ui.View<Msg>, color: ui.Color) { v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(color), radius: 4.0, ..ui.Style.plain() }) }) }
+
+fn see_want(c: front.Ctx, l: SeeAll) -> Msg { .Want { w: .GoOnly { view: if workload_kind(c.kinds, l.group, l.kind) is .Some(k) { k.id.clone() } else { c.view.clone() }, status: l.status.clone() } } }
+
+fn problem_workloads(o: insight.WorkloadsOverview, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    if o.problems.is_empty() { calm_card(mut v, t, "calm", .Buoy, "None."); return }
+    look.card(mut v, t, "list") { mut v =>
+        for i in 0..std.num.min(o.problems.len(), PROBLEMS_SHOWN) {
+            if i > 0 { look.rule(mut v, "rule$i", t.border, true) }
+            problem_workload(o.problems[i], c, mut v, w - 2.0)
+        }
+    }
+    let links = see_all_workloads(o)
+    if links.is_empty() { return }
+    if links.len() == 1 { see_all(mut v, t, "all", "See all ${o.problems_total} →", see_want(c, links[0])); return }
+    let font = ui.Font.sized(look.SM, look.REGULAR)
+    let labels: Vec<str> = ["See all ${o.problems_total}:"]
+    for l in links { labels.push("${l.count} ${if l.count == 1 { l.kind.clone() } else if workload_kind(c.kinds, l.group, l.kind) is .Some(k) { k.label.clone() } else { "${l.kind}s" }} →") }
+    let widths: Vec<f32> = []
+    for s in labels { widths.push(v.measure_text(s, font).ceil()) }
+    gap(mut v, "all-gap", 8.0)
+    for (a, b) in bits.flow_rows(widths, 12.0, w) {
+        v.row_at("all", a, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            for i in a..b { if i == 0 { v.text("label", labels[0], v.style(inked(look.SM, look.REGULAR, t.muted))) } else { link(mut v, "l$i", labels[i], "", "", look.SM, look.REGULAR, t.accent, w, see_want(c, links[i - 1])) } }
+        }
+    }
+}
+
+fn problem_workload(p: insight.ProblemWorkload, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let tone = if look_of(p.status) == .Bad { t.red } else { t.amber }
+    let semi = ui.Font.sized(look.BASE, look.SEMIBOLD)
+    let reason_w = std.num.min(v.measure_text(p.reason, semi).ceil(), 286.0)
+    let acts_w = if c.ai_offered() { ask_w(mut v) } else { 0.0f32 }
+    // The pads, the kind and three gaps.
+    let room = std.num.max(40.0f32, w - 146.0 - reason_w - acts_w)
+    let target = workload_target(c, p.group, p.kind, p.ns, p.name)
+    let full = "${p.ns}/${p.name}"
+    v.row("problem-${p.kind}/$full", ui.Box { h: .Fixed { pt: 31.5 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+        v.row("kind", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug }) { mut v => line(mut v, "t", p.kind, look.SM, look.REGULAR, t.muted, 96.0) }
+        v.row("name", ui.Box { w: .Fixed { pt: room }, h: .Hug, align: .Center }) { mut v =>
+            if target is .Some(x) { v.on_click(open_want(x)); look.tip(mut v, "Open ${p.kind} $full") } else { look.tip(mut v, full) }
+            v.describe_pane_title(full)
+            // A long namespace gives way before the name.
+            let name = look.cut(mut v, "/${p.name}", room, semi)
+            let ns_w = room - v.measure_text(name, semi)
+            let over: Option<ui.Color> = if target.is_some() { .Some(t.accent) } else { .None }
+            if ns_w > 8.0 { v.text("ns", look.cut(mut v, p.ns, ns_w, ui.Font.sized(look.BASE, look.REGULAR)), v.style(inked(look.BASE, look.REGULAR, t.muted))) }
+            v.text("nm", name, v.style(ui.Style { hover_color: over, inherit_hover: true, ..inked(look.BASE, look.SEMIBOLD, t.text) }))
+        }
+        v.row("reason", ui.Box { w: .Fixed { pt: reason_w }, h: .Hug }) { mut v => look.tip(mut v, p.reason); line(mut v, "t", p.reason, look.BASE, look.SEMIBOLD, tone, reason_w) }
+        v.row("actions", ui.Box { w: .Fixed { pt: acts_w }, h: .Hug, gap: 6.0, justify: .End }) { mut v => if c.ai_offered() { ask_buttons(mut v, c, workload_ai(c, p), "${p.kind} $full") } }
+    }
+}

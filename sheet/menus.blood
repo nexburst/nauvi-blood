@@ -1,0 +1,216 @@
+/// The menus of the table: a row's, of the marked rows, and of a header. A title, groups with a rule between them, the key that does
+/// the same, and why something is not offered. While one is open it has the keyboard.
+namespace sheet
+
+@derive(Eq)
+pub enum Do { Run { verb: Verb }, Act { action: res.ActionId }, AskAi, AddAi, CopyLink, AskMarked, DeleteMarked, Hide, Columns }
+
+pub struct Entry {
+    label: str
+    act: Do
+    /// Entries of one group sit together.
+    group: str = ""
+    /// What is asked about it: one the user may not is greyed out.
+    right: str = ""
+    /// Why it is not offered.
+    reason: str = ""
+    key: str = ""
+    icon: Option<look.Icon> = .None
+    danger: bool = false
+}
+
+pub struct Menu {
+    title: str
+    /// The row or the column it is about.
+    key: str
+    x: f32
+    y: f32
+    /// `x` is the right edge.
+    at_end: bool = false
+    items: Vec<Entry>
+    /// The entry the keyboard is on.
+    lit: u64 = 0
+    /// Shown once a key was pressed, or when a key opened it.
+    by_key: bool = false
+}
+
+const MENU_ROW: f32 = 28.0
+const MENU_MAX: f32 = 320.0
+
+fn Entry.off(e: Entry) -> bool { !e.reason.is_empty() }
+
+/// The keyboard on an entry that can be chosen.
+fn Menu.ready(move m: Menu) -> Menu {
+    if m.lit >= m.items.len() || m.items[m.lit].off() { m.lit = m.items.find_index({ e => !e.off() }) ?? 0 }
+    m
+}
+
+/// The keyboard moves on by `by`, over the entries not offered, around the ends; `None`: to the first or the last.
+fn Menu.step(mut m: Menu, by: Option<i64>, last: bool) {
+    m.by_key = true
+    let n = m.items.len()
+    if !m.items.any({ e => !e.off() }) { return }
+    let forth = if by is .Some(b) { b > 0 } else { !last }
+    let i = if by.is_some() { m.lit } else if last { 0 } else { n - 1 }
+    for _ in 0..n {
+        i = if forth { (i + 1) % n } else { (i + n - 1) % n }
+        if !m.items[i].off() { break }
+    }
+    m.lit = i
+}
+
+/// The entries of a row's menu.
+fn row_entries(k: res.ResourceKind, ai: bool, ai_no: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if has_logs(k.resource) { out.push(Entry { label: "Logs", act: .Run { verb: .Logs }, group: "open", right: "logs", key: "L" }) }
+    if k.resource.is("", "Pod") { out.push(Entry { label: "Shell", act: .Run { verb: .Shell }, group: "open", right: "shell", key: "S" }) }
+    let opens: Vec<res.ActionId> = [.NodeShell, .Attach, .Debug]
+    for a in k.actions { if opens.contains(a.id) && !a.destructive { out.push(action_entry(a, "open")) } }
+    out.push(Entry { label: "Edit YAML", act: .Run { verb: .Edit }, group: "change", right: "edit", key: "E" })
+    for a in k.actions { if !opens.contains(a.id) && !a.destructive { out.push(action_entry(a, "change")) } }
+    if ai {
+        out.push(Entry { label: "Ask AI about this…", act: .AskAi, group: "ai", icon: .Some(.Sparkles) })
+        out.push(Entry { label: "Add to Ask AI", act: .AddAi, group: "ai", icon: .Some(.Plus), reason: ai_no.clone() })
+    }
+    out.push(Entry { label: "Copy prompt for your AI", act: .Run { verb: .Prompt }, group: "ai", key: "A" })
+    out.push(Entry { label: "Copy link", act: .CopyLink, group: "ai" })
+    for a in k.actions { if a.destructive { out.push(action_entry(a, "danger")) } }
+    out
+}
+
+fn action_entry(a: res.ActionDef, group: str) -> Entry {
+    let key = match a.id { .Restart => "⇧R", .Delete => "Del", .PortForward => "⇧F", _ => "" }
+    Entry { label: a.label.clone(), act: .Act { action: a.id }, group: group.clone(), right: action_id(a.id), key, danger: a.destructive }
+}
+
+fn row_menu(mut s: State, key: str, x: f32, y: f32, at_end: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(r) = s.rows.get(key) else { return }
+    s.turn += 1
+    let n = s.marks.len()
+    if n > 1 && s.marks.contains(key) {
+        let items: Vec<Entry> = []
+        if c.ai_offered() { items.push(Entry { label: "Ask AI about these $n…", act: .AskMarked, group: "ai", icon: .Some(.Sparkles), reason: ai_too_many(n) }) }
+        if s.how.kind.actions.any({ a => a.id == .Delete }) { items.push(Entry { label: "Delete $n selected…", act: .DeleteMarked, group: "danger", danger: true, reason: s.bulk_no.clone() }) }
+        s.menu = if items.is_empty() { .None } else { .Some(Menu { title: "$n selected", key: key.clone(), x, y, at_end, items }.ready()) }
+        return
+    }
+    let t = target(s.how.kind, r)
+    let items = row_entries(s.how.kind, c.ai_offered(), c.ai_refused(t))
+    let ids: Vec<str> = []
+    for e in items { if !e.right.is_empty() { ids.push(e.right.clone()) } }
+    s.menu = .Some(Menu { title: t.key(), key: key.clone(), x, y, at_end, items }.ready())
+    out.run(.Access { r: s.how.kind.resource.clone(), namespaces: [r.ns.clone()], ids, ask: .Menu, turn: s.turn })
+}
+
+fn head_menu(mut s: State, key: str, x: f32, y: f32) {
+    let .Some(col) = s.cols.find({ k => k.key == key }) else { return }
+    let fixed = if key == "name" { "${col.label} is always shown" } else { "" }
+    s.menu = .Some(Menu { title: col.label.clone(), key: key.clone(), x, y, items: [Entry { label: "Hide this column", act: .Hide, reason: fixed }, Entry { label: "Columns…", act: .Columns }] }.ready())
+}
+
+fn chosen(mut s: State, key: str, act: Do, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match act {
+        .Hide => {
+            if s.cols.find({ k => k.key == key }) is .Some(col) { save_kind(s, toggle_column(c.settings.kind(s.kind), col), mut out) }
+            return
+        }
+        .Columns => { open_chooser(mut s, mut out); return }
+        .AskMarked => { ask_ai_marked(s, c, mut out); return }
+        .DeleteMarked => { out.want(.Act { action: .Delete, targets: marked(s) }); return }
+        _ => ()
+    }
+    let .Some(r) = s.rows.get(key) else { return }
+    let t = target(s.how.kind, r)
+    match act {
+        .Run { verb } => verb_on(mut s, key, verb, c, mut out)
+        // The menu asked for the rights already.
+        .Act { action } => out.want(.Act { action, targets: [t] })
+        .AskAi => out.want(.AskAi { target: .Some(t) })
+        .AddAi => add_ai(s, key, c, mut out)
+        .CopyLink => match try contexts.object_link(c.cluster, t.kind, t.ns, t.name) {
+            .Ok(url) => {
+                out.want(.Copy { text: url, what: "" })
+                note(mut out, .Info, "Copied the link to ${t.kind.kind} ${t.name}")
+            }
+            .Err(e) => note(mut out, .Error, e.message())
+        }
+        _ => ()
+    }
+}
+
+fn menu_apart(m: Menu, i: u64) -> bool { i > 0 && m.items[i].group != m.items[i - 1].group }
+
+fn reason_lines(mut v: ui.View<Msg>, s: str, w: f32) -> f32 { std.num.max(1.0f32, (v.measure_text(s, ui.Font.sized(look.XS, look.REGULAR)) / (w - 8.0)).ceil()) }
+
+fn draw_menu(m: Menu, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let font = ui.Font.sized(look.BASE, look.REGULAR)
+    let w: f32 = v.measure_text(m.title, ui.Font.sized(look.XS, look.REGULAR)) + 30.0
+    for e in m.items { w = std.num.max(w, v.measure_text(e.label, font) + if e.key.is_empty() { 30.0 } else { 68.0 } + if e.icon.is_some() { 21.0 } else { 0.0 }) }
+    for e in m.items { if e.off() { w = std.num.max(w, v.measure_text(e.reason, ui.Font.sized(look.XS, look.REGULAR)) + 31.0) } }
+    w = std.num.min(std.num.max(w.ceil(), 170.0f32), MENU_MAX)
+    let inner = w - 30.0
+    let h: f32 = 38.0
+    for i in 0..m.items.len() {
+        h = h + MENU_ROW + if menu_apart(m, i) { 9.0 } else { 0.0 }
+        if m.items[i].off() { h = h + reason_lines(mut v, m.items[i].reason, inner) * 13.0 + 6.0 }
+    }
+    let shown = std.num.min(h, c.h - 8.0)
+    let x = std.num.max(4.0f32, std.num.min(if m.at_end { m.x - w } else { m.x }, c.w - w - 4.0))
+    let y = std.num.max(4.0f32, std.num.min(m.y, c.h - shown - 4.0))
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.key(.Tab, ui.Mods {}, .CloseMenu)
+        v.key(.Down, ui.Mods {}, .MenuStep { by: .Some(1), last: false })
+        v.key(.Up, ui.Mods {}, .MenuStep { by: .Some(-1), last: false })
+        v.key(.Home, ui.Mods {}, .MenuStep { by: .None, last: false })
+        v.key(.End, ui.Mods {}, .MenuStep { by: .None, last: true })
+        v.key(.Enter, ui.Mods {}, .MenuPick { i: m.lit })
+        v.key(.Space, ui.Mods {}, .MenuPick { i: m.lit })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_input({ move e => match e.kind { .Down { .. } => .Send(.CloseMenu), _ => .Pass } })
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            v.scroll("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: shown }, pad: ui.Insets.all(5.0), style: v.style(ui.Style { fade_enter: true, ..popover(t) }) }) { mut v =>
+                v.col("title", ui.Box { h: .Fixed { pt: 23.0 }, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0 } }) { mut v =>
+                    v.text("t", look.cut(mut v, m.title, inner, ui.Font.sized(look.XS, look.REGULAR)), v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                }
+                look.rule(mut v, "under", t.border, true)
+                gap(mut v, "g1", 4.0)
+                for i in 0..m.items.len() { menu_entry(m, i, inner, t, mut v) }
+            }
+            v.describe_pane_title(m.title)
+        }
+    }
+}
+
+fn menu_entry(m: Menu, i: u64, inner: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let e = m.items[i].clone()
+    if menu_apart(m, i) { v.col("apart$i", ui.Box { h: .Fixed { pt: 9.0 }, justify: .Center }) { mut v => look.rule(mut v, "line", t.border, true) } }
+    let off = e.off()
+    let ink = if off { look.mix(t.muted, 0.6, t.bg_raised) } else if e.danger { t.error_text } else { t.text }
+    let st = ui.Style { bg: if !off && m.by_key && i == m.lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+    v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW }, align: .Center, style: v.style(st) }) { mut v =>
+        if !off { v.on_click(.MenuPick { i }) }
+        if e.icon is .Some(ic) {
+            look.icon(mut v, "icon", ic, 14.0, if off { ink } else { t.accent })
+            gap(mut v, "g", 7.0)
+        }
+        v.text("label", e.label, v.style(look.ink(look.BASE, look.REGULAR, ink)))
+        if !e.key.is_empty() {
+            v.space()
+            v.row("key", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 3.0, pad: ui.Insets.xy(5.0, 1.0), ..ui.Style.plain() }) }) { mut v => v.text("k", e.key, v.style(look.ink(look.XS, look.MONO, t.muted))) }
+        }
+    }
+    if off {
+        v.row("why$i", ui.Box { h: .Fixed { pt: reason_lines(mut v, e.reason, inner) * 13.0 + 6.0 }, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text_box("t", e.reason, .Fill, .Hug, v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+    }
+}
+
+/// The frame of what floats over the table.
+fn popover(t: look.Theme) -> ui.Style {
+    ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if t.dark { 0.45 } else { 0.2 }, clip_children: true, ..ui.Style.plain() }
+}
+
+/// Room between two nodes of a row or a column.
+fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }

@@ -1,0 +1,360 @@
+/// The settings dialog, drawn: the sections on the left, the fieldsets of the one chosen on the right.
+namespace prefs
+
+const PANE_W: f32 = 628.0
+
+fn pane_id(p: Page) -> ui.Id { page_id().child("pane-${p.section}") }
+
+/// Everything a fieldset says, for the search.
+fn Fieldset.words(f: Fieldset) -> str {
+    let out: Vec<str> = [f.title.clone()]
+    for r in f.rows {
+        match r {
+            .Setting { name, about, .. } => { out.push(name.clone()); out.push(about.clone()) }
+            .Line { label, .. } | .Choice { label, .. } => out.push(label.clone())
+            .Version { commit } => out.push("nauvi ${desk.VERSION} commit $commit")
+            .Text { text, .. } => out.push(bits.without_backticks(text))
+            .Status { text, list, .. } => { out.push(bits.without_backticks(text)); for b in list { out.push(b.label.clone()) } }
+            .Buttons { list } => for b in list { out.push(b.label.clone()) }
+            .Details { text } => { out.push("Details"); out.push(text.clone()) }
+            .Head { text, .. } => out.push(text.clone())
+            .Code { text } => out.push(text.clone())
+            .Card { name, path, note, error, .. } => out.push("$name $path $note $error")
+            .Rule { r: x, .. } => { out.push(x.id.clone()); out.push(scope_text(x)); out.push(x.reason.clone()) }
+            .Entry { client, place, body, .. } => out.push("$client $place $body")
+            .Repo { name, url, .. } => { out.push(name.clone()); out.push(url.clone()); out.push("Update Remove") }
+            .NewRepo { .. } => out.push("Add Update all")
+            .Pair { name, text } => { out.push(name.clone()); out.push(text.clone()) }
+        }
+        match r.ctl() {
+            .Segments { list } => for x in list { out.push(x.0.clone()) }
+            .Buttons { list } => for b in list { out.push(b.label.clone()) }
+            .Field { unit, .. } => out.push(unit.clone())
+            .Pick { list, .. } => for o in list { out.push(o.label.clone()) }
+            _ => ()
+        }
+    }
+    base.join(out, " ")
+}
+
+/// The section the pane shows now, when it holds more than one.
+fn in_view(c: front.Ctx, p: Page, sets: Vec<Fieldset>) -> str {
+    if p.section != "all" && p.find.value.trim().is_empty() || sets.is_empty() { return "" }
+    let list = pane_id(p)
+    let .Some(pane) = c.rect(list) else { return sets[0].section.clone() }
+    for i in 0..sets.len() { if c.rect(list.child("all").child("set$i")) is .Some(r) && r.y + r.h > pane.y + 8.0 { return sets[i].section.clone() } }
+    sets[0].section.clone()
+}
+
+fn draw_settings(s: State, p: Page, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(860.0f32, c.w - 32.0)
+    let h = std.num.min(620.0f32, c.h - 64.0)
+    let sets = shown_sets(s, p, c)
+    let searching = !p.find.value.trim().is_empty()
+    let here = in_view(c, p, sets)
+    overlay(mut v, t, "settings", w, .Fixed { pt: h }, .None, "Settings", page(.Close)) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 51.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 21.0, right: 15.0 } }) { mut v =>
+            v.text("title", "Settings", v.style(look.ink(look.MD, look.BOLD, t.text)))
+            v.describe_heading()
+            close_mark(mut v, t, page(.Close))
+        }
+        look.rule(mut v, "line", t.border, true)
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("side", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fill, gap: 10.0, style: v.style(ui.Style { bg: .Some(t.bg_sunken), pad: ui.Insets { left: 11.0, top: 12.0, right: 10.0, bottom: 13.0 }, ..ui.Style.plain() }) }) { mut v =>
+                v.stack("search", ui.Box { h: .Fixed { pt: 29.0 } }) { mut v =>
+                    look.input(mut v, t, "find", "Search settings", p.find, .Fill, 29.0, { move x => page(.Find { change: move x }) })
+                    if !p.find.value.is_empty() { look.search_clear(mut v, t, 29.0, page(.FindNone)) }
+                }
+                v.col("tabs", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                    for (id, label) in sections() {
+                        if id == "all" { v.spacer("gap", .Fill, .Fill) }
+                        let on = !searching && p.section == id
+                        tab(mut v, t, id, label, on, !on && here == id)
+                    }
+                }
+            }
+            look.rule(mut v, "edge", t.border, false)
+            v.scroll("pane-${p.section}", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 2.0, right: 21.0, bottom: 18.0 }, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                v.col("all", ui.Box { h: .Hug }) { mut v =>
+                    for i in 0..sets.len() {
+                        let f = sets[i].clone()
+                        v.col("set$i", ui.Box { h: .Hug, pad: ui.Insets { top: if f.tight { 16.0 } else { 20.0 } } }) { mut v =>
+                            v.text("title", f.title, v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+                            v.describe_heading()
+                            room(mut v, "gap", 4.0)
+                            v.spacer("wide", .Fill, .Fixed { pt: 0.0 })
+                            for n in 0..f.rows.len() {
+                                if n > 0 { room(mut v, "g$n", gap(f.rows[n - 1], f.rows[n], f.gap)) }
+                                draw_row(mut v, t, p, f, n, w - 232.0)
+                            }
+                        }
+                    }
+                    if sets.is_empty() { v.col("none", ui.Box { h: .Hug, pad: ui.Insets { top: 20.0 } }) { mut v => para(mut v, "t", "No setting matches \"${p.find.value.trim()}\".", look.BASE, t.muted) } }
+                }
+            }
+        }
+    }
+    if !p.pick.is_empty() { draw_pick(p, sets, c, mut v) }
+}
+
+fn tab(mut v: ui.View<Msg>, t: look.Theme, id: str, label: str, on: bool, here: bool) {
+    let st = ui.Style { bg: if on { .Some(look.mix(t.accent, 0.12, t.bg_sunken)) } else { .None }, hover_bg: .Some(if on { look.mix(t.accent, 0.12, t.bg_sunken) } else { t.bg_hover }), radius: 6.0, ..ui.Style.plain() }
+    v.stack(id, ui.Box { h: .Fixed { pt: 28.0 }, style: v.style(st) }) { mut v =>
+        v.on_click(page(.Section { id: id.clone() }))
+        v.describe_radio(on)
+        v.row("t", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.text("t", label, v.style(ui.Style { hover_color: .Some(if on { t.accent } else { t.text }), inherit_hover: true, ..look.ink(look.BASE, look.REGULAR, if on { t.accent } else if here { t.text } else { t.muted }) }))
+        }
+        if here { v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.accent), ..ui.Style.plain() }) }) }
+    }
+}
+
+/// The rows of a list lie closer to each other than what is around them.
+fn gap(a: Row, b: Row, usual: f32) -> f32 { if a is .Rule { .. } && b is .Rule { .. } { 6.0 } else if a is .Repo { .. } { if b is .Repo { .. } { 4.0 } else if b is .NewRepo { .. } { 5.0 } else { usual } } else { usual } }
+
+fn Ink.color(i: Ink, t: look.Theme) -> ui.Color { match i { .Muted => t.muted, .Text => t.text, .Red => t.red, .Amber => t.amber } }
+
+fn draw_btn(mut v: ui.View<Msg>, t: look.Theme, key: str, b: Btn, h: f32) {
+    look.button(mut v, t, key, b.label, b.name, look.ButtonSpec { kind: b.kind, disabled: b.off, h }, b.msg.clone())
+    look.tip(mut v, b.tip)
+}
+
+fn draw_check(mut v: ui.View<Msg>, t: look.Theme, name: str, on: bool, off: bool, msg: Msg) {
+    v.row("check", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: if off { 0.5 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v => look.check(mut v, t, "box", name, on, false, if off { page(.PickClose) } else { msg.clone() }) }
+}
+
+/// A field that saves with Enter and when it is left.
+fn draw_field(mut v: ui.View<Msg>, t: look.Theme, p: Page, key: str, name: str, hint: str, w: ui.Sizing, steps: bool) {
+    let k = key.clone()
+    look.input(mut v, t, key, hint, p.fields.lookup(key) ?? ui.TextField {}, w, 29.0, { move x => page(.Field { key: k.clone(), change: move x }) })
+    v.describe_click_label(name)
+    let enter = if key == "repo-name" || key == "repo-url" { page(.Repo { ask: .Add { name: p.text("repo-name").trim().clone(), url: p.text("repo-url").trim().clone() } }) } else { page(.Save { key: key.clone() }) }
+    v.on_key(.Enter, ui.Mods {}, enter)
+    if steps {
+        v.on_key(.Up, ui.Mods {}, page(.Step { key: key.clone(), by: 1.0 }))
+        v.on_key(.Down, ui.Mods {}, page(.Step { key: key.clone(), by: -1.0 }))
+    }
+    let left = key.clone()
+    v.on_input({ move e => match e.kind { .Blur => .Send(page(.Save { key: left.clone() })), _ => .Pass } })
+}
+
+fn draw_ctl(mut v: ui.View<Msg>, t: look.Theme, p: Page, ctl: Ctl) {
+    match ctl {
+        .None => ()
+        .Toggle { name, on, off, msg } => {
+            draw_check(mut v, t, name, on, off, msg)
+            room(mut v, "after", 4.0)
+        }
+        .Segments { list } => v.row("segments", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: v.style(ui.Style { bg: .Some(t.bg_sunken), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.all(3.0), ..ui.Style.plain() }) }) { mut v =>
+            for i in 0..list.len() {
+                let (label, on, msg) = list[i]
+                let st = ui.Style { bg: if on { .Some(t.bg_raised) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: if on { .Some(t.border_strong) } else { .None }, radius: 6.0, ..ui.Style.plain() }
+                v.row(label, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(st) }) { mut v =>
+                    v.on_click(msg.clone())
+                    v.describe_radio(on)
+                    // The arrows choose the one after or before the chosen one, round, as in any group of radio buttons.
+                    let at = list.find_index({ x => x.1 }) ?? i
+                    let (next, back) = (list[(at + 1) % list.len()].2.clone(), list[(at + list.len() - 1) % list.len()].2.clone())
+                    v.on_key(.Right, ui.Mods {}, next.clone())
+                    v.on_key(.Down, ui.Mods {}, next)
+                    v.on_key(.Left, ui.Mods {}, back.clone())
+                    v.on_key(.Up, ui.Mods {}, back)
+                    v.text("t", label, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.BASE, look.REGULAR, if on { t.text } else { t.muted }) }))
+                }
+            }
+        }
+        .Buttons { list } => v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v => for i in 0..list.len() { draw_btn(mut v, t, "b$i", list[i], if list.len() > 1 { 26.0 } else { 24.0 }) } }
+        .Field { key, name, hint, w, unit } => {
+            draw_field(mut v, t, p, key, name, hint, .Fixed { pt: w }, !unit.is_empty())
+            if !unit.is_empty() {
+                room(mut v, "gap", 6.0)
+                v.text("unit", unit, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            }
+        }
+        .Pick { key, name, list, at } => {
+            let labels: Vec<str> = []
+            for o in list { labels.push(o.label.clone()) }
+            select_box(mut v, t, key, name, labels, at, page(.Pick { key: key.clone() }))
+        }
+    }
+}
+
+fn draw_pick(p: Page, sets: Vec<Fieldset>, c: front.Ctx, mut v: ui.View<Msg>) {
+    for i in 0..sets.len() {
+        for n in 0..sets[i].rows.len() {
+            let .Pick { key, list, at, .. } = sets[i].rows[n].ctl() else { continue }
+            if key != p.pick { continue }
+            let .Some(r) = c.rect(pane_id(p).child("all").child("set$i").child("r$n").child(key)) else { return }
+            let labels: Vec<(str, bool)> = []
+            for o in list { labels.push((o.label.clone(), o.off)) }
+            choices(c, mut v, r, labels, at, p.lit, { m => page(match m { .Step { by } => .PickStep { by }, .At { i } => .PickAt { i }, .Close => .PickClose }) })
+            return
+        }
+    }
+}
+
+fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w: f32) {
+    let key = "r$n"
+    match f.rows[n] {
+        .Setting { name, about, ctl } => v.row(key, ui.Box { h: .Hug, min_h: 32.0, align: .Center, gap: 16.0 }) { mut v =>
+            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                para(mut v, "name", name, look.BASE, t.text)
+                para(mut v, "about", about, look.SM, t.muted)
+            }
+            draw_ctl_flat(mut v, t, p, ctl)
+        }
+        .Line { label, ctl } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("label", label, .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            draw_ctl_flat(mut v, t, p, ctl)
+        }
+        .Choice { label, name, on, msg } => v.row(key, ui.Box { h: .Hug, min_h: 19.0, align: .Center, gap: 11.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+            draw_check(mut v, t, if name.is_empty() { label } else { name }, on, false, msg)
+            v.row("say", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.on_click(msg.clone())
+                v.decorative()
+                para(mut v, "t", label, look.BASE, t.text)
+            }
+        }
+        .Version { commit } => v.row(key, ui.Box { h: .Hug }) { mut v =>
+            v.text("name", "nauvi ${desk.VERSION} ", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            bits.code_text(mut v, "commit", "· commit `$commit`", 300.0, look.BASE, t.muted, 19.0, false)
+        }
+        .Text { text, ink } => bits.code_text(mut v, key, text, w, look.SM, ink.color(t), if f.gap > 8.0 { 18.0 } else { 15.0 }, false)
+        .Status { text, ink, list } => v.row(key, ui.Box { h: .Hug, min_h: 24.0, align: .Center, gap: if list.len() > 1 { 6.0 } else { 8.0 } }) { mut v =>
+            let free = w
+            for b in list { free = free - v.measure_text(b.label, ui.Font.sized(look.SM, look.REGULAR)) - 32.0 }
+            v.row("left", ui.Box { w: .Fill, h: .Hug }) { mut v => bits.code_text(mut v, "t", text, free, look.SM, ink.color(t), 15.0, false) }
+            for i in 0..list.len() { draw_btn(mut v, t, "b$i", list[i], 24.0) }
+        }
+        .Buttons { list } => v.row(key, ui.Box { h: .Hug, gap: 8.0 }) { mut v => for i in 0..list.len() { draw_btn(mut v, t, "b$i", list[i], 24.0) } }
+        .Details { text } => v.col(key, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            let k = "${f.title}"
+            let open = p.open.contains(k)
+            v.row("more", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                v.on_click(page(.Details { title: k }))
+                v.describe_switch(open)
+                v.text("t", "Details", v.style(look.ink(look.SM, look.REGULAR, t.accent)))
+            }
+            if open { para(mut v, "text", text, look.SM, t.muted) }
+        }
+        .Head { text, top } => v.col(key, ui.Box { h: .Hug, pad: ui.Insets { top } }) { mut v =>
+            v.text("t", text, v.style(look.ink(look.SM, look.SEMIBOLD, t.text)))
+            v.describe_heading()
+        }
+        .Card { name, path, note, good, error, btn } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
+            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("name", name, v.style(look.ink(look.SM, look.SEMIBOLD, t.text)))
+                v.text_box("path", path, .Fill, .Hug, v.style(look.ink(11.0, look.MONO, t.muted)))
+                para(mut v, "note", note, look.SM, if good { t.green } else { t.muted })
+                if !error.is_empty() { para(mut v, "error", error, look.SM, t.red) }
+            }
+            if btn is .Some(b) { draw_btn(mut v, t, "b", b, 24.0) }
+        }
+        .Rule { r, active } => v.row(key, ui.Box { h: .Hug, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(9.0, 7.0), opacity: if active { 1.0 } else { 0.6 }, ..ui.Style.plain() }) }) { mut v =>
+            v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("top", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("id", r.id, v.style(look.ink(look.SM, look.MONO, t.text)))
+                    v.text_box("in", "in ${scope_text(r)}${if r.expires == 0 { "" } else { ", ${expiry_text(r.expires, p.now)}" }}", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                }
+                para(mut v, "why", r.reason, look.SM, t.text)
+            }
+            link(mut v, t, "off", "Remove", look.SM, false, page(.StopIgnoring { r: r.clone() }))
+            v.describe_click_label("Stop ignoring ${r.id}")
+        }
+        .Entry { key: _, client, place, text, name, body } => v.col(key, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("client", client, v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
+                let font = ui.Font.sized(look.XS, look.REGULAR)
+                let free = w - v.measure_text(client, ui.Font.sized(look.BASE, look.SEMIBOLD)) - 20.0 - 64.0
+                v.text_box("place", look.cut(mut v, place, free, font), .Fill, .Hug, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                look.tip(mut v, place)
+                let guide = body.is_empty()
+                look.button(mut v, t, "copy", text, name, look.ButtonSpec { h: 24.0 }, page(.Copy { id: if guide { "guide" } else { client.clone() }, text: if guide { AGENT_GUIDE } else { body.clone() } }))
+            }
+            if !body.is_empty() { code_box(mut v, t, "body", body, 11.5, 17.25, t.code_bg) }
+        }
+        .Code { text } => code_box(mut v, t, key, text, look.SM, 14.0, t.bg)
+        .Repo { name, url, asks, busy } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("name", name, v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
+            let free = w - v.measure_text(name, ui.Font.sized(look.BASE, look.SEMIBOLD)) - 24.0 - 140.0
+            v.text_box("url", look.cut(mut v, url, free, ui.Font.sized(look.BASE, look.REGULAR)), .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.muted)))
+            look.tip(mut v, url)
+            draw_btn(mut v, t, "update", Btn { label: "Update", name: "Update $name", off: busy, msg: page(.Repo { ask: .Update { names: [name.clone()] } }) }, 20.0)
+            draw_btn(mut v, t, "remove", Btn { label: if asks { "Remove?" } else { "Remove" }, name: if asks { "Confirm removing $name" } else { "Remove $name" }, kind: .Danger, off: busy, msg: page(.Repo { ask: .Remove { name: name.clone() } }) }, 20.0)
+        }
+        .NewRepo { can, busy, any } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            draw_field(mut v, t, p, "repo-name", "Repository name", "name", .Fixed { pt: 110.0 }, false)
+            draw_field(mut v, t, p, "repo-url", "Repository URL", "https://…", .Fill, false)
+            draw_btn(mut v, t, "add", Btn { label: if busy { "Working…" } else { "Add" }, off: !can, msg: page(.Repo { ask: .Add { name: p.text("repo-name").trim().clone(), url: p.text("repo-url").trim().clone() } }) }, 24.0)
+            let names: Vec<str> = []
+            for r in p.repos { names.push(r.name.clone()) }
+            draw_btn(mut v, t, "every", Btn { label: "Update all", off: busy || !any, tip: "Download the newest index of every repository", msg: page(.Repo { ask: .Update { names } }) }, 24.0)
+        }
+        .Pair { name, text } => v.row(key, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("name", look.cut(mut v, name, w * 0.45, ui.Font.sized(look.SM, look.REGULAR)), v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            para(mut v, "text", text, look.SM, t.muted)
+        }
+    }
+}
+
+/// The control as a child of the row itself: a menu of choices finds it there.
+fn draw_ctl_flat(mut v: ui.View<Msg>, t: look.Theme, p: Page, ctl: Ctl) { if ctl is .Field { unit, .. } && !unit.is_empty() { v.row("unit", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v => draw_ctl(mut v, t, p, ctl) } } else if ctl is .Toggle { .. } { v.row("toggle", ui.Box { w: .Hug, h: .Hug }) { mut v => draw_ctl(mut v, t, p, ctl) } } else { draw_ctl(mut v, t, p, ctl) } }
+
+fn code_box(mut v: ui.View<Msg>, t: look.Theme, key: str, text: str, size: f32, line: f32, bg: ui.Color) {
+    let st = ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(11.0, 9.0), clip_children: true, ..ui.Style.plain() }
+    let ink = v.style(ui.Style { font: ui.Font { line_height: line, trim_line_height: false, ..ui.Font.sized(size, look.MONO) }, color: .Some(t.text), ..ui.Style.plain() })
+    v.col(key, ui.Box { h: .Hug, style: v.style(st) }) { mut v =>
+        let n: u64 = 0
+        for l in text.lines() { v.text_box("l$n", if l.is_empty() { " " } else { l }, .Fill, .Hug, ink); n = n + 1 }
+    }
+}
+
+/// The choices of a select at `r`: `(label, cannot be chosen)`, the one it has and the one the keys are on.
+fn choices(c: front.Ctx, mut v: ui.View<Msg>, r: ui.Rect, list: Vec<(str, bool)>, at: u64, lit: u64, send: PickMsg -> Msg) {
+    // Its own menu: the keys must be inside what covers the window.
+    let t = c.theme
+    let w = std.num.max(r.w, 140.0f32)
+    let h = list.len().to_f32() * 28.0 + 10.0
+    let y = if r.y + r.h + 4.0 + h > c.h - 8.0 { r.y - h - 4.0 } else { r.y + r.h + 4.0 }
+    v.stack("choices", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, send(.Close))
+        v.key(.Tab, ui.Mods {}, send(.Close))
+        v.key(.Down, ui.Mods {}, send(.Step { by: 1 }))
+        v.key(.Up, ui.Mods {}, send(.Step { by: -1 }))
+        v.key(.Enter, ui.Mods {}, send(.At { i: lit }))
+        v.key(.Space, ui.Mods {}, send(.At { i: lit }))
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(send(.Close))
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: r.x + r.w - w, top: y } }) { mut v =>
+            let frame = ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, ..ui.Style.plain() }
+            v.col("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(frame) }) { mut v =>
+                for k in 0..list.len() {
+                    let off = list[k].1
+                    let st = ui.Style { bg: if k == lit && !off { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 5.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+                    v.row_ix(k, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+                        if !off { v.on_click(send(.At { i: k })) }
+                        v.describe_radio(k == at)
+                        v.text("t", list[k].0, v.style(look.ink(look.BASE, look.REGULAR, if off { t.muted } else { t.text })))
+                        if k == at { look.icon(mut v, "on", .Check, 14.0, t.accent) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A select, as wide as its longest choice; `open` shows them.
+fn select_box(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, labels: Vec<str>, at: u64, open: Msg) {
+    let wide: f32 = 0.0
+    for l in labels { wide = std.num.max(wide, v.measure_text(l, ui.Font.sized(look.BASE, look.REGULAR))) }
+    let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+    v.row(key, ui.Box { w: .Fixed { pt: wide.ceil() + 40.0 }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+        v.on_click(open.clone())
+        let now = if at < labels.len() { labels[at].clone() } else { "" }
+        v.describe_click_label("$name: $now")
+        v.text("t", now, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
+    }
+}

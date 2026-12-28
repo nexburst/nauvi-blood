@@ -1,0 +1,181 @@
+/// The keys of a Secret or ConfigMap on screen.
+namespace panel
+
+fn data_id() -> ui.Id { all_id().child("overview").child("data") }
+
+/// How high a value's box is: its lines, two to ten of them.
+fn box_height(b: code.State, c: front.Ctx) -> f32 { std.num.max(2u64, std.num.min(10u64, b.text.lines())).to_f32() * c.settings.editor_font_size.to_f32() * 1.5 + 10.0 }
+
+/// `key`: whose value it is, `None` for the one of the "Add key" form.
+fn value_box(b: code.State, c: front.Ctx, mut v: ui.View<Msg>, name: str, w: f32, key: Option<str>) {
+    let t = c.theme
+    let h = box_height(b, c)
+    gap(mut v, "above", 4.0)
+    v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(1.0), style: v.style(ui.Style { bg: .Some(t.code_bg), border_w: 1.0, border: .Some(if b.focused { t.accent } else { t.border }), radius: 4.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.scope("code", { move m => .Data { m: match key { .Some(k) => .Code { key: k.clone(), m: move m }, .None => .Value { m: move m } } } }) { mut v => code.draw(b, c, mut v, "ed", name, w - 2.0, h - 2.0) }
+        if key.is_none() && b.is("") {
+            v.col("hint", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 7.0, top: 6.0 } }) { mut v => v.text("t", "value", v.style(look.ink(look.SM, ui.FACE_MONO, t.muted))) }
+        }
+    }
+}
+
+fn data_view(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    let d = s.data
+    let secret = s.is_secret()
+    let what = t.kind.kind
+    let why = s.data_locked()
+    let off = s.deleted || !why.is_empty()
+    v.col("data", ui.Box { h: .Hug, pad: ui.Insets { top: 14.0, bottom: 8.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+            v.text("t", "Data", v.style(look.ink(look.BASE, look.BOLD, th.text)))
+            v.describe_heading()
+            if d.dirty() { dot(mut v, th, "Unsaved changes") }
+            v.text("n", count_of(d.entries.len(), "key"), v.style(look.ink(look.SM, look.REGULAR, th.muted)))
+            v.space()
+            if secret && d.revealed.len() > 0 { look.button(mut v, th, "hide", "Hide all", "", look.ButtonSpec {}, .Data { m: .HideAll }) }
+            look.button(mut v, th, "reload", "Reload", "", look.ButtonSpec { disabled: d.busy }, .Data { m: .Reload })
+        }
+        if secret { muted(mut v, th, "note", "Values are hidden until you reveal them, one key at a time.", w); gap(mut v, "g1", 6.0) }
+        if !why.is_empty() { muted(mut v, th, "locked", "Read-only: $why", w); gap(mut v, "g2", 6.0) }
+        if d.conflict {
+            framed(mut v, "conflict", th.amber) { mut v =>
+                v.describe_live_polite()
+                para(mut v, "t", "This $what changed on the server since you loaded it.", look.SM, look.REGULAR, th.text, w - 22.0)
+                v.row("do", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    look.button(mut v, th, "lose", "Reload (lose my edits)", "", look.ButtonSpec { disabled: d.busy }, .Data { m: .Lose })
+                    look.button(mut v, th, "over", "Save my keys over it", "", look.ButtonSpec { disabled: d.busy }, .Data { m: .SaveOver })
+                }
+            }
+        }
+        if !d.problem.is_empty() { framed(mut v, "problem", th.red) { mut v => v.describe_live_polite(); wrong(mut v, th, "t", d.problem, w - 22.0) } }
+        if !d.loaded { if d.error.is_empty() { muted(mut v, th, "wait", "Loading…", w) } else { wrong(mut v, th, "error", "Could not load the data: ${d.error}", w) } } else { data_rows(s, off, why, c, mut v, w) }
+        if !d.status.is_empty() { gap(mut v, "g3", 6.0); v.col("status", ui.Box { h: .Hug }) { mut v => v.describe_live_polite(); muted(mut v, th, "t", d.status, w) } }
+    }
+}
+
+fn dot(mut v: ui.View<Msg>, t: look.Theme, tip: str) {
+    v.row("dot", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        look.tip(mut v, tip)
+        v.text("t", "●", v.style(look.ink(10.0, look.REGULAR, t.amber)))
+    }
+}
+
+fn data_rows(s: State, off: bool, why: str, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let d = s.data
+    let new = d.added()
+    if d.entries.is_empty() && new.is_empty() { muted(mut v, t, "none", "No keys.", w); gap(mut v, "g4", 6.0) }
+    let stay = Small { disabled: off || d.busy, tip: why.clone() }
+    for e in d.entries {
+        let k = e.key.clone()
+        let pending = d.edits.lookup(k)
+        let gone = if pending is .Some(p) { p.delete } else { false }
+        let shown = d.shown(e)
+        let box = d.boxes.lookup(k)
+        look.rule(mut v, "line-$k", t.border, true)
+        v.col("key-$k", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            v.describe_pane_title(k)
+            // The buttons go under a key too long to stand beside them.
+            let meta = "${data_size(e.bytes)}${if e.binary { " · binary" } else { "" }}"
+            let (bold, tiny) = (ui.Font.sized(look.SM, look.MONO_SEMIBOLD), ui.Font.sized(look.XS, look.REGULAR))
+            let words: Vec<str> = []
+            if pending.is_some() { words.push("Undo") } else {
+                if e.hidden { words.push(if shown.is_some() { "Hide" } else { "Reveal" }) }
+                words.push("Copy")
+                if box.is_none() { words.push(if e.binary { "Edit as base64" } else { "Edit" }) }
+                words.push("Remove")
+            }
+            let tools: f32 = -4.0
+            for x in words { tools = tools + v.measure_text(x, tiny) + 20.0 }
+            let left = v.measure_text(k, bold) + 6.0 + v.measure_text(meta, tiny) + if pending.is_some() { 14.0 } else { 0.0 }
+            let beside = left + 6.0 + tools <= w
+            v.row("row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                key_name(mut v, t, k, meta, if pending.is_some() { "Changed" } else { "" }, gone, w)
+                if beside { v.space(); data_tools(e, pending.is_some(), shown.is_some(), box.is_some(), stay, t, mut v) }
+            }
+            if !beside { v.row("row2", ui.Box { h: .Hug, justify: .End, gap: 4.0, pad: ui.Insets { top: 4.0 } }) { mut v => data_tools(e, pending.is_some(), shown.is_some(), box.is_some(), stay, t, mut v) } }
+            if gone { gap(mut v, "g", 4.0); muted(mut v, t, "gone", "Removed when you save.", w) }
+            else if box is .Some(b) && !off {
+                value_box(b, c, mut v, "Value of $k", w, .Some(k.clone()))
+                if e.binary {
+                    gap(mut v, "g", 4.0)
+                    muted(mut v, t, "note", "Binary value: edit it as base64.", w)
+                    if pending is .Some(p) { if !is_base64(p.value) { wrong(mut v, t, "bad", "Not valid base64.", w) } }
+                }
+            } else if shown is .Some(x) {
+                gap(mut v, "g", 4.0)
+                code_value(mut v, t, "value", x.value, t.code_bg, t.code_text, look.SM, 160.0, w)
+                if x.binary { gap(mut v, "g5", 4.0); muted(mut v, t, "note", "Binary value, shown as base64.", w) }
+            } else {
+                v.row("masked", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                    v.describe_pane_title("Hidden value")
+                    for i in 0..8u64 { v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", "•", v.style(look.ink(look.SM, ui.FACE_MONO, t.muted))) } }
+                }
+            }
+        }
+    }
+    for k in new {
+        look.rule(mut v, "line-$k", t.border, true)
+        v.col("new-$k", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            v.row("row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                key_name(mut v, t, k, "new", "Added", false, w - 60.0)
+                v.space()
+                small(mut v, t, "undo", "Undo", Small { name: "Undo $k" }, .Data { m: .Undo { key: k.clone() } })
+            }
+            if d.boxes.lookup(k) is .Some(b) { value_box(b, c, mut v, "Value of $k", w, .Some(k.clone())) }
+        }
+    }
+    if d.adding {
+        let bad = if d.key.value.is_empty() { "" } else { key_error(d.key.value, d.taken()) }
+        look.rule(mut v, "add-line", t.border, true)
+        v.col("add", ui.Box { h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            field(mut v, t, "key", "key", d.key, .Fill, ui.FACE_MONO) { move x => .Data { m: .Key { change: move x } } }
+            v.on_key(.Enter, ui.Mods {}, .Data { m: .Add })
+            value_box(d.value, c, mut v, "New value", w, .None)
+            if !bad.is_empty() { gap(mut v, "g", 4.0); wrong(mut v, t, "bad", bad, w) }
+            v.row("do", ui.Box { h: .Hug, justify: .End, gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec {}, .Data { m: .Adding { on: false } })
+                look.button(mut v, t, "ok", "Add", "", look.ButtonSpec { kind: .Accent, disabled: d.key.value.is_empty() || !bad.is_empty() }, .Data { m: .Add })
+            }
+        }
+    } else {
+        gap(mut v, "add-gap", 6.0)
+        v.row("add-key", ui.Box { h: .Hug }) { mut v =>
+            look.button(mut v, t, "b", "Add key", "", look.ButtonSpec { disabled: off || d.busy }, .Data { m: .Adding { on: true } })
+            look.tip(mut v, why)
+        }
+    }
+    if d.dirty() {
+        v.row("save", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            v.text("t", summary_of(d.edits), v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            v.space()
+            look.button(mut v, t, "discard", "Discard", "", look.ButtonSpec { disabled: d.busy }, .Data { m: .Discard })
+            look.button(mut v, t, "ok", "Save", "", look.ButtonSpec { kind: .Primary, disabled: d.busy || off }, .Data { m: .Save })
+        }
+    }
+}
+
+/// A key, how big its value is, and a dot when it changed.
+fn key_name(mut v: ui.View<Msg>, t: look.Theme, k: str, meta: str, changed: str, gone: bool, w: f32) {
+    let font = ui.Font.sized(look.SM, look.MONO_SEMIBOLD)
+    let room = w - v.measure_text(meta, ui.Font.sized(look.XS, look.REGULAR)) - 6.0 - if changed.is_empty() { 0.0 } else { 14.0 }
+    let own = std.num.min(v.measure_text(k, font).ceil() + 1.0, room)
+    v.stack("name", ui.Box { w: .Fixed { pt: own }, h: .Hug }) { mut v =>
+        para(mut v, "t", k, look.SM, look.MONO_SEMIBOLD, if gone { t.muted } else { t.text }, own)
+        if gone { strike(mut v, k, font, own, t.muted) }
+    }
+    v.text("meta", meta, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+    if !changed.is_empty() { dot(mut v, t, changed) }
+}
+
+fn data_tools(e: res.DataEntry, pending: bool, shown: bool, open: bool, stay: Small, t: look.Theme, mut v: ui.View<Msg>) {
+    let k = e.key
+    v.row("tools", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        if pending { small(mut v, t, "undo", "Undo", Small { name: "Undo $k" }, .Data { m: .Undo { key: k.clone() } }); return }
+        if e.hidden { if shown { small(mut v, t, "hide", "Hide", Small { name: "Hide $k" }, .Data { m: .Hide { key: k.clone() } }) } else { small(mut v, t, "reveal", "Reveal", Small { name: "Reveal $k" }, .Data { m: .Reveal { key: k.clone() } }) } }
+        small(mut v, t, "copy", "Copy", Small { name: "Copy $k" }, .Data { m: .Copy { key: k.clone() } })
+        if !open { small(mut v, t, "edit", if e.binary { "Edit as base64" } else { "Edit" }, Small { name: "Edit $k", ..stay.clone() }, .Data { m: .Edit { key: k.clone() } }) }
+        small(mut v, t, "remove", "Remove", Small { name: "Remove $k", ..stay.clone() }, .Data { m: .Remove { key: k.clone() } })
+    }
+}

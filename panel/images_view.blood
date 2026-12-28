@@ -1,0 +1,181 @@
+/// Images as the panel shows them: the tags their registries have, the images of a workload, what scans found in them.
+namespace panel
+
+/// Whose tags a box asks for. `use`: "Use tag" is offered.
+struct TagOf { key: str, label: str, container: str, init: bool, image: str, image_id: str = "", use: bool }
+
+/// Where the first answer of the question lies, for the keyboard.
+fn consent_id(key: str) -> ui.Id {
+    let at = all_id().child("overview")
+    let box = if key.starts_with("container-") { at.child(key).child("summary").child("tags").child("v") } else { at.child("images").child(key).child("v") }
+    box.child("tags").child("consent").child("actions").child("allow")
+}
+
+fn tag_box(s: State, x: TagOf, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let host = tags.shown_registry(bits.registry_of(x.image))
+    let b = s.tags.lookup(x.key)
+    v.col("tags", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        let Some(b) = b else {
+            small(mut v, t, "start", "Available tags", Small { tip: "Ask $host which newer tags it has", name: "Available tags of ${x.label}" }, .Tag { key: x.key.clone(), m: .Start { image: x.image.clone(), image_id: x.image_id.clone() } })
+            return
+        }
+        if !b.consent.is_empty() && !b.asking { consent(b, x, t, mut v, w); return }
+        gap(mut v, "top", 2.0)
+        v.col("box", ui.Box { h: .Hug, gap: 3.0, pad: ui.Insets.xy(9.0, 6.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+            v.describe_pane_title("Available tags of ${x.label}")
+            let w = w - 18.0
+            if b.asking { muted(mut v, t, "asking", "Asking $host…", w) }
+            else if !b.error.is_empty() { wrong(mut v, t, "error", b.error, w) }
+            else if b.report is .Some(r) { found_tags(b, r, x, t, mut v, w) }
+            v.row("actions", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                if !b.asking { link(mut v, t, "again", if b.error.is_empty() { "Refresh" } else { "Try again" }, "", "", look.SM, .Tag { key: x.key.clone(), m: .Again { image: x.image.clone(), image_id: x.image_id.clone() } }) }
+                link(mut v, t, "hide", "Hide", "", "", look.SM, .Tag { key: x.key.clone(), m: .Hide })
+            }
+        }
+    }
+}
+
+fn found_tags(b: TagBox, r: tags.TagReport, x: TagOf, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let line = tags.state_text(r)
+    let news = r.state == .Updated || r.state == .Gone
+    if !line.is_empty() { para(mut v, "state", line, look.SM, if news { look.SEMIBOLD } else { look.REGULAR }, if news { t.amber } else if r.state == .Unchanged { t.green } else { t.text }, w) }
+    let none = empty_text(r)
+    if !none.is_empty() { muted(mut v, t, "empty", none, w) }
+    for g in tag_sections(r) {
+        v.col(g.id, ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            flow(mut v, "title", [Bit { s: g.title.clone(), ink: t.text, face: look.SEMIBOLD }, Bit { s: if g.hint.is_empty() { "" } else { " · ${g.hint}" }, ink: t.muted }], w, 0)
+            let (mono, tiny) = (ui.Font.sized(look.SM, ui.FACE_MONO), ui.Font.sized(look.XS, look.REGULAR))
+            let widths: Vec<f32> = []
+            for y in g.group.tags { let day = tag_day(y.updated); widths.push(std.num.min(v.measure_text(y.tag, mono) + 1.0 + if day.is_empty() { 0.0 } else { v.measure_text(day, tiny) + 8.0 }, w)) }
+            let more = "+${g.group.more} more"
+            if g.group.more > 0 { widths.push(v.measure_text(more, ui.Font.sized(look.SM, look.REGULAR)) + 1.0) }
+            for (from, to) in bits.flow_rows(widths, 10.0, w) {
+                v.row_ix(from, ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                    for i in from..to {
+                        if i == g.group.tags.len() { v.text("more", more, v.style(look.ink(look.SM, look.REGULAR, t.muted))); continue }
+                        let y = g.group.tags[i].clone()
+                        let day = tag_day(y.updated)
+                        v.row_ix(i, ui.Box { w: .Fixed { pt: widths[i] }, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            if !y.updated.is_empty() { look.tip(mut v, "Pushed ${y.updated}") }
+                            if day.is_empty() { para(mut v, "t", y.tag, look.SM, ui.FACE_MONO, t.text, w) } else {
+                                v.text("t", look.cut(mut v, y.tag, w - 70.0, mono), v.style(look.ink(look.SM, ui.FACE_MONO, t.text)))
+                                v.text("day", day, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                            }
+                        }
+                    }
+                }
+            }
+            if x.use && g.id != "other" {
+                let newest = g.group.tags[0].tag.clone()
+                small(mut v, t, "use", "Use $newest", Small { tip: "Open the YAML with this tag; nothing is applied until you save" }, .Tag { key: x.key.clone(), m: .Use { container: x.container.clone(), init: x.init, image: with_tag(x.image, newest) } })
+            }
+        }
+    }
+    if !b.use_error.is_empty() { wrong(mut v, t, "use-error", b.use_error, w) }
+    para(mut v, "count", count_text(r), look.XS, look.REGULAR, t.muted, w)
+}
+
+/// The question before a registry is asked the first time: it names each of them.
+fn consent(b: TagBox, x: TagOf, t: look.Theme, mut v: ui.View<Msg>, wide: f32) {
+    let names = b.consent.map({ h => tags.shown_registry(h) })
+    let w = wide - 18.0
+    v.col("consent", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets.xy(9.0, 7.0), style: v.style(ui.Style { bg: .Some(t.bg_card), border_w: 1.0, border: .Some(t.border), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title("Allow registry look-ups")
+        v.key(.Escape, ui.Mods {}, .Tag { key: x.key.clone(), m: .Hide })
+        if names.len() <= 2 {
+            let all = base.join(names, " and ")
+            flow(mut v, "ask", [Bit { s: "This asks ", ink: t.text }, Bit { s: all, ink: t.text, face: look.BOLD }, Bit { s: " for ${if names.len() == 1 { "its" } else { "their" }} tags, from your computer.", ink: t.text }], w, 0)
+        } else {
+            para(mut v, "ask", "This asks these ${names.len()} registries for their tags, from your computer:", look.SM, look.REGULAR, t.text, w)
+            for i in 0..names.len() { flow(mut v, "host$i", [Bit { s: "  •  ", ink: t.text }, Bit { s: names[i].clone(), ink: t.text, face: ui.FACE_MONO }], w, 0) }
+        }
+        para(mut v, "note", "Private registries use your docker login, never the cluster's pull secrets.", look.XS, look.REGULAR, t.muted, w)
+        v.row("actions", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            small(mut v, t, "allow", "Allow", Small { kind: .Primary }, .Tag { key: x.key.clone(), m: .Allow { image: x.image.clone(), image_id: x.image_id.clone(), always: false } })
+            small(mut v, t, "always", "Always allow any registry", Small { tip: "Turns on Settings → Clusters → Always allow registry look-ups: any registry is asked without this prompt" }, .Tag { key: x.key.clone(), m: .Allow { image: x.image.clone(), image_id: x.image_id.clone(), always: true } })
+            small(mut v, t, "cancel", "Cancel", Small {}, .Tag { key: x.key.clone(), m: .Hide })
+        }
+    }
+}
+
+/// The images of a workload's pod template.
+fn workload_images(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    if s.images.is_empty() && s.images_error.is_empty() { return }
+    h3(mut v, t, "images-title", "Images", "")
+    if !s.images_error.is_empty() { wrong(mut v, t, "images-error", "Could not read the images: ${s.images_error}", w); return }
+    let font = ui.Font.sized(look.SM, look.REGULAR)
+    let names: f32 = 60.0
+    for x in s.images { names = std.num.max(names, v.measure_text(image_name(x), font) + 1.0) }
+    names = std.num.min(names.ceil(), w * 0.5)
+    v.col("images", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        for x in s.images {
+            let key = "${if x.kind == "init" { "init" } else { "main" }}-${x.container}@${x.image}"
+            pair(mut v, t, key, image_name(x), look.SM, names, 10.0, w) { mut v, w =>
+                token(mut v, "image", x.image, x.image, look.SM, ui.FACE_MONO, t.text, w)
+                gap(mut v, "g", 2.0)
+                tag_box(s, TagOf { key: key.clone(), label: x.container.clone(), container: x.container.clone(), init: x.kind == "init", image: x.image.clone(), use: true }, t, mut v, w)
+            }
+        }
+    }
+}
+
+fn image_name(x: tags.ContainerImage) -> str { if x.kind == "init" { "${x.container} (init)" } else { x.container.clone() } }
+
+// ---- The Security tab ----
+
+const STALE_SECS: i64 = 7 * 86400
+
+fn ago_text(secs: i64) -> str {
+    let units: Vec<(i64, str)> = [(86400 * 365, "year"), (86400 * 30, "month"), (86400, "day"), (3600, "hour"), (60, "minute")]
+    for (size, name) in units { if secs >= size { return "${count_of((secs / size).to_u64(), name)} ago" } }
+    "just now"
+}
+
+/// Where a row comes from and how old it is, and whether that is long ago.
+fn scan_source(r: images.ImageVulns, now: i64) -> (str, bool) {
+    let (scope, home) = (r.source == .Kubescape, r.source == .LocalScanner)
+    if !r.scanned { return (if home { "Not scanned on this computer yet" } else if scope { "No Kubescape scan for it yet" } else { "No VulnerabilityReport for it yet" }, false) }
+    let age = if r.scanned_at > 0 { now - r.scanned_at } else { 0 }
+    let when = if r.scanned_at > 0 { ", ${ago_text(age)}" } else { "" }
+    let by = if r.scanner.is_empty() { "Trivy" } else { r.scanner }
+    (if scope { "Kubescape scan$when" } else { "$by ${if home { "on this computer" } else { "through Trivy Operator" }}$when" }, r.scanned_at > 0 && age > STALE_SECS)
+}
+
+fn sources_text(rows: Vec<images.ImageVulns>) -> str {
+    let reports = "the Trivy Operator's VulnerabilityReports"
+    let local = rows.any({ r => r.scanned && r.source == .LocalScanner })
+    let operator = rows.any({ r => r.scanned && r.source != .LocalScanner })
+    if local && operator { "$reports and local scans" } else if local { "local scans" } else { reports }
+}
+
+/// What the listing of image vulnerabilities says about each image of the workload, the worst first.
+fn security(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let list = s.images_found()
+    muted(mut v, t, "lead", "From ${sources_text(list.map({ x => s.found.images[x.at].clone() }))}. A vulnerability is not an outage: nothing here counts as a problem.", w)
+    gap(mut v, "g", 12.0)
+    v.col("list", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+        for x in list {
+            let r = s.found.images[x.at].clone()
+            let y = bits.verdict(r, s.found.settings)
+            let (from, old) = scan_source(r, c.now_ms / 1000)
+            let w = w - 26.0
+            v.col("${r.image} ${r.digest}", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets.xy(13.0, 11.0), style: v.style(ui.Style { bg: .Some(t.bg_card), border_w: 1.0, border: .Some(t.border), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+                v.col("image", ui.Box { h: .Hug }) { mut v =>
+                    look.tip(mut v, if r.digest.is_empty() { r.image.clone() } else { "${r.image}\n${r.digest}" })
+                    para(mut v, "t", r.image, look.SM, look.MONO_SEMIBOLD, t.text, w)
+                }
+                muted(mut v, t, "containers", "Container${if x.containers.len() == 1 { "" } else { "s" }} ${base.join(x.containers, ", ")}", w)
+                v.row("verdict", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                    v.rect("edge", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(alarm_color(y.alarm, t))) })
+                    para(mut v, "t", y.text, look.BASE, look.MEDIUM, t.text, w - 13.0)
+                }
+                v.row("foot", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                    v.col("from", ui.Box { w: .Fill, h: .Hug }) { mut v => para(mut v, "t", if old { "$from · old scan" } else { from }, look.SM, look.REGULAR, if old { t.amber } else { t.muted }, w - if r.scanned { 70.0 } else { 0.0 }) }
+                    if r.scanned { link(mut v, t, "fixes", "Show fixes", "", "", look.SM, .Findings { image: r.image.clone() }) }
+                }
+            }
+        }
+    }
+}

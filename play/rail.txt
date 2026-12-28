@@ -1,0 +1,215 @@
+# The header, the hotbar, the cluster tree, the kinds and the footer, on the kind cluster.
+# The kubeconfig has kind-nauvi-test, staging (the same cluster) and prod-eu (a server that is gone); settings.json has a second
+# source with a login command, and the hotbar:
+#   {"welcomed":true,"kubeconfig_sources":["/some/team.yaml"],"hotbar":[{"context":"kind-nauvi-test","label":""},{"context":"staging","label":""},{"context":"prod-eu","label":"EU"}],
+#    "contexts":{"staging":{"color":"#22c55e","mode":"protected"},"prod-eu":{"color":"#ef4444"}}}
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/rail.txt
+size 1280 800
+quiet
+wait 1200
+quiet
+shot target/play/rail-01-start.png
+# The cluster switcher and the help menu.
+click 330 20
+quiet
+shot target/play/rail-02-switcher.png
+key escape
+click 1226 20
+quiet
+shot target/play/rail-03-help.png
+key escape
+quiet
+# The cluster shown folds away; its menu says why it cannot be hidden or removed.
+click 65 127
+move 640 500
+quiet
+shot target/play/rail-04-tree.png
+right 150 127
+quiet
+shot target/play/rail-05-menu-shown.png
+key escape
+# Another one's: down to Rename…
+right 150 154
+quiet
+shot target/play/rail-06-menu.png
+key down
+key down
+key down
+key enter
+quiet
+text Stage
+quiet
+shot target/play/rail-07-rename.png
+key enter
+quiet
+# Appearance: a menu of colours.
+right 150 154
+key down
+key down
+key down
+key down
+key enter
+quiet
+shot target/play/rail-08-colours.png
+key escape
+key escape
+quiet
+# What removing a context from the kubeconfig changes, and what hiding does not.
+right 150 154
+key end
+key enter
+quiet
+wait 400
+quiet
+shot target/play/rail-09-remove.png
+key escape
+right 150 154
+key end
+key up
+key enter
+quiet
+shot target/play/rail-10-hide.png
+key escape
+quiet
+# Unfolding connects in the background: staging works, prod-eu cannot be reached and is tried again.
+click 65 154
+move 640 500
+wait 1500
+quiet
+shot target/play/rail-11-connected.png
+click 65 154
+move 640 500
+quiet
+click 65 182
+move 640 500
+wait 1200
+shot target/play/rail-12-trouble.png
+click 65 182
+move 640 500
+quiet
+# A source's menu; its login command asks before it runs.
+right 150 216
+quiet
+shot target/play/rail-13-source-menu.png
+key end
+key enter
+quiet
+shot target/play/rail-14-remove-source.png
+key escape
+quiet
+click 65 241
+move 640 500
+wait 500
+quiet
+shot target/play/rail-15-consent.png
+click 65 241
+move 640 500
+quiet
+# The kinds: the filter, nothing found, a section closed, more of one.
+click 65 127
+move 640 500
+quiet
+click 150 65
+text ing
+quiet
+shot target/play/rail-16-filter.png
+key cmd+a
+text zzzz
+quiet
+shot target/play/rail-17-filter-none.png
+key escape
+quiet
+click 130 184
+move 640 500
+quiet
+click 130 232
+move 640 500
+quiet
+shot target/play/rail-18-sections.png
+click 130 184
+move 640 500
+quiet
+# A kind's menu pins it.
+right 130 290
+quiet
+key down
+key enter
+quiet
+shot target/play/rail-19-pinned.png
+# The hotbar from the keyboard: focus, down, moved, its menu, its label.
+right 23 108
+quiet
+shot target/play/rail-20-hotbar-menu.png
+key down
+key enter
+quiet
+text STG
+quiet
+shot target/play/rail-21-hotbar-label.png
+key enter
+quiet
+drag 23 150 23 60
+quiet
+shot target/play/rail-22-hotbar-moved.png
+# A click shows the cluster (staging, protected), another one the first again.
+click 23 150
+move 640 500
+wait 1000
+quiet
+shot target/play/rail-31-hotbar-click.png
+# From the keyboard: down to the next one, moved up with Alt, its menu with Shift+F10, and Home.
+click 23 108
+move 640 500
+wait 1000
+quiet
+key down
+quiet
+key opt+up
+quiet
+key shift+f10
+quiet
+shot target/play/rail-28-hotbar-keys.png
+key escape
+quiet
+key home
+quiet
+key shift+f10
+quiet
+shot target/play/rail-29-hotbar-home.png
+key escape
+quiet
+# The problem pill, the log of the last hours, a mark of the timeline.
+click 930 20
+quiet
+shot target/play/rail-23-problems.png
+key escape
+quiet
+click 640 787
+quiet
+shot target/play/rail-24-log.png
+key escape
+quiet
+# The strip of icons, and every kind over the sheet with G.
+click 244 65
+move 640 500
+quiet
+shot target/play/rail-25-strip.png
+click 640 600
+key g
+quiet
+text dep
+quiet
+shot target/play/rail-26-summoned.png
+key escape
+quiet
+size 1100 700
+quiet
+shot target/play/rail-27-narrow.png
+size 1280 800
+quiet
+# What stays connected in the background, in Settings.
+key cmd+,
+quiet
+tap root/part/prefs/settings/place/dialog/body/side/tabs/clusters
+quiet
+shot target/play/rail-30-background.png

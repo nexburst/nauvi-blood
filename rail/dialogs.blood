@@ -1,0 +1,236 @@
+/// The rail's dialogs: names, hiding, and taking a context out of its kubeconfig. The safe answer has the focus.
+namespace rail
+
+pub enum DialogKind {
+    Rename { id: str }
+    RenameSource { path: str }
+    Label { id: str }
+    Hide { id: str }
+    HideSource { path: str, ids: Vec<str> }
+    RemoveSource { path: str, ids: Vec<str> }
+    RemoveContext { id: str }
+}
+
+pub struct Dialog {
+    kind: DialogKind
+    field: ui.TextField = ui.TextField {}
+    /// What runs there as it opened.
+    running: Running = Running {}
+    plan: Option<contexts.ContextRemoval> = .None
+    error: str = ""
+    busy: bool = false
+}
+
+fn DialogKind.has_field(k: DialogKind) -> bool { k is .Rename { .. } | .RenameSource { .. } | .Label { .. } }
+
+fn dialog_id() -> ui.Id { front.root().child("part").child("rail").child("ask").child("place").child("dialog") }
+
+fn State.ask(mut s: State, c: front.Ctx, move kind: DialogKind, mut out: front.Out<Msg, Job>) {
+    let d = Dialog { kind: kind.clone() }
+    match kind {
+        .Rename { id } => d.field.set(c.settings.context(id).display_name)
+        .RenameSource { path } => d.field.set(c.settings.source_names.lookup(path) ?? "")
+        .Label { id } => d.field.set(c.settings.hotbar.find({ i => i.context == id }).map({ move i => i.label }) ?? "")
+        .Hide { id } => d.running = running_on(c, id)
+        .HideSource { ids, .. } => for id in ids {
+            let r = running_on(c, id)
+            d.running = Running { forwards: d.running.forwards + r.forwards, tabs: d.running.tabs + r.tabs }
+        }
+        .RemoveContext { id } => out.keep(front.Started { cluster: .Some(""), job: .Plan { id: id.clone() } })
+        _ => ()
+    }
+    d.field.select_all()
+    out.focus = .Some(if kind.has_field() { dialog_id().child("name") } else { dialog_id().child("buttons").child("no") })
+    s.dialog = .Some(d)
+}
+
+/// The question before a cluster is hidden, from elsewhere.
+pub fn hide(mut s: State, id: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { s.ask(c, .Hide { id: id.clone() }, mut out) }
+
+/// The clusters among `ids` this window holds a connection to: it closes before they go.
+fn State.held(s: State, c: front.Ctx, ids: Vec<str>) -> Vec<str> { ids.filter({ i => i != c.cluster && (s.node(i).state != .Idle || c.connected.contains(i)) }) }
+
+/// The dialog's main button.
+fn State.agree(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(d) = s.dialog.clone() else { return }
+    if d.busy { return }
+    match d.kind {
+        .Rename { id } => {
+            let own = c.settings.context(id)
+            own.display_name = d.field.value.trim().clone()
+            patch(mut out, move desk.SettingsPatch { contexts: [(id.clone(), own)] })
+        }
+        .RenameSource { path } => patch(mut out, move desk.SettingsPatch { source_names: [(path.clone(), d.field.value.trim().clone())] })
+        .Label { id } => patch(mut out, move desk.SettingsPatch { hotbar: .Some(with_label(c.settings.hotbar, id, d.field.value)) })
+        .Hide { id } => {
+            s.hide(c, [id.clone()], mut out)
+            let and = if d.running.none() { "" } else { " and stopped ${d.running.text()}" }
+            out.want(.Notice { level: .Success, text: "Hid ${c.label(id)} in nauvi$and. The catalog shows it again: Show hidden, then Unhide.", actions: [] })
+        }
+        .HideSource { path, ids } => {
+            s.hide(c, ids, mut out)
+            let and = if d.running.none() { "" } else { " and stopped ${d.running.text()}" }
+            out.want(.Notice { level: .Success, text: "Hid ${plural(ids.len(), "cluster", "clusters")} of ${source_name(c.settings, path)} in nauvi$and. The catalog shows them again: Show hidden, then Unhide.", actions: [] })
+        }
+        .RemoveContext { id } => {
+            let .Some(p) = d.plan else { return }
+            let leave = !s.held(c, [id.clone()]).is_empty()
+            if leave { s.leave(c, id, mut out) }
+            out.keep(front.Started { cluster: .Some(""), job: .RemoveContext { id: id.clone(), fingerprint: p.fingerprint.clone(), leave } })
+            s.wait()
+            return
+        }
+        .RemoveSource { path, ids } => {
+            let leave = s.held(c, ids)
+            for id in leave { s.leave(c, id, mut out) }
+            out.keep(front.Started { cluster: .Some(""), job: .RemoveSource { source: path.clone(), leave } })
+            s.wait()
+            return
+        }
+    }
+    s.dialog = .None
+}
+
+fn State.wait(mut s: State) {
+    if s.dialog is .Some(d) {
+        let next = d.clone()
+        next.busy = true
+        next.error = ""
+        s.dialog = .Some(next)
+    }
+}
+
+/// Out of the tree, in nauvi only. One this window is connected to is disconnected: what runs there stops.
+fn State.hide(mut s: State, c: front.Ctx, ids: Vec<str>, mut out: front.Out<Msg, Job>) {
+    let hidden = c.settings.hidden_contexts.clone()
+    for id in ids { hidden = set_hidden(hidden, id, true) }
+    for id in s.held(c, ids) { s.leave(c, id, mut out) }
+    patch(mut out, move desk.SettingsPatch { hidden_contexts: .Some(hidden) })
+}
+
+/// Text of a dialog.
+fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, ink: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(look.ink(size, look.REGULAR, ink))) }
+
+fn boxed(mut v: ui.View<Msg>, key: str, s: str, w: f32, t: look.Theme) {
+    v.row(key, ui.Box { h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), ..ui.Style.plain() }) }) { mut v => bits.code_text(mut v, "t", s, w - 58.0, look.BASE, t.text, 19.0, false) }
+}
+
+fn draw_dialog(s: State, d: Dialog, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w: f32 = match d.kind { .Label { .. } => 380.0, .Rename { .. } => 420.0, .RemoveContext { .. } => 480.0, _ => 440.0 }
+    let title = match d.kind {
+        .Rename { id } => "Rename ${c.label(id)}"
+        .RenameSource { path } => "Rename ${source_name(c.settings, path)}"
+        .Label { id } => "Hotbar label of ${c.label(id)}"
+        .Hide { id } => "Hide ${c.label(id)}?"
+        .HideSource { path, ids } => "Hide ${plural(ids.len(), "cluster", "clusters")} of ${source_name(c.settings, path)}?"
+        .RemoveSource { path, .. } => "Remove ${source_name(c.settings, path)} from nauvi?"
+        .RemoveContext { id } => "Remove ${c.label(id)} from its kubeconfig?"
+    }
+    look.dialog(mut v, t, "ask", "", std.num.min(w, c.w - 32.0), .DialogNo) { mut v =>
+        v.row("title", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if d.kind is .Hide { id } && bits.cluster_color(c, id) is .Some(ink) { v.rect("swatch", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(ink), radius: 2.0, ..ui.Style.plain() }) }) }
+            v.text_box("t", title, .Fill, .Hug, v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+            v.describe_heading()
+        }
+        if d.kind.has_field() { name_field(d, c, mut v) } else { question(s, d, c, w, mut v) }
+        if !d.error.is_empty() {
+            bits.code_text(mut v, "error", base.multi_line(d.error), w - 34.0, look.BASE, t.error_text, 19.0, false)
+            v.describe_live_polite()
+        }
+        let (yes, kind): (str, look.Kind) = match d.kind {
+            .Rename { .. } | .RenameSource { .. } => ("Rename", .Primary)
+            .Label { .. } => ("Save", .Primary)
+            .Hide { .. } | .HideSource { .. } => (if d.running.none() { "Hide" } else { "Stop and hide" }, .Primary)
+            .RemoveSource { .. } => ("Remove", .DangerFill)
+            .RemoveContext { .. } => (if d.plan.is_some() { "Remove from file" } else { "" }, .DangerFill)
+        }
+        v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            look.button(mut v, t, "no", "Cancel", "Cancel", look.ButtonSpec { disabled: d.busy }, .DialogNo)
+            if !yes.is_empty() { look.button(mut v, t, "yes", yes, if d.kind is .Hide { id } { "$yes ${c.label(id)}" } else { yes }, look.ButtonSpec { kind, disabled: d.busy }, .DialogYes) }
+        }
+    }
+}
+
+fn name_field(d: Dialog, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let (label, hint, note) = match d.kind {
+        .Rename { id } => ("Name shown in nauvi", base.single_line(id), "Leave it empty to show the context name, ${base.single_line(id)}. Your kubeconfig is not changed.")
+        .RenameSource { path } => {
+            let own = base.single_line(default_source_name(path))
+            ("Name shown in nauvi", own, "Leave it empty to show ${if path.is_empty() { "the default name" } else { "the file name" }}, $own. The file is not changed.")
+        }
+        .Label { id } => {
+            let made = default_label(c.label(id))
+            ("Label, at most ${desk.HOTBAR_LABEL_MAX} characters", made, "Leave it empty to use $made, made from the cluster's name.")
+        }
+        _ => ("", "", "")
+    }
+    say(mut v, "label", label, look.SM, t.muted)
+    look.input(mut v, t, "name", hint, d.field, .Fill, 30.0, { move change => .DialogTyped { change: move change } })
+    v.on_key(.Enter, ui.Mods {}, .DialogYes)
+    say(mut v, "note", note, look.SM, t.muted)
+}
+
+fn question(s: State, d: Dialog, c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let one = d.running.forwards + d.running.tabs == 1
+    match d.kind {
+        .Hide { .. } => {
+            say(mut v, "what", "It leaves the cluster tree, the context selector and the palette. It is only hidden in nauvi: your kubeconfig is not changed.", look.BASE, t.text)
+            if !d.running.none() { boxed(mut v, "runs", "${d.running.text()} ${if one { "runs" } else { "run" }} on it in this window. Hiding disconnects it, so ${if one { "it stops" } else { "they stop" }}.", w, t) }
+            say(mut v, "back", "To show it again: the catalog, Show hidden, then Unhide.", look.BASE, t.muted)
+        }
+        .HideSource { ids, .. } => {
+            let names: Vec<str> = []
+            for id in ids { names.push(c.label(id)) }
+            say(mut v, "names", base.join(names, ", "), look.BASE, t.text)
+            say(mut v, "what", "They leave the cluster tree, the context selector and the palette. They are only hidden in nauvi: your kubeconfig is not changed.", look.BASE, t.text)
+            if !d.running.none() { boxed(mut v, "runs", "${d.running.text()} ${if one { "runs" } else { "run" }} on them in this window. Hiding disconnects them, so ${if one { "it stops" } else { "they stop" }}.", w, t) }
+            say(mut v, "back", "To show them again: the catalog, Show hidden, then Unhide.", look.BASE, t.muted)
+        }
+        .RemoveSource { path, ids } => {
+            let folder = c.sources.find({ x => x.path == path }) is .Some(src) && src.kind is .Folder
+            let one = ids.len() == 1
+            bits.code_text(mut v, "what", "nauvi stops reading the ${if folder { "folder" } else { "file" }} `${base.single_line(path)}`, and ${if one { "its cluster leaves" } else { "its ${ids.len()} clusters leave" }} the tree and the catalog.", w - 34.0, look.BASE, t.text, 19.0, false)
+            say(mut v, "stays", "The ${if folder { "folder and its files are" } else { "file is" }} not changed or deleted: add it again in the catalog to get ${if one { "it" } else { "them" }} back.", look.BASE, t.text)
+            if !s.held(c, ids).is_empty() || d.busy { say(mut v, "leave", "This window disconnects from ${if one { "it" } else { "them" }} first.", look.BASE, t.muted) }
+        }
+        .RemoveContext { id } => if d.plan is .Some(p) { removal(p, !s.held(c, [id.clone()]).is_empty(), w, t, mut v) } else if d.error.is_empty() { say(mut v, "reading", "Reading its kubeconfig…", look.BASE, t.muted) }
+        _ => ()
+    }
+}
+
+fn quoted(list: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in list { out.push("`${base.single_line(x)}`") }
+    base.join(out, ", ")
+}
+
+fn removal(p: contexts.ContextRemoval, held: bool, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let wide = w - 34.0
+    bits.code_text(mut v, "file", "This changes the file `${base.single_line(p.file)}`:", wide, look.BASE, t.text, 19.0, false)
+    v.col("what", ui.Box { h: .Hug, gap: 3.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+        let lines: Vec<str> = ["the context `${base.single_line(p.context)}`"]
+        if !p.cluster.is_empty() { lines.push("its cluster `${base.single_line(p.cluster)}`, which no other context uses") }
+        if !p.user.is_empty() { lines.push("its user `${base.single_line(p.user)}`, which no other context uses") }
+        if p.current { lines.push("the file's current context is cleared") }
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                v.text("dot", "•", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+                bits.code_text(mut v, "t", lines[i], wide - 24.0, look.BASE, t.text, 19.0, false)
+            }
+        }
+    }
+    if p.written != p.file && !p.written.is_empty() { bits.code_text(mut v, "linked", "The file is a link: the change is made in `${base.single_line(p.written)}`.", wide, look.BASE, t.muted, 19.0, false) }
+    let also = p.also_defined_in.len()
+    if also > 0 {
+        boxed(mut v, "also", "${if also == 1 { "Another file" } else { "Other files" }} of your kubeconfig also ${if also == 1 { "defines" } else { "define" }} a context named `${base.single_line(p.context)}`: ${quoted(p.also_defined_in)}. It is not changed, so kubectl and nauvi then use that one instead.", w, t)
+    }
+    let named = p.current_in.len()
+    if named > 0 {
+        boxed(mut v, "current", "${quoted(p.current_in)} ${if named == 1 { "names" } else { "name" }} it as kubectl's current context and ${if named == 1 { "is" } else { "are" }} not changed${if also > 0 { "." } else { ": kubectl then has no valid current context until you choose one (kubectl config use-context)." }}", w, t)
+    }
+    if !p.keeps_formatting { boxed(mut v, "format", "The file's layout is one nauvi cannot edit in place: it is written again without its comments.", w, t) }
+    say(mut v, "after", "${if also > 0 { "Only this file's definition goes." } else { "kubectl and other tools that read this file no longer see it." }}${if held { " It is disconnected in this window first." } else { "" }} There is no undo here: keep a copy of the file if you may need it back.", look.BASE, t.muted)
+}

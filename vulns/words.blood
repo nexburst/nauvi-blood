@@ -1,0 +1,287 @@
+/// What the lists of image security say: the images with their verdicts, the workloads with their checks, where that comes from and
+/// how old it is. Never "problems": a vulnerability is no outage, and red is only for what can be acted on.
+namespace vulns
+
+const DAY: i64 = 86_400
+
+/// After this long a report is old: the operator may have stopped scanning.
+const STALE_SECS: i64 = 7 * DAY
+
+fn many(n: u64, one: str, more: str) -> str { if n == 1 { one.clone() } else { more.clone() } }
+
+/// "3 images".
+fn images_text(n: u64) -> str { "$n ${many(n, "image", "images")}" }
+
+/// Each once, in the order they came.
+fn once(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list { if !out.contains(x) { out.push(x.clone()) } }
+    out
+}
+
+/// "5 minutes ago".
+fn ago_text(secs: i64) -> str {
+    for (size, name) in [(365 * DAY, "year"), (30 * DAY, "month"), (DAY, "day"), (3600i64, "hour"), (60i64, "minute")] {
+        if secs >= size { let n = secs / size; return "$n $name${if n == 1 { "" } else { "s" }} ago" }
+    }
+    "just now"
+}
+
+// ---- Images ----
+
+@derive(Eq)
+struct ImageRow {
+    key: str
+    row: images.ImageVulns
+    says: bits.Verdict
+    /// Its workloads outside the namespaces left out.
+    loads: Vec<images.Workload>
+}
+
+fn image_key(r: images.ImageVulns) -> str { "${r.image}@${r.digest}" }
+
+fn alarm_rank(a: bits.Alarm) -> u8 { match a { .Critical => 0, .High => 1, .Neutral => 2 } }
+
+fn kind_rank(k: bits.Judged) -> u8 { match k { .Findings => 0, .Clean => 1, .Unscanned => 2 } }
+
+/// Findings first, the worst before, then the clean images, then those not scanned.
+fn image_order(a: ImageRow, b: ImageRow, s: desk.ImageSecuritySettings) -> std.Ordering {
+    if a.says.kind != b.says.kind { return kind_rank(a.says.kind).cmp(kind_rank(b.says.kind)) }
+    if a.says.alarm != b.says.alarm { return alarm_rank(a.says.alarm).cmp(alarm_rank(b.says.alarm)) }
+    let (x, y) = (bits.counted_of(a.row, s), bits.counted_of(b.row, s))
+    for sev in images.SEVERITIES { if x.get(sev) != y.get(sev) { return y.get(sev).cmp(x.get(sev)) } }
+    a.row.image.cmp(b.row.image)
+}
+
+/// The rows of a listing, without the images that run only in namespaces left out.
+fn image_rows(list: Vec<images.ImageVulns>, s: desk.ImageSecuritySettings) -> Vec<ImageRow> {
+    let out: Vec<ImageRow> = []
+    for row in list {
+        let loads = row.workloads.filter({ w => !s.excluded_namespaces.contains(w.ns) })
+        if !row.workloads.is_empty() && loads.is_empty() { continue }
+        out.push(ImageRow { key: image_key(row), row: row.clone(), says: bits.verdict(row, s), loads })
+    }
+    out.sort_by({ a, b => image_order(a, b, s) })
+    out
+}
+
+fn ImageRow.hay(r: ImageRow) -> str { "${r.row.image}\n${base.join(r.loads.map({ w => "${w.ns}/${w.name}" }), "\n")}" }
+
+/// It counts images, not vulnerabilities.
+fn headline(rows: Vec<ImageRow>) -> str {
+    let waiting = rows.filter({ r => r.says.kind == .Findings && r.says.fixable > 0 }).len()
+    if waiting > 0 { return "$waiting ${many(waiting, "image has a fix", "images have fixes")} waiting" }
+    // Kubescape: whether they have a fix is known only per image.
+    let unknown = rows.filter({ r => r.says.kind == .Findings && !r.row.fixes_known }).len()
+    if unknown > 0 { return "$unknown ${many(unknown, "image has", "images have")} known vulnerabilities" }
+    if rows.any({ r => r.says.kind == .Findings }) { return "No fixes waiting" }
+    if !rows.is_empty() && rows.all({ r => r.says.kind == .Unscanned }) { return "Not scanned yet" }
+    "No known vulnerabilities"
+}
+
+fn headline_detail(rows: Vec<ImageRow>, s: desk.ImageSecuritySettings) -> str {
+    let found = rows.filter({ r => r.says.kind == .Findings }).len()
+    let waiting = rows.filter({ r => r.says.kind == .Unscanned }).len()
+    let parts: Vec<str> = [images_text(rows.len())]
+    if found > 0 { parts.push("$found with ${bits.scope_words(s.min_severity)} vulnerabilities${if s.only_fixable { " that have a fix" } else { "" }}") }
+    if waiting > 0 { parts.push("$waiting not scanned yet") }
+    "${base.join(parts, ", ")}."
+}
+
+/// The runs of digits and of letters of a version.
+fn version_parts(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..v.len() + 1 {
+        if i < v.len() && std.text.is_ascii_alnum(v.byte(i)) { continue }
+        if i > from { out.push(v[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// Part by part, numbers by value.
+fn compare_versions(a: str, b: str) -> std.Ordering {
+    let (x, y) = (version_parts(a), version_parts(b))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        let n: Option<u64> = try std.text.parse_u64(x[i])
+        let m: Option<u64> = try std.text.parse_u64(y[i])
+        if n is .Some(n) && m is .Some(m) { if n == m { continue }; return n.cmp(m) }
+        return x[i].cmp(y[i])
+    }
+    x.len().cmp(y.len())
+}
+
+/// "Updating openssl to 3.0.15-1 fixes 4 (2 critical)."
+fn fix_sentence(g: images.FixGroup, all: Vec<images.Vulnerability>) -> str {
+    let to = ""
+    for v in g.fixed_in { if to.is_empty() || compare_versions(v, to) == .Greater { to = v.clone() } }
+    let fixed = images.SeverityCounts {}
+    for v in all { if v.package == g.package && v.installed_version == g.installed_version && !v.fixed_version.is_empty() { fixed.add(v.severity) } }
+    let total = g.counts.total()
+    let what = if total > g.fixable { "${g.fixable} of $total" } else { "${g.fixable}" }
+    if fixed.worst() is .Some(w) {
+        if w == .Critical || w == .High { what.push(if fixed.get(w) == g.fixable { " ${w.label()}" } else { " (${fixed.get(w)} ${w.label()})" }) }
+    }
+    "Updating ${g.package} to $to fixes $what."
+}
+
+/// Where a row comes from and how old that is, and whether it is long ago.
+fn source_text(r: images.ImageVulns, now: i64) -> (str, bool) {
+    if !r.scanned { return (match r.source { .LocalScanner => "Not scanned on this computer yet", .Kubescape => "No Kubescape scan for it yet", .TrivyOperator => "No VulnerabilityReport for it yet" }, false) }
+    let age = if r.scanned_at > 0 { now - r.scanned_at } else { 0 }
+    let when = if r.scanned_at > 0 { ", ${ago_text(age)}" } else { "" }
+    let by = if r.scanner.is_empty() { "Trivy" } else { r.scanner.clone() }
+    (match r.source { .Kubescape => "Kubescape scan$when", .LocalScanner => "$by on this computer$when", .TrivyOperator => "$by through Trivy Operator$when" }, r.scanned_at > 0 && age > STALE_SECS)
+}
+
+fn short_kind(k: str) -> str {
+    match k {
+        "Deployment" => "deploy", "StatefulSet" => "sts", "DaemonSet" => "ds", "ReplicaSet" => "rs", "Job" => "job", "CronJob" => "cronjob", "Pod" => "pod", "Service" => "svc", "ConfigMap" => "cm"
+        _ => k.lower()
+    }
+}
+
+/// "deploy/web, pod/static in shop", three at most and "+2 more".
+fn workloads_text(list: Vec<images.Workload>) -> str {
+    let names = once(list.map({ w => "${short_kind(w.kind)}/${w.name}" }))
+    if names.is_empty() { return "" }
+    let more = if names.len() > 3 { " +${names.len() - 3} more" } else { "" }
+    names.truncate(3)
+    let spaces = once(list.map({ w => w.ns.clone() }))
+    "${base.join(names, ", ")}$more in ${if spaces.len() == 1 { spaces[0].clone() } else { "${spaces.len()} namespaces" }}"
+}
+
+fn namespaces_text(list: Vec<str>) -> str { if list.is_empty() { "any namespace" } else { "${many(list.len(), "namespace", "namespaces")} ${front.join_names(list)}" } }
+
+/// Why there is nothing to list, and more about it; `None`: there is a list.
+fn state_message(l: images.VulnsSummary) -> Option<(str, str)> {
+    let what = "${l.source.plural()}.${l.source.group()}"
+    match l.state {
+        .Ok => .None
+        .NoOperator => .Some(("This cluster has no Trivy Operator reports", "It does not serve VulnerabilityReports (aquasecurity.github.io), nor Kubescape's VulnerabilityManifestSummaries. nauvi shows the scans the Trivy Operator (or Kubescape) makes in the cluster; install one there to see which images have known vulnerabilities."))
+        .Forbidden => .Some(("You are not allowed to list ${l.source.plural()} in ${namespaces_text(l.forbidden_namespaces)}", "Ask for list access to $what, or pick a namespace you may read."))
+        .NoReports => .Some(("Not scanned yet", if l.source == .Kubescape { "Kubescape is installed but has no VulnerabilityManifestSummaries here yet. It scans new workloads within minutes; check that its vulnerability scanning is on for these namespaces." } else { "The Trivy Operator is installed but has no VulnerabilityReports here yet. It scans new workloads within minutes; check that it watches these namespaces." }))
+    }
+}
+
+/// The notes of a listing in the app's words: it has no flags.
+fn own_words(notes: Vec<str>) -> Vec<str> { notes.map({ n => if n.ends_with("; narrow with -n.") { "${n[..n.len() - 17]}; pick fewer namespaces to see the rest." } else { n.clone() } }) }
+
+/// Its notes, and the namespaces that could not be read.
+fn view_notes(l: images.VulnsSummary) -> Vec<str> {
+    let out: Vec<str> = []
+    // The notes of a list of running images already say where the pods could not be read.
+    if l.source != .LocalScanner && (l.state == .Ok || l.state == .NoReports) && !l.forbidden_namespaces.is_empty() { out.push("You are not allowed to list ${l.source.plural()} in ${namespaces_text(l.forbidden_namespaces)}.") }
+    for n in own_words(l.notes) { out.push(n.clone()) }
+    out
+}
+
+// ---- Scans on this computer ----
+
+fn scans_text(s: desk.VulnSource) -> str {
+    if !s.uses_local() { return "nauvi scans nothing and downloads nothing itself." }
+    "nauvi scans ${if s == .ClusterThenLocal { "an image the reports do not cover" } else { "an image" }} only when you ask, with the Trivy or Grype on this computer, and never downloads a scanner or a database."
+}
+
+/// It runs, and the pods say which digest.
+fn scannable(r: images.ImageVulns) -> bool { r.running && r.digest.starts_with("sha256:") }
+
+/// What "Scan all" scans.
+fn to_scan(rows: Vec<ImageRow>) -> Vec<Aim> {
+    let out: Vec<Aim> = []
+    for r in rows { if scannable(r.row) && !r.row.scanned { out.push(Aim.of(r.row)) } }
+    out
+}
+
+/// How many run without a scan and cannot have one.
+fn unscannable(rows: Vec<ImageRow>) -> u64 { rows.filter({ r => r.row.running && !r.row.scanned && !scannable(r.row) }).len() }
+
+fn unscannable_text(n: u64) -> str { if n == 1 { "1 image cannot be scanned: no pod reports which digest it runs." } else { "$n images cannot be scanned: no pod reports which digest they run." } }
+
+/// Why a row cannot be scanned, `""` when it can.
+fn not_scannable_text(r: images.ImageVulns) -> str {
+    if !r.running { "No pod runs this image any more." } else if r.digest.is_empty() { "No pod reports which digest it runs yet (has it started?): nauvi scans by digest." } else { "" }
+}
+
+fn progress_text(done: u64, total: u64, image: str) -> str { if total > 1 { "Scanning ${done + 1} of $total: $image…" } else { "Scanning $image…" } }
+
+// ---- Configuration checks ----
+
+@derive(Eq)
+struct ConfigSays { changes: bool, alarm: bits.Alarm = .Neutral, text: str, counted: u32 = 0 }
+
+@derive(Eq)
+struct ConfigRow { key: str, row: images.WorkloadConfig, says: ConfigSays }
+
+fn at_worst(c: images.SeverityCounts, min: images.Severity) -> images.SeverityCounts {
+    images.SeverityCounts { critical: c.critical, high: if min <= .High { c.high } else { 0 }, medium: if min <= .Medium { c.medium } else { 0 }, low: if min <= .Low { c.low } else { 0 }, unknown: if min == .Unknown { c.unknown } else { 0 } }
+}
+
+/// What a severity or worse is called before "checks"; `""` when it is nearly every check.
+fn check_words(min: images.Severity) -> str { match min { .Low | .Unknown => "", _ => "${bits.scope_words(min)} " } }
+
+/// "Fails 3 checks: 1 critical and 2 high."
+fn config_says(r: images.WorkloadConfig, min: images.Severity) -> ConfigSays {
+    let counted = at_worst(r.failed, min)
+    let n = counted.total()
+    if n == 0 {
+        let all = r.failed.total()
+        return ConfigSays { changes: false, text: if all == 0 { "Passes every check." } else { "No ${check_words(min)}checks fail; $all lower ${many(all.to_u64(), "one", "ones")}." } }
+    }
+    let worst = counted.worst() ?? .Unknown
+    let text = if counted.get(worst) == n { "Fails $n ${worst.label()} ${many(n.to_u64(), "check", "checks")}." } else { "Fails $n checks: ${bits.counts_text(counted)}." }
+    ConfigSays { changes: true, alarm: match worst { .Critical => .Critical, .High => .High, _ => .Neutral }, text, counted: n }
+}
+
+fn config_key(t: images.ConfigTarget) -> str { "${t.kind}/${t.ns}/${t.name}" }
+
+fn config_order(a: ConfigRow, b: ConfigRow) -> std.Ordering {
+    if a.says.changes != b.says.changes { return if a.says.changes { .Less } else { .Greater } }
+    if a.says.alarm != b.says.alarm { return alarm_rank(a.says.alarm).cmp(alarm_rank(b.says.alarm)) }
+    for s in images.SEVERITIES { if a.row.failed.get(s) != b.row.failed.get(s) { return b.row.failed.get(s).cmp(a.row.failed.get(s)) } }
+    a.key.cmp(b.key)
+}
+
+/// The workloads with something to change first, the worst before.
+fn config_rows(list: Vec<images.WorkloadConfig>, s: desk.ImageSecuritySettings) -> Vec<ConfigRow> {
+    let out: Vec<ConfigRow> = []
+    for r in list { if !s.excluded_namespaces.contains(r.target.ns) { out.push(ConfigRow { key: config_key(r.target), row: r.clone(), says: config_says(r, s.min_severity) }) } }
+    out.sort_by({ a, b => config_order(a, b) })
+    out
+}
+
+fn config_headline(rows: Vec<ConfigRow>) -> str {
+    let n = rows.filter({ r => r.says.changes }).len()
+    if n == 0 { "Nothing to change" } else { "$n ${many(n, "workload has", "workloads have")} settings to change" }
+}
+
+fn config_detail_text(rows: Vec<ConfigRow>, s: desk.ImageSecuritySettings) -> str {
+    let n = rows.filter({ r => r.says.changes }).len()
+    "${rows.len()} ${many(rows.len(), "workload", "workloads")}${if n > 0 { ", $n failing ${check_words(s.min_severity)}checks" } else { "" }}."
+}
+
+fn config_source(r: images.WorkloadConfig, now: i64) -> (str, bool) { source_text(images.ImageVulns { scanned: true, scanner: r.scanner.clone(), scanned_at: r.scanned_at, ..images.ImageVulns {} }, now) }
+
+/// "deploy/web".
+fn target_text(t: images.ConfigTarget) -> str { "${short_kind(t.kind)}/${t.name}" }
+
+/// The checks as bad as the settings ask, and the lower ones.
+fn split_checks(list: Vec<images.ConfigCheck>, min: images.Severity) -> (Vec<images.ConfigCheck>, Vec<images.ConfigCheck>) { (list.filter({ c => c.severity >= min }), list.filter({ c => c.severity < min })) }
+
+fn config_message(l: images.ConfigSummary) -> Option<(str, str)> {
+    match l.state {
+        .Ok => .None
+        .NoOperator => .Some(("This cluster has no configuration audits", "It does not serve ConfigAuditReports (aquasecurity.github.io). The Trivy Operator writes them: it checks each workload's settings, such as limits, probes and security context. Install it to see what to change."))
+        .Forbidden => .Some(("You are not allowed to list configauditreports in ${namespaces_text(l.forbidden_namespaces)}", "Ask for list access to configauditreports.aquasecurity.github.io, or pick a namespace you may read."))
+        .NoReports => .Some(("Not checked yet", "The Trivy Operator is installed but has no ConfigAuditReports here yet. It checks new workloads within minutes; check that it watches these namespaces."))
+    }
+}
+
+fn config_notes(l: images.ConfigSummary) -> Vec<str> {
+    let out: Vec<str> = []
+    if l.state == .Ok && !l.forbidden_namespaces.is_empty() { out.push("You are not allowed to list configauditreports in ${base.join(l.forbidden_namespaces, ", ")}.") }
+    for n in own_words(l.notes) { out.push(n.clone()) }
+    out
+}

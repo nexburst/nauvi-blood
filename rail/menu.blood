@@ -1,0 +1,165 @@
+/// The menu of a right click and of the header's buttons: a title, groups with a rule between them, colours to pick, the key that
+/// does the same, and why something is not offered. While it is open it has the keyboard.
+namespace rail
+
+pub struct Entry {
+    label: str
+    act: Msg
+    /// Entries of one group sit together.
+    group: str = ""
+    /// Shown but not offered; `reason` says why, on a line of its own.
+    disabled: bool = false
+    reason: str = ""
+    key: str = ""
+    danger: bool = false
+    /// A dot before the label; an empty one is hollow: no colour.
+    swatch: Option<str> = .None
+    /// One of a set of choices: whether it is the chosen one.
+    checked: Option<bool> = .None
+    /// A muted line above it: the head of its group.
+    head: str = ""
+}
+
+pub struct Menu {
+    title: str
+    x: f32
+    y: f32
+    /// `x` is the right edge.
+    at_end: bool = false
+    items: Vec<Entry>
+    /// The entry the keyboard is on.
+    lit: u64 = 0
+    w: f32 = 0.0
+    /// What gets the keyboard back when it closes.
+    from: ui.Id = ui.Id.none()
+}
+
+const MENU_ROW: f32 = 28.0
+const MENU_MAX: f32 = 320.0
+
+fn Entry.off(e: Entry) -> bool { e.disabled || !e.reason.is_empty() }
+
+/// Opens on its first entry that can be chosen.
+fn Menu.ready(move m: Menu) -> Menu {
+    m.lit = m.items.find_index({ e => !e.off() }) ?? 0
+    m
+}
+
+/// The keyboard moves on by `by`, over the entries not offered, around the ends; `None`: to the first or the last.
+fn Menu.step(mut m: Menu, by: Option<i64>, last: bool) {
+    let n = m.items.len()
+    if !m.items.any({ e => !e.off() }) { return }
+    let forth = if by is .Some(b) { b > 0 } else { !last }
+    let i = if by.is_some() { m.lit } else if last { 0 } else { n - 1 }
+    for _ in 0..n {
+        i = if forth { (i + 1) % n } else { (i + n - 1) % n }
+        if !m.items[i].off() { break }
+    }
+    m.lit = i
+}
+
+fn menu_apart(m: Menu, i: u64) -> bool { i > 0 && !m.items[i].group.is_empty() && !m.items[i - 1].group.is_empty() && m.items[i].group != m.items[i - 1].group }
+
+fn reason_lines(mut v: ui.View<Msg>, s: str, w: f32) -> f32 { std.num.max(1.0f32, (v.measure_text(s, ui.Font.sized(look.XS, look.REGULAR)) / (w - 8.0)).ceil()) }
+
+fn draw_menu(m: Menu, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let font = ui.Font.sized(look.BASE, look.REGULAR)
+    let w: f32 = v.measure_text(m.title, ui.Font.sized(look.XS, look.REGULAR)) + 30.0
+    for e in m.items {
+        let extra = if e.key.is_empty() { 20.0 } else { 58.0 } + if e.swatch.is_some() { 18.0 } else { 0.0 } + if e.checked is .Some(true) { 26.0 } else { 0.0 }
+        w = std.num.max(w, v.measure_text(e.label, font) + extra + 10.0)
+    }
+    w = std.num.min(std.num.max(w.ceil(), std.num.max(170.0f32, m.w)), MENU_MAX)
+    let inner = w - 30.0
+    let h: f32 = 38.0
+    for i in 0..m.items.len() {
+        let e = m.items[i].clone()
+        h = h + MENU_ROW + if menu_apart(m, i) { 9.0 } else { 0.0 } + if e.head.is_empty() { 0.0 } else { 22.0 }
+        if !e.reason.is_empty() { h = h + reason_lines(mut v, e.reason, inner) * 13.0 + 6.0 }
+    }
+    let shown = std.num.min(h, c.h - 8.0)
+    let x = std.num.max(4.0f32, std.num.min(if m.at_end { m.x - w } else { m.x }, c.w - w - 4.0))
+    let y = std.num.max(4.0f32, std.num.min(m.y, c.h - shown - 4.0))
+    let over = v.style(ui.Style { overlay: true, ..ui.Style.plain() })
+    v.stack("menu", ui.Box { h: .Fill, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.key(.Tab, ui.Mods {}, .CloseMenu)
+        v.key(.Down, ui.Mods {}, .MenuStep { by: .Some(1), last: false })
+        v.key(.Up, ui.Mods {}, .MenuStep { by: .Some(-1), last: false })
+        v.key(.Home, ui.Mods {}, .MenuStep { by: .None, last: false })
+        v.key(.End, ui.Mods {}, .MenuStep { by: .None, last: true })
+        v.key(.Enter, ui.Mods {}, .MenuPick { i: m.lit })
+        v.key(.Space, ui.Mods {}, .MenuPick { i: m.lit })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_input({ move e => match e.kind { .Down { .. } => .Send(.CloseMenu), _ => .Pass } })
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let frame = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, clip_children: true, fade_enter: true, ..ui.Style.plain()
+            })
+            v.scroll("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: shown }, pad: ui.Insets.all(5.0), style: frame }) { mut v =>
+                v.col("title", ui.Box { h: .Fixed { pt: 23.0 }, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0 } }) { mut v =>
+                    v.text("t", look.cut(mut v, m.title, inner, ui.Font.sized(look.XS, look.REGULAR)), v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                }
+                look.rule(mut v, "under", t.border, true)
+                gap(mut v, "g1", 4.0)
+                for i in 0..m.items.len() { menu_entry(m, i, inner, t, mut v) }
+            }
+        }
+    }
+}
+
+fn menu_entry(m: Menu, i: u64, inner: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let e = m.items[i].clone()
+    if menu_apart(m, i) { v.col("apart$i", ui.Box { h: .Fixed { pt: 9.0 }, justify: .Center }) { mut v => look.rule(mut v, "line", t.border, true) } }
+    if !e.head.is_empty() {
+        v.row("head$i", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", e.head, v.style(look.ink(look.XS, look.SEMIBOLD, t.muted))) }
+    }
+    let off = e.off()
+    let ink = if off { if e.reason.is_empty() { t.muted } else { look.mix(t.muted, 0.6, t.bg_raised) } } else if e.danger { t.error_text } else { t.text }
+    let st = ui.Style { bg: if !off && i == m.lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+    v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW }, align: .Center, style: v.style(st) }) { mut v =>
+        if !off { v.on_click(.MenuPick { i }) }
+        if e.checked is .Some(on) { v.describe_radio(on) }
+        if e.swatch is .Some(s) {
+            swatch_dot(mut v, "swatch", bits.css_color(s), t)
+            gap(mut v, "g2", 8.0)
+        }
+        v.text("label", look.cut(mut v, e.label, inner - if e.swatch.is_some() { 18.0 } else { 0.0 }, ui.Font.sized(look.BASE, look.REGULAR)), v.style(look.ink(look.BASE, look.REGULAR, ink)))
+        if e.checked is .Some(true) {
+            v.space()
+            look.icon(mut v, "on", .Check, 14.0, t.accent)
+        }
+        if !e.key.is_empty() {
+            v.space()
+            let st = v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 3.0, pad: ui.Insets.xy(5.0, 1.0), ..ui.Style.plain() })
+            v.row("key", ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => v.text("k", e.key, v.style(look.ink(look.XS, look.MONO, t.muted))) }
+        }
+    }
+    if !e.reason.is_empty() {
+        let n = reason_lines(mut v, e.reason, inner)
+        v.row("why$i", ui.Box { h: .Fixed { pt: n * 13.0 + 6.0 }, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text_box("t", e.reason, .Fill, .Hug, v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+    }
+}
+
+/// Room between two nodes of a row or a column.
+fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
+
+/// 10 points round; hollow without a colour.
+fn swatch_dot(mut v: ui.View<Msg>, key: str, color: Option<ui.Color>, t: look.Theme) {
+    let st = if color.is_some() { ui.Style { bg: color, radius: 5.0, ..ui.Style.plain() } } else { ui.Style { border_w: 1.5, border: .Some(t.muted), radius: 5.0, ..ui.Style.plain() } }
+    v.rect(key, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: v.style(st) })
+}
+
+/// Call right after the node `key`: a right click on it opens a menu where the pointer is, Shift+F10 one under its start.
+/// The menu key of a keyboard does not reach an app of this toolkit.
+fn on_right(mut v: ui.View<Msg>, key: str, send: (f32, f32, ui.Id) -> Msg) {
+    let from = v.scope_id().child(key)
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(send(e.rect.x + e.x, e.rect.y + e.y, ui.Id.none()))
+        .Key { key: .F { n: 10 }, .. } if e.mods.shift && !e.mods.ctrl && !e.mods.opt && !e.mods.cmd => .Send(send(e.rect.x + 8.0, e.rect.y + e.rect.h + 2.0, from))
+        _ => .Pass
+    } })
+}

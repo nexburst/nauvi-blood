@@ -1,0 +1,100 @@
+/// What the right-click menus of the rail offer.
+namespace rail
+
+const COLOURS: [(str, str); 8] = [("", "No colour"), ("#3b82f6", "Blue"), ("#22c55e", "Green"), ("#eab308", "Yellow"), ("#f97316", "Orange"), ("#ef4444", "Red"), ("#a855f7", "Purple"), ("#14b8a6", "Teal")]
+
+const SHOWN_HERE: str = "Shown in this window: switch to another cluster first"
+
+fn hidden_in(c: front.Ctx, id: str) -> bool { c.settings.hidden_contexts.contains(id) }
+
+fn cluster_menu(s: State, c: front.Ctx, id: str, x: f32, y: f32, from: ui.Id) -> Menu {
+    let here = id == c.cluster
+    let state = s.node(id).state
+    let items: Vec<Entry> = []
+    if !here {
+        items.push(if state is .Connected | .Failed | .Connecting { Entry { label: "Disconnect", group: "connection", act: .Leave { id: id.clone() } } } else { Entry { label: "Connect", group: "connection", act: .Connect { id: id.clone() } } })
+    }
+    items.push(Entry { label: "Open in new window", group: "connection", act: .Want { w: .NewWindow { id: id.clone() } } })
+    items.push(Entry { label: if in_hotbar(c.settings.hotbar, id) { "Remove from hotbar" } else { "Add to hotbar" }, group: "connection", act: .ToHotbar { id: id.clone() } })
+    items.push(Entry { label: "Rename…", group: "edit", act: .Dialog { kind: .Rename { id: id.clone() } } })
+    items.push(Entry { label: "Appearance ›", group: "edit", act: .Colours { id: id.clone(), x, y, from } })
+    items.push(Entry { label: "Cluster settings…", group: "edit", act: .Want { w: .ClusterSettings { id: id.clone() } } })
+    let name = c.context_name(id)
+    items.push(Entry { label: "Copy context name", group: "copy", act: .Want { w: .Copy { text: name.clone(), what: "Copied ${base.single_line(name)}." } } })
+    if hidden_in(c, id) { items.push(Entry { label: "Unhide", group: "hide", act: .Unhide { id: id.clone() } }) } else {
+        items.push(Entry { label: "Hide in nauvi…", group: "hide", reason: if here { "Shown in this window: switch to another cluster to hide it" } else { "" }, act: .Dialog { kind: .Hide { id: id.clone() } } })
+    }
+    items.push(Entry { label: "Remove from kubeconfig…", group: "remove", danger: true, reason: if here { SHOWN_HERE.clone() } else { "" }, act: .Dialog { kind: .RemoveContext { id: id.clone() } } })
+    Menu { title: c.label(id), x, y, from, items }
+}
+
+fn colour_menu(c: front.Ctx, id: str, x: f32, y: f32, from: ui.Id) -> Menu {
+    let now = c.settings.context(id).color
+    let items: Vec<Entry> = []
+    for (color, name) in COLOURS { items.push(Entry { label: name.clone(), swatch: .Some(color.clone()), checked: .Some(color == now), act: .Colour { id: id.clone(), color: color.clone() } }) }
+    Menu { title: "Appearance: ${c.label(id)}", x, y, from, items }
+}
+
+fn ids_of(c: front.Ctx, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in listed(c) { if x.source == path { out.push(x.name.clone()) } }
+    out
+}
+
+fn source_menu(s: State, c: front.Ctx, path: str, x: f32, y: f32, from: ui.Id) -> Menu {
+    let ids = ids_of(c, path)
+    let here = ids.contains(c.cluster)
+    let to_hide = ids.filter({ i => i != c.cluster && !hidden_in(c, i) })
+    let items: Vec<Entry> = [
+        Entry { label: "Rename…", group: "edit", act: .Dialog { kind: .RenameSource { path: path.clone() } } }
+        Entry { label: "Collapse all", group: "view", reason: if ids.any({ i => s.is_open(c, i) }) { "" } else { "No cluster of this group is expanded" }, act: .Collapse { ids: ids.clone() } }
+        Entry {
+            label: "Hide all contexts in this group…", group: "hide"
+            reason: if !to_hide.is_empty() { "" } else if here { SHOWN_HERE.clone() } else { "All hidden already" }
+            act: .Dialog { kind: .HideSource { path: path.clone(), ids: to_hide } }
+        }
+    ]
+    // Only what was added in nauvi; a pasted one is removed in the catalog, which deletes nauvi's copy.
+    if !path.is_empty() && c.sources.find({ x => x.path == path }) is .Some(src) && src.kind is .File | .Folder {
+        items.push(Entry {
+            label: if src.kind is .Folder { "Remove this folder from nauvi…" } else { "Remove this kubeconfig file from nauvi…" }, group: "remove", danger: true
+            reason: if here { "A cluster of it is shown in this window: switch to another one first" } else { "" }
+            act: .Dialog { kind: .RemoveSource { path: path.clone(), ids: ids.clone() } }
+        })
+    }
+    Menu { title: source_name(c.settings, path), x, y, from, items }
+}
+
+fn hotbar_menu(c: front.Ctx, id: str, x: f32, y: f32, from: ui.Id) -> Menu {
+    let items = hotbar_items(c)
+    let i = items.find_index({ k => k.context == id }) ?? 0
+    Menu { title: c.label(id), x, y, from, items: [
+        Entry { label: "Switch to this cluster", disabled: id == c.cluster, act: .Show { id: id.clone(), view: "" } }
+        Entry { label: "Edit label…", group: "edit", act: .Dialog { kind: .Label { id: id.clone() } } }
+        Entry { label: "Move up", group: "edit", disabled: i == 0, act: .HotbarMove { id: id.clone(), up: true } }
+        Entry { label: "Move down", group: "edit", disabled: i + 1 >= items.len(), act: .HotbarMove { id: id.clone(), up: false } }
+        Entry { label: "Remove from hotbar", group: "remove", act: .ToHotbar { id: id.clone() } }
+    ] }
+}
+
+/// A right click on a kind: keep it at the top, or no longer.
+fn line_menu(c: front.Ctx, view: str, label: str, x: f32, y: f32, from: ui.Id) -> Menu {
+    let pin: Msg = .Want { w: .Berth { view: view.clone() } }
+    Menu { title: label.clone(), x, y, from, items: [
+        Entry { label: "Open", act: .Go { view: view.clone() } }
+        if c.berths.contains(view) { Entry { label: "Unpin", act: pin } } else if c.berths.len() >= front.BERTHS_MAX { Entry { label: "Pin to top (all ${front.BERTHS_MAX} pins are taken)", disabled: true, act: pin } } else { Entry { label: "Pin to top", act: pin } }
+    ] }
+}
+
+/// The contexts of the tree and of the header's menu: the hidden ones only while they are shown or run something.
+fn listed(c: front.Ctx) -> Vec<contexts.ContextInfo> {
+    let keep: Vec<str> = [c.cluster.clone()]
+    for (id, _) in running_by_cluster(c) { keep.push(id.clone()) }
+    shown_contexts(c.contexts, c.settings.hidden_contexts, keep)
+}
+
+fn hotbar_items(c: front.Ctx) -> Vec<desk.HotbarItem> {
+    let ids: Vec<str> = []
+    for x in c.contexts { ids.push(x.name.clone()) }
+    shown_items(c.settings.hotbar, ids, c.settings.hidden_contexts)
+}

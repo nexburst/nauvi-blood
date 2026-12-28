@@ -1,0 +1,54 @@
+# Every section of Settings, the search, and what each kind of row does, on the kind cluster (see play/prefs.txt for how to run it).
+size 1280 800
+quiet
+wait 1200
+key cmd+,
+quiet
+tap root/part/prefs/settings/place/dialog/body/side/tabs/appearance
+quiet
+shot target/play/settings-appearance.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/editor
+quiet
+shot target/play/settings-editor.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/app
+quiet
+shot target/play/settings-app.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/clusters
+quiet
+shot target/play/settings-clusters.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/metrics
+quiet
+shot target/play/settings-metrics.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/helm
+quiet
+shot target/play/settings-helm.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/agents
+quiet
+shot target/play/settings-agents.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/image-security
+quiet
+shot target/play/settings-image-security.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/keyboard
+quiet
+shot target/play/settings-keyboard.png
+tap root/part/prefs/settings/place/dialog/body/side/tabs/about
+quiet
+shot target/play/settings-about.png
+# Further down Image security: the ignores, the list of known exploited vulnerabilities.
+tap root/part/prefs/settings/place/dialog/body/side/tabs/image-security
+wheel 700 500 -5000
+quiet
+shot target/play/settings-image-security-end.png
+# A Prometheus address that cannot be one.
+tap root/part/prefs/settings/place/dialog/body/side/tabs/metrics
+tap root/part/prefs/settings/place/dialog/body/pane-metrics/all/set0/r0/prom
+text nowhere
+quiet
+shot target/play/settings-metrics-bad.png
+# The search shows the sections that hold it.
+tap root/part/prefs/settings/place/dialog/body/side/search/find
+text font
+quiet
+shot target/play/settings-search.png
+key escape
+quiet

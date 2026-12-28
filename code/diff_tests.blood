@@ -1,0 +1,52 @@
+namespace code
+
+fn dt_show(list: Vec<Chunk>) -> str {
+    let out = ""
+    for c in list {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${c.a0},${c.a1},${c.b0},${c.b1}[")
+        for i in 0..c.edits.len() { let e = c.edits[i]; if i > 0 { out.push(";") }; out.push("${e.from_a},${e.to_a},${e.from_b},${e.to_b}") }
+        out.push("]")
+    }
+    out
+}
+
+test "changes are those of @codemirror/merge" {
+    let wrong: u64 = 0
+    for row in oracle_diffs() {
+        let p = row.split("¦")
+        let got = dt_show(chunks(Text.of(p[0].replace("⏎", "\n")), Text.of(p[1].replace("⏎", "\n"))))
+        if got != p[2] { wrong += 1; if wrong < 9 { let m = "\n${p[0]}\n${p[1]}\nTHERE ${p[2]}\nHERE  $got"; let _ = dbg(m) } }
+    }
+    assert wrong == 0
+}
+
+test "long unchanged parts are put away, and come back" {
+    let lines = ""
+    for i in 0..40 { lines.push("line $i\n") }
+    let d = Diff.of(lines, lines.replace("line 20\n", "line twenty\nand one\n"), false)
+    // Three lines stay on each side of the change.
+    assert d.away == [(0, 0, 17), (24, 25, 17)]
+    let (all, h) = d.pieces(50, 18.0)
+    assert all.len() == 2 + 6 + 3
+    assert h == 8.0 + 2.0 * 30.0 + 9.0 * 18.0
+    assert bar_at(all, 10.0) == .Some(0) && bar_at(all, 40.0).is_none()
+    d.on(.Open { bar: 0 })
+    assert d.away == [(24, 25, 17)]
+    let (more, _) = d.pieces(50, 18.0)
+    assert more.len() == 1 + 17 + 6 + 3
+    // Side by side both texts have the unchanged lines, and the shorter side waits for the other.
+    d.lay(true)
+    let (two, tall) = d.pieces(50, 18.0)
+    assert two.len() == 2 + 12 + 3
+    assert tall == 8.0 + 2.0 * 30.0 + 8.0 * 18.0
+    assert Diff.of(lines, lines, false).away.len() == 1
+    assert Diff.of("a\nb", "a\nc", false).away.is_empty()
+}
+
+test "long lines wrap at words" {
+    let t = Text.of("image: registry.example.com/some/long/path/nginx:1.28.1-alpine-slim\nabcdefghij klm\nab")
+    let show: Vec<str> = []
+    for line in 0..3 { let at = t.breaks(line, 20); for i in 0..at.len() { show.push(t.s[at[i]..if i + 1 < at.len() { at[i + 1] } else { t.to(line) }].clone()) } }
+    assert show == ["image: ", "registry.example.com", "/some/long/path/", "nginx:1.28.1-alpine-", "slim", "abcdefghij klm", "ab"]
+}

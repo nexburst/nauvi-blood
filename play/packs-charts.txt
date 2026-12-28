@@ -1,0 +1,47 @@
+# Helm repositories and charts, up to the dry run of an install: nothing is changed in the cluster. What it needs, and how to
+# run it: see packs.txt.
+size 1280 800
+wait 1200
+quiet
+# The repositories, a chart, its install up to the dry run and the notes unfolded.
+key cmd+k
+text Helm charts
+quiet
+key enter
+wait 1200
+quiet
+tap root/page/main/sheet/view/part/packs/charts/repobar/manage
+quiet
+shot target/play/packs-12-charts.png
+click 544 66
+text zzz
+wait 300
+quiet
+shot target/play/packs-13-charts-none.png
+key cmd+a
+key backspace
+wait 300
+quiet
+tap root/page/main/sheet/view/part/packs/charts/rows/example_demo-chart
+wait 900
+quiet
+shot target/play/packs-14-chart.png
+tap root/page/main/part/packs/chart/in/bar/install
+wait 1200
+quiet
+key cmd+a
+text fresh2
+tap root/part/packs/deploy/place/dialog/fields/ns/field
+key cmd+a
+text nbh-packs
+wait 200
+quiet
+shot target/play/packs-15-install.png
+tap root/part/packs/deploy/place/dialog/buttons/preview
+wait 2500
+quiet
+shot target/play/packs-16-dry-run.png
+tap root/part/packs/deploy/place/dialog/notes/open
+wait 300
+quiet
+shot target/play/packs-17-notes.png

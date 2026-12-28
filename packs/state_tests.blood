@@ -1,0 +1,408 @@
+/// What the e2e specs helm, helm-charts and metrics-install say, without a cluster.
+namespace packs
+
+fn an_out() -> front.Out<Msg, Job> { front.Out.new<Msg, Job>() }
+
+fn seen(view: str) -> front.Ctx { front.Ctx { view: view.clone(), cluster: "kind-dev", now_ms: 1_000_000_000, ..front.Ctx {} } }
+
+fn job_named(o: front.Out<Msg, Job>, stream: str) -> bool { o.jobs.any({ j => j.stream == stream }) }
+
+fn told(o: front.Out<Msg, Job>) -> str { base.join(o.wants.map({ w => if w is .Notice { text, .. } { text.clone() } else { "" } }).filter({ x => !x.is_empty() }), "|") }
+
+fn a_release(revision: u32, hidden: bool) -> helm.HelmRelease {
+    helm.HelmRelease {
+        name: "web", ns: "demo", revision, status: if revision == 2 { "deployed" } else { "superseded" }, storage: .ConfigMap, chart: "web", chart_version: "1.2.0", app_version: "2.4", description: "", notes: "web says bye."
+        first_deployed: "", last_deployed: "", values: "greeting: v$revision\n", computed_values: "greeting: v$revision\nreplicas: 1\n", manifest: "kind: Secret\nn: $revision\n", secrets_hidden: hidden, resources: []
+        history: [helm.HelmRevision { revision: 2, status: "deployed", updated: 0 }, helm.HelmRevision { revision: 1, status: "superseded", updated: 0 }]
+    }
+}
+
+fn two_rows() -> helm.HelmReleaseList { helm.HelmReleaseList { releases: [a_row("demo", "web", "deployed"), a_row("kube-system", "metrics", "failed")], warnings: ["Not allowed"] } }
+
+fn type_in(mut f: ui.TextField, s: str) { f.set(s) }
+
+/// The releases view with both releases and the panel of demo/web open.
+fn opened() -> State {
+    let s = State {}
+    let c = seen(front.HELM)
+    tell(mut s, .View, c, mut an_out())
+    on(mut s, .Helm { missing: "" }, c, mut an_out())
+    on(mut s, .List { m: .Are { list: two_rows() } }, c, mut an_out())
+    on(mut s, .List { m: .Pick { ns: "demo", name: "web" } }, c, mut an_out())
+    on(mut s, .Rel { m: .Got { r: a_release(2, true) } }, c, mut an_out())
+    s
+}
+
+test "the releases are listed, then their charts are asked for, and both are filtered" {
+    let s = State {}
+    let c = front.Ctx { selected: ["demo"], ..seen(front.HELM) }
+    let o = an_out()
+    tell(mut s, .View, c, mut o)
+    assert job_named(o, "helm") && o.jobs.any({ j => j.job is .List { namespaces } && namespaces.len() == 1 })
+    let o = an_out()
+    on(mut s, .List { m: .Are { list: two_rows() } }, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Charts { keys } && keys.len() == 2
+    assert o.wants.any({ w => w is .Count { text } && text == "2 of 2 releases" })
+    on(mut s, .List { m: .Charts { list: [helm.HelmChartInfo { ns: "kube-system", name: "metrics", revision: 1, chart: "metrics-server", chart_version: "3", app_version: "0", error: "" }] } }, c, mut an_out())
+    tell(mut s, .Search, front.Ctx { search: "metrics-server", ..seen(front.HELM) }, mut an_out())
+    assert s.list.shown == [1]
+    // Read again, only the chart not known is asked for.
+    let o = an_out()
+    on(mut s, .List { m: .Are { list: two_rows() } }, c, mut o)
+    assert o.jobs[0].job is .Charts { keys } && keys.len() == 1 && keys[0].name == "web"
+}
+
+test "a failed list is said, and Refresh asks again" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .List { m: .Failed { error: "Not allowed: your account lacks permission for this action." } }, c, mut an_out())
+    assert s.list.loaded && s.list.rows.is_empty() && !s.list.error.is_empty()
+    let o = an_out()
+    tell(mut s, .Refresh, c, mut o)
+    assert job_named(o, "releases") && !job_named(o, "helm")
+    on(mut s, .List { m: .Are { list: two_rows() } }, c, mut an_out())
+    assert s.list.error.is_empty() && s.list.shown.len() == 2
+}
+
+test "helm is looked for again until it is found" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Helm { missing: "helm is not installed" }, c, mut an_out())
+    let o = an_out()
+    tell(mut s, .Refresh, c, mut o)
+    assert job_named(o, "helm")
+    for m in [RelMsg.Rollback { to: 0 }, RelMsg.Uninstall, RelMsg.Upgrade] { on(mut s, .Rel { m: m.clone() }, c, mut an_out()) }
+    assert !s.ask.on && !s.dep.on
+}
+
+test "the panel shows the values, the manifest with hidden Secrets, and the changes between revisions" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Tab { tab: .Values } }, c, mut an_out())
+    assert s.rel.ed.text() == "greeting: v2\n" && s.rel.ed.read_only
+    on(mut s, .Rel { m: .All }, c, mut an_out())
+    assert s.rel.ed.text().contains("replicas: 1")
+    on(mut s, .Rel { m: .Tab { tab: .Manifest } }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Rel { m: .Reveal { on: true } }, c, mut o)
+    assert o.jobs[0].job is .Get { reveal, .. } && reveal
+    on(mut s, .Rel { m: .Reveal { on: false } }, c, mut an_out())
+    on(mut s, .Rel { m: .Got { r: a_release(2, true) } }, c, mut an_out())
+    // The one before against the one shown: only the other is read.
+    let o = an_out()
+    on(mut s, .Rel { m: .Tab { tab: .History } }, c, mut o)
+    assert (s.rel.from, s.rel.to) == (1, 2)
+    assert o.jobs[0].job is .Texts { revisions, reveal, .. } && revisions == [1] && !reveal
+    on(mut s, .Rel { m: .Texts { list: [Stored.of(a_release(1, true), false)] } }, c, mut an_out())
+    assert s.rel.diff.is_some() && !s.rel.same
+    on(mut s, .Menu { of: .From }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Choose { i: 0 }, c, mut o)
+    assert s.rel.from == 2 && s.rel.same && o.jobs.is_empty()
+}
+
+test "a release that got its second revision has something to compare" {
+    let s = opened()
+    let c = seen(front.HELM)
+    let one = a_release(2, true)
+    one.history = [helm.HelmRevision { revision: 2, status: "deployed", updated: 0 }]
+    on(mut s, .Rel { m: .Got { r: one } }, c, mut an_out())
+    on(mut s, .Rel { m: .Tab { tab: .History } }, c, mut an_out())
+    assert s.rel.from == 0
+    on(mut s, .Rel { m: .Got { r: a_release(2, true) } }, c, mut an_out())
+    assert (s.rel.from, s.rel.to) == (1, 2)
+}
+
+test "an older revision is shown, and a rollback goes to it" {
+    let s = opened()
+    let c = seen(front.HELM)
+    assert s.rel.revision_labels() == ["newest (2)", "1 (superseded)"]
+    on(mut s, .Menu { of: .Revision }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Choose { i: 1 }, c, mut o)
+    assert o.jobs[0].job is .Get { revision, .. } && revision == 1
+    on(mut s, .Rel { m: .Got { r: a_release(1, true) } }, c, mut an_out())
+    assert !s.rel.is_newest() && s.chosen(.Revision, c) == 1
+    on(mut s, .Rel { m: .Rollback { to: 0 } }, c, mut an_out())
+    assert s.ask.a.revision == 1 && s.ask.current == 2
+    // An upgrade starts from the newest one.
+    on(mut s, .Ask { m: .Close }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Rel { m: .Upgrade }, c, mut o)
+    assert !s.dep.on && o.jobs[0].job is .Get { revision, upgrade, .. } && upgrade && revision == 0
+}
+
+test "a rollback is confirmed, runs where the release is stored, and everything is read again" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Rollback { to: 0 } }, c, mut an_out())
+    std.test.assert_eq("title", s.ask.title(), "Roll back web to revision 1?")
+    let o = an_out()
+    on(mut s, .Ask { m: .Go }, c, mut o)
+    assert s.ask.busy && o.jobs[0].cluster == .Some("kind-dev") && o.jobs[0].change == .Some("Roll back Helm release demo/web to revision 1")
+    let a = s.ask.a.clone()
+    assert a.storage == .ConfigMap && !a.uninstall
+    // Nothing closes it while helm runs.
+    on(mut s, .Ask { m: .Close }, c, mut an_out())
+    assert s.ask.on
+    let o = an_out()
+    on(mut s, .Ask { m: .Done { seq: s.ask.seq, a, said: "Rolled back demo/web to revision 1", error: "" } }, c, mut o)
+    assert !s.ask.on && told(o) == "Rolled back demo/web to revision 1" && job_named(o, "releases") && job_named(o, "release")
+}
+
+test "an uninstall needs the name typed, a failure stays in the dialog, and the panel closes" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Uninstall }, c, mut an_out())
+    assert !can_confirm(s)
+    type_in(mut s.ask.typed, "web")
+    assert can_confirm(s)
+    on(mut s, .Ask { m: .Go }, c, mut an_out())
+    let a = s.ask.a.clone()
+    on(mut s, .Ask { m: .Done { seq: s.ask.seq, a: a.clone(), said: "", error: "Uninstall of web failed" } }, c, mut an_out())
+    assert s.ask.on && !s.ask.busy && s.ask.error == "Uninstall of web failed" && can_confirm(s)
+    on(mut s, .Ask { m: .Go }, c, mut an_out())
+    assert s.ask.error.is_empty()
+    on(mut s, .Ask { m: .Done { seq: s.ask.seq, a, said: "Uninstalled demo/web", error: "" } }, c, mut an_out())
+    assert !s.ask.on && !s.rel.on
+}
+
+test "another cluster forgets everything, and an answer about the one before is only said" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Rollback { to: 1 } }, c, mut an_out())
+    on(mut s, .Ask { m: .Go }, c, mut an_out())
+    let (seq, a) = (s.ask.seq, s.ask.a.clone())
+    let o = an_out()
+    tell(mut s, .Cluster, front.Ctx { cluster: "other", ..seen(front.HELM) }, mut o)
+    assert !s.ask.on && !s.rel.on && s.list.rows.is_empty() && job_named(o, "releases")
+    let o = an_out()
+    on(mut s, .Ask { m: .Done { seq, a, said: "", error: "it broke" } }, c, mut o)
+    assert !s.ask.on && told(o) == "it broke" && o.jobs.is_empty()
+}
+
+test "a cluster cut off while helm runs is said in the dialog" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Rollback { to: 1 } }, c, mut an_out())
+    on(mut s, .Ask { m: .Go }, c, mut an_out())
+    tell(mut s, .Gone { cluster: "kind-dev" }, c, mut an_out())
+    assert s.ask.on && !s.ask.busy && s.ask.error == CUT_OFF
+}
+
+test "Escape closes the panel and Mod+digit goes to its tabs" {
+    let s = opened()
+    let c = seen(front.HELM)
+    assert key(mut s, .DetailTab, 2, c, mut an_out()) && s.rel.tab == .Manifest
+    assert key(mut s, .DetailTab, 8, c, mut an_out()) && s.rel.tab == .Manifest
+    assert key(mut s, .Escape, 0, c, mut an_out()) && !s.rel.on
+    assert !key(mut s, .Escape, 0, c, mut an_out())
+}
+
+test "a release opened from elsewhere stays when its namespace is not listed, and goes when it is gone" {
+    let s = State {}
+    let c = front.Ctx { selected: ["demo"], ..seen(front.HELM) }
+    let o = an_out()
+    tell(mut s, .View, front.Ctx { selected: ["demo"], release: .Some(("team-new", "web2")), ..seen(front.HELM) }, mut o)
+    assert s.rel.on && s.rel.name == "web2" && job_named(o, "release")
+    on(mut s, .List { m: .Are { list: two_rows() } }, c, mut an_out())
+    assert s.rel.on
+    on(mut s, .List { m: .Are { list: two_rows() } }, seen(front.HELM), mut an_out())
+    assert !s.rel.on
+}
+
+// ---- Charts ----
+
+const FOUND: [(str, str, str); 3] = [("example/web", "1.3.0", "2.5"), ("example/web", "1.2.0", "2.4"), ("more/web", "1.1.0", "2.0")]
+
+fn found(from: u64, to: u64) -> Vec<helm.HelmChartVersion> { let out: Vec<helm.HelmChartVersion> = []; for x in FOUND[from..to] { out.push(a_version(x.0, x.1, "A web server", x.2)) }; out }
+
+fn details_of(version: str) -> helm.HelmChartDetails { helm.HelmChartDetails { chart: "web", version: version.clone(), app_version: "2.5", description: "", home: "", readme: "", values: "# web $version\n" } }
+
+/// The charts view with one chart, its panel open.
+fn stocked() -> State {
+    let s = State { looked: true, ..State {} }
+    let c = seen(front.CHARTS)
+    tell(mut s, .View, c, mut an_out())
+    on(mut s, .Shelf { m: .Repos { list: [helm.HelmRepo { name: "example", url: "http://127.0.0.1" }], error: "" } }, c, mut an_out())
+    on(mut s, .Shelf { m: .Charts { list: found(0, 1), error: "" } }, c, mut an_out())
+    on(mut s, .Shelf { m: .Pick { chart: "example/web" } }, c, mut an_out())
+    on(mut s, .Chart { m: .Versions { list: found(0, 2), error: "" } }, c, mut an_out())
+    on(mut s, .Chart { m: .Details { one: .Some(details_of("1.3.0")), error: "" } }, c, mut an_out())
+    s
+}
+
+test "the charts, the panel of one, and another version of it" {
+    let s = stocked()
+    let c = seen(front.CHARTS)
+    assert s.shelf.shown.len() == 1 && s.chart.version == "1.3.0" && !s.shelf.is_open()
+    let o = an_out()
+    on(mut s, .Menu { of: .Version }, c, mut an_out())
+    on(mut s, .Choose { i: 1 }, c, mut o)
+    assert o.jobs[0].job is .Details { seq, version, .. } && seq == 0 && version == "1.2.0"
+    assert s.chart.now.is_none()
+    let o = an_out()
+    tell(mut s, .Search, front.Ctx { search: "nothing", ..c }, mut o)
+    assert s.shelf.shown.is_empty() && o.wants.any({ w => w is .Count { text } && text == "0 of 1 charts" })
+}
+
+test "repositories are added, updated and removed; why not is said, and Remove asks once more" {
+    let s = stocked()
+    let c = seen(front.CHARTS)
+    type_in(mut s.shelf.name, "nowhere")
+    assert !s.shelf.can_add()
+    type_in(mut s.shelf.url, " https://nowhere.example.com ")
+    let o = an_out()
+    on(mut s, .Shelf { m: .Add }, c, mut o)
+    assert s.shelf.busy && o.jobs[0].job is .Repos { ask: .Add { url, .. } } && url == "https://nowhere.example.com"
+    // One at a time.
+    let o = an_out()
+    on(mut s, .Shelf { m: .Do { ask: .Update { names: [] } } }, c, mut o)
+    assert o.jobs.is_empty()
+    on(mut s, .Shelf { m: .Changed { done: "", notes: ["Cannot add repository nowhere"], added: false } }, c, mut an_out())
+    assert !s.shelf.busy && s.shelf.notes.len() == 1 && s.shelf.name.value == "nowhere"
+    let o = an_out()
+    on(mut s, .Shelf { m: .Changed { done: "Added repository more", notes: [], added: true } }, c, mut o)
+    assert told(o) == "Added repository more" && s.shelf.name.value.is_empty() && s.shelf.url.value.is_empty()
+    let o = an_out()
+    on(mut s, .Shelf { m: .Do { ask: .Remove { name: "example" } } }, c, mut o)
+    assert o.jobs.is_empty() && s.shelf.confirming == "example"
+    on(mut s, .Shelf { m: .Do { ask: .Remove { name: "example" } } }, c, mut o)
+    assert o.jobs.len() == 1 && s.shelf.confirming.is_empty()
+    // The last one is gone: one empty state, and the panel closes with its chart.
+    on(mut s, .Shelf { m: .Repos { list: [], error: "" } }, c, mut an_out())
+    on(mut s, .Shelf { m: .Charts { list: [], error: "" } }, c, mut an_out())
+    assert s.shelf.bare() && !s.chart.on
+}
+
+test "install: the defaults follow the version until they are edited, and only what the dry run showed is installed" {
+    let s = stocked()
+    let c = seen(front.CHARTS)
+    let o = an_out()
+    on(mut s, .Chart { m: .Install }, c, mut o)
+    assert s.dep.title() == "Install example/web" && s.dep.name.value == "web" && s.dep.ns.value == "default" && s.dep.version == "1.3.0"
+    let seq = s.dep.seq
+    assert job_named(o, "sources") && job_named(o, "defaults") && !can_preview(s)
+    on(mut s, .Dep { m: .Versions { seq, list: found(0, 2), error: "" } }, c, mut an_out())
+    on(mut s, .Dep { m: .Defaults { seq, values: "# web 1.3.0\n", error: "" } }, c, mut an_out())
+    assert can_preview(s)
+    on(mut s, .Menu { of: .DepVersion }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Choose { i: 1 }, c, mut o)
+    assert job_named(o, "defaults")
+    on(mut s, .Dep { m: .Defaults { seq, values: "# web 1.2.0\n", error: "" } }, c, mut an_out())
+    assert s.dep.values.is("# web 1.2.0\n")
+    s.dep.values.set("greeting: hi\n")
+    on(mut s, .Dep { m: .Defaults { seq, values: "# web 1.1.0\n", error: "" } }, c, mut an_out())
+    assert s.dep.values.is("greeting: hi\n")
+    type_in(mut s.dep.name, "Web App")
+    assert !can_preview(s)
+    type_in(mut s.dep.name, "web2")
+    type_in(mut s.dep.ns, "team-new")
+    let o = an_out()
+    on(mut s, .Dep { m: .Preview }, c, mut o)
+    assert o.jobs[0].change.is_none()
+    let dry = s.dep.order()
+    assert dry == .Chart { upgrade: false, r: helm.HelmDeployRequest { name: "web2", ns: "team-new", chart: "example/web", version: "1.2.0", values: "greeting: hi\n", create_namespace: true, dry_run: true } }
+    // It cannot be closed while it runs.
+    on(mut s, .Dep { m: .Close }, c, mut an_out())
+    assert s.dep.on
+    on(mut s, .Dep { m: .Ran { seq, o: dry.clone(), r: .Some(a_result("Dry run")), error: "" } }, c, mut an_out())
+    assert s.dep.step == .Preview && s.dep.shown.read_only
+    on(mut s, .Dep { m: .Back }, c, mut an_out())
+    assert s.dep.step == .Form && s.dep.values.is("greeting: hi\n")
+    // From the form nothing is installed.
+    let o = an_out()
+    on(mut s, .Dep { m: .Confirm }, c, mut o)
+    assert o.jobs.is_empty()
+    on(mut s, .Dep { m: .Preview }, c, mut an_out())
+    on(mut s, .Dep { m: .Ran { seq, o: dry.clone(), r: .Some(a_result("Dry run")), error: "" } }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Dep { m: .Confirm }, c, mut o)
+    assert o.jobs[0].change == .Some("Install Helm release web2") && o.jobs[0].job is .Deploy { o: real, .. } && !real.dry() && real.same(dry)
+    let o = an_out()
+    on(mut s, .Dep { m: .Ran { seq, o: dry.with_dry(false), r: .Some(a_result("Installed team-new/web2 (revision 1)")), error: "" } }, c, mut o)
+    assert s.dep.step == .Done && told(o) == "Installed team-new/web2 (revision 1)"
+    let o = an_out()
+    on(mut s, .Dep { m: .OpenRelease }, c, mut o)
+    assert !s.dep.on && o.wants.any({ w => w is .Release { ns, name } && ns == "team-new" && name == "web2" })
+}
+
+fn a_result(summary: str) -> helm.HelmDeployResult {
+    helm.HelmDeployResult { name: "web2", ns: "team-new", revision: 1, status: "deployed", chart: "web", chart_version: "1.2.0", app_version: "", notes: "", manifest: "kind: ConfigMap\n", previous_manifest: "", secrets_hidden: true, resources: [], dry_run: false, summary: summary.clone() }
+}
+
+test "a failure is said in the dialog and can be tried again" {
+    let s = stocked()
+    let c = seen(front.CHARTS)
+    on(mut s, .Chart { m: .Install }, c, mut an_out())
+    let seq = s.dep.seq
+    on(mut s, .Dep { m: .Versions { seq, list: found(0, 2), error: "" } }, c, mut an_out())
+    on(mut s, .Dep { m: .Preview }, c, mut an_out())
+    assert s.dep.busy
+    on(mut s, .Dep { m: .Ran { seq, o: s.dep.order(), r: .None, error: "cannot re-use a name that is still in use" } }, c, mut an_out())
+    assert !s.dep.busy && s.dep.step == .Form && !s.dep.error.is_empty() && can_preview(s)
+    on(mut s, .Dep { m: .Close }, c, mut an_out())
+    assert !s.dep.on
+}
+
+test "upgrade: the repository that has the release's version, its own values, and where it is stored" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Upgrade }, c, mut an_out())
+    let seq = s.dep.seq
+    assert s.dep.title() == "Upgrade demo/web" && s.dep.values.is("greeting: v2\n")
+    let list = found(2, 3)
+    list.append_move(found(0, 2))
+    on(mut s, .Dep { m: .Versions { seq, list, error: "" } }, c, mut an_out())
+    assert s.dep.source == "example/web" && s.dep.version == "1.2.0" && s.dep.version_labels() == ["1.3.0 (app 2.5)", "1.2.0 (app 2.4) — current"]
+    assert s.dep.order() is .Chart { upgrade, r } && upgrade && r.storage == .ConfigMap && !r.create_namespace
+    // Another repository keeps the version if it has it, else its newest.
+    on(mut s, .Menu { of: .Source }, c, mut an_out())
+    on(mut s, .Choose { i: 0 }, c, mut an_out())
+    assert s.dep.source == "more/web" && s.dep.version == "1.1.0"
+    on(mut s, .Dep { m: .Versions { seq, list: [], error: "" } }, c, mut an_out())
+    assert s.dep.sources_error == not_in_repos("web") && !can_preview(s)
+}
+
+test "an upgrade that changes nothing shows no change, however helm ends the two manifests" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Upgrade }, c, mut an_out())
+    let seq = s.dep.seq
+    on(mut s, .Dep { m: .Versions { seq, list: found(0, 2), error: "" } }, c, mut an_out())
+    on(mut s, .Dep { m: .Preview }, c, mut an_out())
+    let r = a_result("Dry run")
+    r.previous_manifest = "kind: ConfigMap\n\n"
+    on(mut s, .Dep { m: .Ran { seq, o: s.dep.order(), r: .Some(r), error: "" } }, c, mut an_out())
+    assert s.dep.step == .Preview && s.dep.diff.chunks.is_empty()
+}
+
+test "metrics: the add-on's values and option, who may not install it, and what is confirmed" {
+    let s = State { looked: true, ..State {} }
+    let c = seen("overview")
+    let o = an_out()
+    install_metrics(mut s, "metrics-server", c, mut o)
+    let seq = s.dep.seq
+    assert s.dep.title() == "Install metrics-server" && s.dep.ns.value == "kube-system" && s.dep.options.is_empty() && o.later.len() == 1 && can_preview(s)
+    let o = an_out()
+    on(mut s, .Dep { m: .Look { seq, ns: "kube-system" } }, c, mut o)
+    assert job_named(o, "access")
+    on(mut s, .Dep { m: .Access { seq, denied: "Not allowed: you can't create clusterroles" } }, c, mut an_out())
+    assert !can_preview(s)
+    on(mut s, .Dep { m: .Access { seq, denied: "" } }, c, mut an_out())
+    // Typed on: the answer for what was there before is not asked for.
+    type_in(mut s.dep.ns, "metrics")
+    let o = an_out()
+    on(mut s, .Dep { m: .Look { seq, ns: "kube-system" } }, c, mut o)
+    assert o.jobs.is_empty()
+    on(mut s, .Dep { m: .Option { id: helm.KUBELET_INSECURE_TLS } }, c, mut an_out())
+    s.dep.values.set("replicas: 2\n")
+    assert s.dep.order() is .Addon { r } && r.options == ["kubelet-insecure-tls"] && r.values == "replicas: 2\n" && r.dry_run && r.create_namespace
+    on(mut s, .Dep { m: .Reset }, c, mut an_out())
+    assert s.dep.values.text().contains("replicas: 1")
+    on(mut s, .Dep { m: .Option { id: helm.KUBELET_INSECURE_TLS } }, c, mut an_out())
+    assert s.dep.options.is_empty()
+    install_metrics(mut s, "nothing-like-it", c, mut an_out())
+    assert s.dep.seq == seq
+}

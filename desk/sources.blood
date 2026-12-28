@@ -179,7 +179,7 @@ pub fn Desk.paste_source(d: Desk, yaml: str, name: str) -> Vec<contexts.SourceIn
     d.catalog().sources
 }
 
-fn Desk.proxy_of(d: Desk, id: str) -> Option<kube.ClusterProxy> { d.sources.with { mut s => s.proxies.lookup(id) } }
+pub fn Desk.proxy_of(d: Desk, id: str) -> Option<kube.ClusterProxy> { d.sources.with { mut s => s.proxies.lookup(id) } }
 
 /// The proxy of the cluster of context `id`.
 pub fn Desk.proxy(d: Desk, id: str) -> ProxyInfo needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {

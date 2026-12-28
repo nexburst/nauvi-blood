@@ -1,0 +1,321 @@
+/// The cases of the original's lib/*.test.ts.
+namespace bits
+
+test "each status has the glyph of its state" {
+    for (word, want) in [("Running", State.Ok), ("Completed", State.Done), ("Pending", State.Pending), ("CrashLoopBackOff", State.Error), ("Failed", State.Failed), ("Superseded", State.Idle), ("Uninstalled", State.Idle), ("Unknown", State.Unknown)] {
+        assert phase_state(word) == .Some(want)
+    }
+    assert phase_state("Init:0/1").is_none() && phase_state("").is_none()
+    // A pod and a workload in the same state look the same.
+    for (a, b) in [("Running", "Running"), ("Pending", "Scaling"), ("Failed", "Failed")] { assert phase_state(a) == .Some(rollout_stand(b).state()) }
+    assert State.Pending.tone() == .Warn && State.Error.tone() == .Bad && Stand.Done.state().tone() == .Muted
+}
+
+test "a workload's status word: shape, order, tip" {
+    for (word, want) in [("Running", Stand.Ok), ("Scaling", Stand.Warn), ("Updating", Stand.Warn), ("Failed", Stand.Bad), ("Scaled down", Stand.Done), ("Paused", Stand.Done), ("Something new", Stand.Unknown)] {
+        assert rollout_stand(word) == want
+    }
+    let down = ["Failed", "Updating", "Scaling", "Scaled down", "Running", ""]
+    for i in 1..down.len() { assert rollout_rank(down[i - 1]) > rollout_rank(down[i]) }
+    assert rollout_title("Failed", "Rollout stalled (ProgressDeadlineExceeded)") == "Failed: Rollout stalled (ProgressDeadlineExceeded)"
+    assert rollout_title("Running", "") == "Running: every wanted pod is there and ready"
+    assert rollout_title("Odd", "") == "Odd" && rollout_title("", "") == ""
+}
+
+fn one(key: str, kind: str) -> str { "{\"key\":\"$key\",\"label\":\"$key\",\"kind\":\"$kind\",\"default_hidden\":false}" }
+
+fn kind_of(name: str, status: str) -> res.ResourceKind {
+    let cols = one("name", "text")
+    if !status.is_empty() { cols = "$cols,${one("status", status)}" }
+    let columns = std.json.decode<Vec<res.ColumnDef>>("[$cols]") ?? []
+    res.ResourceKind { resource: res.ResourceRef { group: "", version: "v1", kind: name.clone(), plural: "x", namespaced: true }, id: name.clone(), label: name.clone(), category: .Workloads, crd: false, verbs: [], short_names: [], columns, actions: [] }
+}
+
+fn row_of(cells: Vec<str>, problem: str) -> res.ResourceRow {
+    res.ResourceRow { key: "demo/x", name: "x", ns: "demo", created: 0, cells: cells.clone(), status: "", problem: problem.clone() }
+}
+
+test "the stripe of a row that needs attention" {
+    let pods = kind_of("Pod", "status")
+    let deployments = kind_of("Deployment", "rollout")
+    assert row_stripe(pods, row_of(["web", "Running"], "")).is_none()
+    assert row_stripe(deployments, row_of(["web", "Running"], "")).is_none()
+    assert row_stripe(deployments, row_of(["api", "Scaling"], "1 of 3 ready")) == .Some(.Warn)
+    assert row_stripe(deployments, row_of(["api", "Failed"], "deadline exceeded")) == .Some(.Bad)
+    assert row_stripe(pods, row_of(["db", "Pending"], "Pending")) == .Some(.Warn)
+    assert row_stripe(pods, row_of(["crashed", "CrashLoopBackOff"], "CrashLoopBackOff")) == .Some(.Bad)
+    assert row_stripe(pods, row_of(["web", "Running"], "0 of 1 ready")) == .Some(.Warn)
+    // The status says nothing about it.
+    assert row_stripe(kind_of("ConfigMap", ""), row_of(["x"], "something")) == .Some(.Bad)
+    assert row_stripe(pods, row_of(["x", "Init:0/1"], "stuck")) == .Some(.Bad)
+}
+
+test "container squares: states, text and order" {
+    let s = squares("init:setup=done app=ready sidecar=waiting:CrashLoopBackOff slow=running db=failed:OOMKilled:137")
+    let looks = [Stand.Done, Stand.Ok, Stand.Bad, Stand.Warn, Stand.Bad]
+    let texts = ["init container setup: completed", "app: running, ready", "sidecar: waiting, CrashLoopBackOff", "slow: running, not ready", "db: terminated with an error, OOMKilled, exit 137"]
+    assert s.len() == 5 && s[0].init && !s[1].init && s[4].exit == .Some(137)
+    for i in 0..5u64 { assert s[i].stand == looks[i] && s[i].text() == texts[i] }
+    assert squares("a=waiting:ContainerCreating")[0].stand == .Warn && squares("a=waiting")[0].stand == .Warn
+    let f = squares("a=failed::2")
+    assert f[0].reason == "" && f[0].exit == .Some(2)
+    assert squares("").is_empty() && squares("  =ready broken").is_empty()
+    assert squares("a=sleeping")[0].stand == .Unknown
+    assert squares_summary(squares("app=ready")) == "1 container: app: running, ready"
+    assert squares_summary(squares("a=ready b=unknown")) == "2 containers: a: running, ready; b: no status yet"
+    assert squares_summary([]) == "No containers"
+    let up = ["", "a=ready", "a=ready b=ready", "a=done", "a=running", "a=ready b=waiting:CrashLoopBackOff", "a=failed:Error:1 b=waiting:ErrImagePull"]
+    for i in 1..up.len() { assert squares_rank(squares(up[i - 1])) < squares_rank(squares(up[i])) }
+}
+
+test "marked names are code, and lines break between words" {
+    let s = code_spans("Login to `prod` failed: run `aws sso login`.")
+    assert s == [Span { text: "Login to ", code: false }, Span { text: "prod", code: true }, Span { text: " failed: run ", code: false }, Span { text: "aws sso login", code: true }, Span { text: ".", code: false }]
+    assert code_spans("no marks") == [Span { text: "no marks", code: false }] && code_spans("a `b") == [Span { text: "a b", code: false }] && code_spans("").is_empty()
+    assert without_backticks("for `kind-dev` (x)") == "for kind-dev (x)"
+    // The full stop stays with the code before it.
+    let p = pieces(s)
+    assert p.len() == 9 && !p[8].space && p[7].space
+    let ten: Vec<f32> = []
+    for _ in p { ten.push(10.0) }
+    assert wrap_pieces(p, ten, 1.0, 32.0) == [(0u64, 3u64), (3u64, 6u64), (6u64, 9u64)]
+    assert wrap_pieces([], [], 1.0, 32.0).is_empty()
+}
+
+const AT: i64 = 1_794_870_303_000
+
+fn utc() -> front.Ctx {
+    let c = front.Ctx {}
+    c.settings.time_zone = .Utc
+    c
+}
+
+test "clock times in UTC and in the computer's zone" {
+    let u = utc()
+    assert date_time(u, AT) == "2026-11-16 23:05:03 UTC" && hhmm(u, AT) == "23:05" && hhmmss(u, AT) == "23:05:03"
+    assert zone_name(u) == "UTC" && created_at(u, AT / 1000) == "Created 2026-11-16 23:05:03 UTC" && created_at(u, 0) == ""
+    assert from_clock(u, 2026, 11, 16, 23, 5, 3) == .Some(AT) && from_clock(u, 2026, 13, 16, 23, 5, 3).is_none()
+    assert !same_day(u, AT, AT + 5_100_000) && same_day(u, AT, AT + 60_000)
+    let here = front.Ctx { zone: front.Zone { steps: [(0, -21_600)] } }
+    assert date_time(here, AT) == "2026-11-16 17:05:03" && zone_suffix(here) == "" && zone_name(here) == "local time"
+    assert from_clock(here, 2026, 11, 16, 17, 5, 3) == .Some(AT)
+}
+
+test "the time in the status bar" {
+    let c = utc()
+    assert status_time(c) == ""
+    c.updated_ms = AT
+    for (ok, text, want) in [(Option<bool>.Some(true), "Live", "Live · last change 23:05:03"), (.Some(false), "Reconnecting…", "Stale since 23:05:03"), (.None, "Not live: refreshed every 30 s", "Updated 23:05:03"), (.Some(true), "Loaded", "Updated 23:05:03")] {
+        c.status = front.Status { ok, text: text.clone() }
+        assert status_time(c) == want
+    }
+}
+
+test "ages, durations and amounts" {
+    for (secs, want) in [(-5i64, "0s"), (0, "0s"), (45, "45s"), (60, "1m"), (185, "3m 5s"), (299, "4m 59s"), (321, "5m"), (760, "12m"), (3600, "1h"), (11_159, "3h 5m"), (742_920, "8d 14h"), (172_800, "2d"), (33_274_800, "1y 20d")] {
+        assert duration(secs * 1000) == want
+    }
+    let now: i64 = 1_000_000_000_000
+    assert event_times(821, now / 1000 - 41, now, "") == "821 times, last 41s ago" && event_times(1, now / 1000 - 10_800, now, "") == "3h ago"
+    assert event_times(3, 0, now, "2m") == "3 times, last 2m ago" && event_times(3, 0, now, "") == "3 times" && event_times(1, 0, now, "") == ""
+    for (ago, want) in [(5i64, "5s"), (119, "119s"), (190, "3m10s"), (11_560, "3h12m"), (86_399, "23h"), (259_200, "3d"), (677_100, "7d20h"), (-30, "0s")] { assert age(now / 1000 - ago, now) == want }
+    assert age(0, now) == ""
+    assert age_every_ms(now / 1000 - 599, now) == 1000 && age_every_ms(now / 1000 - 600, now) == 15_000 && age_every_ms(0, now) == 15_000
+    for (m, want) in [(0u64, "0m"), (250, "250m"), (999, "999m"), (1000, "1"), (1500, "1.5"), (2250, "2.25"), (4001, "4")] { assert cpu(m) == want }
+    for (m, want) in [(1u64, "0.001 cores"), (250, "0.25 cores"), (1000, "1 core"), (1500, "1.5 cores")] { assert cores(m) == want }
+    for (b, want) in [(0u64, "0 B"), (1023, "1023 B"), (1024, "1 KiB"), (524_288, "512 KiB"), (5_767_168, "5.5 MiB"), (5_788_139, "5.5 MiB"), (134_217_728, "128 MiB"), (1_610_612_736, "1.5 GiB"), (2_199_023_255_552, "2 TiB"), (2_305_843_009_213_693_952, "2048 PiB")] { assert memory(b) == want }
+}
+
+fn base_in(total: u64, search: str, status: str, spaces: Vec<str>) -> EmptyInput {
+    EmptyInput { label: "Deployments", plural: "deployments", group: "apps", can_create: true, total, search: search.clone(), status: status.clone(), namespaces: spaces.clone() }
+}
+
+test "why a list is empty" {
+    let e = empty_state(base_in(3, "checkout", "", []))
+    assert e.why == .Filter && e.title == "No Deployments match \"checkout\"" && e.detail == "The filter hides all 3. It stays on as you go from table to table."
+    assert e.actions.len() == 1 && e.actions[0].0 == .ClearFilter
+    assert empty_state(base_in(1, "x", "", ["demo"])).detail.contains("hides the only one in namespace demo")
+    // Without any row the filter is not the reason.
+    assert empty_state(base_in(0, "checkout", "", ["demo"])).why == .Namespace
+    let e = empty_state(base_in(0, "", "", ["empty-ns"]))
+    assert e.title == "No Deployments in namespace empty-ns" && e.actions.len() == 2 && e.actions[0].0 == .AllNamespaces && e.actions[1].0 == .Create
+    assert empty_state(base_in(0, "", "", ["a", "b"])).title == "No Deployments in namespaces a and b"
+    let e = empty_state(EmptyInput { label: "Deployments" })
+    assert e.title == "No Deployments in any namespace" && e.actions.is_empty()
+    assert empty_state(EmptyInput { label: "Nodes", namespaced: false, namespaces: ["demo"] }).title == "No Nodes in this cluster"
+    let e = empty_state(EmptyInput { label: "Secrets", plural: "secrets", denied: true, namespaces: ["team-b"] })
+    assert e.why == .Denied && e.title == "No access to Secrets in namespace team-b" && e.detail.contains("may not \"list\" secrets in namespace team-b")
+    assert empty_state(EmptyInput { label: "Deployments", plural: "deployments", group: "apps", denied: true }).detail.contains("may not \"list\" deployments.apps across all namespaces. Pick a namespace")
+    let e = empty_state(base_in(4, "", NEEDS_ATTENTION, []))
+    assert e.why == .Status && e.title == "No Deployments need attention" && e.detail == "All 4 are fine."
+    assert empty_state(base_in(2, "", "Failed", [])).title == "No Deployments with status Failed"
+    assert empty_state(EmptyInput { label: "Pods", synced: false, search: "x" }).why == .Loading
+}
+
+test "a cluster that does not answer, in plain words" {
+    let refused = "Cannot reach the cluster for `kind-dev` (https://127.0.0.1:6443): client error (Connect): tcp connect error: Connection refused (os error 111)"
+    let o = describe_outage("Cluster unreachable", refused, "kind-dev", "https://127.0.0.1:6443")
+    assert o.title == "Can't reach kind-dev" && o.cause == "Connection refused at 127.0.0.1:6443." && o.hint == RUNNING_HINT && o.detail == without_backticks(refused)
+    assert describe_outage("Cluster unreachable", "dial tcp 10.0.0.5:6443: connect: connection refused", "prod", "").cause == "Connection refused at 10.0.0.5:6443."
+    assert describe_outage("Cluster unreachable", "Cannot reach the cluster for `x`: no answer within 5 s", "x", "https://api.example:443").cause == "api.example did not answer in time."
+    let lost = "Lost the connection to the cluster (https://127.0.0.1:6443); retrying."
+    let o = describe_outage("Reconnecting…", lost, "kind-dev", "")
+    assert o.title == "Reconnecting to kind-dev…" && o.cause == "The connection to 127.0.0.1:6443 was lost."
+    assert describe_outage("Not connected", lost, "kind-dev", "").title == "Can't reach kind-dev"
+    assert describe_outage("Reconnecting… (demo, kube-system)", lost, "kind-dev", "").title == "Reconnecting to kind-dev…"
+    let login = "Login to `prod` failed: `aws` exited with 255"
+    let o = describe_outage("Login failed", login, "prod", "https://k")
+    assert o.title == "Can't log in to prod" && o.cause == login && o.detail == ""
+    assert describe_outage("Certificate problem", "x", "prod", "").title == "Certificate problem with prod"
+    assert describe_outage("Cluster unreachable", "", "", "").title == "Can't reach the cluster"
+    for (message, address, want) in [("dns error: failed to lookup address information", "api.corp:6443", "The name api.corp does not resolve."), ("No route to host (os error 113)", "10.1.1.1:6443", "No route to 10.1.1.1:6443."), ("operation timed out", "", "The cluster did not answer in time."), ("something else", "h:1", "h:1 did not answer.")] {
+        assert reach_cause(message, address).0 == want
+    }
+    for (server, want) in [("https://127.0.0.1:6443", "127.0.0.1:6443"), ("https://k.example", "k.example"), ("not a url", "not a url"), ("", "")] { assert server_address(server) == want }
+}
+
+test "sparkline points, colours and the summary line" {
+    assert spark_points([0.0, 5.0, 10.0], 20.0, 10.0, .None) == [(0.0f32, 10.0f32), (10.0f32, 5.0f32), (20.0f32, 0.0f32)]
+    assert spark_points([3.0], 20.0, 10.0, .None) == [(0.0f32, 0.0f32), (20.0f32, 0.0f32)] && spark_points([], 20.0, 10.0, .None).is_empty()
+    assert spark_points([0.0, 0.0], 10.0, 10.0, .None) == [(0.0f32, 10.0f32), (10.0f32, 10.0f32)]
+    assert spark_points([5.0, 40.0], 10.0, 10.0, .Some(20.0)) == [(0.0f32, 7.5f32), (10.0f32, 0.0f32)]
+    assert css_color("#3b82f6") == .Some(ui.Color.srgb(59u8, 130u8, 246u8, 1.0)) && css_color("#fff") == .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+    assert css_color("").is_none() && css_color("red").is_none() && css_color("#12345g").is_none()
+    assert summary_line(["3/3 ready", "", "RollingUpdate 25%/25%", "revision 4"]) == "3/3 ready · RollingUpdate 25%/25% · revision 4" && summary_line([]) == ""
+}
+
+fn counts(critical: u32, high: u32, medium: u32, low: u32, unknown: u32) -> images.SeverityCounts { images.SeverityCounts { critical, high, medium, low, unknown } }
+
+fn runs(kind: str, ns: str, name: str, container: str) -> images.Workload { images.Workload { kind: kind.clone(), ns: ns.clone(), name: name.clone(), container: container.clone() } }
+
+fn scan_of(image: str, digest: str, c: images.SeverityCounts, fixable: images.SeverityCounts, workloads: Vec<images.Workload>) -> images.ImageVulns {
+    images.ImageVulns { image: image.clone(), digest: digest.clone(), running: true, scanned: true, counts: c, fixable, workloads: workloads.clone() }
+}
+
+const NONE_OF: images.SeverityCounts = images.SeverityCounts {}
+
+fn some_images() -> Vec<images.ImageVulns> {
+    let worker = scan_of("worker:3", "", NONE_OF, NONE_OF, [runs("Deployment", "team-a", "worker", "main")])
+    worker.scanned = false
+    [
+        scan_of("nginx:1.27", "sha256:1111", counts(2, 5, 3, 0, 0), counts(2, 4, 0, 0, 0), [runs("Deployment", "demo", "web", "nginx"), runs("Deployment", "demo", "web", "proxy")]),
+        scan_of("envoy:1.31", "sha256:2222", counts(0, 0, 1, 0, 0), NONE_OF, [runs("Deployment", "demo", "web", "sidecar")]),
+        worker,
+        scan_of("secret:1", "sha256:3333", counts(9, 0, 0, 0, 0), counts(9, 0, 0, 0, 0), [runs("Deployment", "kube-system", "dns", "main")]),
+    ]
+}
+
+fn no_system() -> desk.ImageSecuritySettings { desk.ImageSecuritySettings { excluded_namespaces: ["kube-system"] } }
+
+test "the sentence of an image" {
+    let s = desk.ImageSecuritySettings {}
+    let all = some_images()
+    let nginx = verdict(all[0], s)
+    assert nginx.text == "2 critical and 5 high. 6 of 7 have a fix." && nginx.alarm == .Critical && nginx.counted == 7 && nginx.fixable == 6
+    let redis = verdict(scan_of("redis:7.2", "", counts(0, 2, 0, 0, 0), NONE_OF, []), s)
+    assert redis.text == "2 high. None has a fix yet." && redis.alarm == .High
+    assert verdict(scan_of("busybox", "", NONE_OF, NONE_OF, []), s) == Verdict { kind: .Clean, text: "No known vulnerabilities." }
+    let app = scan_of("app:2.1", "", counts(0, 0, 4, 2, 0), counts(0, 0, 1, 0, 0), [])
+    assert verdict(app, s).text == "No high or critical vulnerabilities; 6 lower ones."
+    assert verdict(all[2], s).text == "Not scanned yet."
+    // Red only for a critical one that has a fix.
+    assert verdict(scan_of("x", "", counts(3, 2, 0, 0, 0), NONE_OF, []), s).alarm == .High
+    let medium = verdict(app, desk.ImageSecuritySettings { min_severity: .Medium })
+    assert medium.alarm == .Neutral && medium.text == "4 medium. 1 of 4 has a fix."
+    let only = desk.ImageSecuritySettings { only_fixable: true }
+    assert verdict(all[0], only).text == "2 critical and 4 high. Each has a fix."
+    assert verdict(scan_of("redis:7.2", "", counts(0, 2, 0, 0, 0), NONE_OF, []), only).text == "No high or critical vulnerabilities with a fix."
+    // Kubescape does not say what has a fix.
+    let k = all[0].clone()
+    k.fixable = NONE_OF
+    k.fixes_known = false
+    assert verdict(k, s).text == "2 critical and 5 high. Open it to see which have a fix." && verdict(k, s).alarm == .High && verdict(k, only).counted == 7
+    let seen = app.clone()
+    seen.kev = 1
+    seen.ignored = counts(0, 2, 5, 0, 0)
+    assert verdict(seen, s).text == "1 known to be exploited in the wild. No high or critical vulnerabilities; 6 lower ones. 2 ignored." && verdict(seen, s).alarm == .Critical
+}
+
+test "a listing is joined by workload and by image" {
+    let f = Findings.of(some_images(), no_system())
+    let web = f.of_workload("Deployment", "demo", "web")
+    assert web == [Found { at: 0, containers: ["nginx", "proxy"] }, Found { at: 1, containers: ["sidecar"] }]
+    assert f.of_workload("Deployment", "kube-system", "dns").is_empty()
+    assert digest_of("docker.io/library/nginx@sha256:1111") == "sha256:1111" && digest_of("sha256:1111") == ""
+    for (ns, image, id, want) in [("demo", "nginx:1.27", "docker.io/library/nginx@sha256:1111", "nginx:1.27"), ("demo", "nginx:1.27", "docker.io/library/nginx@sha256:9999", ""), ("team-a", "worker:3", "", "worker:3"), ("kube-system", "secret:1", "x@sha256:3333", ""), ("other", "nginx:1.27", "x@sha256:1111", "")] {
+        assert (f.of_container(ns, image, id).map({ move r => r.image }) ?? "") == want
+    }
+    for (name, owner, kind, of) in [("web-5d8f-abc", "ReplicaSet/web-5d8f", "Deployment", "web"), ("my-app-5d8f-abc", "ReplicaSet/my-app-5d8f", "Deployment", "my-app"), ("db-0", "StatefulSet/db", "StatefulSet", "db"), ("static", "", "Pod", "static"), ("cache-old-x1", "ReplicaSet/cache-old", "ReplicaSet", "cache-old")] {
+        assert pod_workload(name, owner, { _, _ => false }) == (kind.clone(), of.clone())
+    }
+    // A bare ReplicaSet the listing names keeps its own pods; a CronJob has its Jobs' too, by their controller.
+    let all = some_images()
+    all.push(scan_of("redis:7", "sha256:5555", counts(0, 0, 0, 1, 0), NONE_OF, [runs("ReplicaSet", "demo", "web-5d8f", "redis")]))
+    let job = runs("Job", "demo", "nightly-29384100", "main")
+    job.cron_job = "nightly"
+    all.push(scan_of("alpine:3.20", "sha256:6666", counts(0, 1, 0, 0, 0), NONE_OF, [runs("CronJob", "demo", "nightly", "main"), job]))
+    all.push(scan_of("lookalike:1", "", NONE_OF, NONE_OF, [runs("Job", "demo", "nightly-1732700000", "x")]))
+    let g = Findings.of(all, no_system())
+    assert g.of_row("Pod", "demo", "web-5d8f-abc", "ReplicaSet/web-5d8f") == [Found { at: 4, containers: ["redis"] }]
+    assert g.of_row("Pod", "demo", "web-7c9b-xyz", "ReplicaSet/web-7c9b").len() == 2
+    assert g.of_row("CronJob", "demo", "nightly", "") == [Found { at: 5, containers: ["main"] }]
+    assert g.of_row("Pod", "demo", "nightly-29384100-x", "Job/nightly-29384100") == [Found { at: 5, containers: ["main"] }]
+}
+
+test "the Vulns cell" {
+    let f = Findings.of(some_images(), no_system())
+    let cell = f.cell(f.of_workload("Deployment", "demo", "web"))
+    assert cell.text == "2C 5H" && cell.tip == "nginx:1.27 (nginx, proxy): 2 critical and 5 high. 6 of 7 have a fix.\nenvoy:1.31 (sidecar): No high or critical vulnerabilities; 1 lower one."
+    assert f.cell(f.of_workload("Deployment", "team-a", "worker")).text == "Not scanned" && f.cell([Found { at: 1, containers: ["x"] }]).text == "None" && f.cell([]).text == ""
+    let known = scan_of("k", "", counts(0, 0, 0, 1, 0), NONE_OF, [])
+    known.kev = 1
+    let both = scan_of("k", "", counts(0, 2, 0, 0, 0), NONE_OF, [])
+    both.kev = 1
+    let g = Findings.of([scan_of("a", "", counts(1, 0, 0, 0, 0), NONE_OF, []), scan_of("b", "", counts(0, 99, 0, 0, 0), NONE_OF, []), known, both], no_system())
+    let cells: Vec<VulnsCell> = []
+    for at in 0..4u64 { cells.push(g.cell([Found { at, containers: ["c"] }])) }
+    assert cells[0].rank > cells[1].rank && cells[2].rank > cells[0].rank && cells[2].text == "KEV" && cells[3].text == "KEV 2H"
+    assert short_counts(counts(0, 1, 0, 0, 2)) == "1H 2?"
+}
+
+fn tag_list(list: Vec<str>) -> tags.TagGroup {
+    let out = tags.TagGroup {}
+    for t in list { out.tags.push(tags.TagInfo { tag: t.clone() }) }
+    out
+}
+
+const MONGO: str = "docker.io/library/mongo:7.0.1"
+const EXPORTER: str = "ghcr.io/org/exporter:2.0.0"
+
+test "the badge of newer tags" {
+    let base_report = tags.TagReport { registry: "docker.io", version: "7.0.1" }
+    let newer = tags.TagCheckResult { image: MONGO, report: tags.TagReport { patch: tag_list(["7.0.6", "7.0.5"]), major: tag_list(["8.0.3"]), ..base_report.clone() } }
+    let same = tags.TagCheckResult { image: MONGO, report: base_report }
+    let failed = tags.TagCheckResult { image: MONGO, error: "Docker Hub did not answer within 60 s." }
+    let other = tags.TagCheckResult { image: EXPORTER, report: tags.TagReport { version: "2.0.0", minor: tag_list(["2.1.0"]) } }
+    let found: std.Map<str, tags.TagCheckResult> = std.Map.new()
+    assert tag_badge([MONGO], found).is_none()
+    found.insert(MONGO.clone(), newer)
+    assert tag_badge([MONGO], found) == .Some(TagBadge { text: "↑7.0.6", step: .Some(.Patch), tip: "mongo:7.0.1: newer patch 7.0.6, 7.0.5; major 8.0.3" })
+    found.insert(MONGO.clone(), same)
+    assert tag_badge([MONGO], found).is_none()
+    found.insert(EXPORTER.clone(), other)
+    assert (tag_badge([MONGO, EXPORTER], found).map({ move b => b.text }) ?? "") == "↑exporter:2.1.0"
+    found.insert(MONGO.clone(), failed)
+    let digest = "sha256:${"b".repeat(64)}"
+    let quiet = tag_badge(["$MONGO@$digest"], found) ?? TagBadge { text: "", step: .None, tip: "" }
+    assert quiet.text == "?" && quiet.step.is_none() && quiet.tip.contains("Docker Hub did not answer")
+    let none: Vec<Step> = []
+    let checked: Vec<(Vec<Step>, bool)> = [([.Patch], false), ([.Patch, .Major], false), (none.clone(), true), (none.clone(), false)]
+    assert overview_line(checked) == "2 workloads have newer patch tags · 1 newer major · 1 could not be checked"
+    assert overview_line([([.Minor], false)]) == "1 workload has newer minor tags" && overview_line([(none, false)]) == "No newer tags for the 1 workload checked" && overview_line([]) == ""
+    assert check_note(6, 1, 0) == "Checked 6 images, 1 could not be checked" && check_note(50, 0, 3) == "Checked 50 images, 3 more not asked (at most 50 per check)"
+    assert waiting_on(["mongo:7", "ghcr.io/a/b:1", "docker.io/library/nginx:1", "ghcr.io/c:2"]) == ["Docker Hub", "ghcr.io"]
+    assert check_label(0, 0) == "Checking…" && check_label(12, 31) == "Checking 12/31…"
+    assert check_tip(2, 5, ["Docker Hub", "ghcr.io"]) == "Checked 2 of 5 images, waiting for Docker Hub, ghcr.io" && check_tip(5, 5, []) == "Checked 5 of 5 images"
+}
+
+test "the water gives way to a long text" {
+    assert water_width(400.0, 200.0) == 120.0
+    assert (water_width(528.0, 654.0) - 79.7).abs() < 0.1
+}

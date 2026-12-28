@@ -1,0 +1,130 @@
+/// One running app per config directory: a second launch hands its arguments to the running one, which shows
+/// its window or opens the link in them, and exits. Two copies would both write `settings.json`.
+///
+/// The way is a Unix socket in a directory only this user can write (0700, a real directory, checked). The
+/// listener on the other end must run as this user before anything is sent, and only this user's
+/// connections are taken. Same socket and same message as the original's: the working directory, two zero
+/// bytes, the arguments joined by zero bytes. So the two apps do not run on the same settings either.
+namespace desk
+
+bundle Doors = { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll }
+
+/// The app's name in the system, the original's.
+pub const APP_ID: str = "com.nauvi.app"
+pub const VERSION: str = "0.5.0"
+
+/// A working directory and a few arguments.
+const LAUNCH_MAX: u64 = 1 << 20
+
+/// How long a launch may take to say its arguments. ponytail: the window waits for it; only this user's
+/// programs can make it wait.
+const LAUNCH_WAIT_MS: u64 = 500
+
+/// Where later launches knock: end it with [[Door.close]].
+pub linear struct Door { fd: std.os.Fd, path: str }
+
+pub enum Instance {
+    /// Another copy runs and has the arguments: exit.
+    HandedOver
+    First { door: Door }
+    /// Start without it, for this reason.
+    Alone { why: str }
+}
+
+/// The directory of the socket, in the user's temp directory: a path to a socket may only be 103 bytes long.
+/// An app with a config directory of its own has a socket of its own.
+pub fn instance_dir(config: str) -> str needs { std.sys.Env } {
+    let own = if config.is_empty() { "" } else { ".${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(config).view_of()))[..16]}" }
+    std.path.join(std.sys.temp_dir(), "$APP_ID$own.si")
+}
+
+/// Why `dir` is not this user's alone, `""` if it is. With no access for anyone else, who can use it owns it.
+fn private_dir(dir: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists { return "cannot be created" }
+    let st = std.sys.Fs.lstat(dir) ?? return "cannot be read"
+    if st.kind != .Dir { return "is not a directory" }
+    if st.mode.to_u32() & 0o077 != 0 { return "is open to other users" }
+    if (try std.sys.Fs.list(dir)) is .Err(_) { return "belongs to another user" }
+    ""
+}
+
+fn own_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (a, b) = move (std.sys.Unix.pair()?)
+    let peer = try std.sys.Unix.peer(a)
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    peer?.uid()
+}
+
+/// Hands `args` to the running copy, or takes the socket.
+pub fn knock(dir: str, cwd: str, args: Vec<str>) -> Instance needs { Doors } {
+    let bad = private_dir(dir)
+    if !bad.is_empty() { return .Alone { why: "$dir $bad" } }
+    let path = std.path.join(dir, "sock")
+    if path.len() > std.os.UNIX_PATH_MAX { return .Alone { why: "$path is too long for a socket" } }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.kind != .Other { return .Alone { why: "$path is not a socket" } }
+        match move (try std.sys.Unix.connect(path)) {
+            .Ok(fd) => {
+                let sent = try {
+                    if std.sys.Unix.peer(fd)?.uid() != own_uid()? { false } else {
+                        std.sys.Net.send(fd, std.bytes.of_str(launch_text(cwd, args)).view_of())?
+                        std.sys.Net.shutdown_write(fd)?
+                        true
+                    }
+                }
+                std.sys.Net.close_quiet(move fd)
+                return if sent is .Ok(true) { .HandedOver } else { .Alone { why: "cannot hand over to the running app" } }
+            }
+            // Left behind by a copy that crashed.
+            .Err(_) => { let _ = try std.sys.Fs.remove(path) }
+        }
+    }
+    match move (try std.sys.Unix.listen(path, 16)) {
+        .Ok(fd) => .First { door: Door { fd: move fd, path } }
+        .Err(e) => .Alone { why: "cannot listen on $path: ${kube.io_text(e)}" }
+    }
+}
+
+/// For the loop: something knocked when this can be read.
+pub fn Door.raw(d: Door) -> i32 { d.fd.borrow().raw_fd() }
+
+/// The arguments of the launch that knocked; `None` for another user, or one that says nothing in time.
+pub fn Door.answer(d: Door) -> Option<Vec<str>> needs { Doors } {
+    let fd = std.sys.Unix.accept(d.fd) ?? return .None
+    let said = try { if std.sys.Unix.peer(fd)?.uid() == own_uid()? { hear(fd)? } else { "" } }
+    std.sys.Net.close_quiet(move fd)
+    if said is .Ok(text) && !text.is_empty() { .Some(launch_args(text)) } else { .None }
+}
+
+fn hear(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let poll = std.sys.Poll.open()?
+    let heard = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        while got.len() < LAUNCH_MAX {
+            if std.sys.Poll.wait(mut poll, mut events, .Some(LAUNCH_WAIT_MS * 1_000_000))? == 0 { break }
+            if std.sys.Net.recv_upto(fd, mut got, LAUNCH_MAX - got.len())? == 0 { break }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+    heard?
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+pub fn Door.close(move d: Door) needs { std.sys.Fs, std.sys.Net } {
+    let Door { fd, path } = move d
+    std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Fs.remove(path)
+}
+
+fn launch_text(cwd: str, args: Vec<str>) -> str { "$cwd\u{0}\u{0}${base.join(args, "\u{0}")}" }
+
+fn launch_args(text: str) -> Vec<str> {
+    let at = text.find("\u{0}\u{0}") ?? return []
+    let out: Vec<str> = []
+    let rest = text[at + 2..].clone()
+    for a in rest.split("\u{0}") { out.push(a.clone()) }
+    out
+}

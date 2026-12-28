@@ -1,0 +1,197 @@
+/// The panel's words for containers, their environment, the last-applied configuration and lists of related objects.
+namespace panel
+
+/// Red for failures, amber for not yet.
+fn state_tone(s: res.StateInfo) -> bits.Tone {
+    match s.state {
+        "running" => .Ok
+        "waiting" => if bits.bad_waiting(s.reason) { .Bad } else { .Warn }
+        "terminated" => if s.exit_code == 0 && s.reason != "OOMKilled" { .Muted } else { .Bad }
+        _ => .Muted
+    }
+}
+
+/// `Waiting: CrashLoopBackOff`, `Terminated: OOMKilled (exit 137)`, `Running`.
+fn state_text(s: res.StateInfo) -> str {
+    if s.state.is_empty() { return "No status yet" }
+    let out = capital(s.state)
+    if !s.reason.is_empty() { out.push(": ${s.reason}") }
+    if s.state == "terminated" { out.push(" (exit ${s.exit_code})") }
+    out
+}
+
+/// `started 5m ago`, `5m ago` or empty.
+fn state_since(s: res.StateInfo) -> str { if s.since.is_empty() { "" } else if s.state == "running" { "started ${s.since} ago" } else { "${s.since} ago" } }
+
+/// "exited with code 1, 93s ago", with the reason when it says more than the code.
+fn ended_text(s: res.StateInfo) -> str {
+    let reason = if s.reason.is_empty() || s.reason == "Error" || s.reason == "Completed" { "" } else { " (${s.reason})" }
+    "exited with code ${s.exit_code}$reason${if s.since.is_empty() { "" } else { ", ${s.since} ago" }}"
+}
+
+/// `cpu 100m · memory 64Mi`, by name, or `—` when nothing is set.
+fn quantities_text(q: res.Pairs) -> str {
+    if q.items.is_empty() { return "—" }
+    let all = q.items.clone()
+    all.sort_by_key({ p => p.0.clone() })
+    base.join(all.map({ p => "${p.0} ${p.1}" }), " · ")
+}
+
+/// `secret:db/password` → `Secret db/password`.
+fn ref_text(source: str) -> str {
+    let i = source.find(":") ?? return source.clone()
+    let kind = match source[..i] { "secret" => "Secret", "configmap" => "ConfigMap", k => k.clone() }
+    "$kind ${source[i + 1..]}"
+}
+
+/// A literal value shows only that it is set.
+fn env_source_text(source: str) -> str { if source.is_empty() { "value set" } else { "from ${ref_text(source)}" } }
+
+/// `3 variables (1 from a Secret) · all of ConfigMap app-cfg`. A name that ends in `*` is an `envFrom` entry.
+fn env_summary(env: Vec<res.EnvInfo>) -> str {
+    let vars = env.filter({ e => !e.name.ends_with("*") })
+    let parts: Vec<str> = []
+    if !vars.is_empty() || env.is_empty() {
+        let secrets = vars.filter({ e => e.source.starts_with("secret:") }).len()
+        let of = if secrets == 0 { "" } else if secrets == 1 { " (1 from a Secret)" } else { " ($secrets from Secrets)" }
+        parts.push("${count_of(vars.len(), "variable")}$of")
+    }
+    for e in env { if e.name.ends_with("*") { parts.push("all of ${ref_text(e.source)}") } }
+    base.join(parts, " · ")
+}
+
+/// `/etc/app ← configmap app-cfg (ro)`.
+fn mount_text(m: res.MountInfo) -> str {
+    let sub = if m.sub_path.is_empty() { "" } else { " (subPath ${m.sub_path})" }
+    "${m.path} ← ${if m.source.is_empty() { m.name } else { m.source }}$sub${if m.read_only { " (ro)" } else { "" }}"
+}
+
+/// The arguments as a shell line; quotes only what needs it.
+fn shell_join(argv: Vec<str>) -> str { base.join(argv.map({ a => if !a.is_empty() && rx("^[\\w@%+=:,./•-]+$$", a, true).is_some() { a.clone() } else { "'${a.replace("'", "'\\''")}'" } }), " ") }
+
+// ---- The environment ----
+
+/// Longer than this, a value starts folded to one line.
+const LONG_VALUE: u64 = 60
+
+fn env_kind(k: res.EnvSourceKind) -> str { match k { .ConfigMap => "ConfigMap", .Secret => "Secret", _ => "" } }
+
+/// Where a value comes from; empty for a literal.
+fn env_value_source(r: res.EnvValue) -> str {
+    match r.kind {
+        .ConfigMap | .Secret => "${env_kind(r.kind)} ${r.object}/${r.key}"
+        .Field => "field ${r.key}"
+        .Resource => "resource ${r.key}"
+        .Unknown => "unknown source"
+        .Literal => ""
+    }
+}
+
+/// The source line of a row. A row of a group has its source in the group's title, so it says only the key a prefix changed.
+fn env_row_source(r: res.EnvValue, in_group: bool) -> str {
+    if in_group { return if !r.key.is_empty() && r.key != r.name { "key ${r.key}" } else { "" } }
+    let s = env_value_source(r)
+    if r.kind == .ConfigMap || r.kind == .Secret { "from $s" } else { s }
+}
+
+/// `all of ConfigMap app-cfg (prefix CFG_, optional)`.
+fn env_group_title(g: res.EnvFromGroup) -> str {
+    let extra: Vec<str> = []
+    if !g.prefix.is_empty() { extra.push("prefix ${g.prefix}") }
+    if g.optional { extra.push("optional") }
+    "all of ${if g.kind == .Unknown { "an unknown source" } else { "${env_kind(g.kind)} ${g.object}" }}${if extra.is_empty() { "" } else { " (${base.join(extra, ", ")})" }}"
+}
+
+/// The text of a value that is not revealed.
+fn env_shown_value(r: res.EnvValue) -> str {
+    if r.hidden { return res.MASK.clone() }
+    if r.kind == .Resource { return "resourceFieldRef(${r.key})" }
+    if r.kind == .Field && r.value.is_empty() { return "fieldRef(${r.key})" }
+    r.value.clone()
+}
+
+/// `text` with every invisible or bidi character written as `\u{202E}`, so a value from the cluster cannot hide or reorder what is on
+/// the screen. Newlines and tabs keep the shape of a value.
+fn visible_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c != 10 && c != 9 && base.is_hidden(c) { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 4).upper()}}") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// How many variables the container gets.
+fn env_count(e: res.ContainerEnv) -> u64 {
+    let n = e.env.filter({ r => !r.overridden }).len()
+    for g in e.from { n += g.rows.filter({ r => !r.overridden }).len() }
+    n
+}
+
+/// The list's title: how many variables an `envFrom` source gives is known only once the values are there.
+fn env_title(names: Vec<res.EnvInfo>, loaded: Option<u64>) -> str {
+    if loaded is .Some(n) { return "Environment ($n)" }
+    let sources = names.filter({ e => e.name.ends_with("*") }).len()
+    let vars = names.len() - sources
+    if sources == 0 { return "Environment ($vars)" }
+    "Environment (${if vars > 0 { "$vars + " } else { "" }}${count_of(sources, "source")})"
+}
+
+// ---- The configuration kubectl applied last ----
+
+/// kubectl's copy of the object. The backend masks it before it reaches the panel.
+const LAST_APPLIED: str = "kubectl.kubernetes.io/last-applied-configuration"
+
+/// "512 B", "3.4 KB".
+fn applied_size(text: str) -> str { if text.len() < 1024 { "${text.len()} B" } else { "${tenths(text.len(), 1024)} KB" } }
+
+/// `n / of` with one decimal, rounded.
+fn tenths(n: u64, of: u64) -> str {
+    let t = (n * 10 + of / 2) / of
+    "${t / 10}.${t % 10}"
+}
+
+// ---- Related objects ----
+
+/// The colour of a cell: a status as in the tables, amber for a `Ready` count that is short.
+fn related_color(column: str, value: str, t: look.Theme) -> Option<ui.Color> {
+    if column == "Status" { return bits.phase_color(value, t) }
+    if column == "Ready" && rx("^(\\d+)/(\\d+)$$", value, true) is .Some(m) { if m[1] != m[2] { return .Some(t.amber) } }
+    .None
+}
+
+/// Whether the rows stand for objects that can be opened.
+fn is_object_group(g: res.RelatedGroup) -> bool { !g.kind.is_empty() && !g.api_version.is_empty() }
+
+// ---- Who set a field ----
+
+/// A field manager in words: the tool, not its internal name.
+fn manager_label(m: str) -> str {
+    match m {
+        "kubectl-client-side-apply" => "kubectl apply"
+        "helm" => "Helm"
+        "kube-controller-manager" => "a Kubernetes controller"
+        "argocd-controller" | "argocd-application-controller" => "Argo CD"
+        "kustomize-controller" => "Flux"
+        "helm-controller" => "Flux (Helm)"
+        _ => if m.starts_with("kubectl-") { m.replace("-", " ") } else { m.clone() }
+    }
+}
+
+/// "kubectl apply and Helm": each tool once.
+fn tool_list(managers: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for m in managers { let l = manager_label(m); if !out.contains(l) { out.push(l) } }
+    front.join_names(out)
+}
+
+// ---- Definitions ----
+
+fn is_crd(r: res.ResourceRef) -> bool { r.is("apiextensions.k8s.io", "CustomResourceDefinition") }
+
+/// The kind of the instances of the definition `name`, which is always `<plural>.<group>`.
+fn instances_kind(all: Vec<res.ResourceKind>, name: str) -> Option<res.ResourceKind> {
+    let dot = (try name.find(".")).ok()?
+    if dot == 0 { return .None }
+    let (plural, group) = (name[..dot].clone(), name[dot + 1..].clone())
+    all.find({ k => k.resource.plural == plural && k.resource.group == group })
+}

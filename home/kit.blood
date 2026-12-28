@@ -1,0 +1,148 @@
+/// What the views here are drawn with: the deck, small buttons, links, texts that wrap, notes.
+namespace home
+
+fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
+
+/// The height of a line of `size`, as a browser gives it to the fonts here.
+fn line_of(size: f32) -> f32 { (size * 1.21).round() }
+
+fn font(size: f32, face: u8) -> ui.Font { ui.Font { tabular_digits: true, line_height: line_of(size), trim_line_height: false, ..ui.Font.sized(size, face) } }
+
+fn inked(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(color), ..ui.Style.plain() } }
+
+/// One line, cut at `w`.
+fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: f32) {
+    v.text(key, look.cut(mut v, base.single_line(s), w, ui.Font.sized(size, face)), v.style(inked(size, face, color)))
+}
+
+/// A paragraph that wraps in what is around it.
+fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(inked(size, face, color))) }
+
+fn muted(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str) { para(mut v, key, s, look.SM, look.REGULAR, t.muted) }
+
+/// [[muted]] in a card, `w` wide: a wrapped text there keeps the font's own pitch, so its lines are set one by one.
+fn lines(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, w: f32) { bits.code_text(mut v, key, s.replace("`", "'"), w, look.SM, t.muted, 15.0, false) }
+
+/// Text that is pressed, underlined under the pointer. `name`: what a screen reader says when the label does not say it.
+fn link(mut v: ui.View<Msg>, key: str, label: str, name: str, tip: str, size: f32, face: u8, color: ui.Color, w: f32, move msg: Msg) {
+    let f = ui.Font.sized(size, face)
+    let s = look.cut(mut v, base.single_line(label), w, f)
+    let wide = v.measure_text(s, f).ceil()
+    v.stack(key, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: line_of(size) } }) { mut v =>
+        v.on_click(move msg)
+        if !name.is_empty() { v.describe_pane_title(name) }
+        look.tip(mut v, tip)
+        v.text("t", s, v.style(inked(size, face, color)))
+        v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { hover_bg: .Some(color), inherit_hover: true, ..ui.Style.plain() }) }) }
+    }
+}
+
+/// A name that opens what it names: in the text's colour, in the accent under the pointer.
+fn name_link(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, name: str, tip: str, size: f32, face: u8, w: f32, move msg: Msg) {
+    let s = look.cut(mut v, base.single_line(label), w, ui.Font.sized(size, face))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: line_of(size) }, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_pane_title(name)
+        look.tip(mut v, tip)
+        v.text("t", s, v.style(ui.Style { hover_color: .Some(t.accent), inherit_hover: true, ..inked(size, face, t.text) }))
+    }
+}
+
+/// `.row-act`: a button of a row. `ai`: one that asks an AI.
+struct Act { icon: Option<look.Icon> = .None, label: str = "", name: str = "", tip: str = "", ai: bool = false, on: bool = false, denied: bool = false }
+
+fn act(mut v: ui.View<Msg>, t: look.Theme, key: str, a: Act, move msg: Msg) {
+    let ink = if a.ai { t.ai_label } else if a.on { t.text } else { t.muted }
+    let st = ui.Style {
+        bg: if a.ai { .Some(t.accent_soft) } else if a.on { .Some(t.bg_hover) } else { .None }
+        hover_bg: if a.denied { .None } else { .Some(if a.ai { look.mix(t.accent, 0.2, t.bg) } else { t.bg_hover }) }
+        pressed_bg: .Some(if a.ai { t.accent_soft } else { ui.Color.clear() })
+        border_w: 1.0, border: .Some(if a.ai { t.accent } else { ui.Color.clear() })
+        hover_border: .Some(if a.ai { t.accent } else if a.denied { ui.Color.clear() } else { t.border })
+        radius: 6.0, opacity: if a.denied { look.faded(t, 0.45) } else { 1.0 }, pad: ui.Insets.xy(if a.label.is_empty() { 6.0 } else { 9.0 }, 0.0), ..ui.Style.plain()
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: v.style(st) }) { mut v =>
+        if a.denied { let _ = move msg } else { v.on_click(move msg) }
+        if a.on { v.describe_switch(true) }
+        if !a.name.is_empty() { v.describe_click_label(a.name) }
+        look.tip(mut v, a.tip)
+        if a.icon is .Some(i) { look.icon(mut v, "icon", i, 14.0, if a.ai { t.accent } else { ink }) }
+        if !a.label.is_empty() { v.text("t", a.label, v.style(ui.Style { hover_color: .Some(if a.ai { ink } else { t.accent }), inherit_hover: true, ..inked(look.SM, look.REGULAR, ink) })) }
+    }
+}
+
+/// How wide a button of a row is.
+fn act_w(mut v: ui.View<Msg>, label: str) -> f32 { if label.is_empty() { 26.0 } else { v.measure_text(label, ui.Font.sized(look.SM, look.REGULAR)).ceil() + 39.0 } }
+
+/// The arrow of a row that opens.
+fn chevron(mut v: ui.View<Msg>, t: look.Theme, open: bool, name: str, tip: str, key: str) {
+    v.row("chev", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(.Fold { key: key.clone() })
+        v.describe_switch(open)
+        v.describe_click_label(name)
+        look.tip(mut v, tip)
+        look.icon_turned(mut v, "icon", .ChevronRight, 16.0, t.muted, open)
+    }
+}
+
+/// `.see-all`.
+fn see_all(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, move msg: Msg) {
+    gap(mut v, "above-$key", 8.0)
+    link(mut v, key, label, "", "", look.SM, look.REGULAR, t.accent, 10000.0, move msg)
+}
+
+fn ask_w(mut v: ui.View<Msg>) -> f32 { act_w(mut v, "Ask AI") + 6.0 + 26.0 }
+
+/// "Ask AI" on a row and, beside it, the button that collects the object for a question about several.
+fn ask_buttons(mut v: ui.View<Msg>, c: front.Ctx, o: front.AiObject, about: str) {
+    act(mut v, c.theme, "ask", Act { icon: .Some(.Sparkles), label: "Ask AI", name: "Ask AI about $about", tip: "Ask your AI CLI about $about, with the nauvi skill", ai: true }, .Want { w: .AskAiAbout { list: [o.clone()] } })
+    let no = c.ai_refused(o.target)
+    let who = "${o.target.kind.kind} ${base.single_line(o.target.key())}"
+    let list = c.ai_list()
+    list.push(o.clone())
+    act(mut v, c.theme, "add", Act { icon: .Some(.Plus), name: "Add $who to Ask AI", tip: if no.is_empty() { "Add $who to the Ask AI list, to ask about several objects together" } else { no.clone() }, denied: !no.is_empty() }, .Want { w: .AiList { list } })
+}
+
+/// How things are, in a headline, under what it covers. `waiting`: nothing has arrived yet, and the mark breathes.
+fn deck(mut v: ui.View<Msg>, c: front.Ctx, over: str, title: str, calm: bool, waiting: bool, w: f32) {
+    let t = c.theme
+    let tone = if calm { t.accent } else { t.amber }
+    let faint = waiting && (c.now_ms / 1000) % 2 == 1
+    let mark = ui.Style { bg: .Some(look.mix(tone, 0.14, t.bg)), border_w: 1.0, border: .Some(look.mix(tone, 0.24, look.mix(tone, 0.14, t.bg))), radius: 12.0, opacity: if faint { look.faded(t, 0.45) } else { 1.0 }, animate: waiting, ..ui.Style.plain() }
+    v.row("deck", ui.Box { h: .Fixed { pt: 47.0 }, align: .Center, gap: 14.0 }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: v.style(mark) }) { mut v =>
+            look.icon(mut v, "icon", if waiting { .Refresh } else if calm { .Ok } else { .Warning }, 22.0, tone)
+        }
+        v.col("words", ui.Box { h: .Hug, gap: 0.5, pad: ui.Insets { bottom: 1.5 } }) { mut v =>
+            line(mut v, "over", over, look.SM, look.MEDIUM, t.muted, w - 58.0)
+            line(mut v, "title", title, look.XXL, look.SEMIBOLD, t.text, w - 58.0)
+            v.describe_heading()
+        }
+    }
+    gap(mut v, "deck-gap", 16.0)
+}
+
+/// What the user may not see, each with a dot.
+fn note_list(mut v: ui.View<Msg>, t: look.Theme, notes: Vec<str>) {
+    for i in 0..notes.len() {
+        v.row_at("note", i, ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+            v.row("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .End }) { mut v => v.rect("d", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(t.muted), radius: 2.0, ..ui.Style.plain() }) }) }
+            muted(mut v, t, "t", notes[i])
+        }
+    }
+}
+
+/// Nothing is wrong: calm water in a card.
+fn calm_card(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: bits.Mark, text: str) {
+    look.card(mut v, t, key) { mut v =>
+        v.row("in", ui.Box { h: .Fixed { pt: 68.0 }, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            bits.water(mut v, t, mark)
+            v.text("t", text, v.style(inked(look.BASE, look.REGULAR, t.muted)))
+        }
+    }
+}
+
+fn denied(mut v: ui.View<Msg>, t: look.Theme) { v.text("denied", "Not allowed.", v.style(inked(look.BASE, look.REGULAR, t.muted))) }
+
+/// Seconds since 1970 as "9m ago", `""` without one.
+fn ago(secs: i64, now_ms: i64) -> str { if secs > 0 { "${bits.duration(now_ms - secs * 1000)} ago" } else { "" } }

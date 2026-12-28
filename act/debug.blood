@@ -1,0 +1,219 @@
+/// The dialog that adds a debug container to a pod, and the offer to delete node shell pods left behind.
+namespace act
+
+/// Offered for the image; the first one is the default.
+const DEBUG_IMAGES: [str; 3] = ["busybox:1.37", "nicolaka/netshoot", "alpine:3.22"]
+
+pub struct DebugBox {
+    seq: u64
+    pod: front.Target
+    /// The pod's regular containers; none while they are read.
+    containers: Vec<str> = []
+    target: str = ""
+    image: ui.TextField = ui.TextField {}
+    loading: bool = true
+    /// The open list.
+    menu: Option<Menu> = .None
+}
+
+@derive(Eq, Copy)
+pub enum Pick { Container, Image }
+
+@derive(Eq)
+pub struct Menu { of: Pick, lit: u64 = 0 }
+
+pub enum DebugMsg {
+    Close
+    Containers { seq: u64, names: Vec<str> }
+    Image { change: ui.FieldChange }
+    /// Open a list, or shut the one that is open.
+    Menu { of: Pick }
+    Step { by: i64 }
+    Pick { i: u64 }
+    Shut
+    Go
+}
+
+/// An image reference has no spaces; empty stands for the default.
+fn valid_image(s: str) -> bool { rx("\\s", s.trim()).is_none() }
+
+fn DebugBox.choices(b: DebugBox, of: Pick) -> Vec<str> {
+    match of {
+        .Container => b.containers.clone()
+        // The default is in the field already: it narrows nothing.
+        .Image => {
+            let typed = b.image.value.trim().clone()
+            let all: Vec<str> = []
+            for x in DEBUG_IMAGES { if typed.is_empty() || DEBUG_IMAGES.any({ y => y == typed }) || x.contains(typed) { all.push(x.clone()) } }
+            all
+        }
+    }
+}
+
+fn DebugBox.can_start(b: DebugBox) -> bool { !b.loading && valid_image(b.image.value) }
+
+fn open_debug(mut s: State, pod: front.Target, mut out: front.Out<Msg, Job>) {
+    s.seq += 1
+    let b = DebugBox { seq: s.seq, pod: pod.clone() }
+    b.image.set(shell.DEFAULT_DEBUG_IMAGE)
+    s.debug = .Some(b)
+    out.run(.Containers { seq: s.seq, pod: pod.clone() })
+    out.want(.Watch { part: "act", ids: [pick_id(.Container), pick_id(.Image)] })
+    out.focus = .Some(pick_id(.Container))
+}
+
+fn pick_id(of: Pick) -> ui.Id { if of == .Container { dialog_id("debug").child("target").child("pick") } else { dialog_id("debug").child("image").child("field") } }
+
+fn shut_debug(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.debug = .None
+    out.want(.Watch { part: "act", ids: [] })
+}
+
+fn on_debug(mut s: State, move m: DebugMsg, mut out: front.Out<Msg, Job>) {
+    let .Some(b) = s.debug.clone() else { return }
+    match move m {
+        .Close => {
+            shut_debug(mut s, mut out)
+            give_back(mut out)
+            return
+        }
+        .Containers { seq, names } => {
+            if seq != b.seq { return }
+            b.loading = false
+            if !names.is_empty() { b.target = names[0].clone() }
+            b.containers = names
+        }
+        .Image { change } => {
+            let _ = b.image.apply_change(change)
+            b.menu = .None
+        }
+        .Menu { of } => {
+            let same = b.menu is .Some(m) && m.of == of
+            let all = b.choices(of)
+            let now = if of == .Container { b.target.clone() } else { b.image.value.clone() }
+            b.menu = if same || all.is_empty() { .None } else { .Some(Menu { of, lit: all.find_index({ x => x == now }) ?? 0 }) }
+        }
+        .Step { by } => if b.menu is .Some(m) {
+            let i = m.lit.to_i64() + by
+            if i >= 0 && i < b.choices(m.of).len().to_i64() { b.menu = .Some(Menu { lit: i.to_u64(), ..m.clone() }) }
+        }
+        .Pick { i } => if b.menu is .Some(m) {
+            let all = b.choices(m.of)
+            if i < all.len() { if m.of == .Container { b.target = all[i].clone() } else { b.image.set(all[i]) } }
+            b.menu = .None
+            out.focus = .Some(pick_id(m.of))
+        }
+        .Shut => if b.menu is .Some(m) {
+            b.menu = .None
+            out.focus = .Some(pick_id(m.of))
+        }
+        .Go => {
+            if !b.can_start() { return }
+            let image = b.image.value.trim().clone()
+            out.want(.Dock { pane: .Debug { pod: b.pod.clone(), container: b.target.clone(), image: if image.is_empty() { shell.DEFAULT_DEBUG_IMAGE.clone() } else { image } } })
+            shut_debug(mut s, mut out)
+            return
+        }
+    }
+    s.debug = .Some(b)
+}
+
+fn debug(move m: DebugMsg) -> Msg { .Debug { m } }
+
+fn draw_debug(b: DebugBox, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    frame(mut v, t, "debug", "Debug pod", std.num.min(440.0, c.w - 32.0), .Hug, ui.Insets.xy(21.0, 19.0), debug(if b.menu.is_some() { .Shut } else { .Close })) { mut v =>
+        title(mut v, t, "Debug pod")
+        v.text_box("pod", target_label(b.pod), .Fill, .Hug, v.style(mono(look.BASE, t.text)))
+        gap(mut v, "g-pod", 12.0)
+        v.col("target", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            line(mut v, "label", "Target container", look.BASE, t.text)
+            let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+            v.row("pick", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+                v.on_click(debug(.Menu { of: .Container }))
+                v.describe_click_label("Target container")
+                if b.menu.is_none() { v.on_key(.Down, ui.Mods {}, debug(.Menu { of: .Container })) }
+                v.text("t", if b.target.is_empty() { "First container" } else { shown(b.target) }, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+                look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
+            }
+            v.row("hint", ui.Box { h: .Hug }) { mut v =>
+                let muted = look.ink(look.SM, look.REGULAR, t.muted)
+                v.text("a", "The debug container sees this container's processes (", v.style(muted))
+                v.text("ps", "ps", v.style(look.ink(look.SM, look.MONO, t.muted)))
+                v.text("b", ").", v.style(muted))
+            }
+        }
+        gap(mut v, "g-target", 12.0)
+        v.col("image", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            line(mut v, "label", "Image", look.BASE, t.text)
+            field(mut v, t, "field", "Debug image", b.image, look.MONO, debug(if b.menu is .Some(m) { .Pick { i: m.lit } } else { .Go }), debug(if b.menu.is_some() { .Shut } else { .Close }), { move change => debug(.Image { change: move change }) })
+            if b.menu.is_none() { v.on_key(.Down, ui.Mods {}, debug(.Menu { of: .Image })) }
+            line(mut v, "hint", "It needs a shell. nicolaka/netshoot has network tools.", look.SM, t.muted)
+        }
+        gap(mut v, "g-image", 12.0)
+        warning(mut v, t, shell.EPHEMERAL_NOTE)
+        buttons(mut v, t, [Press { key: "cancel", label: "Cancel", msg: debug(.Close) }, Press { key: "confirm", label: "Debug", kind: .Primary, disabled: !b.can_start(), msg: debug(.Go) }])
+    }
+    if b.menu is .Some(m) {
+        let all = b.choices(m.of)
+        let now = if m.of == .Container { b.target.clone() } else { b.image.value.clone() }
+        let at = c.rect(pick_id(m.of)) ?? ui.Rect { x: c.w / 2.0, y: c.h / 2.0, w: 220.0, h: 0.0 }
+        look.menu_keyed(mut v, t, "choices", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, all.map({ x => look.Item { label: shown(x), checked: x == now } }), m.lit, debug(.Shut), { i => debug(.Pick { i }) }, { by => debug(.Step { by }) })
+    }
+}
+
+// ---- Node shells left behind ----
+
+pub struct Left { pods: Vec<shell.NodeShellPod> = [], busy: bool = false, asked: bool = false }
+
+pub enum LeftMsg { Found { pods: Vec<shell.NodeShellPod> }, Swept { n: u64, error: str }, Delete, Keep }
+
+fn leftovers(d: desk.Desk, at: front.At) -> Vec<shell.NodeShellPod> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    shell.leftover_node_shells(mut c)?
+}
+
+fn sweep(d: desk.Desk, at: front.At, pods: Vec<shell.NodeShellPod>) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = ready(d, at)?
+    defer c.close()
+    for p in pods { shell.delete_node_shell(mut c, p.r#namespace, p.name)? }
+}
+
+fn on_left(mut s: State, move m: LeftMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Found { pods } => s.left.pods = pods
+        .Keep => s.left.pods = []
+        .Delete => {
+            s.left.busy = true
+            out.keep(front.Started { job: .Sweep { pods: s.left.pods.clone() }, cluster: .Some(c.cluster.clone()), change: .Some("Delete the node shell pods left behind"), refused: .Some(.Left { m: .Swept { n: 0, error: CANCELLED.clone() } }) })
+        }
+        .Swept { n, error } => {
+            s.left = Left { asked: true }
+            if error.is_empty() { notice(mut out, .Success, if n == 1 { "Deleted 1 node shell pod" } else { "Deleted $n node shell pods" }, .None) } else { notice(mut out, .Error, "Could not delete the node shell pods: $error", .None) }
+        }
+    }
+}
+
+fn left_banner(l: Left, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
+    if l.pods.is_empty() { return }
+    v.col("leftovers", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0 } }) { mut v =>
+        v.row("offer", ui.Box { h: .Hug, align: .Center, gap: 12.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.xy(13.0, 9.0), ..ui.Style.plain() }) }) { mut v =>
+            let (said, names) = (leftover_text(l.pods.len()), base.join(l.pods.map({ p => "${shown(p.r#namespace)}/${shown(p.name)}" }), ", "))
+            let (one, two) = (look.ink(look.BASE, look.REGULAR, t.text), look.ink(look.SM, look.MONO, t.muted))
+            // On one line, or the names below; 190 pt are the buttons and the space round it all.
+            if v.measure_text(said, one.font) + v.measure_text(names, two.font) + 190.0 <= w {
+                v.row("what", ui.Box { h: .Hug, align: .Baseline, gap: 4.0 }) { mut v =>
+                    v.text("t", said, v.style(one))
+                    v.text("pods", names, v.style(two))
+                }
+            } else {
+                v.col("what", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("t", said, .Fill, .Hug, v.style(one))
+                    v.text_box("pods", names, .Fill, .Hug, v.style(two))
+                }
+            }
+            presses(mut v, t, [Press { key: "delete", label: if l.busy { "Deleting…" } else { "Delete" }, disabled: l.busy, msg: .Left { m: .Delete } }, Press { key: "keep", label: "Keep", disabled: l.busy, msg: .Left { m: .Keep } }])
+        }
+    }
+}

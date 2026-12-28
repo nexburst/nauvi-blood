@@ -11,6 +11,8 @@ themes. Read `PORTING.md` first (commands, run rules, Blood gotchas, bugs of the
 | `look` | theme tokens, icons, controls, tips, menus, dialogs, long lists. `gallery` shows them |
 | `front` | the contract: `Ctx` (what a part reads), `Event`, `Out` and `Want` (what it asks), the keymap, names and icons of views, error texts |
 | `desk` | the backend: `Desk`, shared by all threads: settings, contexts, sessions, approvals, proxies, memory |
+| `bits` | small pieces several parts show: state glyphs, empty and out-of-reach states, code spans, container squares, sparklines, usage charts. One file per piece |
+| `code` | the YAML and text editor: highlighting, search, folding, side by side of changes |
 | `rail` | header, hotbar, berths, sidebar with the cluster tree, footer |
 | `sheet` | the table of a kind, its toolbar, row menu |
 | `act` | the dialogs of actions (delete, scale, drain, create...) and their side panels |
@@ -74,6 +76,15 @@ pub fn draw / banner / side / over / toolbar ... (s: State, c: front.Ctx, mut v:
   the messages of a part into yours; `out.adopt(move part, ..)` does it for what it asked.
 - Fonts: `look.REGULAR/MEDIUM/SEMIBOLD/BOLD` (system) and `look.MONO*` (IBM Plex Mono). `tabular_digits: true` for numbers that change.
 - More: `~/.blood/bin/blood guide ui`, `blood-src/pkg/ui/README.md`, and `apps/bterm` there as a big example (terminal panes, editor).
+- `on_input` belongs to the node that was closed last: write it after the container's `}`, never first inside it (it does nothing
+  there, and nothing tells you). `on_click`, `on_drag` and `look.tip` may come first inside.
+- Only the topmost node with an `on_input` gets the wheel: a row that has one sends `.Wheel` on. `dy` is positive downwards.
+- A canvas draws at most 256 strokes and says nothing about the rest: a dashed line is one stroke with `dash_period`, `dash_duty`
+  and `caps: ui.CAP_DASH` (without the cap bit it is solid), not one stroke per dash.
+- "This changed" is `look.stir(v, name, n, secs)`: 1 when `n` changes, falling to 0. It must be asked for in every draw; the first one
+  gives 0.
+- A release comes only to the node whose `on_input` answered the press with `.Take` or `.Send`.
+- Only `look.tip` shows a tip; `describe_click_label` is for screen readers.
 
 ## Build while others write in the same folder
 
@@ -108,3 +119,21 @@ different sizes, positions over 1 px, colours, words or missing states are not.
 3. You looked at your pictures next to the original's in both themes, and fixed what differed.
 4. Bugs of the original are fixed and written down in `BUGS.md`.
 5. Committed with only your own folders, plus the lines you added in `front`/`win`.
+
+## Dragged edges, Ask AI, links
+
+- What is dragged sideways gets `look.tip(mut v, look.WIDTH_GRIP)` instead of a tip (`HEIGHT_GRIP` for up and down): the pointer
+  changes, nothing pops up. The edge of the detail panel is done by the window.
+- An Ask AI terminal started while `settings.ask_ai_open_views` is on: `d.grant_show(at.place)` gives a token for its environment
+  (`contexts.SHOW_SESSION_ENV`, and `contexts.SHOW_APP_ENV` with this program's path); `d.revoke_show(token)` when its process ends.
+  The window does the rest. `front.Event.AskAiSaid { token, line }`: write `\r\n\x1b[90m$line\x1b[0m\r\n` in the terminal with that token.
+- `front/ai.blood`: objects collected for Ask AI. Offer it only while `c.ai_offered()`; `prefs` says with `Want.AiFound` whether a
+  program was found, shows `c.ai_list()` under the header's button, and reads `c.ai_about` in `ask_ai` (not empty: about those).
+- `c.ai_shown` is the object `nauvi show` opened, while the panel shows it: the panel then says "Opened by Ask AI".
+- Never start the app without `--play` in a test: it opens a window on the user's screen. `--hand-over` with a link only talks to an
+  app that runs with the same `--config-dir`.
+- To scroll to a part of a view, or to know which one is in sight, ask with `Want.Watch { part, ids }`: `Ctx.rect(id)` then says where
+  those nodes lie and `Event.Laid` comes when it changes. Draw the content in a `v.list` with one child and `ListAt.top` as the offset.
+- The command palette asks the table on screen with `Event.AskRows`: `sheet` answers with `Want.Rows` (what is selected or focused, and
+  every row shown). `dock` says with `Want.DockOpen` whether it shows its tabs. `Want.Press` does what a shortcut does.
+- `AiObject.issue` is a reason (a word, a state), `how` where it comes from: `prefs` writes the prompt's words around it.

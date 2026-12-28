@@ -1,0 +1,200 @@
+/// Applications: workloads grouped by the app.kubernetes.io labels and Helm releases, with the panel of one.
+namespace home
+
+pub struct Apps {
+    list: Option<insight.ApplicationsList> = .None
+    /// The key of the one in the panel, `""`: none; and what it was in the newest list.
+    selected: str = ""
+    current: Option<insight.Application> = .None
+    by: AppSort = .Name
+    desc: bool = false
+    /// The places in `list` of what the filter leaves, sorted.
+    shown: Vec<u64> = []
+    roll: look.Roll = look.Roll {}
+}
+
+pub enum AppMsg {
+    Sort { by: AppSort }
+    Pick { key: str }
+    Close
+    Roll { e: look.Rolled }
+    Reset { what: bits.EmptyAction }
+}
+
+fn apps_row_h(c: front.Ctx) -> f32 { if c.settings.row_height == .Compact { 26.0 } else { 32.0 } }
+
+/// A new list: the panel follows its application, or closes with it.
+fn Apps.take(mut a: Apps, move l: insight.ApplicationsList, search: str) {
+    a.current = l.applications.find({ x => x.key == a.selected })
+    if a.current.is_none() { a.selected = "" }
+    a.list = .Some(move l)
+    a.show(search)
+}
+
+fn Apps.show(mut a: Apps, search: str) { a.shown = if a.list is .Some(l) { visible_apps(l.applications, search, a.by, a.desc) } else { [] } }
+
+fn Apps.count(a: Apps) -> str { if a.list is .Some(l) { "${a.shown.len()} of ${l.applications.len()} applications" } else { "" } }
+
+fn Apps.close(mut a: Apps) { a.selected = ""; a.current = .None }
+
+fn Apps.on(mut a: Apps, move m: AppMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Sort { by } => {
+            a.desc = a.by == by && !a.desc
+            a.by = by
+            a.show(c.search)
+        }
+        .Pick { key } => { a.current = if a.list is .Some(l) { l.applications.find({ x => x.key == key }) } else { .None }; a.selected = key }
+        .Close => a.close()
+        .Roll { e } => { let _ = a.roll.on(e, a.shown.len(), apps_row_h(c)) }
+        .Reset { what } => out.want(match what { .AllNamespaces => .Namespaces { list: [] }, _ => .Search { text: "" } })
+    }
+}
+
+/// The columns: name, whether and how it sorts, the least width and the share of the rest.
+const APP_COLUMNS: [(str, Option<AppSort>, f32, f32); 8] = [
+    ("Name", .Some(.Name), 140.0, 1.6), ("Namespace", .Some(.Ns), 100.0, 1.0), ("Status", .Some(.Health), 110.0, 0.0), ("Workloads", .Some(.Workloads), 130.0, 1.2)
+    ("Components", .None, 100.0, 1.0), ("Version", .None, 80.0, 0.0), ("Source", .None, 124.0, 0.0), ("Age", .Some(.Age), 64.0, 0.0)
+]
+
+/// How wide each column is in `w`: a share of the rest, but its least first.
+fn app_widths(w: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let held: Vec<bool> = []
+    for x in APP_COLUMNS { out.push(x.2); held.push(x.3 == 0.0) }
+    loop {
+        let (left, shares) = (w, 0.0f32)
+        for i in 0..APP_COLUMNS.len() { if held[i] { left -= APP_COLUMNS[i].2 } else { shares += APP_COLUMNS[i].3 } }
+        if shares == 0.0 { break }
+        let tight = false
+        for i in 0..APP_COLUMNS.len() { if !held[i] && left / shares * APP_COLUMNS[i].3 < APP_COLUMNS[i].2 { held[i] = true; tight = true } }
+        if tight { continue }
+        for i in 0..APP_COLUMNS.len() { if !held[i] { out[i] = left / shares * APP_COLUMNS[i].3 } }
+        break
+    }
+    out
+}
+
+fn draw_apps(a: Apps, now: i64, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = c.room.w - 32.0
+    let widths = app_widths(w)
+    v.col("applications", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        if a.list is .Some(l) && !l.notes.is_empty() { v.col("notes", ui.Box { h: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v => note_list(mut v, t, l.notes) } }
+        v.row("head", ui.Box { h: .Fixed { pt: 27.0 }, align: .Center, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            for i in 0..APP_COLUMNS.len() {
+                let (label, by, _, _) = APP_COLUMNS[i].clone()
+                v.row_ix(i, ui.Box { w: .Fixed { pt: widths[i] }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    let mark = if by is .Some(b) && a.by == b { if a.desc { " ▼" } else { " ▲" } } else { "" }
+                    let st = v.style(inked(look.SM, look.MEDIUM, t.muted))
+                    if by is .Some(b) { v.row("sort", ui.Box { w: .Hug, h: .Hug }) { mut v => v.on_click(.App { m: .Sort { by: b } }); v.describe_click_label("Sort by $label"); v.text("t", "$label$mark", st) } } else { v.text("t", label, st) }
+                }
+            }
+        }
+        look.rule(mut v, "rule", t.border, true)
+        let .Some(l) = a.list else { v.row("loading", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top: 20.0 } }) { mut v => v.text("t", "Loading…", v.style(inked(look.MD, look.REGULAR, t.muted))) }; return }
+        if a.shown.is_empty() {
+            let e = bits.empty_state(bits.EmptyInput { label: "applications", namespaces: c.selected.clone(), search: c.search.clone(), total: l.applications.len(), synced: true })
+            let actions: Vec<(str, Msg)> = if e.why == .Filter { [("Clear filter", Msg.App { m: .Reset { what: .ClearFilter } })] } else if e.why == .Namespace { [("All namespaces", Msg.App { m: .Reset { what: .AllNamespaces } })] } else { [] }
+            v.row("empty", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0 } }) { mut v =>
+                bits.empty(mut v, t, "e", .Buoy, e.title, if e.why == .Filter { e.detail } else { "Workloads appear here when they carry an app.kubernetes.io/instance or app.kubernetes.io/name label, or were installed by Helm." }, actions)
+            }
+            return
+        }
+        let row_h = apps_row_h(c)
+        look.rows(mut v, "rows", a.roll, a.shown.len(), row_h, c.room.h, { e => .App { m: .Roll { e } } }) { mut v, i => app_row(l.applications[a.shown[i]], a.selected, now, c, mut v, row_h, widths) }
+    }
+}
+
+fn app_row(x: insight.Application, selected: str, now: i64, c: front.Ctx, mut v: ui.View<Msg>, h: f32, widths: Vec<f32>) {
+    let t = c.theme
+    let on = x.key == selected
+    v.col(x.key, ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style { bg: if on { .Some(t.bg_hover) } else { .None }, hover_bg: .Some(t.bg_hover), pressed_bg: if on { .Some(t.bg_hover) } else { .None }, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(.App { m: .Pick { key: x.key.clone() } })
+        v.describe_pane_title("${x.ns}/${x.name}")
+        v.row("cells", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            let sum = workload_summary(x)
+            let cells: Vec<(str, str)> = [(x.name.clone(), x.name.clone()), (x.ns.clone(), ""), (health_name(x.health), x.reason.clone()), (sum.clone(), sum), (base.join(x.components, ", "), base.join(x.components, ", ")), (base.join(x.versions, ", "), base.join(x.versions, ", ")), (source_label(x.source), ""), (bits.age(x.created, now), "")]
+            for i in 0..cells.len() {
+                v.row_ix(i, ui.Box { w: .Fixed { pt: widths[i] }, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    look.tip(mut v, cells[i].1)
+                    if i == 2 { dot(mut v, app_color(health_look(x.health), t)) }
+                    line(mut v, "t", cells[i].0, look.BASE, if i == 0 { look.MEDIUM } else { look.REGULAR }, if i == 6 { t.muted } else { t.text }, widths[i] - if i == 2 { 34.0 } else { 20.0f32 })
+                }
+            }
+        }
+        look.rule(mut v, "rule", t.border, true)
+    }
+}
+
+/// In the table what is done or idle is grey.
+fn app_color(l: Look, t: look.Theme) -> ui.Color { if l == .Done { t.muted } else { l.color(t) } }
+
+const APP_PANEL: f32 = 420.0
+
+fn draw_app(a: Apps, c: front.Ctx, mut v: ui.View<Msg>) {
+    let .Some(x) = a.current else { return }
+    let t = c.theme
+    v.row("application", ui.Box { w: .Fixed { pt: APP_PANEL }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.bg_raised)) }) { mut v =>
+        look.rule(mut v, "edge", t.border, false)
+        v.col("in", ui.Box { h: .Fill }) { mut v =>
+            v.row("header", ui.Box { h: .Hug, min_h: 41.0, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                v.text("kind", "Application", v.style(inked(look.BASE, look.SEMIBOLD, t.muted)))
+                para(mut v, "name", "${base.single_line(x.ns)}/${base.single_line(x.name)}", look.BASE, look.SEMIBOLD, t.text)
+                v.row("close", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
+                    v.on_click(.App { m: .Close })
+                    v.describe_click_label("Close details")
+                    look.tip(mut v, "Close (Esc)")
+                    v.text("x", "✕", v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.MD, look.REGULAR, t.muted) }))
+                }
+            }
+            look.rule(mut v, "rule", t.border, true)
+            v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => app_facts(x, c, mut v, APP_PANEL - 33.0) }
+        }
+    }
+}
+
+fn app_facts(x: insight.Application, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    v.row("health", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        dot(mut v, app_color(health_look(x.health), t))
+        v.text("name", health_name(x.health), v.style(inked(look.BASE, look.BOLD, t.text)))
+        if !x.reason.is_empty() { muted(mut v, t, "reason", x.reason) }
+    }
+    gap(mut v, "g1", 12.0)
+    let facts: Vec<(str, str)> = [("Namespace", x.ns.clone()), ("Source", source_label(x.source)), ("Components", base.join(x.components, ", ")), ("Version", base.join(x.versions, ", ")), ("Managed by", base.join(x.managed_by, ", "))]
+    let facts = facts.filter({ (f: (str, str)) -> bool => !f.1.is_empty() })
+    let wide: f32 = 0.0
+    for f in facts { wide = std.num.max(wide, v.measure_text(f.0, ui.Font.sized(look.BASE, look.REGULAR)).ceil()) }
+    v.col("facts", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        for f in facts { v.row(f.0, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            v.row("k", ui.Box { w: .Fixed { pt: wide }, h: .Hug }) { mut v => v.text("t", f.0, v.style(inked(look.BASE, look.REGULAR, t.muted))) }
+            para(mut v, "v", f.1, look.BASE, look.REGULAR, t.text)
+        } }
+    }
+    if x.source == .Helm {
+        gap(mut v, "g2", 12.0)
+        v.row("release", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "open", "Open Helm release", "", look.ButtonSpec {}, .Want { w: .Release { ns: x.ns.clone(), name: x.name.clone() } }) }
+    }
+    gap(mut v, "g3", 16.0)
+    v.text("title", "WORKLOADS (${x.workloads.len()})", v.style(inked(look.SM, look.BOLD, t.muted)))
+    v.describe_heading()
+    gap(mut v, "g4", 6.0)
+    for i in 0..x.workloads.len() {
+        let y = x.workloads[i]
+        let target = workload_target(c, y.group, y.kind, y.ns, y.name)
+        v.col_at("workload", i, ui.Box { h: .Hug, style: v.style(ui.Style { hover_bg: if target.is_some() { .Some(t.bg_hover) } else { .None }, ..ui.Style.plain() }) }) { mut v =>
+            if target is .Some(k) { v.on_click(open_want(k)); look.tip(mut v, "Open ${y.kind} ${y.name}") } else { look.tip(mut v, "${y.kind} is not served by this cluster") }
+            v.describe_pane_title("${y.kind} ${y.name}")
+            v.row("cells", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                let said = if y.problem.is_empty() { y.status.name() } else { y.problem.clone() }
+                let said_w = std.num.min(160.0f32, v.measure_text(said, ui.Font.sized(look.SM, look.REGULAR)).ceil())
+                v.row("state", ui.Box { w: .Fixed { pt: 14.0 }, h: .Hug }) { mut v => dot(mut v, look_of(y.status).color(t)) }
+                v.row("kind", ui.Box { w: .Fixed { pt: 90.0 }, h: .Hug }) { mut v => line(mut v, "t", y.kind, look.BASE, look.REGULAR, t.muted, 90.0) }
+                v.row("name", ui.Box { h: .Hug }) { mut v => line(mut v, "t", y.name, look.BASE, look.REGULAR, t.text, w - 130.0 - said_w) }
+                line(mut v, "said", said, look.SM, look.REGULAR, t.muted, said_w)
+            }
+            look.rule(mut v, "rule", t.border, true)
+        }
+    }
+}

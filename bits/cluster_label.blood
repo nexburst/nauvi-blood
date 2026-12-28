@@ -1,0 +1,33 @@
+/// Which cluster something belongs to: its name, with its colour if one is set. The same everywhere.
+namespace bits
+
+/// `#rrggbb` or `#rgb`, as the settings keep a cluster's colour.
+pub fn css_color(s: str) -> Option<ui.Color> {
+    if !s.starts_with("#") || s.len() != 7 && s.len() != 4 { return .None }
+    let n: Vec<u8> = []
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { n.push(b - '0') } else if b >= 'a' && b <= 'f' { n.push(b - 'a' + 10u8) } else if b >= 'A' && b <= 'F' { n.push(b - 'A' + 10u8) } else { return .None }
+    }
+    if n.len() == 3 { return .Some(ui.Color.srgb(n[0] * 17u8, n[1] * 17u8, n[2] * 17u8, 1.0)) }
+    .Some(ui.Color.srgb(n[0] * 16u8 + n[1], n[2] * 16u8 + n[3], n[4] * 16u8 + n[5], 1.0))
+}
+
+/// The colour of a cluster, if the user gave it one.
+pub fn cluster_color(c: front.Ctx, id: str) -> Option<ui.Color> { css_color(c.settings.context(id).color) }
+
+/// The whole name of a cluster: with its id when the user gave it a name.
+pub fn cluster_full(c: front.Ctx, id: str) -> str {
+    let own = c.settings.context(id).display_name.trim().clone()
+    base.single_line(if own.is_empty() || own == id { id.clone() } else { "$own ($id)" })
+}
+
+/// `title` is what the tip says first, the whole name follows.
+pub fn cluster_label<Msg>(c: front.Ctx, mut v: ui.View<Msg>, key: str, id: str, title: str, style: ui.Style) {
+    let full = cluster_full(c, id)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        if cluster_color(c, id) is .Some(ink) { v.rect("swatch", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(ink), radius: 2.0, ..ui.Style.plain() }) }) }
+        v.text("name", c.label(id), v.style(style))
+        look.tip(mut v, if title.is_empty() { full } else if title.contains(full) { title.clone() } else { "$title\n$full" })
+    }
+}

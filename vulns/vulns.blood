@@ -1,25 +1,533 @@
-/// Image security: vulnerabilities, configuration checks, scans.
+/// Image security: the images that run with what is known of their vulnerabilities, the workloads with the settings to change, scans on
+/// this computer, and ignores. Off until the user turns it on; read when the view opens, when asked and when what is read changes, never
+/// in the background.
 namespace vulns
 
-pub struct State {}
+@derive(Eq, Copy)
+pub enum Tab { Images, Config }
 
-pub enum Msg { Nothing }
+/// What the form that ignores a vulnerability has choices for.
+@derive(Eq, Copy)
+pub enum Pick { What, Where, Until }
 
-pub enum Job { Nothing }
+pub struct Menu { of: Pick, lit: u64 = 0 }
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+pub struct State {
+    /// The view is on screen and image security is on for the cluster.
+    on: bool = false
+    tab: Tab = .Images
+    /// Unix seconds; it moves every 30 s.
+    now: i64 = 0
+    /// The settings the rows were made with.
+    set: desk.ImageSecuritySettings = desk.ImageSecuritySettings {}
+    filter: bits.FilterBox = bits.FilterBox {}
+    pics: Pics = Pics {}
+    conf: Conf = Conf {}
+    scan: Scans = Scans {}
+    form: Form = Form {}
+    /// The parts of the panel that are open.
+    open: Vec<str> = []
+    menu: Option<Menu> = .None
+}
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+/// The images.
+pub struct Pics {
+    list: Option<desk.ImageReports> = .None
+    reading: bool = false
+    error: str = ""
+    /// The namespaces `list` is of.
+    of: Vec<str> = []
+    /// Every row, and which of them the filter leaves.
+    rows: Vec<ImageRow> = []
+    shown: Vec<u64> = []
+    roll: look.Roll = look.Roll {}
+    /// The panel: the row's key, its findings, or why there are none.
+    pick: str = ""
+    detail: Option<images.ImageDetail> = .None
+    detail_error: str = ""
+    /// The findings are read again with the next list.
+    renew: bool = false
+    /// The first list since the view opened may open the image the filter names: another view led here.
+    led: bool = false
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+/// The workloads.
+pub struct Conf {
+    list: Option<desk.ConfigReports> = .None
+    reading: bool = false
+    error: str = ""
+    of: Vec<str> = []
+    rows: Vec<ConfigRow> = []
+    shown: Vec<u64> = []
+    roll: look.Roll = look.Roll {}
+    pick: str = ""
+    detail: Option<images.ConfigDetail> = .None
+    detail_error: str = ""
+}
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+/// An image to scan.
+@derive(Eq)
+pub struct Aim { image: str, digest: str }
 
+fn Aim.of(r: images.ImageVulns) -> Aim { Aim { image: r.image.clone(), digest: r.digest.clone() } }
 
-pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn Aim.key(a: Aim) -> str { "${a.image}@${a.digest}" }
 
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+/// The scans the user started: one at a time.
+pub struct Scans {
+    now: Option<Aim> = .None
+    /// The ones after it, and how far "Scan all" is.
+    next: Vec<Aim> = []
+    done: u64 = 0
+    total: u64 = 0
+    errors: Vec<(Aim, str)> = []
+    /// Counts the lists that were dropped: a scan from before does not change the one after.
+    gen: u64 = 0
+}
 
-pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub struct Form { id: str = "", scope: images.IgnoreScope = .Image, days: i64 = 90, reason: ui.TextField = ui.TextField {} }
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub enum Msg {
+    Want { w: front.Want }
+    TurnOn
+    Show { tab: Tab }
+    Again
+    Images { list: desk.ImageReports }
+    NoImages { error: str }
+    Found { d: images.ImageDetail }
+    NotFound { error: str }
+    Configs { list: desk.ConfigReports }
+    NoConfigs { error: str }
+    Checks { d: images.ConfigDetail }
+    NoChecks { error: str }
+    Roll { e: look.Rolled }
+    Pick { key: str }
+    Close
+    Fold { key: str }
+    ScanAll
+    ScanOne
+    StopScan
+    Scanned { gen: u64, d: images.ImageDetail }
+    NotScanned { gen: u64, error: str }
+    Menu { of: Pick }
+    Step { by: i64 }
+    Choose { i: u64 }
+    Shut
+    Reason { change: ui.FieldChange }
+    Ignore
+    /// Ends an ignore.
+    Count { rule: images.IgnoreRule }
+}
+
+pub enum Job {
+    Images { kinds: Vec<res.ResourceKind>, of: Vec<str>, again: bool }
+    Image { kinds: Vec<res.ResourceKind>, of: Vec<str>, aim: Aim }
+    Configs { kinds: Vec<res.ResourceKind>, of: Vec<str>, again: bool }
+    Config { kinds: Vec<res.ResourceKind>, of: Vec<str>, target: images.ConfigTarget }
+    Scan { kinds: Vec<res.ResourceKind>, of: Vec<str>, aim: Aim, again: bool, gen: u64 }
+}
+
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    say(match move job {
+        .Images { kinds, of, again } => match move (try list(kinds, of, again, d, at)) { .Ok(list) => Msg.Images { list }, .Err(e) => .NoImages { error: res.describe_error(e) } }
+        .Image { kinds, of, aim } => match move (try d.image_detail(at.place, kinds, of, aim.image, aim.digest)) { .Ok(x) => Msg.Found { d: x }, .Err(e) => .NotFound { error: res.describe_error(e) } }
+        .Configs { kinds, of, again } => match move (try configs(kinds, of, again, d, at)) { .Ok(list) => Msg.Configs { list }, .Err(e) => .NoConfigs { error: res.describe_error(e) } }
+        .Config { kinds, of, target } => match move (try d.config_detail(at.place, kinds, of, target)) { .Ok(x) => Msg.Checks { d: x }, .Err(e) => .NoChecks { error: res.describe_error(e) } }
+        .Scan { kinds, of, aim, again, gen } => match move (try d.scan_image(at.place, kinds, of, aim.image, aim.digest, again)) { .Ok(x) => Msg.Scanned { gen, d: x }, .Err(e) => .NotScanned { gen, error: res.describe_error(e) } }
+    })
+}
+
+fn list(kinds: Vec<res.ResourceKind>, of: Vec<str>, again: bool, d: desk.Desk, at: front.At) -> desk.ImageReports needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    d.image_listing(at.place, mut c, kinds, of, again)?
+}
+
+fn configs(kinds: Vec<res.ResourceKind>, of: Vec<str>, again: bool, d: desk.Desk, at: front.At) -> desk.ConfigReports needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    d.config_listing(at.place, mut c, kinds, of, again)?
+}
+
+// ---- What happens ----
+
+const CANCELLED: str = "The scan was cancelled."
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Want { w } => out.want(move w)
+        .TurnOn => {
+            let own = c.settings.context(c.cluster)
+            own.image_security = .On
+            out.want(.Settings { patch: desk.SettingsPatch { contexts: [(c.cluster.clone(), own)], ..desk.SettingsPatch {} } })
+        }
+        .Show { tab } => if tab != s.tab {
+            shut(mut s, mut out)
+            s.tab = tab
+            load(mut s, false, c, mut out)
+        }
+        .Again => load(mut s, true, c, mut out)
+        .Images { list } => arrived(mut s, list, c, mut out)
+        .NoImages { error } => {
+            s.pics = Pics { error, ..Pics {} }
+            count(s, c, mut out)
+        }
+        .Found { d } => {
+            // Kubescape's summaries know no fixes and no ignores; the full report does, and the row takes them.
+            if d.image.source == .Kubescape { patch(mut s, d.image) }
+            s.pics.detail = .Some(d)
+            s.pics.detail_error = ""
+        }
+        .NotFound { error } => s.pics.detail_error = error
+        .Configs { list } => {
+            let same = s.conf.of == c.selected
+            s.conf.reading = false
+            s.conf.error = ""
+            s.conf.list = .Some(list)
+            s.conf.of = c.selected.clone()
+            remake(mut s, c, mut out)
+            out.want(.Changed)
+            let pick = s.conf.pick.clone()
+            if !same || !s.conf.rows.any({ r => r.key == pick }) { if s.tab == .Config { shut(mut s, mut out) } } else { ask(mut s, c, mut out) }
+        }
+        .NoConfigs { error } => {
+            s.conf = Conf { error, ..Conf {} }
+            count(s, c, mut out)
+        }
+        .Checks { d } => { s.conf.detail = .Some(d); s.conf.detail_error = "" }
+        .NoChecks { error } => s.conf.detail_error = error
+        .Roll { e } => { let _ = if s.tab == .Images { s.pics.roll.on(e, s.pics.shown.len(), row_height(c)) } else { s.conf.roll.on(e, s.conf.shown.len(), row_height(c)) } }
+        .Pick { key } => pick(mut s, key, c, mut out)
+        .Close => shut(mut s, mut out)
+        .Fold { key } => if s.open.find_index({ x => x == key }) is .Some(i) { let _ = try s.open.remove(i) } else { s.open.push(key) }
+        .ScanAll => if s.scan.now.is_none() {
+            let all = to_scan(s.pics.rows)
+            if all.is_empty() { return }
+            s.scan = Scans { total: all.len(), next: all, gen: s.scan.gen, ..Scans {} }
+            next(mut s, c, mut out)
+        }
+        .ScanOne => if s.scan.now.is_none() && s.picked() is .Some(r) {
+            if !scannable(r.row) { return }
+            s.scan.total = 0
+            s.scan.done = 0
+            scan(mut s, Aim.of(r.row), r.row.scanned && r.row.source == .LocalScanner, c, mut out)
+        }
+        .StopScan => stop_scan(mut s, mut out)
+        .Scanned { gen, d } => {
+            let old = gen != s.scan.gen
+            if !old {
+                let aim = Aim.of(d.image)
+                s.scan.errors = s.scan.errors.filter({ x => x.0 != aim })
+                if s.pics.pick == aim.key() {
+                    out.stop("image")
+                    s.pics.detail = .Some(d.clone())
+                    s.pics.detail_error = ""
+                }
+                patch(mut s, d.image)
+                count(s, c, mut out)
+            }
+            after_scan(mut s, old, c, mut out)
+        }
+        .NotScanned { gen, error } => {
+            let old = gen != s.scan.gen
+            if !old { fault(mut s, error) }
+            after_scan(mut s, old, c, mut out)
+        }
+        .Menu { of } => {
+            let list = s.choices(of, c)
+            if list.is_empty() { return }
+            s.menu = .Some(Menu { of, lit: s.chosen(of, c) })
+            out.want(.Watch { part: "vulns", ids: [pick_id(of)] })
+        }
+        .Step { by } => if s.menu is .Some(m) {
+            let i = m.lit.to_i64() + by
+            if i >= 0 && i < s.choices(m.of, c).len().to_i64() { s.menu = .Some(Menu { of: m.of, lit: i.to_u64() }) }
+        }
+        .Choose { i } => if s.menu is .Some(m) {
+            let of = m.of
+            match of {
+                .What => { let all = s.ids(); if i < all.len() { s.form.id = all[i].clone() } }
+                .Where => { let all = s.scopes(c); if i < all.len() { s.form.scope = all[i].0 } }
+                .Until => if i < EXPIRIES.len() { s.form.days = EXPIRIES[i].0 }
+            }
+            shut_menu(mut s, mut out)
+            out.focus = .Some(pick_id(of))
+        }
+        .Shut => if s.menu is .Some(m) {
+            out.focus = .Some(pick_id(m.of))
+            shut_menu(mut s, mut out)
+        }
+        .Reason { change } => {
+            let _ = s.form.reason.apply_change(change)
+            let n: u64 = 0
+            for (i, _) in s.form.reason.value.char_indices() {
+                if n == images.MAX_REASON { let kept = s.form.reason.value[..i].clone(); s.form.reason.set(kept); break }
+                n += 1
+            }
+        }
+        .Ignore => ignore(mut s, c, mut out)
+        .Count { rule } => keep(c.settings.image_security.ignores.filter({ r => !r.same_target(rule) }), c, mut out)
+    }
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Cluster => {
+            // What is known of one cluster never shows for the next. Its scan ended with its streams.
+            s = State { tab: s.tab, scan: Scans { gen: s.scan.gen + 1, ..Scans {} }, ..State {} }
+            enter(mut s, c, mut out)
+        }
+        .View => enter(mut s, c, mut out)
+        .Settings => settings(mut s, c, mut out)
+        .Refresh => if s.on { load(mut s, true, c, mut out) }
+        .Namespaces => if s.on { load(mut s, false, c, mut out) }
+        // The kinds say which reports the cluster has.
+        .Kinds => if s.on && (s.pics.list.is_none() || s.pics.list is .Some(l) && l.list.state == .NoOperator) { load(mut s, true, c, mut out) }
+        .Search => if s.on { rematch(mut s, c, mut out) }
+        .Tick => if s.on && c.now_ms / 1000 - s.now >= 30 { s.now = c.now_ms / 1000 }
+        .Gone { cluster } => if cluster == c.cluster { stop_scan(mut s, mut out) }
+        _ => ()
+    }
+}
+
+/// The view opened or closed, or image security was turned on or off.
+fn enter(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let on = c.view == front.SECURITY && c.settings.image_security_enabled(c.cluster)
+    if on == s.on { if !on && c.view == front.SECURITY { count(s, c, mut out) }; return }
+    s.on = on
+    s.set = c.settings.image_security.clone()
+    forget(mut s, mut out)
+    if !on { count(s, c, mut out); return }
+    s.pics.led = true
+    load(mut s, false, c, mut out)
+}
+
+/// Drops the lists. A scan goes on and is kept, but changes no list that follows.
+fn forget(mut s: State, mut out: front.Out<Msg, Job>) {
+    shut(mut s, mut out)
+    for x in ["images", "configs"] { out.stop(x) }
+    s.pics = Pics {}
+    s.conf = Conf {}
+    s.scan.gen += 1
+    s.scan.next = []
+    if s.scan.now.is_none() { s.scan.errors = [] }
+}
+
+fn settings(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let (was, now) = (s.set.clone(), c.settings.image_security.clone())
+    enter(mut s, c, mut out)
+    if !s.on || was == now { return }
+    s.set = now.clone()
+    if was.source != now.source || was.scanner != now.scanner {
+        forget(mut s, mut out)
+        load(mut s, false, c, mut out)
+        return
+    }
+    remake(mut s, c, mut out)
+    let ignored = was.ignores != now.ignores || was.ignore_file != now.ignore_file || was.kev_download != now.kev_download
+    if ignored && s.tab == .Images { s.pics.renew = true; load(mut s, false, c, mut out) }
+    else if s.tab == .Images && (was.min_severity != now.min_severity || was.only_fixable != now.only_fixable) { ask(mut s, c, mut out) }
+}
+
+/// Reads the list of the tab; `again`: also when one was read a moment ago.
+fn load(mut s: State, again: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.now = c.now_ms / 1000
+    rematch(mut s, c, mut out)
+    if !c.kinds_loaded { return }
+    if s.tab == .Images {
+        s.pics.reading = true
+        s.pics.renew = s.pics.renew || again
+        out.stream("images", .Images { kinds: c.kinds.clone(), of: c.selected.clone(), again })
+    } else if s.set.source.uses_cluster() {
+        s.conf.reading = true
+        out.stream("configs", .Configs { kinds: c.kinds.clone(), of: c.selected.clone(), again })
+    }
+}
+
+fn arrived(mut s: State, list: desk.ImageReports, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let same = s.pics.of == c.selected
+    let (led, renew) = (s.pics.led, s.pics.renew)
+    s.pics.list = .Some(list.clone())
+    s.pics.of = c.selected.clone()
+    s.pics.reading = false
+    s.pics.error = ""
+    s.pics.led = false
+    s.pics.renew = false
+    s.now = c.now_ms / 1000
+    remake(mut s, c, mut out)
+    out.want(.Changed)
+    if s.tab != .Images { return }
+    let named = c.search.trim()
+    if led && s.pics.rows.find({ r => r.row.image == named }) is .Some(r) { pick(mut s, r.key, c, mut out); return }
+    let now = s.pics.pick.clone()
+    // Other namespaces: the panel was about another list.
+    if !same || !s.pics.rows.any({ r => r.key == now }) { shut(mut s, mut out) } else if renew { ask(mut s, c, mut out) }
+}
+
+/// The rows again, after the lists or the settings changed.
+fn remake(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.pics.rows = if s.pics.list is .Some(l) { image_rows(l.list.images, s.set) } else { [] }
+    s.conf.rows = if s.conf.list is .Some(l) { config_rows(l.list.workloads, s.set) } else { [] }
+    rematch(mut s, c, mut out)
+}
+
+/// Puts a row in the place of the one of the same image.
+fn patch(mut s: State, row: images.ImageVulns) {
+    let .Some(l) = s.pics.list.clone() else { return }
+    let key = image_key(row)
+    let .Some(i) = l.list.images.find_index({ r => image_key(r) == key }) else { return }
+    l.list.images[i] = row.clone()
+    s.pics.rows = image_rows(l.list.images, s.set)
+    s.pics.list = .Some(l)
+    s.pics.shown = matching(s.pics.rows.map({ r => r.hay() }), s.filter.now)
+}
+
+fn matching(hay: Vec<str>, f: bits.Filter) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..hay.len() { if f.hit(hay[i]) { out.push(i) } }
+    out
+}
+
+/// What the filter leaves, and the count of it in the footer.
+fn rematch(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let _ = s.filter.set(c)
+    s.pics.shown = matching(s.pics.rows.map({ r => r.hay() }), s.filter.now)
+    s.conf.shown = matching(s.conf.rows.map({ r => r.key.clone() }), s.filter.now)
+    count(s, c, mut out)
+}
+
+fn count(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let text = if !s.on { "" } else if s.tab == .Images {
+        if s.pics.list is .Some(l) && l.list.state == .Ok { "${s.pics.shown.len()} of ${s.pics.rows.len()} images" } else { "" }
+    } else if s.conf.list is .Some(l) && l.list.state == .Ok { "${s.conf.shown.len()} of ${s.conf.rows.len()} workloads" } else { "" }
+    if (s.on || c.view == front.SECURITY) && text != c.count { out.want(.Count { text }) }
+}
+
+// ---- The panel ----
+
+/// The row the panel is about.
+fn State.picked(s: State) -> Option<ImageRow> { if s.tab == .Images && !s.pics.pick.is_empty() { s.pics.rows.find({ r => r.key == s.pics.pick }).map({ move r => r.clone() }) } else { .None } }
+
+fn State.picked_config(s: State) -> Option<ConfigRow> { if s.tab == .Config && !s.conf.pick.is_empty() { s.conf.rows.find({ r => r.key == s.conf.pick }).map({ move r => r.clone() }) } else { .None } }
+
+fn shut(mut s: State, mut out: front.Out<Msg, Job>) {
+    for x in ["image", "config"] { out.stop(x) }
+    s.pics.pick = ""
+    s.pics.detail = .None
+    s.pics.detail_error = ""
+    s.conf.pick = ""
+    s.conf.detail = .None
+    s.conf.detail_error = ""
+    s.open = []
+    s.form = Form {}
+    shut_menu(mut s, mut out)
+}
+
+fn pick(mut s: State, key: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    shut(mut s, mut out)
+    if s.tab == .Images { s.pics.pick = key.clone() } else { s.conf.pick = key.clone() }
+    ask(mut s, c, mut out)
+}
+
+/// Reads what the panel shows.
+fn ask(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.picked() is .Some(r) { if r.row.scanned { out.stream("image", .Image { kinds: c.kinds.clone(), of: s.pics.of.clone(), aim: Aim.of(r.row) }) } }
+    if s.picked_config() is .Some(r) { out.stream("config", .Config { kinds: c.kinds.clone(), of: s.conf.of.clone(), target: r.row.target.clone() }) }
+}
+
+pub fn key(mut s: State, k: front.Command, _ix: u64, _c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    if !s.on || k != .Escape || (s.menu.is_none() && s.picked().is_none() && s.picked_config().is_none()) { return false }
+    if s.menu.is_some() { shut_menu(mut s, mut out) } else { shut(mut s, mut out) }
+    true
+}
+
+// ---- Scans ----
+
+fn scan(mut s: State, aim: Aim, again: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.scan.now = .Some(aim.clone())
+    out.stream("scan", .Scan { kinds: c.kinds.clone(), of: s.pics.of.clone(), aim: aim.clone(), again, gen: s.scan.gen })
+}
+
+fn next(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.scan.next.is_empty() { s.scan.now = .None; s.scan.total = 0; return }
+    let aim = s.scan.next[0].clone()
+    let _ = try s.scan.next.remove(0)
+    scan(mut s, aim, false, c, mut out)
+}
+
+fn after_scan(mut s: State, old: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.scan.done += 1
+    next(mut s, c, mut out)
+    // It is kept now: the list that came in between takes it.
+    if old && s.on && s.tab == .Images { load(mut s, false, c, mut out) }
+}
+
+fn fault(mut s: State, error: str) {
+    let .Some(aim) = s.scan.now.clone() else { return }
+    s.scan.errors = s.scan.errors.filter({ x => x.0 != aim })
+    s.scan.errors.push((aim, error.clone()))
+}
+
+fn stop_scan(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.scan.now.is_none() { return }
+    out.stop("scan")
+    fault(mut s, CANCELLED)
+    s.scan.now = .None
+    s.scan.next = []
+    s.scan.total = 0
+}
+
+// ---- Ignores ----
+
+/// What the image has, each once.
+fn State.ids(s: State) -> Vec<str> { if s.pics.detail is .Some(d) { once(d.vulnerabilities.map({ v => v.id.clone() })) } else { [] } }
+
+fn State.scopes(s: State, c: front.Ctx) -> Vec<(images.IgnoreScope, str)> { if s.pics.detail is .Some(d) { scope_choices(d.image, c.cluster) } else { [] } }
+
+fn State.choices(s: State, of: Pick, c: front.Ctx) -> Vec<str> {
+    match of { .What => s.ids(), .Where => s.scopes(c).map({ x => x.1.clone() }), .Until => EXPIRIES.to_vec().map({ x => x.1.clone() }) }
+}
+
+fn State.chosen(s: State, of: Pick, c: front.Ctx) -> u64 {
+    match of {
+        .What => s.ids().find_index({ x => x == s.form.id })
+        .Where => s.scopes(c).find_index({ x => x.0 == s.form.scope })
+        .Until => EXPIRIES.to_vec().find_index({ x => x.0 == s.form.days })
+    } ?? 0
+}
+
+fn State.can_ignore(s: State) -> bool { !s.ids().is_empty() && !s.form.reason.value.trim().is_empty() }
+
+fn ignore(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(d) = s.pics.detail.clone() else { return }
+    if !s.can_ignore() { return }
+    let made = make_rule(s.ids()[s.chosen(.What, c)], s.scopes(c)[s.chosen(.Where, c)].0, d.image, s.form.reason.value, s.form.days, c.cluster, c.now_ms / 1000)
+    match move (try made.checked()) {
+        .Err(e) => out.want(.Notice { level: .Error, text: e.message(), actions: [] })
+        .Ok(rule) => {
+            // It takes the place of one about the same thing.
+            let all = c.settings.image_security.ignores.filter({ r => !r.same_target(rule) })
+            all.push(rule)
+            keep(all, c, mut out)
+            s.form.reason.set("")
+            s.form.id = ""
+        }
+    }
+}
+
+fn keep(rules: Vec<images.IgnoreRule>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let sec = c.settings.image_security.clone()
+    sec.ignores = rules.clone()
+    out.want(.Settings { patch: desk.SettingsPatch { image_security: .Some(sec), ..desk.SettingsPatch {} } })
+}
+
+fn pick_id(of: Pick) -> ui.Id {
+    let form = front.root().child("page").child("main").child("part").child("vulns").child("panel").child("in").child("body").child("all").child("form")
+    match of { .What => form.child("one").child("what").child("pick"), .Where => form.child("one").child("where").child("pick"), .Until => form.child("until").child("pick") }
+}
+
+fn shut_menu(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.menu.is_none() { return }
+    s.menu = .None
+    out.want(.Watch { part: "vulns", ids: [] })
+}

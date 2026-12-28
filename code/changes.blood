@@ -1,0 +1,236 @@
+/// The review of an edit: what changed, in one text or side by side. Read only, with long unchanged parts put away.
+namespace code
+
+pub struct Diff {
+    a: Text = Text {}
+    b: Text = Text {}
+    lex_a: Vec<Lex> = []
+    lex_b: Vec<Lex> = []
+    chunks: Vec<Chunk> = []
+    split: bool = false
+    /// The unchanged lines put away: from which line of the first text and of the second, and how many.
+    away: Vec<(u64, u64, u64)> = []
+    y: f32 = 0.0
+    /// The bar the pointer is on.
+    over: Option<u64> = .None
+}
+
+pub enum DiffMsg { Roll { y: f32 }, Over { bar: Option<u64> }, Open { bar: u64 } }
+
+/// How many unchanged lines stay beside a change, and how many there must be to put away.
+const AWAY_BESIDE: u64 = 3
+const AWAY_LEAST: u64 = 6
+
+pub fn Diff.of(a: str, b: str, split: bool) -> Diff {
+    let (a, b) = (Text.of(a), Text.of(b))
+    let d = Diff { lex_a: lex_all(a), lex_b: lex_all(b), chunks: chunks(a, b), a, b }
+    d.lay(split)
+    d
+}
+
+/// In one text or side by side; what was opened is put away again.
+pub fn Diff.lay(mut d: Diff, split: bool) {
+    d.split = split
+    d.y = 0.0
+    d.over = .None
+    d.away = []
+    let n = d.chunks.len()
+    for i in 0..=n {
+        let (a, b): (u64, u64) = if i > 0 { (d.chunks[i - 1].a1 + AWAY_BESIDE, d.chunks[i - 1].b1 + AWAY_BESIDE) } else { (0, 0) }
+        let to = if i < n { d.chunks[i].b0 } else { d.b.lines() + AWAY_BESIDE }
+        if to >= b + AWAY_BESIDE + AWAY_LEAST { d.away.push((a, b, to - AWAY_BESIDE - b)) }
+    }
+}
+
+pub fn Diff.on(mut d: Diff, m: DiffMsg) {
+    match m {
+        .Roll { y } => d.y = y
+        .Over { bar } => d.over = bar
+        .Open { bar } => if bar < d.away.len() { let _ = try d.away.remove(bar); d.over = .None }
+    }
+}
+
+/// A line of the first text or the second, or the bar in place of unchanged lines, at its height.
+@derive(Copy)
+struct Piece { y: f32, h: f32, right: bool, what: What }
+
+@derive(Copy)
+enum What {
+    Line { first: bool, line: u64, chunk: Option<u64> }
+    Bar { i: u64 }
+}
+
+/// Where everything is, given the columns a line has and the height of one; how high it is altogether.
+fn Diff.pieces(d: Diff, cols: u64, lh: f32) -> (Vec<Piece>, f32) {
+    let out: Vec<Piece> = []
+    let y: f32 = 4.0
+    let (a, b): (u64, u64) = (0, 0)
+    let bar: u64 = 0
+    for i in 0..=d.chunks.len() {
+        let end = if i < d.chunks.len() { d.chunks[i].b0 } else { d.b.lines() }
+        while b < end {
+            if bar < d.away.len() && d.away[bar].1 == b {
+                let h = lh + 12.0
+                out.push(Piece { y, h, right: false, what: .Bar { i: bar } })
+                y += h
+                a += d.away[bar].2
+                b += d.away[bar].2
+                bar += 1
+                continue
+            }
+            let h = d.b.breaks(b, cols).len().to_f32() * lh
+            if d.split { out.push(Piece { y, h, right: false, what: .Line { first: true, line: a, chunk: .None } }) }
+            out.push(Piece { y, h, right: d.split, what: .Line { first: false, line: b, chunk: .None } })
+            y += h
+            a += 1
+            b += 1
+        }
+        if i == d.chunks.len() { break }
+        let k = d.chunks[i]
+        let left = y
+        for l in k.a0..k.a1 {
+            let h = d.a.breaks(l, cols).len().to_f32() * lh
+            out.push(Piece { y: left, h, right: false, what: .Line { first: true, line: l, chunk: .Some(i) } })
+            left += h
+        }
+        let right = if d.split { y } else { left }
+        for l in k.b0..k.b1 {
+            let h = d.b.breaks(l, cols).len().to_f32() * lh
+            out.push(Piece { y: right, h, right: d.split, what: .Line { first: false, line: l, chunk: .Some(i) } })
+            right += h
+        }
+        y = std.num.max(left, right)
+        a = k.a1
+        b = k.b1
+    }
+    (out, y + 4.0)
+}
+
+/// Where the rows of a line start when it is wrapped: after a space, a `/` or a `-` if it can be, else anywhere.
+fn Text.breaks(t: Text, line: u64, cols: u64) -> Vec<u64> {
+    let (from, to) = (t.from(line), t.to(line))
+    let out: Vec<u64> = [from]
+    if to - from <= cols { return out }
+    let (i, col): (u64, u64) = (from, 0)
+    let good = from
+    while i < to {
+        let end = t.s.cluster_in(i, to).end
+        let next = columns(t.s, i, end, col, 2)
+        if next > cols && i > out[out.len() - 1] {
+            let cut = if good > out[out.len() - 1] { good } else { i }
+            out.push(cut)
+            col = columns(t.s, cut, i, 0, 2)
+            next = columns(t.s, i, end, col, 2)
+        }
+        col = next
+        let c = t.s.byte(i)
+        let after: u8 = if end < to { t.s.byte(end) } else { 0 }
+        if c == 32 || c == 9 || c == 45 && i > from && !text_blank(t.s.byte(i - 1)) && !std.text.is_ascii_digit(after) || c == 47 && !std.text.is_ascii_digit(after) || c >= 0xe2 && t.s.scalar_at(i) >= 0x2e80 { good = end }
+        i = end
+    }
+    out
+}
+
+/// The changes, `w` by `h`; `name` is what a screen reader calls them.
+pub fn draw_diff(d: Diff, c: front.Ctx, mut v: ui.View<DiffMsg>, key: str, name: str, w: f32, h: f32) {
+    let t = c.theme
+    let size = c.settings.editor_font_size.to_f32()
+    let font = ui.Font.sized(size, ui.FACE_MONO)
+    let cw = v.measure_text("0000000000", font) / 10.0
+    let lh = size * 1.5
+    let half = if d.split { w / 2.0 } else { w }
+    let cols = std.num.max((half - 12.0) / cw, 1.0f32).to_u64()
+    let (all, tall) = d.pieces(cols, lh)
+    let most = std.num.max(tall - h, 0.0f32)
+    let top = if d.y > most { most } else { d.y }
+    v.stack(key, ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(t.code_bg), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title(name)
+        for side in 0..(if d.split { 2u64 } else { 1u64 }) {
+            let x = side.to_f32() * half
+            v.row("side$side", ui.Box { h: .Fixed { pt: h }, pad: ui.Insets { left: x } }) { mut v =>
+                v.stack("ink", ui.Box { w: .Fixed { pt: half }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                    let end = if d.split && tall - top < h { tall - top } else { h }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(3.0, 0.0, 1.0, end), fill: t.border })
+                    let p = Pen { t, font, cw, lh, x: 0.0, gutter: 4.0, bg: t.code_bg, wide: half, tab: 2, plain: false }
+                    for z in all {
+                        if z.y + z.h < top || z.y > top + h { continue }
+                        match z.what {
+                            .Line { first, line, chunk } => if z.right == (side == 1) { d.paint_line(p, mut v, z, z.y - top, first, line, chunk, cols) }
+                            .Bar { i } => {
+                                let y = z.y - top
+                                let ink = if d.over == .Some(i) { t.text } else { t.muted }
+                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, y, half, z.h), fill: t.bg_hover })
+                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, y, half, 1.0), fill: t.border })
+                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, y + z.h - 1.0, half, 1.0), fill: t.border })
+                                p.write(mut v, "${d.away[i].2} unchanged lines", 29.0, y + 6.0, ink, font)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.canvas_static("signs", ui.Size { w, h }) { mut k =>
+            for z in all {
+                if z.what is .Bar { i } && z.y + z.h >= top && z.y <= top + h {
+                    let ink = if d.over == .Some(i) { t.text } else { t.muted }
+                    let wide = "${d.away[i].2} unchanged lines".len().to_f32() * cw
+                    for x in [0.0f32, half] {
+                        if x > 0.0 && !d.split { continue }
+                        for at in [x + 14.0, x + 39.0 + wide] { look.icon_paint(mut k, .ChevronDown, at - 3.5, z.y - top + z.h / 2.0 - 6.0, 12.0, ink, false) }
+                    }
+                }
+            }
+        }
+        v.on_input({ move e => match e.kind {
+            .Wheel { dy, .. } => {
+                let y = std.num.max(std.num.min(top + dy, most), 0.0f32)
+                if y == top { .Pass } else { .Send(.Roll { y }) }
+            }
+            .Move | .Leave => {
+                let bar: Option<u64> = if e.kind is .Move { bar_at(all, e.y + top) } else { .None }
+                if bar == d.over { .Pass } else { .Send(.Over { bar }) }
+            }
+            .Down { button, .. } => if button is .Left && bar_at(all, e.y + top) is .Some(bar) { .Send(.Open { bar }) } else { .Pass }
+            _ => .Pass
+        } })
+    }
+}
+
+fn bar_at(all: Vec<Piece>, y: f32) -> Option<u64> {
+    for z in all { if z.what is .Bar { i } && y >= z.y && y < z.y + z.h { return .Some(i) } }
+    .None
+}
+
+fn lost() -> ui.Color { ui.Color.srgb(229u8, 72u8, 77u8, 1.0) }
+
+fn Diff.paint_line<M>(d: Diff, p: Pen, mut v: ui.View<M>, z: Piece, y: f32, first: bool, line: u64, chunk: Option<u64>, cols: u64) {
+    let t = if first { d.a } else { d.b }
+    let lex = if first { d.lex_a } else { d.lex_b }
+    // Lines taken out are red in one text; side by side both have a line under what changed.
+    let red = first && !d.split
+    let bg = p.bg
+    if chunk is .Some(_) {
+        bg = if red { look.mix(lost(), 0.12, p.bg) } else if first { look.mix(ui.Color.srgb(160u8, 128u8, 100u8, 1.0), 0.08, p.bg) } else { look.mix(ui.Color.srgb(100u8, 160u8, 128u8, 1.0), 0.08, p.bg) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, y, p.wide - 4.0, z.h), fill: bg })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, y, 2.0, z.h), fill: if first { ui.Color.srgb(238u8, 68u8, 51u8, 1.0) } else { ui.Color.srgb(34u8, 187u8, 34u8, 1.0) } })
+    }
+    let rows = t.breaks(line, cols)
+    for r in 0..rows.len() {
+        let (from, to) = (rows[r], if r + 1 < rows.len() { rows[r + 1] } else { t.to(line) })
+        let top = y + r.to_f32() * p.lh
+        if chunk is .Some(k) {
+            for e in d.chunks[k].edits {
+                let (a, b) = if first { (e.from_a, e.to_a) } else { (e.from_b, e.to_b) }
+                if a < from { a = from }
+                if b > to { b = to }
+                if a >= b { continue }
+                let x0 = columns(t.s, from, a, 0, p.tab)
+                let at = ui.Rect.new(10.0 + x0.to_f32() * p.cw, top + 2.0, (columns(t.s, a, b, x0, p.tab) - x0).to_f32() * p.cw, p.lh - 4.0)
+                let mark = if red { ui.PaintRect { at, fill: look.mix(lost(), 0.35, bg) } }
+                    else { ui.PaintRect { at: ui.Rect.new(at.x, at.y + at.h - 2.0, at.w, 2.0), fill: if first { look.mix(ui.Color.srgb(238u8, 68u8, 51u8, 1.0), 0.4, bg) } else { look.mix(ui.Color.srgb(34u8, 187u8, 34u8, 1.0), 0.667, bg) } } }
+                let _ = v.paint_rect(mark)
+            }
+        }
+        let _ = write_part(p, mut v, t, lex, from, to, 0, top, 10.0)
+    }
+}

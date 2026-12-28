@@ -1,0 +1,194 @@
+/// How the install and upgrade dialog looks.
+namespace packs
+
+fn dep(move m: DepMsg) -> Msg { .Dep { m } }
+
+fn draw_deploy(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let b = s.dep
+    let w = std.num.min(860.0, c.w - 32.0)
+    let h = std.num.min(if b.way == .Addon { 740.0 } else { 720.0 }, c.h - 48.0)
+    let close = dep(.Close)
+    let compact = b.step == .Done
+    // The frame, the head and the buttons, with the gaps between.
+    let left = h - 34.0 - 17.0 - 8.0 - 12.0 - BTN_H
+    let inner = w - 42.0
+    for (e, size) in [(s.missing.clone(), look.SM), (b.error.clone(), look.BASE)] { if !e.is_empty() { left -= tall(mut v, base.multi_line(e), size, inner) + 8.0 } }
+    frame(mut v, t, "deploy", b.title(), w, if compact { .Hug } else { .Fixed { pt: h } }, 8.0, ui.Insets.xy(21.0, 17.0), if s.menu.is_some() { .Shut } else { close.clone() }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 17.0 }, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            line(mut v, "title", b.title(), look.MD, look.BOLD, t.text, inner - 280.0)
+            v.describe_heading()
+            v.row("steps", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                let names = ["1 Values", if b.way == .Addon { "2 Dry run and confirm" } else { "2 Dry run" }, if b.way == .Upgrade { "3 Upgraded" } else { "3 Installed" }]
+                let at: u64 = match b.step { .Form => 0, .Preview => 1, .Done => 2 }
+                for i in 0u64..3 {
+                    if i > 0 { v.text("sep$i", "›", v.style(inked(look.SM, look.REGULAR, t.muted))) }
+                    v.text("step$i", names[i], v.style(inked(look.SM, if i == at { look.SEMIBOLD } else { look.REGULAR }, if i == at { t.text } else { t.muted })))
+                }
+            }
+        }
+        match b.step {
+            .Form => deploy_form(s, c, mut v, inner, left)
+            .Preview => deploy_preview(b, c, mut v, inner, left)
+            .Done => deploy_done(b, t, mut v, inner)
+        }
+        wrong(mut v, t, "missing", s.missing, look.SM, inner)
+        wrong(mut v, t, "error", b.error, look.BASE, inner)
+        let list: Vec<Press> = match b.step {
+            .Form => [Press { key: "cancel", label: "Cancel", disabled: b.busy, msg: close.clone() }, Press { key: "preview", label: if b.busy { "Rendering…" } else { "Dry run" }, kind: .Primary, disabled: !can_preview(s), tip: b.denied.clone(), msg: dep(.Preview) }]
+            .Preview => [
+                Press { key: "back", label: "Back", disabled: b.busy, msg: dep(.Back) }, Press { key: "cancel", label: "Cancel", disabled: b.busy, msg: close.clone() }
+                Press { key: "confirm", label: if b.way == .Upgrade { if b.busy { "Upgrading…" } else { "Upgrade" } } else if b.busy { "Installing…" } else { "Install" }, kind: .Primary, disabled: b.busy, msg: dep(.Confirm) }
+            ]
+            .Done => if b.way == .Upgrade { [Press { key: "close", label: "Close", kind: .Primary, msg: close.clone() }] } else { [Press { key: "open", label: "Open release", msg: dep(.OpenRelease) }, Press { key: "close", label: "Close", kind: .Primary, msg: close.clone() }] }
+        }
+        buttons(mut v, t, 4.0, list)
+    }
+}
+
+/// A frame around an editor, `h` high with it.
+fn pane(mut v: ui.View<Msg>, t: look.Theme, h: f32, body: (mut ui.View<Msg>) -> ()) { v.col("pane", ui.Box { h: .Fixed { pt: h }, pad: ui.Insets.all(1.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, clip_children: true, ..ui.Style.plain() }) }) { mut v => body(mut v) } }
+
+fn deploy_form(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f32) {
+    let t = c.theme
+    let b = s.dep
+    let left = room
+    if b.addon is .Some(a) {
+        para(mut v, "lead", a.summary, look.BASE, look.REGULAR, t.text, w)
+        facts(mut v, t, "facts", [("Chart", "${a.chart} ${a.version} (app ${a.app_version})"), ("Repository", a.repo_url.clone()), ("Installs", base.join(a.components, ", "))], w, v.measure_text("Repository", ui.Font.sized(look.BASE, look.REGULAR)).ceil(), look.MONO)
+        left -= tall(mut v, a.summary, look.BASE, w) + 8.0 + 3.0 * line_of(look.BASE) + 4.0 + 8.0
+    }
+    // The fields flow over as many rows as they need.
+    let versions = b.way != .Addon
+    let font = ui.Font.sized(look.BASE, look.REGULAR)
+    let version_w: f32 = 0.0
+    for x in b.version_labels() { version_w = std.num.max(version_w, v.measure_text(x, font)) }
+    let source_w: f32 = 0.0
+    for x in b.sources { source_w = std.num.max(source_w, v.measure_text(x.0, font)) }
+    let from = if b.way == .Upgrade && !b.source.is_empty() { "From ${b.source}; the release runs ${b.chart} ${b.was}." } else { "" }
+    let list: Vec<(str, f32)> = []
+    if b.way == .Upgrade { if b.sources.len() > 1 { list.push(("source", source_w.ceil() + 40.0)) } } else { list.append_move([("name", 186.0), ("ns", 186.0), ("create", 248.0)]) }
+    if versions { list.push(("version", std.num.max(version_w.ceil() + 40.0, 86.0f32))) }
+    if !from.is_empty() { list.push(("from", v.measure_text(from, ui.Font.sized(look.SM, look.REGULAR)).ceil() + 1.0)) }
+    let rows = bits.flow_rows(list.map({ x => x.1 }), 16.0, w)
+    v.stack("fields", ui.Box { h: .Fixed { pt: rows.len().to_f32() * 57.0 - 8.0 } }) { mut v =>
+        for r in 0..rows.len() {
+            let x: f32 = 0.0
+            for i in rows[r].0..rows[r].1 {
+                let (key, wide) = list[i].clone()
+                v.col(key, ui.Box { w: .Fixed { pt: x + wide }, h: .Fixed { pt: r.to_f32() * 57.0 + 49.0 }, justify: .End, gap: 4.0, pad: ui.Insets { left: x } }) { mut v => deploy_field(s, c, mut v, key, from) }
+                x += wide + 16.0
+            }
+        }
+    }
+    left -= rows.len().to_f32() * 57.0
+    let own = b.way != .Upgrade
+    for (key, e) in [("name-error", if own { release_name_error(b.name.value) } else { "" }), ("ns-error", if own { namespace_error(b.ns.value) } else { "" }), ("sources-error", b.sources_error.clone()), ("defaults-error", b.defaults_error.clone()), ("denied", "")] {
+        if e.is_empty() { continue }
+        wrong(mut v, t, key, e, look.SM, w)
+        left -= tall(mut v, base.multi_line(e), look.SM, w) + 8.0
+    }
+    if b.addon is .Some(a) { for o in a.options { left -= draw_option(b, o, c, mut v, w) + 8.0 } }
+    let label_h: f32 = if own && !versions { 24.0 } else { 16.0 }
+    v.row("label-row", ui.Box { h: .Fixed { pt: label_h }, align: .Center, gap: 12.0 }) { mut v =>
+        v.text("label", "Values", v.style(inked(look.BASE, look.REGULAR, t.text)))
+        let hint = match b.way { .Install => "The chart's defaults; change what you need.", .Upgrade => "The release's own values; they replace the current ones.", .Addon => "nauvi's starting values over the chart's defaults; change what you need." }
+        v.row("hint", ui.Box { h: .Hug }) { mut v => v.text("t", hint, v.style(inked(look.SM, look.REGULAR, t.muted))) }
+        if b.addon is .Some(a) { look.button(mut v, t, "reset", "Reset", "", look.ButtonSpec { disabled: b.values.is(a.values), h: BTN_H }, dep(.Reset)) }
+    }
+    left -= label_h + 8.0 + 19.0 + 8.0
+    if !b.denied.is_empty() { left -= tall(mut v, b.denied, look.SM, w) + 8.0 }
+    let pane_h = std.num.max(left, 60.0f32)
+    pane(mut v, t, pane_h) { mut v => v.scope("ed", { move m => dep(.Values { m: move m }) }) { mut v => code.draw(b.values, c, mut v, "ed", "Values", w - 2.0, pane_h - 2.0) } }
+    check(mut v, t, "reveal", "Show Secret values in the dry run", look.BASE, b.reveal, dep(.Reveal))
+    wrong(mut v, t, "denied", b.denied, look.SM, w)
+}
+
+fn deploy_field(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, from: str) {
+    let t = c.theme
+    let b = s.dep
+    match key {
+        "create" => {
+            check(mut v, t, "box", "Create the namespace if it is missing", look.BASE, b.create_ns, dep(.CreateNs))
+            return
+        }
+        "from" => { v.text("t", from, v.style(inked(look.SM, look.REGULAR, t.muted))); return }
+        _ => ()
+    }
+    v.text("label", match key { "name" => "Release name", "ns" => "Namespace", "source" => "Repository", _ => "Chart version" }, v.style(inked(look.BASE, look.REGULAR, t.text)))
+    match key {
+        "name" => field(mut v, t, "field", "Release name", b.name, dep(.Preview), dep(.Close), { move change => dep(.Name { change: move change }) })
+        "ns" => {
+            field(mut v, t, "field", "Namespace", b.ns, dep(.Preview), dep(.Close), { move change => dep(.Ns { change: move change }) })
+            v.on_key(.Down, ui.Mods {}, .Menu { of: .Ns })
+        }
+        "source" => select(mut v, s, c, "pick", "Chart repository", .Source, false)
+        _ => select(mut v, s, c, "pick", "Chart version", .DepVersion, b.versions().is_empty())
+    }
+}
+
+/// A setting of an add-on that stays off until it is ticked. Says how high it is.
+fn draw_option(b: Deploy, o: helm.MetricsAddonOption, c: front.Ctx, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = c.theme
+    let context = c.context_name(b.cluster)
+    let hint = if o.id == helm.KUBELET_INSECURE_TLS && looks_local(context) { "$context looks like a local cluster: metrics-server stays unready there without this." } else { "" }
+    let h = 14.0 + 19.0 + 2.0 + tall(mut v, o.detail, look.SM, w - 40.0) + if hint.is_empty() { 0.0 } else { 2.0 + tall(mut v, hint, look.SM, w - 40.0) }
+    v.col("option-${o.id}", ui.Box { h: .Fixed { pt: h }, gap: 2.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
+        check(mut v, t, "on", o.label, look.BASE, b.options.contains(o.id), dep(.Option { id: o.id.clone() }))
+        v.col("more", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 22.0 } }) { mut v =>
+            muted(mut v, t, "detail", o.detail, w - 40.0)
+            if !hint.is_empty() { para(mut v, "hint", hint, look.SM, look.REGULAR, t.amber, w - 40.0) }
+        }
+    }
+    h
+}
+
+fn deploy_preview(b: Deploy, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f32) {
+    let t = c.theme
+    let .Some(p) = b.preview else { return }
+    let left = room
+    para(mut v, "lead", "${base.multi_line(p.summary)}.", look.BASE, look.REGULAR, t.text, w)
+    v.describe_live_polite()
+    left -= tall(mut v, "${p.summary}.", look.BASE, w) + 8.0
+    let under: Vec<str> = []
+    if p.secrets_hidden { under.push("Secret values are hidden.") }
+    if b.addon is .Some(a) && b.ran is .Some(.Addon { r }) {
+        let args: Vec<str> = []
+        for o in a.options { if r.options.contains(o.id) { args.push(o.arg.clone()) } }
+        let context = c.context_name(b.cluster)
+        facts(mut v, t, "facts", [
+            ("Chart", "${a.chart} ${a.version}"), ("Repository", a.repo_url.clone()), ("Into", "${release_key(r.ns, r.name)} on ${if context.is_empty() { "the current context" } else { context }}"), ("Options", if args.is_empty() { "none" } else { base.join(args, " ") })
+        ], w, v.measure_text("Repository", ui.Font.sized(look.BASE, look.REGULAR)).ceil(), look.MONO)
+        left -= 4.0 * line_of(look.BASE) + 6.0 + 8.0
+        under.push("Nothing has been installed yet. Install runs helm install with exactly these settings.")
+    }
+    left -= under.len().to_f32() * 23.0
+    let notes = b.addon.is_none() && !p.notes.trim().is_empty()
+    let notes_h = std.num.min(180.0, written_lines(mut v, p.notes, w).len().to_f32() * 14.0 + 18.0)
+    if notes { left -= 16.0 + 8.0 + if b.notes { notes_h + 4.0 } else { 0.0f32 } }
+    let h = std.num.max(left, 60.0f32)
+    pane(mut v, t, h) { mut v =>
+        if b.way == .Upgrade { v.scope("diff", { move m => dep(.Diff { m: move m }) }) { mut v => code.draw_diff(b.diff, c, mut v, "d", "Manifest changes", w - 2.0, h - 2.0) } } else { v.scope("ed", { move m => dep(.Shown { m: move m }) }) { mut v => code.draw(b.shown, c, mut v, "ed", "Rendered manifest", w - 2.0, h - 2.0) } }
+    }
+    for i in 0..under.len() { muted(mut v, t, "under$i", under[i], w) }
+    if !notes { return }
+    v.col("notes", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("open", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, gap: 3.0 }) { mut v =>
+            v.on_click(dep(.Notes))
+            v.describe_switch(b.notes)
+            v.describe_click_label("Notes")
+            v.row("mark", ui.Box { w: .Fixed { pt: 11.0 }, h: .Hug }) { mut v => v.text("t", if b.notes { "▼" } else { "▶" }, v.style(look.ink(12.0, look.REGULAR, t.text))) }
+            v.text("t", "Notes", v.style(inked(look.BASE, look.REGULAR, t.text)))
+        }
+        if b.notes { v.scroll("text", ui.Box { h: .Fixed { pt: notes_h } }) { mut v => written(mut v, t, "t", p.notes, w) } }
+    }
+}
+
+fn deploy_done(b: Deploy, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let .Some(r) = b.result else { return }
+    para(mut v, "lead", "${base.multi_line(r.summary)}.", look.BASE, look.REGULAR, t.green, w)
+    v.describe_live_polite()
+    if b.addon is .Some(a) { muted(mut v, t, "next", if a.id == .MetricsServer { "Usage shows up once metrics-server is ready, usually within a minute or two." } else { "The usage charts use it once its pods are ready; the Disk column on Nodes follows after its first scrapes." }, w); return }
+    if r.notes.trim().is_empty() { muted(mut v, t, "none", "The chart has no notes.", w); return }
+    v.scroll("notes", ui.Box { h: .Hug, max_h: 184.0, pad: ui.Insets { top: 4.0 } }) { mut v => written(mut v, t, "t", r.notes, w) }
+}

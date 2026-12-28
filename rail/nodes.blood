@@ -1,0 +1,208 @@
+/// The clusters of the tree and their connections in the background. Nothing is asked of a cluster before the user expands or
+/// chooses it. A login command of an added kubeconfig asks first, inside its node. A cluster that cannot be reached is tried again
+/// with a growing wait.
+namespace rail
+
+@derive(Eq, Copy)
+pub enum NodeState { Idle, Consent, Connecting, Connected, Failed }
+
+pub struct Node {
+    state: NodeState = .Idle
+    /// Why it could not connect, also while it is tried again.
+    error: str = ""
+    /// `None`: not listed yet.
+    kinds: Option<Vec<res.ResourceKind>> = .None
+    /// The login commands that wait for the user, and the source they are of.
+    source: str = ""
+    ask: Vec<desk.ExecCommand> = []
+    /// Show it once it is connected, at this view (`""`: the one it had).
+    then_show: Option<str> = .None
+    failed: u64 = 0
+    /// Grows with every attempt: a wait that is over is only heard if nothing else happened.
+    turn: u64 = 0
+}
+
+/// What a node says about its state in its tip.
+pub fn NodeState.text(s: NodeState, shown: bool) -> str {
+    if shown { return "Shown in this window" }
+    match s {
+        .Idle => "Not connected: expand to connect"
+        .Consent => "Waiting for your OK to run its login command"
+        .Connecting => "Connecting…"
+        .Connected => "Connected in the background: its logs, terminals and forwards keep running"
+        .Failed => "Could not connect"
+    }
+}
+
+fn State.node(s: State, id: str) -> Node { s.nodes.lookup(id) ?? Node {} }
+
+fn State.set(mut s: State, id: str, move n: Node) { s.nodes.insert(id.clone(), move n) }
+
+/// The dot of a cluster: the one shown follows the top bar.
+fn State.dot(s: State, c: front.Ctx, id: str) -> NodeState {
+    if id == c.cluster { return match c.status.ok { .None => .Connecting, .Some(false) => if c.trouble_title().is_some() { .Failed } else { .Connected }, _ => .Connected } }
+    let n = s.node(id).state
+    if n == .Connected && c.idle.contains(id) { .Idle } else { n }
+}
+
+fn State.is_open(s: State, c: front.Ctx, id: str) -> bool { if id == c.cluster { !s.folded.contains(id) } else { s.unfolded.contains(id) } }
+
+fn State.unfold(mut s: State, id: str, open: bool) {
+    if open {
+        let _ = s.unfolded.insert(id.clone())
+        let _ = s.folded.remove(id)
+    } else {
+        let _ = s.unfolded.remove(id)
+        let _ = s.folded.insert(id.clone())
+    }
+}
+
+/// Connects a cluster in the background and lists its kinds. `asked`: its login commands were allowed a moment ago.
+fn State.connect(mut s: State, c: front.Ctx, id: str, again: bool, mut out: front.Out<Msg, Job>) {
+    let n = s.node(id)
+    if n.state == .Connected && n.kinds.is_some() || n.state == .Consent || n.state == .Connecting && !again { return }
+    if !again {
+        n.error = ""
+        n.failed = 0
+    }
+    n.state = .Connecting
+    n.turn = n.turn + 1
+    let info = c.info(id)
+    let source = if info is .Some(i) && !i.login_command.is_empty() { i.source.clone() } else { "" }
+    s.set(id, move n)
+    out.keep(front.Started { cluster: .Some(id.clone()), stream: "node/$id", job: .Connect { source, again } })
+}
+
+/// Shows a cluster in the window, and `view` there. One that is not connected connects first, inside its node.
+fn State.show(mut s: State, c: front.Ctx, id: str, view: str, mut out: front.Out<Msg, Job>) {
+    if id == c.cluster {
+        s.unfold(id, true)
+        if !view.is_empty() { out.want(.Go { view: view.clone() }) }
+        return
+    }
+    if s.node(id).state == .Connected {
+        out.want(.Cluster { id: id.clone(), view: view.clone() })
+        return
+    }
+    s.unfold(id, true)
+    s.connect(c, id, false, mut out)
+    let n = s.node(id)
+    n.then_show = .Some(view.clone())
+    s.set(id, move n)
+}
+
+/// Forgets a cluster's connection; everything it runs in this window stops.
+fn State.leave(mut s: State, c: front.Ctx, id: str, mut out: front.Out<Msg, Job>) {
+    if id == c.cluster { return }
+    s.drop_node(id, mut out)
+    out.want(.Disconnect { id: id.clone() })
+}
+
+fn State.drop_node(mut s: State, id: str, mut out: front.Out<Msg, Job>) {
+    out.stop("node/$id")
+    let _ = s.nodes.shift_remove(id)
+    s.unfold(id, false)
+}
+
+fn State.linked(mut s: State, c: front.Ctx, id: str, move kinds: Vec<res.ResourceKind>, mut out: front.Out<Msg, Job>) {
+    let n = s.node(id)
+    if n.state != .Connecting { return }
+    let show = n.then_show.clone()
+    s.set(id, Node { state: .Connected, kinds: .Some(move kinds), turn: n.turn })
+    if show is .Some(view) { s.show(c, id, view, mut out) }
+}
+
+fn State.not_linked(mut s: State, id: str, error: str, mut out: front.Out<Msg, Job>) {
+    let n = s.node(id)
+    if n.state != .Connecting { return }
+    let wait: Option<u64> = if error.starts_with("Cannot reach the cluster") { front.retry_delay(n.failed + 1) } else { .None }
+    if wait is .Some(ms) {
+        n.failed = n.failed + 1
+        n.error = error.clone()
+        out.after(ms, .Again { id: id.clone(), turn: n.turn })
+    } else {
+        n.error = if n.failed > 0 { front.stopped_message(error) } else { error.clone() }
+        n.state = .Failed
+        n.failed = 0
+        n.then_show = .None
+    }
+    s.set(id, move n)
+}
+
+/// The window shows another cluster: the one before stays connected.
+fn State.moved(mut s: State, c: front.Ctx) {
+    let before = std.mem.replace(mut s.shown, c.cluster.clone())
+    if !before.is_empty() && before != c.cluster && s.node(before).state != .Connected && c.connected.contains(before) { s.set(before, Node { state: .Connected }) }
+    if c.cluster.is_empty() { return }
+    let n = s.node(c.cluster)
+    s.set(c.cluster, Node { state: .Connected, kinds: move n.kinds, turn: n.turn })
+    if s.folded.contains(c.cluster) { s.unfold(c.cluster, true) }
+}
+
+/// Which clusters are connected changed, maybe by another part: the catalog, the settings of a cluster.
+fn State.sync(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    for id in c.connected { if s.node(id).state == .Idle { s.set(id, Node { state: .Connected }) } }
+    let gone: Vec<str> = []
+    for id in s.nodes.keys() { if id != c.cluster && (s.node(id).state == .Connected && !c.connected.contains(id) || c.info(id).is_none()) { gone.push(id.clone()) } }
+    for id in gone { s.drop_node(id, mut out) }
+    for x in c.contexts {
+        let n = s.node(x.name)
+        if x.name != c.cluster && s.is_open(c, x.name) && n.state == .Connected && n.kinds.is_none() { s.connect(c, x.name, false, mut out) }
+    }
+}
+
+pub enum Job {
+    /// Connect, but ask about the login commands of `source` first (`""`: none to ask about).
+    Connect { source: str, again: bool }
+    Answer { source: str, commands: Vec<str>, allow: bool }
+    Plan { id: str }
+    /// `leave`: this window is connected to it.
+    RemoveContext { id: str, fingerprint: str, leave: bool }
+    RemoveSource { source: str, leave: Vec<str> }
+}
+
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    let id = at.place.cluster.clone()
+    match move job {
+        .Connect { source, again } => {
+            let ask = if source.is_empty() { [] } else { d.exec_commands(source).filter({ e => e.answer != .Allowed && e.contexts.contains(id) }) }
+            if !ask.is_empty() {
+                say(.Ask { id, source, ask })
+                return
+            }
+            d.join(at.place)
+            if again { let _ = d.retry_now(at.place) }
+            match move (try node_kinds(d, at.place)) {
+                .Ok(kinds) => say(.Linked { id, kinds: move kinds })
+                .Err(e) => say(.NotLinked { id, error: e.message() })
+            }
+        }
+        .Answer { source, commands, allow } => {
+            let error = ""
+            for x in commands { if (try d.answer_exec(source, x, allow)) is .Err(e) { error = e.message() } }
+            say(.Answered { id, allow, error })
+        }
+        .Plan { id: of } => match move (try d.plan_removal(desk.Place { win: at.place.win, cluster: of.clone() })) {
+            .Ok(p) => say(.Planned { id: of, plan: .Some(move p), error: "" })
+            .Err(e) => say(.Planned { id: of, plan: .None, error: e.message() })
+        }
+        .RemoveContext { id: of, fingerprint, leave } => {
+            let place = desk.Place { win: at.place.win, cluster: of.clone() }
+            if leave { let _ = try d.leave(place) }
+            match move (try d.remove_context(place, fingerprint)) {
+                .Ok(p) => say(.Removed { id: of, file: p.file.clone(), error: "" })
+                .Err(e) => say(.Removed { id: of, file: "", error: e.message() })
+            }
+        }
+        .RemoveSource { source, leave } => {
+            for x in leave { let _ = try d.leave(desk.Place { win: at.place.win, cluster: x.clone() }) }
+            say(.SourceRemoved { source: source.clone(), error: match move (try d.remove_source(source)) { .Ok(_) => "", .Err(e) => e.message() } })
+        }
+    }
+}
+
+fn node_kinds(d: desk.Desk, at: desk.Place) -> Vec<res.ResourceKind> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    res.discover(mut c)?
+}

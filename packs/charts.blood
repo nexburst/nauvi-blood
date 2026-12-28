@@ -1,0 +1,162 @@
+/// The charts in the user's Helm repositories, the repositories themselves, and the panel of one chart.
+namespace packs
+
+pub struct Shelf {
+    repos: Vec<helm.HelmRepo> = []
+    repos_loaded: bool = false
+    repos_error: str = ""
+    /// The newest version of every chart.
+    charts: Vec<helm.HelmChartVersion> = []
+    loaded: bool = false
+    error: str = ""
+    /// The repositories show above the table.
+    open: bool = false
+    /// A change of the repositories runs.
+    busy: bool = false
+    /// Repositories that could not be updated, or why the last change failed.
+    notes: Vec<str> = []
+    /// The one whose Remove was pressed once.
+    confirming: str = ""
+    name: ui.TextField = ui.TextField {}
+    url: ui.TextField = ui.TextField {}
+    filter: bits.FilterBox = bits.FilterBox {}
+    shown: Vec<u64> = []
+    roll: look.Roll = look.Roll {}
+}
+
+pub enum ShelfMsg {
+    Repos { list: Vec<helm.HelmRepo>, error: str }
+    Charts { list: Vec<helm.HelmChartVersion>, error: str }
+    Changed { done: str, notes: Vec<str>, added: bool }
+    Name { change: ui.FieldChange }
+    Url { change: ui.FieldChange }
+    Open { on: bool }
+    Add
+    Do { ask: RepoAsk }
+    Roll { e: look.Rolled }
+    Pick { chart: str }
+}
+
+/// Well-known repositories, one click each while there are none.
+const SUGGESTED: [(str, str); 3] = [
+    ("bitnami", "https://charts.bitnami.com/bitnami"), ("prometheus-community", "https://prometheus-community.github.io/helm-charts"), ("ingress-nginx", "https://kubernetes.github.io/ingress-nginx")
+]
+
+fn Shelf.can_add(s: Shelf) -> bool { !s.busy && !s.name.value.trim().is_empty() && !s.url.value.trim().is_empty() }
+
+/// There is no repository at all: one empty state with the ways to add one, no table.
+fn Shelf.bare(s: Shelf) -> bool { s.repos_loaded && s.repos.is_empty() && s.repos_error.is_empty() }
+
+fn Shelf.is_open(s: Shelf) -> bool { s.open || s.repos_loaded && s.repos.is_empty() }
+
+fn on_shelf(mut s: State, move m: ShelfMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Repos { list, error } => { s.shelf.repos = list; s.shelf.repos_error = error; s.shelf.repos_loaded = true }
+        .Charts { list, error } => {
+            s.shelf.charts = list
+            s.shelf.error = error
+            s.shelf.loaded = true
+            if s.chart.on && !s.shelf.charts.any({ x => x.name == s.chart.name }) { s.chart = Chart {} }
+            if s.view == front.CHARTS { out.want(.Changed) }
+            rematch(mut s, c, mut out)
+        }
+        .Changed { done, notes, added } => {
+            s.shelf.busy = false
+            s.shelf.notes = notes
+            if added { s.shelf.name = ui.TextField {}; s.shelf.url = ui.TextField {} }
+            if !done.is_empty() { say_done(mut out, .Success, done) }
+        }
+        .Name { change } => { let _ = s.shelf.name.apply_change(change) }
+        .Url { change } => { let _ = s.shelf.url.apply_change(change) }
+        .Open { on } => s.shelf.open = on
+        .Add => if s.shelf.can_add() { change(mut s, .Add { name: s.shelf.name.value.trim().clone(), url: s.shelf.url.value.trim().clone() }, mut out) }
+        .Do { ask } => {
+            // Remove asks once more.
+            if ask is .Remove { name } && s.shelf.confirming != name { s.shelf.confirming = name.clone(); return }
+            s.shelf.confirming = ""
+            change(mut s, ask, mut out)
+        }
+        .Roll { e } => { let _ = s.shelf.roll.on(e, s.shelf.shown.len(), row_height(c)) }
+        .Pick { chart } => if !s.chart.on || s.chart.name != chart {
+            s.chart = Chart { on: true, name: chart.clone() }
+            out.stream("versions", .Versions { seq: 0, chart })
+        }
+    }
+}
+
+fn change(mut s: State, ask: RepoAsk, mut out: front.Out<Msg, Job>) {
+    if s.shelf.busy { return }
+    s.shelf.busy = true
+    s.shelf.notes = []
+    // What was being read is about to be old.
+    out.stop("shelf")
+    out.run(.Repos { ask: ask.clone() })
+}
+
+// ---- The panel ----
+
+@derive(Eq, Copy)
+pub enum ChartTab { Readme, Values, Versions }
+
+const CHART_TABS: [(ChartTab, str); 3] = [(.Readme, "README"), (.Values, "Values"), (.Versions, "Versions")]
+
+pub struct Chart {
+    on: bool = false
+    /// `repo/chart`
+    name: str = ""
+    tab: ChartTab = .Readme
+    versions: Vec<helm.HelmChartVersion> = []
+    versions_error: str = ""
+    /// The one shown, `""` until they are known.
+    version: str = ""
+    now: Option<helm.HelmChartDetails> = .None
+    error: str = ""
+    ed: code.State = code.State.of("")
+}
+
+pub enum ChartMsg {
+    Close
+    Tab { tab: ChartTab }
+    Versions { list: Vec<helm.HelmChartVersion>, error: str }
+    Show { version: str }
+    Details { one: Option<helm.HelmChartDetails>, error: str }
+    Code { m: code.Msg }
+    Install
+}
+
+/// Puts the default values in the editor, from the start of the text.
+fn Chart.fill(mut p: Chart) {
+    p.ed = code.State.of(if p.now is .Some(x) { x.values.clone() } else { "" })
+    p.ed.read_only = true
+}
+
+fn Chart.go(mut p: Chart, tab: ChartTab) { if p.tab != tab { p.tab = tab; p.fill() } }
+
+fn show_version(mut s: State, version: str, mut out: front.Out<Msg, Job>) {
+    s.chart.version = version.clone()
+    s.chart.now = .None
+    s.chart.error = ""
+    out.stream("details", .Details { seq: 0, chart: s.chart.name.clone(), version: version.clone() })
+}
+
+fn on_chart(mut s: State, move m: ChartMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.chart.on { return }
+    match move m {
+        .Close => { s.chart = Chart {}; shut_menu(mut s, mut out) }
+        .Tab { tab } => s.chart.go(tab)
+        .Versions { list, error } => {
+            s.chart.versions = list
+            s.chart.versions_error = error
+            let first = pick_version(s.chart.versions, "")
+            if !first.is_empty() || !s.chart.versions_error.is_empty() { show_version(mut s, first, mut out) }
+        }
+        .Show { version } => if version != s.chart.version { show_version(mut s, version, mut out) }
+        .Details { one, error } => { s.chart.now = one; s.chart.error = error; s.chart.fill() }
+        .Code { m } => {
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.chart.ed, move m, c, mut o)
+            out.adopt("chart-text", move o, { move m => .Chart { m: .Code { m: move m } } }, { move _j => .Helm })
+        }
+        .Install => if s.missing.is_empty() && s.chart.now.is_some() { open_install(mut s, c, mut out) }
+    }
+}

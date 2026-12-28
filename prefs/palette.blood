@@ -1,0 +1,311 @@
+/// The command palette: its entries, built from the window's state each time it opens, and how a query picks them.
+namespace prefs
+
+@derive(Eq, Copy)
+pub enum Kin { Recent, Pinned, Command, Action, Kind, Namespace, Context, Window, Object, Search }
+
+fn Kin.head(k: Kin) -> str {
+    match k { .Recent => "Recent", .Pinned => "Pinned", .Command => "Commands", .Action => "Actions", .Kind => "Kinds", .Namespace => "Namespaces", .Context => "Contexts", .Window => "Windows", .Object => "Objects", .Search => "Search" }
+}
+
+/// What running an entry does.
+pub enum Act {
+    Want { w: front.Want }
+    CheckUpdates
+    /// The palette again, with this typed.
+    Again { query: str }
+    CopyDescribe { target: front.Target }
+    /// The kind's table with this filter: in all namespaces, if the user may list it there.
+    Find { kind: res.ResourceKind, text: str }
+}
+
+pub struct Entry {
+    /// The same in every opening: recent ones are remembered by it.
+    id: str
+    kin: Kin
+    label: str
+    detail: str = ""
+    /// What the query is matched against, besides the label.
+    terms: Vec<str> = []
+    /// The action the access check knows it by; `""`: nothing to check.
+    access: str = ""
+    /// Why it is not offered.
+    reason: str = ""
+    /// What Tab completes the query to, after its prefix; `""`: Tab moves on.
+    full: str = ""
+    keys: str = ""
+    act: Act
+}
+
+@derive(Eq, Copy)
+pub enum Reach { All, Actions, Namespaces, Contexts, Windows, Kinds }
+
+fn Reach.has(r: Reach, k: Kin) -> bool {
+    match r {
+        .All => true
+        .Actions => k == .Action || k == .Command
+        .Namespaces => k == .Namespace
+        .Contexts => k == .Pinned || k == .Context
+        .Windows => k == .Window
+        .Kinds => k == .Kind
+    }
+}
+
+/// `ns `, `ctx ` or `win ` at the start, in any case, and how long it is with its spaces.
+fn word_prefix(q: str) -> (Reach, u64, u64) {
+    for (word, reach) in [("ns", Reach.Namespaces), ("ctx", Reach.Contexts), ("win", Reach.Windows)] {
+        // Alone it is a search ("ns" is a kubectl name): only a space makes it a prefix.
+        if q.len() > word.len() && q[..word.len()].eq_ignore_ascii_case(word) && q.byte(word.len()) == ' ' {
+            let end = word.len()
+            while end < q.len() && q.byte(end) == ' ' { end = end + 1 }
+            return (reach, word.len(), end)
+        }
+    }
+    (.All, 0, 0)
+}
+
+/// `>` lists the actions, `:` the kinds, `ns `, `ctx ` and `win ` those.
+fn read_query(raw: str) -> (Reach, str) {
+    let q = raw.trim_start()
+    if q.starts_with(">") { return (.Actions, q[1..].trim().clone()) }
+    if q.starts_with(":") { return (.Kinds, q[1..].trim().clone()) }
+    let (reach, _, end) = word_prefix(q)
+    (reach, q[end..].trim().clone())
+}
+
+/// What Tab turns `raw` into for an entry; `None`: it has nothing to complete, or the query already is it.
+fn completed(raw: str, e: Entry) -> Option<str> {
+    if e.full.is_empty() { return .None }
+    let q = raw.trim_start()
+    let (_, word, _) = word_prefix(q)
+    let before = if q.starts_with(">") { ">" } else if q.starts_with(":") { ":" } else if word > 0 { "${q[..word]} " } else { "" }
+    let out = "$before${e.full}"
+    if out == raw.trim() { .None } else { .Some(out) }
+}
+
+const PALETTE_MAX: u64 = 50
+const RECENT_BONUS: f64 = 40.0
+/// A match this good has the query inside a label or a term; below it the letters are only scattered.
+const STRONG_MATCH: f64 = 400.0
+const RECENTS: u64 = 10
+
+@derive(Eq)
+pub struct Hit { ix: u64, kin: Kin, score: f64 = 0.0 }
+
+/// The entries to show, best first. `recent` is newest first.
+fn rank(all: Vec<Entry>, raw: str, recent: Vec<str>) -> Vec<Hit> {
+    let (reach, text) = read_query(raw)
+    let out: Vec<Hit> = []
+    if text.is_empty() {
+        for id in recent { if all.find_index({ e => e.id == id && reach.has(e.kin) }) is .Some(ix) { out.push(Hit { ix, kin: .Recent }) } }
+        for ix in 0..all.len() {
+            let e = all[ix].kin
+            // Objects only show once something is typed; the windows would repeat every context.
+            if reach.has(e) && !(reach == .All && (e == .Object || e == .Window)) && !recent.contains(all[ix].id) { out.push(Hit { ix, kin: e }) }
+        }
+        out.truncate(PALETTE_MAX)
+        return out
+    }
+    for ix in 0..all.len() {
+        if !reach.has(all[ix].kin) { continue }
+        let best = fuzzy(text, all[ix].label)
+        for t in all[ix].terms { if fuzzy(text, t) is .Some(s) && s > (best ?? -1_000_000.0) { best = .Some(s) } }
+        let .Some(s) = best else { continue }
+        let bonus = if recent.find_index({ id => id == all[ix].id }) is .Some(i) { RECENT_BONUS - i.to_f64() } else { 0.0 }
+        out.push(Hit { ix, kin: all[ix].kin, score: s + bonus })
+    }
+    out.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.ix.cmp(b.ix) } })
+    out.truncate(PALETTE_MAX)
+    out
+}
+
+/// Puts the search entries (`all[from..]`) after the good matches, unless an object of the table matches well: "coredns" is not
+/// "Custom Resource Definitions", so Enter finds the pod from anywhere.
+fn with_search(move hits: Vec<Hit>, all: Vec<Entry>, from: u64) -> Vec<Hit> {
+    if from >= all.len() || hits.any({ h => h.kin == .Object && h.score >= STRONG_MATCH }) { return hits }
+    let at = hits.find_index({ h => h.score < STRONG_MATCH }) ?? hits.len()
+    let out: Vec<Hit> = []
+    for i in 0..at { out.push(hits[i].clone()) }
+    for ix in from..all.len() { out.push(Hit { ix, kin: .Search, score: STRONG_MATCH }) }
+    for i in at..hits.len() { out.push(hits[i].clone()) }
+    out.truncate(PALETTE_MAX)
+    out
+}
+
+fn push_recent(recent: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = [id.clone()]
+    for r in recent { if r != id && out.len() < RECENTS { out.push(r.clone()) } }
+    out
+}
+
+fn char_starts(cs: Vec<u32>, i: u64) -> bool {
+    if i == 0 { return true }
+    let before = cs[i - 1]
+    if before == ' ' || before == '\t' || before == '-' || before == '_' || before == '.' || before == '/' || before == ':' { return true }
+    // "StatefulSet" starts at both its S.
+    before == lower_of(before) && cs[i] != lower_of(cs[i])
+}
+
+fn lower_of(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+/// How well `query` matches `text`, `None` if it does not: its characters must appear in order. Exact beats a prefix, a prefix beats
+/// a part, a part beats scattered letters; those at word starts and in a run count more.
+fn fuzzy(query: str, text: str) -> Option<f64> {
+    let q: Vec<u32> = []
+    for c in query.trim().chars() { q.push(lower_of(c)) }
+    if q.is_empty() { return .Some(0.0) }
+    let raw: Vec<u32> = []
+    let t: Vec<u32> = []
+    for c in text.chars() {
+        let one: u32 = c
+        raw.push(one)
+        t.push(lower_of(c))
+    }
+    if t == q { return .Some(1000.0) }
+    let (qn, tn) = (q.len(), t.len())
+    if tn >= qn {
+        for at in 0..tn - qn + 1 {
+            let same = true
+            for i in 0..qn { if t[at + i] != q[i] { same = false; break } }
+            if same {
+                let start = if at == 0 { 200.0 } else if char_starts(raw, at) { 100.0 } else { 0.0 }
+                return .Some(500.0 + start - std.num.min(at, 50).to_f64() - std.num.min(tn - qn, 50).to_f64() / 10.0)
+            }
+        }
+    }
+    let score: f64 = 0.0
+    let from: u64 = 0
+    for c in q {
+        if c == ' ' { continue }
+        let j = from
+        while j < tn && t[j] != c { j = j + 1 }
+        if j == tn { return .None }
+        score = score + 1.0
+        if from > 0 && j == from { score = score + 5.0 }
+        if char_starts(raw, j) { score = score + 8.0 }
+        from = j + 1
+    }
+    .Some(score - std.num.min(tn, 100).to_f64() / 20.0)
+}
+
+/// A command's first key.
+fn key_of(c: front.Ctx, command: front.Command) -> str {
+    let h = front.hint(command, front.on_mac(), c.settings.k9s_keys)
+    h.split(" or ")[0].clone()
+}
+
+fn want(w: front.Want) -> Act { .Want { w: w.clone() } }
+
+/// `ns/name` of an object, for the detail of an action.
+fn target_label(t: front.Target) -> str { t.key() }
+
+fn is_workload_kind(r: res.ResourceRef) -> bool { r.group == "apps" && (r.kind == "Deployment" || r.kind == "StatefulSet" || r.kind == "DaemonSet" || r.kind == "ReplicaSet") || r.group == "batch" && r.kind == "Job" }
+
+fn go(id: str, label: str, view: str, terms: Vec<str>) -> Entry { Entry { id: id.clone(), kin: .Command, label: label.clone(), terms: terms.clone(), act: want(.Go { view: view.clone() }) } }
+
+/// Every entry but the search ones.
+fn entries(c: front.Ctx) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let listed: Vec<contexts.ContextInfo> = []
+    for x in c.contexts { if x.name == c.cluster || !c.settings.hidden_contexts.contains(x.name) { listed.push(x.clone()) } }
+    // The pinned clusters first, a pick switches to them.
+    for id in c.settings.favourites {
+        if listed.find({ x => x.name == id }) is .Some(x) {
+            let name = c.label(id)
+            out.push(Entry { id: "pin:$id", kin: .Pinned, label: name.clone(), detail: if id == c.cluster { "current" } else { x.server.clone() }, terms: [id.clone(), x.context.clone()], full: name, act: want(.Cluster { id: id.clone(), view: "" }) })
+        }
+    }
+    out.push(go("cmd:catalog", "Go to Cluster catalog", front.CATALOG, ["clusters", "kubeconfig", "contexts", "hotbar", "add"]))
+    out.push(Entry { id: "cmd:create", kin: .Command, label: "Create resource…", terms: ["new", "apply", "yaml"], act: want(.Create { yaml: "" }) })
+    out.push(Entry { keys: "1", ..go("cmd:overview", "Go to Overview", "overview", []) })
+    out.push(go("cmd:workloads", "Go to Workloads overview", front.WORKLOADS, ["status", "deployments", "problems"]))
+    out.push(go("cmd:applications", "Go to Applications", front.APPLICATIONS, ["apps", "instance", "labels", "releases"]))
+    out.push(go("cmd:helm", "Go to Helm releases", front.HELM, []))
+    out.push(go("cmd:helm-charts", "Go to Helm charts", front.CHARTS, ["install", "repositories", "repo"]))
+    out.push(go("cmd:port-forwards", "Go to Port Forwards", front.FORWARDS, ["forward", "tunnel"]))
+    out.push(go("cmd:image-security", "Go to Image security", front.SECURITY, ["vulnerabilities", "cve", "trivy", "scan"]))
+    out.push(Entry { id: "cmd:refresh", kin: .Command, label: "Refresh", terms: ["reload"], keys: key_of(c, .Refresh), act: want(.Refresh) })
+    out.push(Entry { id: "cmd:help", kin: .Command, label: "Keyboard shortcuts", terms: ["help", "keys"], keys: key_of(c, .Help), act: want(.Press { command: .Help }) })
+    out.push(Entry { id: "cmd:settings", kin: .Command, label: "Settings…", terms: ["preferences", "theme", "options"], keys: key_of(c, .Settings), act: want(.Preferences { section: "" }) })
+    out.push(Entry { id: "cmd:check-updates", kin: .Command, label: "Check for updates", terms: ["update", "upgrade", "version", "release"], act: .CheckUpdates })
+    out.push(Entry { id: "cmd:local-shell", kin: .Command, label: "New local terminal", detail: "kubectl at this context and namespace", terms: ["shell", "terminal", "kubectl", "console", "local"], keys: key_of(c, .NewLocalShell), act: want(.Press { command: .NewLocalShell }) })
+    // Always listed, so that it can say what to install.
+    out.push(Entry { id: "cmd:ask-ai", kin: .Command, label: "Ask AI…", detail: "your AI CLI in a terminal, with the nauvi skill", terms: ["ai", "assistant", "claude", "codex", "gemini", "agent", "skill", "llm"], act: want(.AskAi { target: .None }) })
+    if !c.cluster.is_empty() {
+        out.push(Entry { id: "cmd:cluster-settings", kin: .Command, label: "Cluster settings…", detail: c.label(c.cluster), terms: ["display name", "colour", "color", "default namespace", "prometheus", "working directory"], act: want(.ClusterSettings { id: c.cluster.clone() }) })
+    }
+    if !c.contexts.is_empty() { out.push(Entry { id: "cmd:new-window", kin: .Command, label: "Open context in new window…", terms: ["window", "cluster", "context"], act: .Again { query: "win " } }) }
+    if (c.tabs.lookup(c.cluster) ?? 0) > 0 {
+        out.push(Entry { id: "cmd:dock", kin: .Command, label: if c.dock_open { "Hide the dock" } else { "Show the dock" }, terms: ["dock", "logs", "terminal", "panel"], keys: key_of(c, .ToggleDock), act: want(.Press { command: .ToggleDock }) })
+    }
+    if c.rows is .Some(rows) { actions(c, rows, mut out) }
+    for k in c.kinds {
+        if !c.can_open(k) { continue }
+        let terms: Vec<str> = [k.resource.plural.clone(), k.resource.kind.clone()]
+        for s in k.short_names { terms.push(s.clone()) }
+        out.push(Entry { id: "kind:${k.id}", kin: .Kind, label: k.label.clone(), detail: k.resource.group.clone(), terms, full: k.resource.plural.clone(), act: want(.Go { view: k.id.clone() }) })
+    }
+    // A pick shows only that one; the toolbar's control adds more.
+    out.push(Entry { id: "ns:", kin: .Namespace, label: "All namespaces", detail: if c.selected.is_empty() { "current" } else { "" }, act: want(.Namespaces { list: [] }) })
+    let spaces: Vec<str> = []
+    if c.namespaces_forbidden { for n in c.known { spaces.push(n.clone()) } } else { for n in c.namespaces { spaces.push(n.name.clone()) } }
+    for n in spaces { out.push(Entry { id: "ns:$n", kin: .Namespace, label: n.clone(), detail: if c.selected.contains(n) { "current" } else { "" }, full: n.clone(), act: want(.Namespaces { list: [n.clone()] }) }) }
+    for x in listed {
+        let name = c.label(x.name)
+        out.push(Entry { id: "ctx:${x.name}", kin: .Context, label: name.clone(), detail: if x.name == c.cluster { "current" } else { "" }, terms: [x.name.clone(), x.context.clone(), x.server.clone()], full: name.clone(), act: want(.Cluster { id: x.name.clone(), view: "" }) })
+        out.push(Entry { id: "win:${x.name}", kin: .Window, label: "Open $name in new window", terms: [name.clone(), x.name.clone()], full: name, act: want(.NewWindow { id: x.name.clone() }) })
+    }
+    if c.rows is .Some(rows) {
+        for t in rows.shown {
+            out.push(Entry { id: "obj:${t.kind.id()}:${t.key()}", kin: .Object, label: "${t.kind.plural}/${t.name}", detail: t.ns.clone(), terms: [t.name.clone(), "describe ${t.name}"], act: want(.Open { target: t.clone(), tab: "" }) })
+        }
+    }
+    out
+}
+
+/// What can be done with the rows selected, or the focused one.
+fn actions(c: front.Ctx, rows: front.Rows, mut out: Vec<Entry>) {
+    if rows.targets.is_empty() { return }
+    let first = rows.targets[0].clone()
+    let id = first.kind.id()
+    let .Some(kind) = c.kinds.find({ k => k.id == id }) else { return }
+    if rows.targets.len() > 1 {
+        if kind.actions.any({ a => a.id == .Delete }) {
+            out.push(Entry { id: "action:delete", kin: .Action, label: "Delete ${rows.targets.len()} selected…", detail: kind.label.clone(), access: "delete", act: want(.Act { action: .Delete, targets: rows.targets.clone() }) })
+        }
+        return
+    }
+    let at = target_label(first)
+    if first.is_pod() {
+        out.push(Entry { id: "dock:Logs", kin: .Action, label: "Logs", detail: at.clone(), terms: ["tail"], access: "logs", act: want(.Dock { pane: .PodLogs { pod: first.clone(), container: "", previous: false } }) })
+        out.push(Entry { id: "dock:Shell", kin: .Action, label: "Shell", detail: at.clone(), terms: ["terminal", "exec"], access: "shell", act: want(.Dock { pane: .Shell { pod: first.clone(), container: "" } }) })
+    } else if is_workload_kind(first.kind) {
+        out.push(Entry { id: "dock:Logs", kin: .Action, label: "Logs", detail: at.clone(), terms: ["tail"], access: "logs", act: want(.Dock { pane: .WorkloadLogs { target: first.clone() } }) })
+    }
+    // The panel is nauvi's describe; the text is for those who want it.
+    out.push(Entry { id: "action:describe", kin: .Action, label: "Describe", detail: at.clone(), terms: ["details", "kubectl describe", "inspect", "panel"], act: want(.Open { target: first.clone(), tab: "" }) })
+    out.push(Entry { id: "action:copy-describe", kin: .Action, label: "Copy kubectl describe", detail: at.clone(), terms: ["describe", "clipboard", "text"], act: .CopyDescribe { target: first.clone() } })
+    for a in kind.actions {
+        out.push(Entry { id: "action:${action_key(a.id)}", kin: .Action, label: a.label.clone(), detail: at.clone(), access: action_key(a.id), act: want(.Act { action: a.id, targets: [first.clone()] }) })
+    }
+    if c.ai_found { out.push(Entry { id: "action:ask-ai", kin: .Action, label: "Ask AI about this…", detail: at, terms: ["ai", "assistant", "claude", "codex", "gemini", "agent"], act: want(.AskAi { target: .Some(first) }) }) }
+}
+
+/// "Search pods for …", and the same for the kind last shown.
+fn search_entries(c: front.Ctx, raw: str, last: str) -> Vec<Entry> {
+    let (reach, text) = read_query(raw)
+    let out: Vec<Entry> = []
+    if reach != .All || text.is_empty() { return out }
+    for id in ["v1/pods", last.clone()] {
+        if c.kinds.find({ k => k.id == id }) is .Some(k) && c.can_open(k) && !out.any({ e => e.id == "search:$id" }) {
+            out.push(Entry { id: "search:$id", kin: .Search, label: "Search ${k.label.lower()} for \"$text\"", detail: "all namespaces", act: .Find { kind: k.clone(), text: text.clone() } })
+        }
+    }
+    out
+}
+
+/// The name the access check knows an action by.
+fn action_key(a: res.ActionId) -> str {
+    let s = std.json.encode(a)
+    s[1..s.len() - 1].clone()
+}

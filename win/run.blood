@@ -14,21 +14,27 @@ const EV_SAID: u64 = 0x4003
 pub enum Root {
     At { win: u64, m: Msg }
     All { m: Msg }
+    /// Another launch hands over its arguments.
+    Knock
 }
 
 pub struct App {
     wins: Vec<Win> = []
     /// The number of the next window; 0 is the main one.
     next: u64 = 0
+    zone: front.Zone = front.Zone {}
+    /// Where later launches knock, for the loop; -1 without it.
+    door: i32 = -1
+    knocked: bool = false
 }
 
 /// What a job said, and which one; `None`: it is over.
 struct Said { task: u64, msg: Option<Root> }
 
-struct Work { task: u64, at: front.At, all: bool, job: Job }
+struct Work { task: u64, at: front.At, all: bool, job: Job, stop: std.tasks.CancelSource }
 
 /// `shown`: it works on the cluster the window shows, and ends when another one is.
-struct Running { task: u64, win: u64, cluster: str, shown: bool, stream: str, handle: std.tasks.Task<(), std.tasks.NoError> }
+struct Running { task: u64, win: u64, cluster: str, shown: bool, stream: str, stop: std.tasks.CancelSource, stopped: bool = false, handle: std.tasks.Task<(), std.tasks.NoError> }
 
 /// Messages of jobs handled per turn, so a flood of log lines cannot freeze the window.
 const PER_TURN: u64 = 256
@@ -37,6 +43,9 @@ fn App.open(mut a: App, d: desk.Desk, first: str) {
     let id = a.next
     a.next = id + 1
     let w = Win.new(id, d, first)
+    w.c.zone = a.zone.clone()
+    // What the system said to the windows there are.
+    if !a.wins.is_empty() { w.dark = a.wins[0].dark; w.still = a.wins[0].still }
     w.out.jobs.push(front.Started { job: .Contexts { start: true }, cluster: .Some("") })
     a.wins.push(move w)
 }
@@ -52,6 +61,7 @@ fn on(mut a: App, d: desk.Desk, move m: Root, mut c: ui.Cmds<Root>, now: i64) {
     match move m {
         .At { win, m } => for i in 0..a.wins.len() { if a.wins[i].id == win { return one(mut a.wins[i], d, move m, mut c, now) } }
         .All { m } => for i in 0..a.wins.len() { one(mut a.wins[i], d, m.clone(), mut c, now) }
+        .Knock => a.knocked = true
     }
 }
 
@@ -66,6 +76,7 @@ fn one(mut w: Win, d: desk.Desk, move m: Msg, mut c: ui.Cmds<Root>, now: i64) {
     if w.out.focus is .Some(f) {
         w.out.focus = .None
         c.focus(f)
+        w.given = f
     }
 }
 
@@ -78,10 +89,11 @@ fn shell(a: App, mut sh: ui.app.Shell<u64, Root>) {
         if w.closed { continue }
         let size = if w.c.main { remembered_size(w.c.memory) } else { ui.app.Size { w: 1280.0, h: 800.0 } }
         let id = w.id
-        sh.window_with(id, w.title, ui.app.WindowSpec { kind: .Standard { initial_size: size }, theme: if w.c.theme.dark { .Dark } else { .Light } })
+        sh.window_with(id, w.title, ui.app.WindowSpec { kind: .Standard { initial_size: size }, theme: if w.c.theme.dark { .Dark } else { .Light }, motion: if w.still { .Reduced } else { .Full } })
         sh.on_close(.At { win: id, m: .CloseAsked })
         sh.on_change({ info => .At { win: id, m: .Resized { info } } })
     }
+    if a.door >= 0 { sh.fd(a.door, .Knock) }
     sh.every("tick", std.time.seconds(1), .All { m: .Tick })
 }
 
@@ -92,35 +104,52 @@ fn remembered_size(memory: std.Map<str, str>) -> ui.app.Size {
     ui.app.Size { w, h }
 }
 
-fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost } {
-    r.font(look.MONO, "./fonts/IBMPlexMono-Regular.ttf")
-    r.font(look.MONO_MEDIUM, "./fonts/IBMPlexMono-Medium.ttf")
-    r.font(look.MONO_SEMIBOLD, "./fonts/IBMPlexMono-SemiBold.ttf")
+fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let dir = fonts_dir()
+    r.font(look.MONO, "$dir/IBMPlexMono-Regular.ttf")
+    r.font(look.MONO_MEDIUM, "$dir/IBMPlexMono-Medium.ttf")
+    r.font(look.MONO_SEMIBOLD, "$dir/IBMPlexMono-SemiBold.ttf")
+    // The comments of the YAML editor.
+    r.font(look.CODE_ITALIC, if std.os.macos() { "/System/Library/Fonts/SFNSMonoItalic.ttf" } else { "$dir/IBMPlexMono-Regular.ttf" })
+    let mac = std.os.macos()
+    r.font(look.TERM, if mac { "Menlo-Regular" } else { "monospace" })
+    r.font(look.TERM_BOLD, if mac { "Menlo-Bold" } else { "monospace" }, 3)
+    r.font(look.TERM_ITALIC, if mac { "Menlo-Italic" } else { "monospace" })
+    r.font(look.TERM_BOLD_ITALIC, if mac { "Menlo-BoldItalic" } else { "monospace" }, 3)
+}
+
+/// In the app's bundle, beside the program, or in the project's folder.
+fn fonts_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let at = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    for d in ["$at/../Resources/fonts", "$at/fonts"] { if std.sys.Fs.exists(d) ?? false { return d.clone() } }
+    "./fonts"
 }
 
 const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
 struct Pool {
-    work: std.sync.Channel<Work>
+    /// What the jobs that were just started have to do; each takes its own, by its number.
+    work: std.sync.Mutex<Vec<Work>>
     news: std.sync.Channel<Said>
     /// A window's handle for the jobs' wake-ups; 0 until it is open.
     host: std.sync.Atomic<u64>
 }
 
 /// `script`: play it without a window ([[Player]]).
-pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { ui.WindowHost, kube.Online, std.tasks.Tasks, WakePost, std.sys.Stdio } {
+pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<desk.Door>) -> u8 needs { ui.WindowHost, kube.Online, std.sys.Unix, std.tasks.Tasks, WakePost, std.sys.Stdio, pty.PtySys, std.os.Libc } {
     let rc: u8 = 0
     let player = Player.new(script ?? "")
     let r = if script is .Some(_) { ui.app.Runner.open_headless<u64, Root>() } else { ui.app.Runner.open<u64, Root>() }
     defer r.close()
     if script is .Some(_) { r.set_idle_wait_ms(4) }
     set_fonts(mut r)
-    let pool = Pool { work: std.sync.Channel.unbounded<Work>(), news: std.sync.Channel.unbounded<Said>(), host: std.sync.Atomic.new(0u64) }
+    let pool = Pool { work: std.sync.Mutex.new<Vec<Work>>([]), news: std.sync.Channel.unbounded<Said>(), host: std.sync.Atomic.new(0u64) }
     provide { std.sys.Env.Snapshot } { scope {
         let tasks: Vec<Running> = []
         let count: u64 = 1
-        let _ = pool.work.send(Work { task: count, at: front.At { place: desk.Place {} }, all: true, job: .Keep })
-        tasks.push(Running { task: count, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d) } })
+        let stop = std.tasks.CancelSource.new()
+        pool.give(Work { task: 1, at: front.At { place: desk.Place {} }, all: true, job: .Keep, stop: stop.share() })
+        tasks.push(Running { task: 1, win: u64.MAX, cluster: "", shown: false, stream: "", stop: move stop, handle: fork { work_one(pool, d, 1) } })
         while r.next(mut app, shell, draw, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) {
             let said = false
             let i: u64 = 0
@@ -137,13 +166,17 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
                         if s.starts_with("@") { end_all(mut tasks, { t => t.win == id && t.cluster == s[1..] }) } else { end_all(mut tasks, { t => t.win == id && t.stream == s }) }
                     }
                     for j in move (std.mem.replace<Vec<front.Started<Msg, Job>>>(mut app.wins[w].out.jobs, [])) {
+                        // A test never opens the user's browser.
+                        if script.is_some() && j.job is .Browse { url } { std.sys.Stdio.eprintln("play: opened $url"); continue }
                         let front.Started { job, stream, cluster, confirm, .. } = j
                         if !stream.is_empty() { end_all(mut tasks, { t => t.win == id && t.stream == stream }) }
                         let shown = cluster.is_none()
                         let cluster = cluster ?? app.wins[w].c.cluster.clone()
                         count = count + 1
-                        let _ = pool.work.send(Work { task: count, at: front.At { place: desk.Place { win: id, cluster: cluster.clone() }, confirm: move confirm }, all: false, job: move job })
-                        tasks.push(Running { task: count, win: id, cluster, shown, stream: move stream, handle: fork { work_one(pool, d) } })
+                        let mine = count
+                        let stop = std.tasks.CancelSource.new()
+                        pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id, cluster: cluster.clone() }, confirm: move confirm }, all: false, job: move job, stop: stop.share() })
+                        tasks.push(Running { task: mine, win: id, cluster, shown, stream: move stream, stop: move stop, handle: fork { work_one(pool, d, mine) } })
                     }
                 }
                 if i == PER_TURN { break }
@@ -155,9 +188,9 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
                 let Some_at = tasks.find_index({ t => t.task == task })
                 if Some_at is .Some(at) {
                     match move msg {
-                        .None => end_at(mut tasks, at, false)
-                        .Some(m) => {
-                            let win = match m { .At { win, .. } => win, .All { .. } => first_open(app) }
+                        .None => end_at(mut tasks, at)
+                        .Some(m) => if !tasks[at].stopped {
+                            let win = match m { .At { win, .. } => win, _ => first_open(app) }
                             let _ = r.send(mut app, win, move m, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
                         }
                     }
@@ -170,14 +203,27 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
             }
             for w in 0..app.wins.len() {
                 outside(mut r, mut app.wins[w], script.is_some())
+                if app.wins[w].paste is .Some(to) {
+                    app.wins[w].paste = .None
+                    let text = if script.is_some() { app.wins[w].clip.clone() } else { ui.engine.host_clipboard_read(r.window_handle(app.wins[w].id)) ?? "" }
+                    let _ = r.send(mut app, app.wins[w].id, .At { win: app.wins[w].id, m: .Pasted { to, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
+                }
                 hover(mut r, mut app, w, d)
+            }
+            if app.knocked && door is .Some(at) {
+                app.knocked = false
+                if at.answer() is .Some(args) && app.launched(d, args) is .Some(win) {
+                    let host = r.window_handle(win)
+                    if host != 0 { let _ = ui.WindowHost.set_visible(host, 1) }
+                }
+                r.wake_now()
             }
             // Windows that opened or closed.
             let changed = false
             let more: Vec<str> = []
             for w in 0..app.wins.len() { for id in std.mem.replace<Vec<str>>(mut app.wins[w].windows, []) { more.push(id.clone()) } }
             for id in more {
-                app.open(d, id)
+                if contexts.is_link(id) { let _ = app.open_link(d, id) } else { app.open(d, id) }
                 changed = true
             }
             let w: u64 = 0
@@ -190,8 +236,10 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
                 if !app.wins.is_empty() {
                     changed = true
                     count = count + 1
-                    let _ = pool.work.send(Work { task: count, at: front.At { place: desk.Place { win: id } }, all: false, job: .CloseWindow })
-                    tasks.push(Running { task: count, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d) } })
+                    let mine = count
+                    let stop = std.tasks.CancelSource.new()
+                    pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id } }, all: false, job: .CloseWindow, stop: stop.share() })
+                    tasks.push(Running { task: mine, win: u64.MAX, cluster: "", shown: false, stream: "", stop: move stop, handle: fork { work_one(pool, d, mine) } })
                 }
             }
             if changed {
@@ -200,10 +248,11 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
             }
             if !app.wins.is_empty() { pool.host.store(r.window_handle(app.wins[0].id), .Release) }
         }
-        for t in move tasks { t.end(true) }
+        for t in tasks { t.stop.cancel() }
+        for t in move tasks { t.end() }
     } }
     let Pool { work, news, .. } = pool
-    work.release()
+    for w in move work.into_inner() { let Work { stop, .. } = move w; stop.close() }
     news.release()
     rc
 }
@@ -223,7 +272,7 @@ fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui
     }
     if w.copy is .Some(text) {
         // A test never touches the user's clipboard.
-        if played { std.sys.Stdio.eprintln("play: copied $text") } else { let _ = ui.engine.host_clipboard_write(host, text) }
+        if played { std.sys.Stdio.eprintln("play: copied $text"); w.clip = text.clone() } else { let _ = ui.engine.host_clipboard_write(host, text) }
         w.copy = .None
     }
 }
@@ -234,46 +283,126 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
     let slot = r.find_slot(id) ?? return
     let s = r.take_slot(slot) ?? return
     let on_it = s.session.scene.hovered()
-    let (text, at) = if on_it == app.wins[w].tip.id { ("", Option<ui.Rect>.None) } else { (described(s.session.scene, on_it), s.session.scene.rect_of(on_it)) }
+    let (text, at) = (described(s.session.scene, on_it), s.session.scene.rect_of(on_it))
+    let room = s.session.scene.rect_of(view_node())
+    let laid: Vec<(ui.Id, ui.Rect)> = []
+    for p in app.wins[w].watched { for x in p.1 { if s.session.scene.rect_of(x) is .Some(at) { laid.push((x, at)) } } }
+    let has = s.session.scene.focused()
+    if has != app.wins[w].focused {
+        app.wins[w].focused = has
+        app.wins[w].keyed = !s.session.scene.eph.pointer_focus || has == app.wins[w].given
+    }
+    let held = presses(s.session.scene, has, app.wins[w].keyed)
+    let ring = ring_of(s.session.scene, has, app.wins[w].keyed)
+    // The ring is ours ([[ring]]), not the engine's.
+    s.session.scene.slab.shown.focus_state_layer = true
     r.restore_slot(slot, move s)
-    if on_it == app.wins[w].tip.id { return }
-    let next = if text.is_empty() { ui.Id.none() } else { on_it }
-    if next == app.wins[w].tip.id { return }
-    let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: at ?? NOWHERE, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
+    if held != app.wins[w].presses { let _ = r.send(mut app, id, .At { win: id, m: .Pressing { on: held } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
+    if ring != app.wins[w].ring { let _ = r.send(mut app, id, .At { win: id, m: .Ringed { ring } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
+    if laid != app.wins[w].c.laid { let _ = r.send(mut app, id, .At { win: id, m: .Laid { at: laid } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
+    if room is .Some(at) && at != app.wins[w].c.room { let _ = r.send(mut app, id, .At { win: id, m: .Room { at } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
+    let cursor: ui.PointerCursor = if on_it == panel_edge() || text == look.WIDTH_GRIP { .ResizeEW } else if text == look.HEIGHT_GRIP { .ResizeNS } else { .Default }
+    if on_it != app.wins[w].tip.id && cursor != app.wins[w].cursor {
+        app.wins[w].cursor = cursor
+        let _ = r.with_window(id, { mut win => { let _ = win.set_cursor(cursor) } })
+    }
+    // A button can change its words or its place under the pointer: "Maximize dock" becomes "Restore dock" at the top.
+    let there = at ?? NOWHERE
+    if on_it == app.wins[w].tip.id && (on_it.is_none() || text == app.wins[w].tip.text && there == app.wins[w].tip.at) { return }
+    let next = if text.is_empty() || cursor != .Default { ui.Id.none() } else { on_it }
+    if next == app.wins[w].tip.id && (next.is_none() || text == app.wins[w].tip.text && there == app.wins[w].tip.at) { return }
+    let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: there, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
 }
 
-/// What a node is described with: its tip ([[look.tip]]).
+/// Whether Enter and Space are for the node with the keyboard: a field, or a button reached with the keyboard. The rows of a table take
+/// them as shortcuts.
+fn presses(s: ui.Scene<Root>, id: ui.Id, keyed: bool) -> bool {
+    if id.is_none() || s.control(id).is_none() { return false }
+    let d = s.slab.v.decl
+    let node = d.find(id) ?? return false
+    if d.marks.any({ m => m.node == node && m.field_label.is_some() }) { return true }
+    let up = d.parent[node.to_u64()]
+    let rows = view_node().child("part").child("sheet").child("table").child("page").child("body").child("grid").child("rows")
+    keyed && !(up != ui.NO_NODE && d.id[up.to_u64()] == rows)
+}
+
+/// The mark round what has the keyboard: a button that got it with the keyboard, or a field with a border.
+fn ring_of(s: ui.Scene<Root>, id: ui.Id, keyed: bool) -> Option<Ring> {
+    if id.is_none() || s.control(id).is_none() { return .None }
+    let node = s.slab.v.decl.find(id)?.to_u64()
+    let field = s.slab.v.decl.marks.any({ m => m.node.to_u64() == node && m.field_label.is_some() })
+    let shown = s.slab.shown
+    if node >= shown.style.len() { return .None }
+    let (at, clip, st) = (shown.presented[node], shown.clip[node], shown.style[node])
+    // The rows of a table mark themselves, a text area has no mark, and what is scrolled away shows none.
+    if at.h > 60.0 || if field { !(st.border_w > 0.0) } else { !presses(s, id, keyed) } { return .None }
+    // No clip is one of no size.
+    let whole = !(clip.w > 0.0) || at.x + 1.0 >= clip.x && at.y + 1.0 >= clip.y && at.right() <= clip.right() + 1.0 && at.bottom() <= clip.bottom() + 1.0
+    if at.w < 10.0 || !whole { return .None }
+    .Some(Ring { at, radius: st.radius, field, bg: st.bg })
+}
+
+/// The edge of the detail panel, whose own value is its width.
+fn panel_edge() -> ui.Id { front.root().child("page").child("main").child("edge") }
+
+fn view_node() -> ui.Id { front.root().child("page").child("main").child("sheet").child("view") }
+
+/// The tip a node was given ([[look.tip]]). Its name for screen readers is none.
 fn described(s: ui.Scene<Root>, id: ui.Id) -> str {
     if id.is_none() { return "" }
     let node = s.slab.v.decl.find(id) ?? return ""
+    // What a field is described with is the text typed in it.
+    if s.slab.v.decl.marks.any({ m => m.node == node && m.field_label.is_some() }) { return "" }
+    // What a field holds is no tip.
+    if s.slab.v.fields.any({ f => f.node == node }) { return "" }
     for m in s.slab.v.decl.marks {
-        if m.node == node && m.value_len > 0 {
-            let at = m.value_at.to_u64()
-            return std.text.from_utf8_lossy(s.slab.v.decl.bytes.view_of()[at..at + m.value_len.to_u64()])
-        }
+        if m.node != node || m.value_len == 0 || m.extra != 0 { continue }
+        let at = m.value_at.to_u64()
+        return std.text.from_utf8_lossy(s.slab.v.decl.bytes.view_of()[at..at + m.value_len.to_u64()])
     }
     ""
 }
 
-fn Running.end(move t: Running, cancel: bool) needs { std.tasks.Tasks } {
-    let Running { handle, .. } = t
-    if cancel { handle.cancel() } else { handle.join_ok() }
+fn Running.end(move t: Running) needs { std.tasks.Tasks } {
+    let Running { handle, stop, .. } = t
+    handle.join_ok()
+    stop.close()
 }
 
-fn end_at(mut tasks: Vec<Running>, i: u64, cancel: bool) needs { std.tasks.Tasks } {
-    match move (try tasks.swap_remove(i)) { .Ok(t) => t.end(cancel), .Err(_) => () }
+/// Takes a job off the list that has said its last word.
+fn end_at(mut tasks: Vec<Running>, i: u64) needs { std.tasks.Tasks } {
+    match move (try tasks.swap_remove(i)) { .Ok(t) => t.end(), .Err(_) => () }
 }
 
-fn end_all(mut tasks: Vec<Running>, which: (Running) -> bool) needs { std.tasks.Tasks } {
-    while tasks.find_index({ t => which(t) }) is .Some(i) { end_at(mut tasks, i, true) }
+/// Stops jobs, each by its own source: `Task.cancel` would stop all the jobs of the app, as it cancels the scope they are in. They stay on
+/// the list until they have ended.
+fn end_all(mut tasks: Vec<Running>, which: (Running) -> bool) {
+    for i in 0..tasks.len() { if !tasks[i].stopped && which(tasks[i]) { tasks[i].stopped = true; tasks[i].stop.cancel() } }
 }
 
-fn work_one(p: Pool, d: desk.Desk) needs { kube.Online, WakePost, std.tasks.Tasks } {
-    let .Ok(w) = move p.work.try_recv() else { return }
-    let Work { task, at, all, job } = w
+fn Pool.give(p: Pool, move w: Work) { p.work.with({ mut l => l.push(move w) }) }
+
+fn Pool.take(p: Pool, task: u64) -> Option<Work> {
+    p.work.with({ mut l => if l.find_index({ w => w.task == task }) is .Some(i) { (try l.swap_remove(i)).ok() } else { .None } })
+}
+
+/// A job runs in a scope of its own, which its source ends.
+fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    if move p.stop_of(task) is .Some(stop) {
+        race { work_in(p, d, task), stop.token().wait() }
+        stop.close()
+    }
+    tell(p, Said { task, msg: .None })
+}
+
+fn Pool.stop_of(p: Pool, task: u64) -> Option<std.tasks.CancelSource> { p.work.with({ mut l => { for w in l { if w.task == task { return .Some(w.stop.share()) } }; .None } }) }
+
+fn work_in(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let .Some(w) = move p.take(task) else { return }
+    let Work { task, at, all, job, stop } = w
+    stop.close()
     let win = at.place.win
     run_job(move job, d, at, { move m => tell(p, Said { task, msg: .Some(if all { .All { m: move m } } else { .At { win, m: move m } }) }) })
-    tell(p, Said { task, msg: .None })
 }
 
 fn tell(p: Pool, move said: Said) needs { WakePost } {

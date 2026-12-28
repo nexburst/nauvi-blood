@@ -1,0 +1,196 @@
+/// The two narrow strips at the left edge: the hotbar with the clusters the user pinned, and the berths, the sidebar as a strip of
+/// icons with the views kept at hand.
+namespace rail
+
+fn dot_color(t: look.Theme, n: NodeState) -> (ui.Color, bool) {
+    match n { .Idle => (t.muted, false), .Consent | .Connecting => (t.amber, false), .Connected => (t.green, true), .Failed => (t.red, true) }
+}
+
+/// Hollow while not connected, filled once it is. `own`: the cluster's own colour fills it, unless it failed.
+fn state_dot(mut v: ui.View<Msg>, key: str, n: NodeState, size: f32, t: look.Theme, own: Option<ui.Color>) {
+    let (ink, full) = dot_color(t, n)
+    let bg: Option<ui.Color> = if n != .Failed && own.is_some() { own } else if full { .Some(ink) } else { .None }
+    v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: v.style(ui.Style { bg, border_w: 1.5, border: .Some(ink), radius: size / 2.0, ..ui.Style.plain() }) })
+}
+
+fn hotbar(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let items = hotbar_items(c)
+    if items.is_empty() { return }
+    let t = c.theme
+    let names: Vec<str> = []
+    for i in items { names.push(c.label(i.context)) }
+    let labels = item_labels(items, names)
+    v.scroll("hotbar", ui.Box { w: .Fixed { pt: 47.0 }, h: .Fill, align: .Center, gap: 2.0, pad: ui.Insets.xy(0.0, 6.0), style: v.style(ui.Style.plain().with_bg(t.bg_sunken)) }) { mut v =>
+        for i in 0..items.len() { hotbar_item(s, c, items, i, labels[i], names[i], mut v) }
+    }
+    look.rule(mut v, "hotbar-edge", t.border, false)
+    if !s.moved.is_empty() {
+        // Only for a screen reader: where the cluster went.
+        v.text_box("moved", s.moved, .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }, v.style(ui.Style { opacity: 0.0, ..ui.Style.plain() }))
+        v.describe_live_polite()
+    }
+}
+
+fn hotbar_id(i: u64) -> ui.Id { front.root().child("page").child("main").child("part").child("rail").child("hotbar").index(i).child("place").child("item") }
+
+fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, label: str, name: str, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let id = items[i].context.clone()
+    let here = id == c.cluster
+    let state = s.dot(c, id)
+    let own = bits.cluster_color(c, id)
+    let n = items.len()
+    let (over, mine) = if s.drag is .Some(d) { (d.over, d.id == id) } else { (n + 1, false) }
+    // 40 high with the room of the gaps, so that the mark of a drop has a place.
+    v.stack_ix(i, ui.Box { w: .Fixed { pt: 47.0 }, h: .Fixed { pt: 40.0 } }) { mut v =>
+        if here {
+            v.col("bar", ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("line", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 24.0 }, style: v.style(ui.Style { bg: .Some(t.accent), radius: 1.5, ..ui.Style.plain() }) }) }
+            v.col("ring", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, style: v.style(ui.Style { border_w: 1.5, border: .Some(t.accent), radius: 11.0, ..ui.Style.plain() }) }) }
+        }
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let bg = if own is .Some(k) { look.mix(k, 0.22, t.bg_raised) } else { t.bg_raised }
+            let hover = if own is .Some(k) { look.mix(k, 0.34, t.bg_hover) } else { t.bg_hover }
+            v.stack("item", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), border_w: 1.5, border: .Some(own ?? t.border), radius: 8.0, opacity: if mine { 0.45 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.HotbarPick { i, id: id.clone() })
+                v.on_drag({ e => match e.kind {
+                    // The items are 42 apart; what is dragged goes before the one whose middle is below the pointer.
+                    .Move => if e.dy.abs() < 5.0 && e.dx.abs() < 5.0 { .None } else { .Some(.HotbarDrag { id: id.clone(), over: .Some(drop_place(i, n, e.dy)) }) }
+                    // A node that can be dragged gets no click of the pointer.
+                    .End => .Some(if s.drag.is_some() { .HotbarDrop } else { .HotbarPick { i, id: id.clone() } })
+                    _ => .Some(.HotbarDrag { id: id.clone(), over: .None })
+                } })
+                v.on_key(.Up, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: true })
+                v.on_key(.Down, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: false })
+                v.on_key(.Up, ui.Mods {}, .HotbarFocus { i: if i == 0 { 0 } else { i - 1 } })
+                v.on_key(.Down, ui.Mods {}, .HotbarFocus { i: std.num.min(i + 1, n - 1) })
+                v.on_key(.Home, ui.Mods {}, .HotbarFocus { i: 0 })
+                v.on_key(.End, ui.Mods {}, .HotbarFocus { i: n - 1 })
+                let shortcut = if i < 9 { " (${if front.on_mac() { "⌥⌘" } else { "Ctrl+Alt+" }}${i + 1})" } else { "" }
+                v.describe_click_label("$name$shortcut")
+                let is = if here { if state == .Connected { "Shown in this window" } else { c.status.text.clone() } } else if state == .Idle && s.node(id).state == .Connected { "Disconnected while idle" } else { until(s.node(id).state.text(false), ":") }
+                look.tip(mut v, "${bits.cluster_full(c, id)}: $is$shortcut\nDrag or ${if front.on_mac() { "⌥" } else { "Alt+" }}↑/↓ to reorder")
+                if i < 9 { v.col("key", ui.Box { h: .Hug, pad: ui.Insets { left: 3.0, top: 1.0 } }) { mut v => v.text("n", "${i + 1}", v.style(look.ink(8.0, look.MONO, look.mix(t.text, 0.55, bg)))) } }
+                v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("label", label, v.style(look.ink(11.0, look.MONO_SEMIBOLD, t.text))) }
+            }
+            on_right(mut v, "item", { x, y, from => .HotbarMenu { id: id.clone(), x, y, from } })
+        }
+        v.col("state", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 1.0 } }) { mut v =>
+            v.row("cut", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_sunken), radius: 6.5, ..ui.Style.plain() }) }) { mut v => state_dot(mut v, "dot", state, 9.0, t, .None) }
+        }
+        if !mine && (over == i || over == n && i + 1 == n) {
+            v.col("drop", ui.Box { h: .Fill, align: .Center, justify: if over == i { .Start } else { .End } }) { mut v => v.rect("line", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 2.0 }, style: v.style(ui.Style.plain().with_bg(t.accent)) }) }
+        }
+    }
+}
+
+/// What comes before the first `sep`.
+fn until(s: str, sep: str) -> str { s[..s.find(sep) ?? s.len()].clone() }
+
+/// Before which item one of `n` lands after moving `dy` points from place `i`.
+fn drop_place(i: u64, n: u64, dy: f32) -> u64 {
+    let at = std.f32.floor((i.to_f32() * 42.0 + 18.0 + dy) / 42.0 + 0.5)
+    std.num.min(n, std.num.max(0.0f32, at).to_u64())
+}
+
+const BERTH_W: f32 = 55.0
+
+fn berths(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.col("berths", ui.Box { w: .Fixed { pt: BERTH_W }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_sunken), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        berth(c, "overview", 1, mut v)
+        for i in 0..c.berths.len() { berth(c, c.berths[i], i + 2, mut v) }
+        if front.can_pin(c.view) && !c.berths.contains(c.view) && (front.own_view(c.view).is_some() || c.kind().is_some()) { unpinned(c, mut v) }
+        v.space()
+        look.rule(mut v, "above", t.border, true)
+        v.stack("all", ui.Box { h: .Fixed { pt: 53.0 }, style: v.style(ui.Style { bg: if s.summoned { .Some(t.accent_soft) } else { .None }, hover_bg: .Some(t.accent_soft), ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(.Summon { on: !s.summoned })
+            v.describe_click_label("All kinds")
+            look.tip(mut v, "Every kind of this cluster (G)")
+            v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+                v.canvas_static("compass", ui.Size { w: 20.0, h: 20.0 }) { mut g => compass(mut g, t.accent, s.summoned) }
+                v.text("name", "All kinds", v.style(look.ink(10.5, look.SEMIBOLD, t.accent)))
+            }
+            v.row("key", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 4.0, right: 6.0 } }) { mut v => v.text("g", "G", v.style(look.ink(8.5, look.MONO, look.mix(t.accent, 0.55, t.bg_sunken)))) }
+        }
+        look.rule(mut v, "under", t.border, true)
+        v.row("wider", ui.Box { h: .Fixed { pt: 33.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(.Column { on: true })
+            v.describe_click_label("Expand the sidebar")
+            look.tip(mut v, "Keep every kind open as a column")
+            look.icon(mut v, "icon", .SidebarExpand, 16.0, t.muted)
+        }
+    }
+    look.rule(mut v, "berths-edge", t.border, false)
+}
+
+fn compass(mut g: ui.canvas.Ctx, ink: ui.Color, turned: bool) {
+    let k: f32 = 20.0 / 24.0
+    circle(mut g, 10.0, 10.0, 9.0 * k, 1.5 * k, ink)
+    let (o, k) = if turned { (20.0f32, -k) } else { (0.0f32, k) }
+    g.tri_solid(pt(15.5, 8.5, k, o), pt(13.5, 13.5, k, o), pt(8.5, 15.5, k, o), ink, 0u32)
+    g.tri_solid(pt(15.5, 8.5, k, o), pt(8.5, 15.5, k, o), pt(10.5, 10.5, k, o), ink, 0u32)
+}
+
+fn berth(c: front.Ctx, view: str, n: u64, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let known = front.own_view(view).is_some() || c.kinds.any({ k => k.id == view })
+    let here = c.view == view
+    let label = c.view_name(view)
+    let badge = c.badges.lookup(view)
+    let ink = look.mix(if here { t.text } else { t.muted }, if known { 1.0 } else { 0.4 }, t.bg_sunken)
+    v.stack_ix(n, ui.Box { h: .Fixed { pt: 50.0 }, style: v.style(ui.Style { bg: if here { .Some(t.bg) } else { .None }, hover_bg: .Some(t.bg_hover), ..ui.Style.plain() }) }) { mut v =>
+        if known { v.on_click(.Go { view: view.clone() }) }
+        v.describe_click_label("Berth $n: $label")
+        look.tip(mut v, "$label${if badge is .Some(b) { ": ${b.count} need attention" } else { "" }} ($n)")
+        if here { v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.accent)) }) }
+        v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            look.icon(mut v, "icon", front.view_icon(view, c.kinds), 18.0, ink)
+            v.text("code", front.berth_code(view, c.kinds), v.style(look.ink(10.5, look.MONO_MEDIUM, ink)))
+        }
+        v.col("key", ui.Box { h: .Hug, pad: ui.Insets { left: 5.0, top: 3.0 } }) { mut v => v.text("n", "$n", v.style(look.ink(8.5, look.MONO, look.mix(ink, 0.55, t.bg_sunken)))) }
+        if badge is .Some(b) {
+            v.row("pip", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 4.0, right: 6.0 } }) { mut v =>
+                let scale = look.swell(look.stir(mut v, "stir", b.count, 0.6), 0.2)
+                v.row("n", ui.Box { w: .Hug, h: .Fixed { pt: 14.0 }, min_w: 16.0, align: .Center, justify: .Center, style: v.style(ui.Style { scale, bg: .Some(t.red), radius: 7.0, pad: ui.Insets.xy(4.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("t", "${b.count}", v.style(look.ink(9.5, look.MONO_SEMIBOLD, t.bg_sunken))) }
+            }
+        }
+        if view != "overview" {
+            v.row("drop", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 1.0, right: 1.0 }, style: v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, ..ui.Style.plain() }) }) { mut v =>
+                v.row("x", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_hover), hover_bg: .Some(t.red), radius: 3.0, ..ui.Style.plain() }) }) { mut v =>
+                    v.on_click(.Want { w: .Berth { view: view.clone() } })
+                    v.describe_click_label("Remove the $label berth")
+                    look.tip(mut v, "Unpin")
+                    look.icon(mut v, "icon", .Close, 8.0, t.text)
+                }
+            }
+        }
+    }
+    if view != "overview" { on_right(mut v, "", { _x, _y, _from => .Want { w: .Berth { view: view.clone() } } }) }
+    v.rect("line$n", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style.plain().with_bg(t.border)) })
+}
+
+/// The view on screen has no berth: one click, or P, keeps it.
+fn unpinned(c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let full = c.berths.len() >= front.BERTHS_MAX
+    let label = c.view_name(c.view)
+    v.col("adrift", ui.Box { h: .Hug, pad: ui.Insets.all(4.0) }) { mut v =>
+        v.stack("keep", ui.Box { h: .Fixed { pt: 46.0 }, style: v.style(ui.Style { hover_bg: .Some(t.accent_soft), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(.Want { w: .Berth { view: c.view.clone() } })
+            v.describe_click_label("Keep $label in a berth")
+            look.tip(mut v, if full { "All ${front.BERTHS_MAX} pins are taken: unpin one first" } else { "Pin $label here (P)" })
+            v.canvas_static("dashes", ui.Size { w: 47.0, h: 46.0 }) { mut g =>
+                let st = ui.canvas.StrokeStyle { width: 1.0, ink: t.border_strong, dash_period: 5.0, dash_duty: 0.6, caps: ui.CAP_DASH }
+                g.line(ui.canvas.Pt.new(2.0, 0.5), ui.canvas.Pt.new(45.0, 0.5), st)
+                g.line(ui.canvas.Pt.new(2.0, 45.5), ui.canvas.Pt.new(45.0, 45.5), st)
+                g.line(ui.canvas.Pt.new(0.5, 2.0), ui.canvas.Pt.new(0.5, 44.0), st)
+                g.line(ui.canvas.Pt.new(46.5, 2.0), ui.canvas.Pt.new(46.5, 44.0), st)
+            }
+            v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 1.0 }) { mut v =>
+                look.icon(mut v, "icon", front.view_icon(c.view, c.kinds), 18.0, t.text)
+                v.text("code", front.berth_code(c.view, c.kinds), v.style(look.ink(10.5, look.MONO_MEDIUM, t.text)))
+            }
+            v.row("plus", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 2.0, right: 5.0 } }) { mut v => v.text("p", "+", v.style(look.ink(12.0, look.SEMIBOLD, if full { t.muted } else { t.accent }))) }
+        }
+    }
+}

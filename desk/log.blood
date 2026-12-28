@@ -1,0 +1,121 @@
+/// The app's log: `nauvi.log` in the system's folder for logs, what the app and its jobs said with [[Desk.log]].
+///
+/// - An event is one line: line breaks, control characters and those that draw nothing become spaces, so text from a cluster cannot
+///   start a line of its own. Secret-looking text is masked before that and after it.
+/// - At [[LOG_MAX]] bytes the file becomes `nauvi.1.log` (the older one `.2`). If it cannot be moved, lines are dropped at
+///   [[LOG_HARD_MAX]] until it can.
+/// - Only the user may read the files (0600) and the folder (0700).
+namespace desk
+
+pub const LOG_FILE: str = "nauvi.log"
+pub const LOG_MAX: u64 = 2 * 1024 * 1024
+pub const LOG_HARD_MAX: u64 = 4 * 1024 * 1024
+/// Room kept for the note that lines are dropped.
+const LOG_NOTE_ROOM: u64 = 1024
+const LOG_LINE_MAX: u64 = 64 * 1024
+/// How many older logs are kept.
+pub const LOG_KEEP: u64 = 2
+
+/// `full`: the note that lines are dropped is written.
+struct LogState { full: bool = false }
+
+/// The folder of the log; `""`: none. An app with a config directory of its own keeps it there.
+pub fn Desk.log_dir(d: Desk) -> str needs { std.sys.Env } {
+    if d.dir.is_empty() { return "" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() || std.path.join(d.dir, "settings.json") != (shell.app_settings_path() ?? "") { return std.path.join(d.dir, "logs") }
+    if std.os.macos() { return "$home/Library/Logs/$APP_ID" }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    "${if data.starts_with("/") { data } else { "$home/.local/share" }}/$APP_ID/logs"
+}
+
+/// Path of the log `n` starts ago; 0 is the one written now.
+pub fn log_path(dir: str, n: u64) -> str { std.path.join(dir, if n == 0 { LOG_FILE.clone() } else { "nauvi.$n.log" }) }
+
+/// Writes what was said since the last time. What goes wrong is only said on stderr: there is no better place.
+pub fn Desk.write_log(d: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let lines = d.lines.with { mut all => std.mem.replace<Vec<(Level, str)>>(mut all, []) }
+    if lines.is_empty() { return }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let text: Vec<str> = []
+    for (level, said) in lines {
+        text.push(event_line("$now ${match level { .Error => "ERROR", .Warn => " WARN", .Info => " INFO" }} nauvi: $said"))
+    }
+    for t in text { std.sys.Stdio.eprintln(t.trim_end()) }
+    let dir = d.log_dir()
+    if dir.is_empty() { return }
+    // ponytail: one lock over the writing; the lines are few.
+    d.log_state.with { mut st => if (try append_log(dir, text, mut st)) is .Err(e) { std.sys.Stdio.eprintln("nauvi: could not write the log in $dir: $e") } }
+}
+
+/// What is written for one event: masked, on one line, masked again (a character that draws nothing may have split a token), cut to
+/// [[LOG_LINE_MAX]] bytes, with one line break at its end.
+fn event_line(raw: str) -> str {
+    let line = redact(flat(redact(raw).trim_end()))
+    if line.len() > LOG_LINE_MAX - 4 {
+        let cut = LOG_LINE_MAX - 4
+        while !line.is_char_boundary(cut) { cut = cut - 1 }
+        line = "${line[..cut]}…"
+    }
+    "$line\n"
+}
+
+fn flat(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if base.is_hidden(c) || c == 0x2028 || c == 0x2029 { out.push(" ") } else { out.push_scalar(c) } }
+    out
+}
+
+fn append_log(dir: str, lines: Vec<str>, mut st: LogState) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    images.create_private_dir(dir)?
+    let path = log_path(dir, 0)
+    let len: u64 = 0
+    if (try std.sys.Fs.stat(path)) is .Ok(s) {
+        len = s.len
+        // One an older run left readable for others.
+        if !std.os.windows() && s.mode & 0o077 != 0 { write_private(path, std.sys.Fs.read_text(path) ?? "")? }
+    }
+    let ready = ""
+    for whole in lines {
+        // One line is never longer than the log.
+        let line = if whole.len() > LOG_MAX { whole[..LOG_MAX].clone() } else { whole }
+        if len > 0 && len + line.len() > LOG_MAX {
+            append_private(path, std.mem.replace<str>(mut ready, ""))?
+            match try rotate_log(dir) {
+                .Ok(_) => {
+                    len = 0
+                    st = LogState {}
+                }
+                .Err(e) => {
+                    if len + line.len() > LOG_HARD_MAX - LOG_NOTE_ROOM {
+                        if !st.full {
+                            st.full = true
+                            let note = "nauvi: the log could not be rotated (${flat("$e")}) and is full; lines are dropped until it can be\n"
+                            if note.len() <= LOG_NOTE_ROOM { append_private(path, note)? }
+                            len = len + note.len()
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        ready.push(line)
+        len = len + line.len()
+    }
+    append_private(path, ready)?
+}
+
+fn append_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if text.is_empty() { return }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+fn rotate_log(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for back in 1..LOG_KEEP {
+        let n = LOG_KEEP - back
+        if std.sys.Fs.exists(log_path(dir, n))? { std.sys.Fs.rename(log_path(dir, n), log_path(dir, n + 1))? }
+    }
+    std.sys.Fs.rename(log_path(dir, 0), log_path(dir, 1))?
+}

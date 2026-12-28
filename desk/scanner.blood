@@ -1,0 +1,193 @@
+/// The Trivy or Grype on this computer: found, and run only once the user approved its file. nauvi never downloads a scanner or a
+/// database.
+///
+/// - An approval is of one file (path, size, time, SHA-256), the one the user was shown, kept in `image-scanner.json` of the config
+///   folder. A file that changed is a new question. Nothing of it runs before the approval, not even `version`.
+/// - Known malicious releases are refused, also after an approval: first by the Go build info in the file, before anything of it
+///   runs, then by the version it prints.
+namespace desk
+
+@derive(Eq, Copy, std.Show)
+pub enum ScannerState { NotInstalled, Unapproved, Changed, Ready, Refused, Broken }
+
+@derive(Eq)
+pub struct ScannerStatus {
+    scanner: images.ScannerKind
+    state: ScannerState
+    /// The binary found now, and where: `PATH` or the variable that names it.
+    path: str = ""
+    from: str = ""
+    version: str = ""
+    /// When its database was built; `""`: it has none yet.
+    db: str = ""
+    message: str = ""
+    /// Its size and the start of its SHA-256.
+    file: str = ""
+    sha256: str = ""
+}
+
+@derive(std.Json)
+struct ScannerApproval { scanner: images.ScannerKind, binary: images.Fingerprint }
+
+@derive(std.Json)
+struct ScannerApprovals { approved: Vec<ScannerApproval> = [] }
+
+fn approvals_file(d: Desk) -> str { in_dir(d.dir, "image-scanner.json") }
+
+/// A file that cannot be read is no approval.
+fn load_approvals(path: str) -> ScannerApprovals needs { std.sys.Fs } {
+    if path.is_empty() { return ScannerApprovals {} }
+    std.json.decode<ScannerApprovals>(std.sys.Fs.read_text(path) ?? "") ?? ScannerApprovals {}
+}
+
+fn approved_scanner(path: str, k: images.ScannerKind) -> Option<images.Fingerprint> needs { std.sys.Fs } {
+    load_approvals(path).approved.find({ a => a.scanner == k }).map({ move a => a.binary })
+}
+
+/// `None` forgets it.
+fn set_scanner_approval(path: str, k: images.ScannerKind, binary: Option<images.Fingerprint>) needs { std.sys.Fs } fails { kube.Error } {
+    if path.is_empty() { fail kube.said("There is no config folder to keep the approval in") }
+    let all = load_approvals(path)
+    if binary.is_none() && !all.approved.any({ a => a.scanner == k }) { return }
+    all.approved = all.approved.filter({ a => a.scanner != k })
+    if binary is .Some(b) { all.approved.push(ScannerApproval { scanner: k, binary: b.clone() }) }
+    try { write_private(path, std.json.encode_pretty(all))? } catch { e => fail kube.said("Could not save the approval in $path: $e") }
+}
+
+/// Where the app keeps what it can make again; `""`: nowhere. An app with a config folder of its own keeps it there.
+pub fn Desk.cache_dir(d: Desk) -> str needs { std.sys.Env } {
+    if d.dir.is_empty() { return "" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() || std.path.join(d.dir, "settings.json") != (shell.app_settings_path() ?? "") { return std.path.join(d.dir, "cache") }
+    if std.os.macos() { return "$home/Library/Caches/$APP_ID" }
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    "${if cache.starts_with("/") { cache } else { "$home/.cache" }}/$APP_ID"
+}
+
+/// The folder a scanner runs in, only the user's.
+pub fn Desk.scan_dir(d: Desk) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kube.Error } {
+    let root = d.cache_dir()
+    if root.is_empty() { fail kube.said("There is no cache folder to scan in") }
+    let dir = std.path.join(root, "image-scans/work")
+    try { images.create_private_dir(dir)? } catch { e => fail kube.said("Cannot create $dir: $e") }
+    dir
+}
+
+/// The file at `path` without running it; hashed once until it changes.
+fn Desk.scanner_file(d: Desk, path: str) -> images.Inspected needs { std.sys.Fs } fails { kube.Error } {
+    let st = try { std.sys.Fs.stat(path)? } catch { e => fail kube.said("Cannot read $path: $e") }
+    let key = "$path\n${st.len}\n${st.modified.ns}\n${st.changed.ns}\n${st.dev}.${st.inode}"
+    let kept: Option<images.Inspected> = .None
+    d.shared.with { mut s => kept = s.scanners.lookup(key) }
+    if kept is .Some(x) { return x.clone() }
+    let found = try { images.inspect_scanner(path)? } catch { e => fail kube.said("Cannot read $path: $e") }
+    d.shared.with { mut s => s.scanners.insert(key, found.clone()) }
+    found
+}
+
+/// `12.3 MB, SHA-256 0123456789ab…`
+fn file_text(f: images.Fingerprint) -> str {
+    let size = f.size.to_f64()
+    let shown = if size >= 1048576.0 { "${std.text.fmt_f64_fixed(size / 1048576.0, 1)} MB" } else if size >= 1024.0 { "${std.text.fmt_f64_fixed(size / 1024.0, 1)} KB" } else { "${f.size} bytes" }
+    "$shown, SHA-256 ${f.sha256[..std.num.min(12u64, f.sha256.len())]}…"
+}
+
+/// The scanner nauvi would run, and whether it may. `fresh`: ask its version again (a scan may have updated its database).
+pub fn Desk.scanner_status(d: Desk, k: images.ScannerKind, fresh: bool) -> ScannerStatus needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let s = ScannerStatus { scanner: k, state: .NotInstalled }
+    let path = match try images.find_scanner(k) { .Ok(p) => p.clone(), .Err(e) => { s.message = e.message(); return s } }
+    s.path = path.clone()
+    s.from = if (std.sys.Env.var(k.env_var()) ?? "").is_empty() { "PATH" } else { k.env_var() }
+    s.state = .Broken
+    let found = match try d.scanner_file(path) { .Ok(f) => f.clone(), .Err(e) => { s.message = e.message(); return s } }
+    s.file = file_text(found.fingerprint)
+    s.sha256 = found.fingerprint.sha256.clone()
+    let file = approvals_file(d)
+    // Before the approval is even looked at: such a file never runs.
+    if images.refused_build(k, found.build, path) is .Some(why) {
+        let _ = try set_scanner_approval(file, k, .None)
+        s.state = .Refused
+        s.message = why.clone()
+        return s
+    }
+    let .Some(ok) = approved_scanner(file, k) else {
+        s.state = .Unapproved
+        s.message = "nauvi runs ${k.binary()} only once you approve this file."
+        return s
+    }
+    if ok != found.fingerprint {
+        s.state = .Changed
+        s.message = if ok.path == path { "$path changed since you approved it (an update?). Approve it again to use it." } else { "You approved ${ok.path}, but $path is the one found now. Approve it to use it." }
+        return s
+    }
+    let v: Option<images.ScannerVersion> = .None
+    if !fresh { d.shared.with { mut x => v = x.versions.lookup(s.sha256) } }
+    if v.is_none() {
+        match try { images.scanner_version(k, path, d.scan_dir()?, images.own_env())? } {
+            .Ok(got) => {
+                d.shared.with { mut x => x.versions.insert(s.sha256.clone(), got.clone()) }
+                v = .Some(got.clone())
+            }
+            .Err(e) => { s.message = e.message(); return s }
+        }
+    }
+    let .Some(got) = v else { return s }
+    s.version = got.version.clone()
+    s.db = got.db.clone()
+    if images.refused_version(k, got.version) is .Some(why) {
+        // Never again without a new question.
+        let _ = try set_scanner_approval(file, k, .None)
+        s.state = .Refused
+        s.message = why.clone()
+        return s
+    }
+    s.state = .Ready
+    s.message = images.file_version_note(k, found.build, path) ?? ""
+    s
+}
+
+/// Approves the file the user was shown, by the path and SHA-256 it had then.
+pub fn Desk.approve_scanner(d: Desk, k: images.ScannerKind, path: str, sha256: str) -> ScannerStatus needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kube.Error } {
+    let now = images.find_scanner(k)?
+    if now != path { fail kube.said("$path is not the ${k.binary()} nauvi finds now ($now). Check Settings again.") }
+    let found = d.scanner_file(path)?
+    if sha256.is_empty() || found.fingerprint.sha256 != sha256.lower() { fail kube.said("The file changed since it was shown. Check again.") }
+    if images.refused_build(k, found.build, path).is_none() { set_scanner_approval(approvals_file(d), k, .Some(found.fingerprint))? }
+    d.scanner_status(k, true)
+}
+
+pub fn Desk.forget_scanner(d: Desk, k: images.ScannerKind) -> ScannerStatus needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kube.Error } {
+    set_scanner_approval(approvals_file(d), k, .None)?
+    d.scanner_status(k, false)
+}
+
+/// The user's `.trivyignore`.
+pub fn read_ignore_file(path: str) -> images.IgnoreFile needs { std.sys.Fs } fails { kube.Error } {
+    if !std.path.is_abs(path) { fail kube.said("The ignore file $path is not a full path; choose it again.") }
+    let st = try { std.sys.Fs.stat(path)? } catch { e => fail kube.said("Cannot read the ignore file $path: $e.") }
+    if st.kind != .File { fail kube.said("The ignore file $path is not a file.") }
+    if st.len > images.MAX_IGNORE_FILE { fail kube.said("The ignore file $path is larger than 1 MB; it was not read.") }
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail kube.said("Cannot read the ignore file $path: $e.") }
+    images.parse_trivyignore(std.text.from_utf8_lossy(bytes.view_of()), std.path.file_name(path) ?? ".trivyignore")
+}
+
+/// Where CISA's list of known exploited vulnerabilities is kept.
+pub fn Desk.kev_dir(d: Desk) -> str needs { std.sys.Env } { let root = d.cache_dir(); if root.is_empty() { "" } else { std.path.join(root, "known-exploited") } }
+
+/// Downloads the list, only while its setting is on. One that is less than a minute old is kept; `again`, asked for by the user,
+/// then says so. Nothing about clusters or images is sent.
+pub fn Desk.update_kev(d: Desk, again: bool) -> images.KevCatalog needs { kube.Online } fails { kube.Error } {
+    if !d.settings().image_security.kev_download { fail kube.said("Downloading the list of known exploited vulnerabilities is off. Turn it on in Settings → Image security first.") }
+    let dir = d.kev_dir()
+    if dir.is_empty() { fail kube.said("There is no cache folder to keep the list in") }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if images.load_kev(dir) is .Some(kept) {
+        let age = now - kept.fetched_at
+        if age >= 0 && age < 60 {
+            if again { fail kube.said("The list was downloaded less than a minute ago. Try again in ${std.num.max(1i64, 60 - age)} s.") }
+            return kept.clone()
+        }
+    }
+    let body = try { tags.fetch_https(images.KEV_URL, [images.KEV_HOST], images.MAX_KEV_BYTES, 120)? } catch { e => fail kube.said("Could not download ${images.KEV_URL}: ${e.message()}") }
+    images.keep_kev(body.view_of(), dir, now)?
+}

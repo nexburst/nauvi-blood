@@ -1,0 +1,62 @@
+/// The cases of terminalText, terminalLinks, terminalAppLinks, terminalSearch and terminalExit.test.ts, and of askAi.test.ts what is written into a terminal.
+namespace dock
+
+test "text of the cluster cannot act on the terminal" {
+    let table: [(str, str); 5] = [
+        ("pods \"web\" is forbidden\nby policy", "pods \"web\" is forbidden\r\nby policy"), ("a\r\nb\rc\u{85}d\u{2028}e\u{2029}f", "a\r\nb\r\nc\r\nd\r\ne\r\nf"), ("café 日本", "café 日本"), ("a\tb\u{b}c\u{c}d", "a b c d")
+        ("denied\x1b]0;pwned\x07\x1b]8;;https://evil/\x1b\\link\x1b]52;c;cm0gLXJm\x07\x1b[2J\x1b[1;1H\x1bP1$$qm\x1b\\\u{9b}31m\u{9d}0;x\u{9c}\u{90}q\u{9c}\u{9f}apc\u{9e}\u{98}end", "denied]0;pwned]8;;https://evil/\\link]52;c;cm0gLXJm[2J[1;1HP1$$qm\\31m0;xqapcend")
+    ]
+    for (s, want) in table { std.test.assert_eq(s, term_text(s), want) }
+    let lines: [(str, str); 5] = [
+        ("kind-nauvi-test", "kind-nauvi-test"), ("café 日本", "café 日本"), ("prod\nLocal shell: fake\r\nx\ry\u{85}z\u{2028}w\u{2029}v", "prod Local shell: fake x y z w v"), ("  a\t\u{b}\u{c}b  ", "a b")
+        ("a\x1b[31m\u{9b}2J\u{202e}b\u{200e}\u{200f}\u{61c}\u{200b}\u{3164}\u{e0041}c", "a [31m 2Jbc")
+    ]
+    for (s, want) in lines { std.test.assert_eq(s, term_line(s), want) }
+}
+
+test "which links open, and where they go" {
+    let table: [(str, Option<str>); 20] = [
+        ("https://example.com/a?b=1", .Some("https://example.com/a?b=1")), ("http://127.0.0.1:8080", .Some("http://127.0.0.1:8080/")), (" HTTPS://Example.com ", .Some("https://example.com/")), ("https://a.b?x=1 2", .Some("https://a.b/?x=1%202"))
+        ("javascript:alert(1)", .None), (" JavaScript:alert(1)", .None), ("file:///etc/passwd", .None), ("data:text/html,<script>alert(1)</script>", .None), ("vbscript:msgbox", .None), ("ftp://example.com", .None)
+        ("vscode://file/etc/passwd", .None), ("mailto:a@example.com", .None), ("tauri://localhost", .None), ("", .None), ("/etc/passwd", .None), ("example.com", .None), ("http://", .None)
+        ("https://github.com@evil.example/", .None), ("https://u:p@example.com/", .None), ("https://good.example\\@evil.example/", .None)
+    ]
+    for (uri, want) in table { assert web_link(uri) == want }
+    assert app_link(" nauvi://kind/core/v1/Pod/demo/web ") == .Some("nauvi://kind/core/v1/Pod/demo/web") && app_link("NAUVI://kind/core/v1/Pod/demo/web") == .Some("NAUVI://kind/core/v1/Pod/demo/web")
+    assert app_link("https://example.com").is_none() && app_link("nauvi:kind").is_none() && app_link("nauvi://${"a".repeat(2050)}").is_none()
+    let found: [(str, Vec<str>); 5] = [
+        ("Pod demo/web crashed (nauvi://kind/core/v1/Pod/demo/web). See nauvi://kind/apps/v1/Deployment/demo/web.", ["nauvi://kind/core/v1/Pod/demo/web", "nauvi://kind/apps/v1/Deployment/demo/web"])
+        ("no links here, https://example.com", []), ("`nauvi://kind/core/v1/Pod/demo/web`", ["nauvi://kind/core/v1/Pod/demo/web"]), ("nauvi://a%20b/core/v1/Node/_/n1?x=1", ["nauvi://a%20b/core/v1/Node/_/n1"]), ("nauvi:// nauvi://...", [])
+    ]
+    for (line, want) in found { assert find_app_links(line).map({ r => line[r.0..r.1].clone() }) == want }
+    let said: [(str, str); 4] = [
+        ("nauvi://kind-nauvi-test/core/v1/Pod/demo/web", "Open Pod demo/web (kind-nauvi-test) in nauvi"), ("nauvi://a%20b/core/v1/Node/_/n1", "Open Node n1 (a b) in nauvi")
+        ("nauvi://x/core/v1/Pod/demo/%E2%80%AEweb", "Open Pod demo/?web (x) in nauvi"), ("nauvi://short", "Open in nauvi: nauvi://short")
+    ]
+    for (uri, want) in said { std.test.assert_eq(uri, describe_app_link(uri), want) }
+}
+
+test "the search counts, and starts with the selection" {
+    let table: [(str, Option<u64>, u64, str); 6] = [("", .None, 0, ""), ("x", .None, 0, "No matches"), ("x", .Some(0), 1, "1 of 1"), ("x", .Some(2), 12, "3 of 12"), ("x", .None, 1000, "1000+ matches"), ("x", .None, 5, "5 matches")]
+    for (q, at, n, want) in table { assert match_label(q, at, n) == want }
+    assert initial_query("  nginx ") == "nginx" && initial_query("").is_empty() && initial_query("a\nb").is_empty() && initial_query("x".repeat(201)).is_empty()
+}
+
+test "a shell the user ended closes its tab, the others keep their last words" {
+    let pod = front.Target { kind: res.ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true }, ns: "demo", name: "web" }
+    let shells: Vec<front.Pane> = [.Shell { pod: pod.clone(), container: "" }, .LocalShell { ns: "x" }, .Debug { pod: pod.clone(), container: "", image: "" }, .NodeShell { node: "n", ns: "x" }]
+    for p in shells { assert closes_tab(p, true) && !closes_tab(p, false) }
+    assert !closes_tab(.Attach { pod: pod.clone(), container: "" }, true) && !closes_tab(.AskAi { ns: "x", cli: "claude", prompt: "", title: "" }, true)
+}
+
+fn say(skill: str, error: str, nauvi: bool) -> str { ai_intro(AiStart { label: "Claude\x1b[31m Code", skill: skill.clone(), skill_path: "/home/me/.claude/skills/nauvi", skill_error: error.clone(), nauvi, cwd: "/w" }, "kind", "demo", "") }
+
+test "an AI terminal says what the program got" {
+    let at = "/home/me/.claude/skills/nauvi"
+    
+    assert say("new", "", true).contains("the nauvi skill, installed now in $at") && say("updated", "", true).contains("updated in") && say("current", "", true).contains("the nauvi skill ($at)")
+    assert say("prompt", "", true).contains("the nauvi guidance in its first prompt;") && say("prompt", "it is a link", true).contains("first prompt (it is a link)") && say("current", "", false).contains("not on PATH, so only kubectl")
+    let s = say("current", "", true)
+    assert s.contains("No MCP server") && s.contains("this tab is your shell") && s.contains("not your home folder") && !s.contains("Claude\x1b") && s.contains("context kind, namespace demo")
+    assert ai_intro(AiStart { label: "x", skill: "current", cwd: "/w", cwd_set: true }, "k", "d", "v1.31.2").contains("the working directory set for this cluster") && local_intro("k\n", "d", "v1.31.2").contains("kubectl v1.31.2")
+}

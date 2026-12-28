@@ -1,0 +1,84 @@
+/// What a window sends to a job of its own that goes on: what is typed in a terminal, its size, and how much of the output was taken.
+namespace desk
+
+pub enum Feed {
+    Bytes { b: Vec<u8> }
+    Size { cols: u16, rows: u16 }
+    /// So many bytes of output arrived: the job may send as many more.
+    Took { n: u64 }
+}
+
+struct Wire { id: str, queue: Vec<Feed> = [], waker: Option<std.sys.Waker> }
+
+/// Said by the job, before the window may send to `id`. Each thing sent wakes `waker`. End it with [[Desk.close_wire]].
+pub fn Desk.open_wire(d: Desk, id: str, move waker: Option<std.sys.Waker>) { d.wires.with { mut all => all.push(Wire { id: id.clone(), waker: move waker }) } }
+
+pub fn Desk.close_wire(d: Desk, id: str) {
+    let gone = d.wires.with { mut all => if all.find_index({ w => w.id == id }) is .Some(i) { (try all.swap_remove(i)).ok() } else { Option<Wire>.None } }
+    if move gone is .Some(w) { w.end() }
+}
+
+fn Wire.end(move w: Wire) {
+    let Wire { waker, .. } = w
+    if move waker is .Some(x) { x.release() }
+}
+
+/// What is sent to a job that has ended is dropped.
+pub fn Desk.feed(d: Desk, id: str, move f: Feed) {
+    d.wires.with { mut all =>
+        if all.find_index({ w => w.id == id }) is .Some(i) {
+            all[i].queue.push(move f)
+            if all[i].waker is .Some(w) { w.wake() }
+        }
+    }
+}
+
+/// What came since the last time, in order.
+pub fn Desk.fed(d: Desk, id: str) -> Vec<Feed> {
+    d.wires.with { mut all => if all.find_index({ w => w.id == id }) is .Some(i) { std.mem.replace<Vec<Feed>>(mut all[i].queue, []) } else { [] } }
+}
+
+/// Takes a name that only one job of the app may have at a time, whatever its window: `false` while another one has it. Give it
+/// back with [[Desk.close_wire]].
+pub fn Desk.claim(d: Desk, id: str) -> bool {
+    d.wires.with { mut all =>
+        let free = !all.any({ w => w.id == id })
+        if free { all.push(Wire { id: id.clone(), waker: .None }) }
+        free
+    }
+}
+
+/// The names taken that start with `prefix`, without it.
+pub fn Desk.claimed(d: Desk, prefix: str) -> Vec<str> {
+    d.wires.with { mut all =>
+        let out: Vec<str> = []
+        for w in all { if w.id.starts_with(prefix) { out.push(w.id[prefix.len()..].clone()) } }
+        out
+    }
+}
+
+test "a name is claimed once until it is given back" { provide { std.sys.Host } {
+    let d = Desk.open("", .None)
+    defer d.close()
+    assert d.claim("forward/a") && !d.claim("forward/a") && d.claim("forward/b")
+    d.open_wire("shell/1", .None)
+    assert d.claimed("forward/") == ["a", "b"]
+    d.close_wire("forward/a")
+    assert d.claimed("forward/") == ["b"] && d.claim("forward/a")
+} }
+
+test "a wire hands on what is sent, in order, to its own job only" { provide { std.sys.Host } {
+    let d = Desk.open("", .None)
+    defer d.close()
+    d.feed("a", .Took { n: 1 })
+    d.open_wire("a", .None)
+    d.open_wire("b", .None)
+    d.feed("a", .Bytes { b: [1, 2] })
+    d.feed("a", .Size { cols: 80, rows: 24 })
+    let got = d.fed("a")
+    assert got.len() == 2 && got[0] is .Bytes { b } && b == [1, 2] && got[1] is .Size { cols, rows } && cols == 80 && rows == 24
+    assert d.fed("a").is_empty() && d.fed("b").is_empty()
+    d.close_wire("a")
+    d.feed("a", .Took { n: 1 })
+    assert d.fed("a").is_empty()
+} }

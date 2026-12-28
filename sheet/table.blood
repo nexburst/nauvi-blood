@@ -1,0 +1,419 @@
+/// What the table looks like: the notes and the bar above it, the header with its edges to drag, and the rows in sight.
+namespace sheet
+
+const PAD: f32 = 16.0
+const HEAD_H: f32 = 29.0
+const CHECK_W: i64 = 32
+/// A quick action, and the ⋮ button.
+const ACT_W: i64 = 24
+const BULK_H: f32 = 36.0
+const KEYS_H: f32 = 23.0
+
+fn body_font() -> ui.Font { ui.Font.sized(look.BASE, look.REGULAR) }
+/// Of the cells.
+fn cell_font() -> ui.Font { ui.Font.sized(look.MD, look.REGULAR) }
+fn num_font() -> ui.Font { ui.Font { tabular_digits: true, ..cell_font() } }
+fn head_font() -> ui.Font { ui.Font.sized(look.SM, look.MEDIUM) }
+
+/// How the shown columns share the width.
+struct Laid {
+    cols: Vec<Column> = []
+    w: Vec<i64> = []
+    /// As wide as their values, for a double click on the edge.
+    own: Vec<i64> = []
+    /// Hidden for lack of room.
+    left: Vec<str> = []
+    total: f32 = 0.0
+    /// How far it can go sideways.
+    far: f32 = 0.0
+}
+
+fn metrics_note(s: State) -> bool {
+    let k = s.how.kind.resource
+    (k.is("", "Pod") || k.is("", "Node")) && (s.data.hidden || s.no_metrics)
+}
+
+/// What lies above the header.
+/// The note says that metrics are hidden, or offers to install them.
+fn note_h(s: State) -> f32 { if !metrics_note(s) { 0.0 } else if s.data.hidden { 27.0 } else { 37.0 } }
+
+fn above(s: State) -> f32 { note_h(s) + if s.marks.is_empty() { 0.0 } else { BULK_H } }
+
+fn keys_shown(s: State) -> bool { !s.focus.is_empty() && s.rows.len() > 0 }
+
+fn list_h(s: State, c: front.Ctx) -> f32 { std.num.max(0.0f32, c.room.h - above(s) - HEAD_H - PAD - if keys_shown(s) { KEYS_H } else { 0.0 }) }
+
+fn lay(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Laid {
+    let own = c.settings.kind(s.kind)
+    let quick = quick_of(s.how.kind.resource).len().to_i64()
+    let fixed = CHECK_W + (quick + 1) * ACT_W
+    let avail = (c.room.w - 2.0 * PAD).to_i64() - fixed
+    let want: Vec<Want> = []
+    let natural: Vec<i64> = []
+    for i in 0..s.shown.len() {
+        let col = s.shown[i].clone()
+        let sorted = own.sort_key == col.key
+        let w = std.f32.ceil(v.measure_text(col.label, head_font())).to_i64() + CELL_PAD + if sorted { 13 } else { 0 }
+        let font = if col.end || col.kind == .PodCpu || col.kind == .PodMemory { num_font() } else { cell_font() }
+        if i < s.wide.len() { for x in s.wide[i].texts { w = std.num.max(w, col.wide(x, false, { t => v.measure_text(t, font) })) } }
+        if col.fit.age { w = std.num.max(w, col.wide("9m59s", false, { t => v.measure_text(t, font) })) }
+        let user = match s.drag { .Some(d) => if d.key == col.key { d.now } else { own.widths.lookup(col.key).map({ move x => x.to_i64() }) ?? 0 }, .None => own.widths.lookup(col.key).map({ move x => x.to_i64() }) ?? 0 }
+        let fit = if i < s.wide.len() && s.wide[i].badge { Fit { hide: col.fit.hide, ..IMAGE_BADGE_FIT } } else { col.fit }
+        if fit.age || sorted { fit.hide = if sorted { 0 } else { fit.hide } }
+        if i < s.wide.len() && s.wide[i].badge { w += BADGE }
+        want.push(Want { fit, natural: w, user })
+        natural.push(std.num.min(w, 1200))
+    }
+    let hide = hidden_for_room(want, avail)
+    let kept: Vec<Want> = []
+    let out = Laid {}
+    for i in 0..want.len() {
+        if hide[i] { out.left.push(s.shown[i].label.clone()); continue }
+        kept.push(want[i])
+        out.cols.push(s.shown[i].clone())
+        out.own.push(natural[i])
+    }
+    out.w = fit_widths(kept, avail)
+    out.total = (out.w.fold(0i64, { n, x => n + x }) + fixed).to_f32()
+    out.far = std.num.max(0.0f32, out.total - (c.room.w - 2.0 * PAD))
+    out
+}
+
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if s.kind.is_empty() { return }
+    let t = c.theme
+    v.stack("table", ui.Box { h: .Fill }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            if metrics_note(s) { metrics_line(s, t, mut v) }
+            v.col("body", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: PAD, bottom: PAD } }) { mut v =>
+                if !s.marks.is_empty() { bulk(s, c, mut v) }
+                let l = lay(s, c, mut v)
+                let side = std.num.min(s.side, l.far)
+                v.col("grid", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                    header(s, c, l, side, mut v)
+                    grid(s, c, l, side, mut v)
+                }
+                if keys_shown(s) { key_strip(s, c, mut v) }
+            }
+        }
+        if s.rows.len() == 0 { nothing(s, c, mut v) }
+    }
+}
+
+/// `points` of nodes, moved left by `side`: what goes over the left edge is cut there.
+fn shifted(mut v: ui.View<Msg>, key: str, h: f32, side: f32, points: f32, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { w: .Fixed { pt: points - side }, h: .Fixed { pt: h }, justify: if side > 0.0 { .End } else { .Start }, align: .Center }) { mut v => body(mut v) }
+}
+
+fn metrics_line(s: State, t: look.Theme, mut v: ui.View<Msg>) {
+    v.row("metrics", ui.Box { h: .Fixed { pt: note_h(s) }, align: .Center, gap: 4.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if s.data.hidden {
+            v.text("t", "Metrics hidden for this cluster —", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            word_link(mut v, "settings", "Settings", look.SM, t.accent, t.accent, .ClusterSettings)
+        } else {
+            v.text("t", "CPU and memory are empty: this cluster has no metrics API (metrics-server).", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            gap(mut v, "g", 2.0)
+            look.button(mut v, t, "install", "Install metrics-server…", "", look.ButtonSpec { h: 24.0 }, .InstallMetrics)
+        }
+    }
+    if !s.data.hidden { v.col("line", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v => look.rule(mut v, "l", t.border, true) } }
+}
+
+fn word_link(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, hover: ui.Color, move msg: Msg) {
+    v.text(key, text, v.style(ui.Style { hover_color: .Some(hover), ..look.ink(size, look.REGULAR, color) }))
+    v.on_click(move msg)
+}
+
+fn bulk(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let n = s.marks.len()
+    v.row("bulk", ui.Box { h: .Fixed { pt: BULK_H }, align: .Center, gap: 10.0 }) { mut v =>
+        v.text("n", "$n selected", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        if c.ai_offered() {
+            let no = ai_too_many(n)
+            look.button(mut v, t, "ask", "Ask AI about these $n", "", look.ButtonSpec { kind: .Ai, icon: .Some(.Sparkles), disabled: !no.is_empty(), h: 24.0 }, .BulkAi)
+            look.tip(mut v, if no.is_empty() { "Ask your AI CLI about these $n together, with the nauvi skill" } else { no })
+        }
+        if s.how.kind.actions.any({ a => a.id == .Delete }) {
+            look.button(mut v, t, "delete", "Delete $n…", "", look.ButtonSpec { kind: .Danger, disabled: !s.bulk_no.is_empty(), h: 24.0 }, .BulkDelete)
+            look.tip(mut v, s.bulk_no)
+            if !s.bulk_no.is_empty() { v.text("why", s.bulk_no, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+        }
+        look.button(mut v, t, "clear", "Clear", "", look.ButtonSpec { h: 24.0 }, .Unmark)
+    }
+    v.describe_pane_title("Selection")
+}
+
+fn header(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let own = c.settings.kind(s.kind)
+    let n = s.rows.len()
+    v.stack("head", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+        shifted(mut v, "cells", 28.0, side, l.total) { mut v =>
+            v.row("all", ui.Box { w: .Fixed { pt: CHECK_W.to_f32() }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let all = n > 0 && s.marks.len() == n
+                look.check(mut v, t, "box", "Select all visible rows", all, !all && !s.marks.is_empty(), .MarkAll)
+            }
+            for i in 0..l.cols.len() { head_cell(l.cols[i], l.w[i].to_f32(), l.far, own, t, mut v) }
+            v.row("more", ui.Box { w: .Fixed { pt: ((quick_of(s.how.kind.resource).len().to_i64() + 1) * ACT_W).to_f32() }, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                if !l.left.is_empty() {
+                    v.text("n", "+${l.left.len()}", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                    look.tip(mut v, "Hidden for lack of room: ${base.join(l.left, ", ")}")
+                }
+            }
+        }
+        shifted(mut v, "edges", 28.0, side, l.total) { mut v =>
+            v.spacer("lead", .Fixed { pt: CHECK_W.to_f32() - 4.0 }, .Fill)
+            for i in 0..l.cols.len() {
+                v.spacer("s$i", .Fixed { pt: l.w[i].to_f32() - if i == 0 { 0.0 } else { 9.0 } }, .Fill)
+                edge(s, l, i, t, mut v)
+            }
+            if side == 0.0 { v.space() } else { v.spacer("trail", .Fixed { pt: l.total - CHECK_W.to_f32() + 4.0 - (l.w.fold(0i64, { a, x => a + x })).to_f32() }, .Fill) }
+        }
+    }
+    look.rule(mut v, "under", t.border, true)
+}
+
+fn head_cell(col: Column, w: f32, far: f32, own: desk.KindSettings, t: look.Theme, mut v: ui.View<Msg>) {
+    let sorted = own.sort_key == col.key
+    let room = w - CELL_PAD.to_f32() - if sorted { 13.0 } else { 0.0 }
+    let ink = ui.Style { inherit_hover: true, hover_color: .Some(t.text), ..look.ink(look.SM, look.MEDIUM, t.muted) }
+    v.row("h:${col.key}", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, justify: if col.end { .End } else { .Start }, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Sort { key: col.key.clone() })
+        v.describe_click_label("Sort by ${col.label}")
+        v.text("label", look.cut(mut v, col.label, room, head_font()), v.style(ink))
+        if sorted { v.text("arrow", if own.sort_desc { "▼" } else { "▲" }, v.style(ui.Style { font: ui.Font.sized(9.0, look.REGULAR), ..ink })) }
+    }
+    let key = col.key.clone()
+    v.on_input({ move e => match e.kind { .Down { button: .Right, .. } => .Send(.HeadMenu { key: key.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }), .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
+    let custom = own.custom.find({ x => "custom:${x.id}" == col.key })
+    look.tip(mut v, match custom { .Some(x) => "${col.label} (${custom_text(x)})", .None => col.label.clone() })
+}
+
+/// The right edge of a column: drag it, or press it twice.
+fn edge(s: State, l: Laid, i: u64, t: look.Theme, mut v: ui.View<Msg>) {
+    let key = l.cols[i].key.clone()
+    let (w, own, far) = (l.w[i], l.own[i], l.far)
+    let on = s.drag is .Some(d) && d.key == key
+    v.stack("e:$key", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fill }) { mut v =>
+        v.row("rest", ui.Box { h: .Fill, pad: ui.Insets { left: 4.0, top: 6.0, bottom: 6.0 } }) { mut v => look.rule(mut v, "l", t.border, false) }
+        v.row("lit", ui.Box { h: .Fill, pad: ui.Insets { left: 3.5 }, style: v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true, ..ui.Style.plain() }) }) { mut v =>
+            v.rect("l", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.accent)) })
+        }
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(if clicks > 1 { .FitTo { key: key.clone(), w: own } } else { .Grab { key: key.clone(), x: e.rect.x + e.x, w } })
+            .Move => .Send(.Pull { x: e.rect.x + e.x })
+            .Up { .. } | .Cancel => .Send(.Drop)
+            .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far })
+            _ => .Pass
+        }
+    })
+    look.tip(mut v, look.WIDTH_GRIP)
+}
+
+fn grid(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
+    let (h, far) = (row_h(c), l.far)
+    let at = s.roll.at(s.rows.len(), h, list_h(s, c))
+    // The engine gives the wheel to the topmost node with an input of its own only: a cell or a row that has one hands it on.
+    v.list("rows", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }, at) { mut v =>
+        let open = match c.target { .Some(t) => if t.kind.group == s.how.kind.resource.group && t.kind.kind == s.how.kind.resource.kind { t.key() } else { "" }, .None => "" }
+        for i in at.first..at.end { row(s, c, l, i, h, side, open, mut v) }
+    }
+    v.on_input({ move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
+}
+
+fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mut v: ui.View<Msg>) {
+    let (t, far) = (c.theme, l.far)
+    let r = s.rows.row(i)
+    let key = r.key.clone()
+    let marked = s.marks.contains(key)
+    let focused = s.focus == key
+    let base_bg = if marked { look.mix(t.accent, 0.16, t.bg) } else if open == key { t.accent_soft } else { t.bg }
+    let stripe: Option<ui.Color> = if focused { .Some(t.accent) } else { match bits.row_stripe(s.how.kind, r) { .Some(tone) => .Some(tone.color(t)), .None => if open == key { .Some(t.accent) } else { .None } } }
+    let st = ui.Style { bg: .Some(base_bg), hover_bg: if marked || open == key { .None } else { .Some(t.bg_hover) }, ..ui.Style.plain() }
+    v.stack_ix(i, ui.Box { h: .Fixed { pt: h }, style: v.style(st) }) { mut v =>
+        v.on_click(.Pick { key: key.clone() })
+        if s.flash.contains(key) {
+            v.rect("flash", ui.Box { h: .Fill, style: v.style(ui.Style.plain().with_bg(look.mix(t.accent, 0.14, base_bg))) })
+            // The row's own colour comes back over it: a flash that faded out would be drawn over the text.
+            v.rect("over", ui.Box { h: .Fill, style: v.style(ui.Style { fade_enter: true, transition: .Curve(motion.Spring { duration: 0.6, bounce: 0.0 }), ..ui.Style.plain().with_bg(base_bg) }) })
+        }
+        v.col("line", ui.Box { h: .Fill, justify: .End }) { mut v => look.rule(mut v, "l", look.mix(t.border, 0.7, t.bg), true) }
+        if stripe is .Some(color) { v.rect("stripe", ui.Box { w: .Fixed { pt: if !focused && open == key && r.problem.is_empty() { 2.0 } else { 3.0 } }, h: .Fill, style: v.style(ui.Style.plain().with_bg(color)) }) }
+        if focused && s.by_key { v.rect("ring", ui.Box { h: .Fill, style: v.style(ui.Style { border_w: 2.0, border: .Some(t.accent), ..ui.Style.plain() }) }) }
+        shifted(mut v, "cells", h - 1.0, side, l.total) { mut v =>
+            v.row("check", ui.Box { w: .Fixed { pt: CHECK_W.to_f32() }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                look.check(mut v, t, "box", "Select ${r.name}", marked, false, .Mark { key: key.clone(), shift: false })
+                let k = key.clone()
+                v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => if e.mods.shift { .Send(.Mark { key: k.clone(), shift: true }) } else { .Pass }, .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
+                look.tip(mut v, r.problem)
+            }
+            for x in 0..l.cols.len() { cell(s, c, l.cols[x], l.w[x].to_f32(), r, base_bg, focused, mut v) }
+            v.row("acts", ui.Box { w: .Fixed { pt: ((quick_of(s.how.kind.resource).len().to_i64() + 1) * ACT_W).to_f32() }, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                v.row("quick", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(on_row(focused && s.by_key)) }) { mut v =>
+                    for q in quick_of(s.how.kind.resource) { row_button(mut v, "q:${q.2}", q.2, r.name, h, t.bg_hover, .Quick { key: key.clone(), verb: q.0 }) { mut v => look.icon(mut v, "i", q.1, 15.0, t.muted) } }
+                }
+                dots(mut v, key, r.name, h, far, t)
+            }
+        }
+    }
+    let k = key.clone()
+    // Where the name is. Here on the row: a cell with an input of its own would keep the click from it.
+    let (from, to) = (0.0f32, 0.0f32)
+    if c.ai_offered() {
+        to = CHECK_W.to_f32() - side
+        for x in 0..l.cols.len() { from = to; to += l.w[x].to_f32(); if l.cols[x].key == "name" { break } }
+    }
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y, at_end: false })
+        .Down { button: .Left, .. } => if e.mods.opt && e.x >= from && e.x < to { .Send(.AddAi { key: k.clone() }) } else { .Pass }
+        .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far })
+        _ => .Pass
+    } })
+}
+
+/// Seen while the pointer is over the row, or always.
+fn on_row(always: bool) -> ui.Style { ui.Style { opacity: if always { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true, ..ui.Style.plain() } }
+
+fn row_button(mut v: ui.View<Msg>, key: str, name: str, of: str, h: f32, hover: ui.Color, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { w: .Fixed { pt: ACT_W.to_f32() }, h: .Fixed { pt: std.num.min(h - 1.0, 24.0) }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label("$name of $of")
+        body(mut v)
+    }
+    look.tip(mut v, name)
+}
+
+/// The ⋮ button: the row's menu under it.
+fn dots(mut v: ui.View<Msg>, key: str, name: str, h: f32, far: f32, t: look.Theme) {
+    v.row("dots", ui.Box { w: .Fixed { pt: ACT_W.to_f32() }, h: .Fixed { pt: std.num.min(h - 1.0, 24.0) }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+        v.canvas_static("d", ui.Size { w: 14.0, h: 14.0 }) { mut g => for y in [3.06f32, 7.0, 10.94] { g.line(ui.canvas.Pt.new(7.0, y), ui.canvas.Pt.new(7.02, y), ui.canvas.StrokeStyle { width: 2.46, ink: t.muted, caps: ui.CAP_ROUND }) } }
+    }
+    v.describe_click_label("Actions for $name")
+    let k = key.clone()
+    v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h, at_end: true }), .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
+    look.tip(mut v, "Actions (Shift+F10)")
+}
+
+fn cell(s: State, c: front.Ctx, col: Column, w: f32, r: res.ResourceRow, bg: ui.Color, focused: bool, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let kind = s.how.kind
+    let text = col.text(r, s.data, kind)
+    let own = col.tip(r, s.data, kind, c)
+    let id = "c:${col.key}"
+    let room = w - CELL_PAD.to_f32()
+    let font = if col.end || col.kind == .PodCpu || col.kind == .PodMemory { num_font() } else { cell_font() }
+    if col.kind == .Containers {
+        v.row(id, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v => bits.container_squares(mut v, t, "squares", bits.squares(col.cell(r)), t.bg) }
+        look.tip(mut v, own)
+        return
+    }
+    let spark = col.spark(r, s.data)
+    let badge = col.badge(r, s.data)
+    let phase = col.phase(r)
+    let state: Option<(bits.State, ui.Color)> = if col.kind == .Rollout { if text.is_empty() { .None } else { let x = bits.rollout_stand(text); .Some((x.state(), x.tone().color(t))) } } else if col.leads() { match bits.phase_state(phase) { .Some(x) => .Some((x, x.tone().color(t))), .None => .None } } else { .None }
+    let full = if badge is .Some(b) { first_line(col.cell(r)) } else { text.clone() }
+    let left = room - if col.leads() { STATUS_ICON.to_f32() } else { 0.0 } - if spark.len() > 1 { SPARK.to_f32() } else { 0.0 } - match badge { .Some(b) => v.measure_text(b.text, ui.Font.sized(look.XS, look.MONO)) + 18.0, .None => 0.0 }
+    // Half a point over is a rounding of the measure, not a cut.
+    let shown = if col.fit.middle { middle_cut(full, left + 0.5, { x => v.measure_text(x, font) }) } else { look.cut(mut v, full, left + 0.5, font) }
+    let cut = shown != full
+    let hit = cut && s.how.filter.cut_hit(full, shown)
+    let color = match state { .Some(x) => x.1, .None => if col.leads() { bits.phase_color(phase, t) ?? t.text } else if col.kind == .Vulns { vulns_color(col, r, s, t) } else { t.text } }
+    let link = cell_link(c.kinds, kind, col, text, r.ns)
+    let tip = if cut { if hit { "$full (matches the filter)" } else if own.starts_with("$text\n") { own.clone() } else { full.clone() } }
+        else if spark.len() > 1 { "${if own.is_empty() { text } else { own }}, trend since ${bits.hhmm(c, s.since)}" } else if own == text { "" } else { own.clone() }
+    v.stack(id, ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { bg: if hit { .Some(t.accent_soft) } else { .None }, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.row("in", ui.Box { h: .Fill, align: .Center, justify: if col.end { .End } else { .Start }, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            if col.leads() {
+                if state is .Some(x) { bits.glyph(mut v, "state", x.0, 14.0, x.1) } else { gap(mut v, "none", 14.0) }
+                gap(mut v, "g", 6.0)
+            }
+            let to: Option<Link> = match link { .Some(x) => if col.kind == .Owner { .Some(x.0.clone()) } else { .None }, .None => .None }
+            v.text("t", shown, v.style(ui.Style { font, hover_color: if to.is_some() { .Some(t.accent) } else { .None }, color: .Some(color), ..ui.Style.plain() }))
+            if to is .Some(x) {
+                v.on_click(.Follow { link: x })
+                look.tip(mut v, match link { .Some(y) => y.1, .None => "" })
+            }
+            if spark.len() > 1 { bits.sparkline(mut v, t, spark) }
+            if badge is .Some(b) {
+                gap(mut v, "bg", 6.0)
+                let ink = bits.badge_color(b, t)
+                v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: v.style(ui.Style { border_w: 1.0, border: .Some(ink), radius: 9.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("b", b.text, v.style(look.ink(look.XS, look.MONO, ink))) }
+            }
+        }
+        if hit { v.col("hit", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("l", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(ui.Style.plain().with_bg(t.accent)) }) } }
+        if link is .Some(x) && col.kind != .Owner { link_icon(mut v, x, bg, focused, t) }
+    }
+    look.tip(mut v, tip)
+}
+
+/// After a namespace or a node: shows only that namespace, or opens the node.
+fn link_icon(mut v: ui.View<Msg>, x: (Link, str), bg: ui.Color, focused: bool, t: look.Theme) {
+    v.row("go", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 4.0 }, style: v.style(on_row(focused)) }) { mut v =>
+        v.row("link", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(t.bg_hover), inherit_hover: true, radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(.Follow { link: x.0.clone() })
+            v.describe_click_label(x.1)
+            let funnel = x.0 is .Namespace { .. }
+            v.canvas_static("i", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
+                let ink = ui.canvas.StrokeStyle { width: if funnel { 1.05 } else { 1.12 }, ink: t.muted, caps: ui.CAP_ROUND }
+                let pts: Vec<(f32, f32)> = if funnel { [(2.5, 3.0), (13.5, 3.0), (9.3, 8.2), (9.3, 12.5), (6.7, 13.8), (6.7, 8.2), (2.5, 3.0)] } else { [(6.0, 5.0), (11.0, 5.0), (11.0, 10.0)] }
+                for i in 1..pts.len() { g.line(ui.canvas.Pt.new(pts[i - 1].0 * 0.75, pts[i - 1].1 * 0.75), ui.canvas.Pt.new(pts[i].0 * 0.75, pts[i].1 * 0.75), ink) }
+                if !funnel { g.line(ui.canvas.Pt.new(3.75, 8.25), ui.canvas.Pt.new(8.25, 3.75), ink) }
+            }
+        }
+        look.tip(mut v, x.1)
+    }
+}
+
+fn vulns_color(col: Column, r: res.ResourceRow, s: State, t: look.Theme) -> ui.Color { if col.vulns(r, s.data, s.how.kind).rank < 0.0 { t.muted } else { t.text } }
+
+/// What the keyboard can do with the focused row.
+fn key_strip(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let k = s.how.kind
+    let keys: Vec<(str, str)> = [("↵", "open")]
+    if has_logs(k.resource) { keys.push(("L", "logs")) }
+    if k.resource.is("", "Pod") { keys.push(("S", "shell")) }
+    keys.push(("E", "yaml"))
+    if k.actions.any({ a => a.id == .Restart }) { keys.push(("⇧R", "restart")) }
+    keys.push(("A", "prompt"))
+    keys.push(("Space", "select"))
+    keys.push(("/", "filter"))
+    if c.ai_offered() { keys.push((if front.on_mac() { "⌥+click" } else { "Alt+click" }, "add to Ask AI")) }
+    keys.push(("?", "all keys"))
+    look.rule(mut v, "strip", t.border, true)
+    v.row("keys", ui.Box { h: .Fixed { pt: KEYS_H - 1.0 }, align: .End, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.decorative()
+        // Wider than any window: what does not fit is cut, not squeezed.
+        v.row("in", ui.Box { w: .Fixed { pt: 1000.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+            for x in keys {
+                v.row(x.1, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    look.kbd(mut v, t, "k", x.0)
+                    v.text("w", x.1, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                }
+            }
+        }
+    }
+}
+
+/// In place of the rows: loading, why there are none, or that the cluster does not answer.
+fn nothing(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let k = s.how.kind
+    v.col("nothing", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: 56.0 + above(s) } }) { mut v =>
+        if c.trouble_title().is_some() { bits.out_of_reach(c, mut v, .RetryNow, .ClusterSettings); return }
+        let e = bits.empty_state(bits.EmptyInput {
+            label: k.label.clone(), plural: k.resource.plural.clone(), group: k.resource.group.clone(), namespaced: k.resource.namespaced, can_create: k.verbs.contains("create")
+            namespaces: c.selected.clone(), search: c.search.clone(), status: c.only.clone(), total: s.rows.all(), synced: s.synced
+            denied: c.denied.contains(k.id) || c.status.text.starts_with("Not allowed")
+        })
+        if e.why == .Loading { if s.slow { v.text("loading", e.title, v.style(look.ink(look.BASE, look.REGULAR, t.muted))) } }
+        else {
+            let acts: Vec<(str, Msg)> = []
+            for a in e.actions { acts.push((a.1.clone(), .Do { act: a.0 })) }
+            bits.empty(mut v, t, "empty", .Buoy, e.title, e.detail, acts)
+        }
+    }
+}

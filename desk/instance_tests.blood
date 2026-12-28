@@ -1,0 +1,63 @@
+namespace desk
+
+fn why(move i: Instance) -> str needs { Doors } {
+    match move i {
+        .HandedOver => "handed over"
+        .First { door } => {
+            door.close()
+            "first"
+        }
+        .Alone { why } => why
+    }
+}
+
+test "instance: a second launch hands over its arguments, a left socket is taken over" { provide { std.sys.Host } { provide { std.sys.Env.Snapshot } {
+    let dir = "${std.sys.temp_dir()}/nb-inst-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let at = "$dir/app.si"
+    assert instance_dir("/a/b") != instance_dir("") && instance_dir("/a/b") != instance_dir("/a/c")
+    match move (knock(at, "/tmp", ["nauvi"])) {
+        .First { door } => {
+            std.test.assert_eq("second", why(knock(at, "/tmp", ["nauvi", "nauvi://a b", ""])), "handed over")
+            std.test.assert_eq("args", base.join(door.answer() ?? [], "|"), "nauvi|nauvi://a b|")
+            door.close()
+        }
+        .HandedOver => assert false
+        .Alone { why } => std.test.assert_eq("first", why, "")
+    }
+    // A copy that crashed leaves its socket.
+    if move (knock(at, "/", ["nauvi"])) is .First { door } {
+        let Door { fd, .. } = move door
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.test.assert_eq("after a crash", why(knock(at, "/", ["nauvi"])), "first")
+    // Never in a directory others can use, never through a link or a plain file.
+    std.sys.Fs.create_dir_mode("$dir/open", 0o755)?
+    std.test.assert_eq("open", why(knock("$dir/open", "/", [])), "$dir/open is open to other users")
+    std.sys.Fs.symlink(at, "$dir/link")?
+    std.test.assert_eq("link", why(knock("$dir/link", "/", [])), "$dir/link is not a directory")
+    std.sys.Fs.write("$at/sock", std.bytes.of_str("x"))?
+    std.test.assert_eq("file", why(knock(at, "/", [])), "$at/sock is not a socket")
+    std.sys.Fs.remove_tree(dir)?
+} } }
+
+fn shown(s: Shown) -> str { match s { .Ignored => "ignored", .Dropped { line, .. } => line.clone(), .Show { win, link } => "$win ${link.kind} ${link.name}" } }
+
+test "show: only a live token, its own context, with the setting on, and not twice in 3 seconds" { provide { std.sys.Host } {
+    let d = Desk.open("", .None)
+    defer d.close()
+    let token = d.grant_show(Place { win: 3, cluster: "a" })?
+    std.test.assert_eq("64 hex", token.len(), 64)
+    let pod = "nauvi://a/core/v1/Pod/demo/web"
+    assert shown(d.decide_show(token, pod, 1)).starts_with("nauvi show is off")
+    let _ = d.update(SettingsPatch { ask_ai_open_views: .Some(true) })
+    std.test.assert_eq("unknown", shown(d.decide_show("x", pod, 1)), "ignored")
+    std.test.assert_eq("shown", shown(d.decide_show(token, pod, 1)), "3 Pod web")
+    assert shown(d.decide_show(token, pod, 3_000)).contains("within 3 seconds")
+    std.test.assert_eq("a table", shown(d.decide_show(token, "nauvi://a/core/v1/Pod/demo/_", 3_001)), "3 Pod ")
+    assert shown(d.decide_show(token, "nauvi://b/core/v1/Pod/demo/web", 9_000)).contains("another context")
+    assert shown(d.decide_show(token, "https://x", 9_000)).contains("can't read")
+    d.revoke_show(token)
+    std.test.assert_eq("revoked", shown(d.decide_show(token, pod, 9_000)), "ignored")
+} }

@@ -1,0 +1,92 @@
+/// Why a list is empty, and the one thing to do about it: the filter hides every row (every table shares it, so it may come from
+/// another kind), the namespace has none, the user may not list the kind, or there are none at all.
+namespace bits
+
+/// The status that stands for "every row with a problem" ([[front.Want.Only]]).
+pub const NEEDS_ATTENTION: str = "needs attention"
+
+@derive(Copy, Eq, std.Show)
+pub enum EmptyAction { ClearFilter, ClearStatus, AllNamespaces, Create }
+
+@derive(Copy, Eq, std.Show)
+pub enum Why { Loading, Denied, Filter, Status, Namespace, Nothing }
+
+@derive(Eq)
+pub struct Empty { why: Why, title: str, detail: str = "", actions: Vec<(EmptyAction, str)> = [] }
+
+pub struct EmptyInput {
+    /// The kind's name, plural ("Deployments").
+    label: str
+    /// Its plural and API group, for "list deployments.apps".
+    plural: str = ""
+    group: str = ""
+    namespaced: bool = true
+    can_create: bool = false
+    /// The namespaces shown, none: all.
+    namespaces: Vec<str> = []
+    search: str = ""
+    status: str = ""
+    /// Rows before the filters.
+    total: u64 = 0
+    /// The first rows have arrived.
+    synced: bool = true
+    /// The user may not list the kind here.
+    denied: bool = false
+}
+
+pub fn empty_state(i: EmptyInput) -> Empty {
+    let everywhere = !i.namespaced || i.namespaces.is_empty()
+    let here = if everywhere { "" } else if i.namespaces.len() == 1 { " in namespace ${i.namespaces[0]}" } else { " in namespaces ${front.join_names(i.namespaces)}" }
+    let all = if i.total == 1 { "the only one" } else { "all ${i.total}" }
+    if i.denied {
+        let what = if i.group.is_empty() { i.plural.clone() } else { "${i.plural}.${i.group}" }
+        if i.namespaced && everywhere {
+            return Empty { why: .Denied, title: "No access to ${i.label} across all namespaces", detail: "Your account may not \"list\" $what across all namespaces. Pick a namespace you have access to." }
+        }
+        return Empty { why: .Denied, title: "No access to ${i.label}$here", detail: "Your account may not \"list\" $what$here. Ask a cluster admin for access, or look elsewhere." }
+    }
+    if !i.synced { return Empty { why: .Loading, title: "Loading ${i.label}…" } }
+    if i.total > 0 && !i.search.is_empty() {
+        return Empty { why: .Filter, title: "No ${i.label} match \"${i.search}\"", detail: "The filter hides $all$here. It stays on as you go from table to table.", actions: [(.ClearFilter, "Clear filter")] }
+    }
+    if i.total > 0 && i.status == NEEDS_ATTENTION {
+        return Empty { why: .Status, title: "No ${i.label} need attention", detail: "${if i.total == 1 { "The only one is" } else { "All ${i.total} are" }} fine$here.", actions: [(.ClearStatus, "Show all")] }
+    }
+    if i.total > 0 && !i.status.is_empty() {
+        return Empty { why: .Status, title: "No ${i.label} with status ${i.status}", detail: "The status filter hides $all$here.", actions: [(.ClearStatus, "Show every status")] }
+    }
+    let actions: Vec<(EmptyAction, str)> = []
+    if !everywhere { actions.push((.AllNamespaces, "All namespaces")) }
+    if i.can_create { actions.push((.Create, "Create…")) }
+    if !everywhere { return Empty { why: .Namespace, title: "No ${i.label}$here", detail: "Other namespaces may have some.", actions } }
+    Empty { why: .Nothing, title: if i.namespaced { "No ${i.label} in any namespace" } else { "No ${i.label} in this cluster" }, actions }
+}
+
+/// An empty state: a calm horizon beside a title, a line of detail and buttons, each with what it says; the first one leads, if `leads`. One per
+/// list, never two.
+pub fn empty<Msg: std.Clone>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, title: str, detail: str, actions: Vec<(str, Msg)>, leads: bool = true) {
+    let small = ui.Font.sized(look.BASE, look.REGULAR)
+    let wide: Vec<f32> = []
+    for a in actions { wide.push(v.measure_text(a.0, ui.Font.sized(look.SM, look.REGULAR)).ceil() + 22.0) }
+    let line = -8.0f32
+    for x in wide { line += x + 8.0 }
+    line = std.num.max(line, std.num.max(v.measure_text(title, ui.Font.sized(look.MD, look.MEDIUM)), v.measure_text(detail, small)))
+    let picture = water_width(528.0, line)
+    let text = std.num.min(line.ceil() + 1.0, 514.0 - picture)
+    v.row(key, ui.Box { h: .Hug, max_w: 560.0, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        water_in(mut v, t, mark, picture)
+        v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("title", title, v.style(look.ink(look.MD, look.MEDIUM, t.text)))
+            if !detail.is_empty() {
+                v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 2.0 })
+                code_text(mut v, "detail", detail, text, look.BASE, t.muted, 19.0, false)
+            }
+            for (from, to) in flow_rows(wide, 8.0, text) {
+                v.spacer("gap$from", .Fixed { pt: 1.0 }, .Fixed { pt: if from == 0 { 10.0 } else { 8.0 } })
+                v.row_at("actions", from, ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    for i in from..to { look.button(mut v, t, "a$i", actions[i].0, "", look.ButtonSpec { kind: if i == 0 && leads { .Primary } else { .Plain } }, actions[i].1.clone()) }
+                }
+            }
+        }
+    }
+}

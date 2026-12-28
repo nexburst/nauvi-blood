@@ -1,0 +1,253 @@
+/// The object's YAML: edited here, tested by the server, looked at as a diff, then saved.
+namespace panel
+
+struct YamlBox {
+    ed: code.State = locked_editor()
+    /// What the server holds, as last read: what the edit is compared with, and the version a save must still find.
+    base: str = ""
+    rv: str = ""
+    loaded: bool = false
+    busy: bool = false
+    /// The values of a Secret are shown.
+    revealed: bool = false
+    status: str = ""
+    error: str = ""
+    /// The line the error names.
+    error_at: Option<u64> = .None
+    reviewing: bool = false
+    split: bool = false
+    diff: code.Diff = code.Diff {}
+    /// Someone else changed the object: the fields both changed, or why it is not the one that was loaded.
+    conflict: Option<(Vec<str>, str)> = .None
+    /// What changed on the server under the edit, which was put on top of it.
+    rebased: Vec<str> = []
+    /// Compared with a version that changed the same fields: a save replaces those.
+    overwrite: bool = false
+    /// When it was saved, until the next edit.
+    saved_at: str = ""
+    /// The fields a save would take from others, and those the last one took.
+    pending: Vec<res.FieldTakeover> = []
+    took: Vec<res.FieldTakeover> = []
+    /// A save went through: said once the object is read again.
+    saved: Option<Vec<res.FieldTakeover>> = .None
+    /// How high the editor was dragged; 0: half of the window.
+    h: f32 = 0.0
+}
+
+pub enum YamlMsg {
+    Code { m: code.Msg }
+    Diff { m: code.DiffMsg }
+    Reload { reveal: bool }
+    /// Reload, and lose the edits.
+    Lose
+    Review
+    Split { on: bool }
+    Back
+    Save
+    /// Compare the edits with what the server holds now.
+    Latest
+    Height { h: f32 }
+    Refused
+}
+
+fn locked_editor() -> code.State {
+    let s = code.State.of("")
+    s.read_only = true
+    s
+}
+
+fn YamlBox.dirty(b: YamlBox) -> bool { b.loaded && !b.ed.is(b.base) }
+
+/// Shows a text that was not typed: undo does not go back over it.
+fn YamlBox.show(mut b: YamlBox, text: str) {
+    b.ed = code.State.of(text)
+}
+
+/// Gives up the edits.
+fn YamlBox.drop(mut b: YamlBox) {
+    if b.dirty() { b.ed.set(b.base.clone()) }
+    b.reviewing = false
+    b.rebased = []
+}
+
+fn YamlBox.clear(mut b: YamlBox) {
+    b.status = ""
+    b.error = ""
+    b.error_at = .None
+    b.conflict = .None
+    b.pending = []
+    b.took = []
+}
+
+/// The tab is left with edits: only they stay, with the version they are for.
+fn YamlBox.rest(mut b: YamlBox) {
+    b.clear()
+    b.busy = false
+    b.reviewing = false
+    b.rebased = []
+    b.overwrite = false
+    b.saved_at = ""
+    b.saved = .None
+}
+
+fn State.is_secret(s: State) -> bool { if s.of is .Some(t) { t.kind.is("", "Secret") } else { false } }
+
+/// The values of a Secret are hidden, so its text cannot be edited.
+fn State.yaml_locked(s: State) -> bool { s.is_secret() && !s.yaml.revealed }
+
+fn load_yaml(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.yaml.clear()
+    s.yaml.saved_at = ""
+    s.yaml.rebased = []
+    s.yaml.overwrite = false
+    s.yaml.reviewing = false
+    s.yaml.loaded = false
+    s.yaml.ed.read_only = true
+    s.yaml.status = "Loading…"
+    out.run(s.ask(.Yaml { reveal: s.yaml.revealed, latest: false }))
+}
+
+fn on_yaml(mut s: State, move m: YamlMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Code { m } => {
+            let rev = s.yaml.ed.rev
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.yaml.ed, move m, c, mut o)
+            out.adopt("yaml", move o, { move m => .Yaml { m: .Code { m: move m } } }, { move _j => Job { turn: 0, t: front.Target { kind: secret_ref(), ns: "", name: "" }, ask: .Related } })
+            if s.yaml.ed.rev != rev { typed_yaml(mut s) }
+        }
+        .Diff { m } => s.yaml.diff.on(m)
+        .Reload { reveal } => if s.yaml.dirty() { s.asked = .Some(.Yaml { reveal }); out.focus = .Some(keep_id()) } else { s.yaml.revealed = reveal; load_yaml(mut s, mut out) }
+        .Lose => load_yaml(mut s, mut out)
+        .Review => if !s.yaml_locked() && s.yaml.dirty() && !s.yaml.busy { review(mut s, false, mut out) }
+        .Split { on } => { s.yaml.split = on; s.yaml.diff.lay(on) }
+        .Back => { s.yaml.reviewing = false; s.yaml.rebased = []; s.yaml.overwrite = false }
+        .Save => if s.yaml.reviewing && !s.yaml.busy {
+            let Some(t) = s.of.clone() else { return }
+            s.yaml.busy = true
+            s.yaml.status = "Saving…"
+            out.change("Apply the edited YAML of ${t.kind.kind} ${base.single_line(t.key())}", apply_job(s, false), .Yaml { m: .Refused })
+        }
+        .Latest => { s.yaml.busy = true; out.run(s.ask(.Yaml { reveal: s.yaml.revealed, latest: true })) }
+        .Height { h } => s.yaml.h = std.num.max(h, 220.0f32)
+        .Refused => failed(mut s, "Could not save YAML: ", NOT_CONFIRMED)
+    }
+}
+
+fn typed_yaml(mut s: State) {
+    if s.yaml.error_at.is_some() { s.yaml.error_at = .None; s.yaml.ed.mark_line(.None) }
+    if s.yaml.dirty() { s.yaml.saved_at = ""; s.yaml.took = [] }
+}
+
+fn apply_job(s: State, dry: bool) -> Job { s.ask(.Apply { text: s.yaml.ed.text(), base: s.yaml.base.clone(), rv: s.yaml.rv.clone(), dry }) }
+
+/// Lets the server test the edit; the diff shows once it accepts it. `keep`: the notes of what happened just before stay.
+fn review(mut s: State, keep: bool, mut out: front.Out<Msg, Job>) {
+    if !keep { s.yaml.rebased = []; s.yaml.overwrite = false }
+    s.yaml.clear()
+    s.yaml.saved_at = ""
+    s.yaml.busy = true
+    s.yaml.status = "Checking with the server…"
+    out.run(apply_job(s, true))
+}
+
+fn failed(mut s: State, prefix: str, why: str) {
+    s.yaml.status = ""
+    s.yaml.busy = false
+    s.yaml.reviewing = false
+    s.yaml.error = "$prefix$why"
+    s.yaml.error_at = error_line(why, s.yaml.ed.text())
+    s.yaml.ed.mark_line(s.yaml.error_at)
+}
+
+fn got_yaml(mut s: State, move r: Result<str, str>, latest: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if latest {
+        s.yaml.busy = false
+        match move r {
+            .Err(e) => s.yaml.status = "Could not load YAML: $e"
+            .Ok(text) => {
+                s.yaml.rv = resource_version_of(text)
+                s.yaml.base = move text
+                s.yaml.rebased = []
+                s.yaml.overwrite = true
+                review(mut s, true, mut out)
+            }
+        }
+        return
+    }
+    match move r {
+        .Err(e) => {
+            s.yaml.base = ""
+            s.yaml.show("")
+            s.yaml.ed.read_only = true
+            s.yaml.status = "Could not load YAML: $e"
+            // "Use tag" is for this opening only.
+            s.image = .None
+        }
+        .Ok(text) => {
+            s.yaml.rv = resource_version_of(text)
+            s.yaml.show(text)
+            s.yaml.base = move text
+            s.yaml.ed.read_only = s.yaml_locked()
+            s.yaml.loaded = true
+            s.yaml.status = ""
+            take_image(mut s)
+        }
+    }
+    if move std.mem.replace<Option<Vec<res.FieldTakeover>>>(mut s.yaml.saved, .None) is .Some(took) {
+        s.yaml.busy = false
+        s.yaml.took = move took
+        s.yaml.saved_at = bits.hhmmss(c, c.now_ms)
+    }
+}
+
+fn got_applied(mut s: State, move r: Result<res.ApplyOutcome, str>, move moved: Option<Moved>, dry: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    // The edit is on top of a newer version now, whatever came after.
+    if move moved is .Some(m) {
+        let Moved { base, text, rv, changed } = m
+        s.yaml.base = move base
+        s.yaml.rv = move rv
+        s.yaml.rebased = move changed
+        s.yaml.ed.set(text)
+    }
+    match move r {
+        .Err(e) => { failed(mut s, if dry { "The server rejected this YAML: " } else { "Could not save YAML: " }, e); return }
+        .Ok(.Conflict { fields, reason, .. }) => {
+            s.yaml.status = ""
+            s.yaml.busy = false
+            s.yaml.reviewing = false
+            s.yaml.conflict = .Some((fields.clone(), reason.clone()))
+        }
+        .Ok(.Rebased { .. }) => if dry {
+            // It keeps changing under the test.
+            s.yaml.status = ""
+            s.yaml.busy = false
+            s.yaml.conflict = .Some(([], ""))
+        } else {
+            // Changed since the review: nothing was saved, and the new version is looked at first.
+            s.yaml.overwrite = false
+            review(mut s, true, mut out)
+        }
+        .Ok(.Applied { takeovers }) => if dry {
+            s.yaml.status = ""
+            s.yaml.busy = false
+            s.yaml.pending = takeovers.clone()
+            s.yaml.diff = code.Diff.of(s.yaml.base, s.yaml.ed.text(), s.yaml.split)
+            s.yaml.reviewing = true
+        } else {
+            load_yaml(mut s, mut out)
+            s.yaml.saved = .Some(takeovers.clone())
+            if s.of is .Some(t) { out.want(.Note { level: .Success, text: "Saved the YAML of ${t.kind.kind} ${base.single_line(t.name)}.", target: .Some(t.clone()) }) }
+        }
+    }
+    let _ = c
+}
+
+/// "Use tag" opened this YAML: the image is changed in the text, and nothing is saved until the user does.
+fn take_image(mut s: State) {
+    let Some(e) = std.mem.replace<Option<ImageEdit>>(mut s.image, .None) else { return }
+    if set_container_image(s.yaml.ed.text(), e.target.kind.kind, e.container, e.image, e.init) is .Some(text) {
+        s.yaml.ed.set(text)
+        s.yaml.status = "Changed the image of ${e.container} to ${e.image}. Review the change and save to apply it."
+    } else { s.yaml.status = "Could not find the image of container ${e.container} in this YAML." }
+}

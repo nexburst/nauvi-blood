@@ -1,0 +1,34 @@
+/// Objects for the next Ask AI: one list per cluster, in memory only. References, never their YAML or logs.
+namespace front
+
+/// Where a reason comes from, for the words around it.
+@derive(Eq)
+pub enum AiHow {
+    /// The row of a table.
+    Row
+    /// `count` of the `of` pods of a workload (or a lone pod), restarted `restarts` times in all.
+    Problem { count: u64, of: u64, restarts: u64 }
+    /// Warning events, seen `times` times, about `objects` objects of this kind (more than one: of the owner that is the target).
+    Warning { times: u64, objects: u64, object_kind: str }
+    /// A workload of the Workloads view.
+    Workload
+}
+
+/// `issue`: the reason nauvi shows for it, a word or a state. Never a log line or the text of an event.
+@derive(Eq)
+pub struct AiObject { target: Target, issue: str = "", how: AiHow = .Row }
+
+pub const AI_LIST_MAX: u64 = 20
+
+/// The objects collected for the cluster shown.
+pub fn Ctx.ai_list(c: Ctx) -> Vec<AiObject> { c.ai_lists.lookup(c.cluster) ?? [] }
+
+/// Whether to offer Ask AI: an AI program was found, and the cluster is not read-only.
+pub fn Ctx.ai_offered(c: Ctx) -> bool { c.ai_found && c.mode() != .ReadOnly }
+
+/// Why an object cannot join the list; `""`: it can.
+pub fn Ctx.ai_refused(c: Ctx, t: Target) -> str {
+    let list = c.ai_list()
+    if list.any({ o => o.target.same(t) }) { return "Already in the Ask AI list." }
+    if list.len() >= AI_LIST_MAX { "The list holds $AI_LIST_MAX objects. Remove one to add another." } else { "" }
+}

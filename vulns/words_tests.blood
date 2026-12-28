@@ -1,0 +1,201 @@
+/// The cases of imageSecurity, imageScan, imageTriage and imageConfig.test.ts, on the same cluster as theirs.
+namespace vulns
+
+const T0: i64 = 1_800_000_000
+
+fn n_of(critical: u32, high: u32, medium: u32, low: u32) -> images.SeverityCounts { images.SeverityCounts { critical, high, medium, low } }
+
+fn load_of(kind: str, ns: str, name: str) -> images.Workload { images.Workload { kind: kind.clone(), ns: ns.clone(), name: name.clone(), container: "main", cron_job: "" } }
+
+fn an_image(image: str, digest: str, counts: images.SeverityCounts, fixable: images.SeverityCounts, w: images.Workload) -> images.ImageVulns {
+    images.ImageVulns { image: image.clone(), digest: "sha256:$digest", running: true, scanned: true, counts, fixable, workloads: [w.clone()], report_namespace: w.ns.clone(), report_name: "r-${w.name}", reports: 1, scanner: "Trivy 0.69.3", scanned_at: T0 - 2 * DAY, ..images.ImageVulns {} }
+}
+
+/// Of the fixture: nginx, redis, busybox, app, postgres, worker.
+fn six() -> Vec<images.ImageVulns> {
+    let none = n_of(0, 0, 0, 0)
+    let list = [
+        an_image("nginx:1.27", "11", n_of(2, 5, 3, 0), n_of(2, 4, 1, 0), load_of("Deployment", "demo", "web")), an_image("redis:7.2", "22", n_of(0, 2, 0, 1), none, load_of("StatefulSet", "demo", "cache"))
+        an_image("busybox:1.36", "33", none, none, load_of("Deployment", "demo", "logger")), an_image("ghcr.io/team-a/app:2.1", "44", n_of(0, 0, 4, 2), n_of(0, 0, 1, 0), load_of("Deployment", "team-a", "app"))
+        an_image("postgres:15", "55", n_of(1, 0, 0, 0), n_of(1, 0, 0, 0), load_of("StatefulSet", "team-a", "db")), an_image("ghcr.io/team-a/worker:3", "66", none, none, load_of("Deployment", "team-a", "worker"))
+    ]
+    let out = list.to_vec()
+    out[4].scanned_at = T0 - 10 * DAY
+    out[5].scanned = false
+    out[5].scanner = ""
+    out[5].scanned_at = 0
+    out
+}
+
+fn vuln_of(id: str, package: str, was: str, severity: images.Severity, fixed: str) -> images.Vulnerability { images.Vulnerability { id: id.clone(), package: package.clone(), installed_version: was.clone(), fixed_version: fixed.clone(), severity, link: "https://avd.aquasec.com/nvd/${id.lower()}", ..images.Vulnerability {} } }
+
+fn nginx_detail() -> images.ImageDetail {
+    images.ImageDetail {
+        image: six()[0].clone()
+        vulnerabilities: [
+            vuln_of("CVE-2026-1001", "openssl", "3.0.11-1", .Critical, "3.0.15-1"), vuln_of("CVE-2026-1002", "openssl", "3.0.11-1", .Critical, "3.0.14-1"), vuln_of("CVE-2026-1003", "openssl", "3.0.11-1", .High, "3.0.15-1")
+            vuln_of("CVE-2026-1004", "openssl", "3.0.11-1", .High, "3.0.15-1"), vuln_of("CVE-2026-1005", "curl", "7.88.1-10", .High, "7.88.1-10+deb12u8"), vuln_of("CVE-2026-1006", "curl", "7.88.1-10", .High, "7.88.1-10+deb12u8")
+            vuln_of("CVE-2026-1007", "libc6", "2.36-9", .High, "")
+        ]
+        fix_groups: [
+            images.FixGroup { package: "openssl", installed_version: "3.0.11-1", fixed_in: ["3.0.14-1", "3.0.15-1"], counts: n_of(2, 2, 0, 0), fixable: 4, ids: ["CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1003", "CVE-2026-1004"] }
+            images.FixGroup { package: "curl", installed_version: "7.88.1-10", fixed_in: ["7.88.1-10+deb12u8"], counts: n_of(0, 2, 0, 0), fixable: 2, ids: ["CVE-2026-1005", "CVE-2026-1006"] }
+            images.FixGroup { package: "libc6", installed_version: "2.36-9", counts: n_of(0, 1, 0, 0), ids: ["CVE-2026-1007"] }
+        ]
+    }
+}
+
+fn found_in(list: Vec<images.ImageVulns>, s: desk.ImageSecuritySettings, search: str) -> str {
+    let rows = image_rows(list, s)
+    base.join(matching(rows.map({ r => r.hay() }), bits.Filter.read(search, false, false)).map({ i => rows[i].row.image.clone() }), " ")
+}
+
+test "images: findings first, then the clean, then not scanned; the headline counts images" {
+    let s = desk.ImageSecuritySettings {}
+    let rows = image_rows(six(), s)
+    assert base.join(rows.map({ r => r.row.image.clone() }), " ") == "nginx:1.27 postgres:15 redis:7.2 busybox:1.36 ghcr.io/team-a/app:2.1 ghcr.io/team-a/worker:3"
+    assert headline(rows) == "2 images have fixes waiting"
+    assert headline_detail(rows, s) == "6 images, 3 with high or critical vulnerabilities, 1 not scanned yet."
+    for (from, end, want) in [(2u64, 3u64, "No fixes waiting"), (5u64, 6u64, "Not scanned yet"), (3u64, 4u64, "No known vulnerabilities"), (1u64, 2u64, "1 image has a fix waiting")] { assert headline(rows[from..end].to_vec()) == want }
+}
+
+test "images: namespaces left out, and the filter" {
+    let s = desk.ImageSecuritySettings {}
+    assert found_in(six(), desk.ImageSecuritySettings { excluded_namespaces: ["team-a"], ..s.clone() }, "") == "nginx:1.27 redis:7.2 busybox:1.36"
+    assert found_in(six(), s, "cache") == "redis:7.2"
+    assert found_in(six(), s, "NGINX") == "nginx:1.27"
+    // `!text`, "Aa" and ".*", as on every table.
+    assert found_in(six(), s, "!team-a") == "nginx:1.27 redis:7.2 busybox:1.36"
+    let hay = image_rows(six(), s).map({ r => r.hay() })
+    assert matching(hay, bits.Filter.read("NGINX", false, true)).is_empty() && matching(hay, bits.Filter.read("^redis", true, false)) == [2]
+}
+
+test "what to do about a package" {
+    let d = nginx_detail()
+    assert fix_sentence(d.fix_groups[0], d.vulnerabilities) == "Updating openssl to 3.0.15-1 fixes 4 (2 critical)."
+    assert fix_sentence(d.fix_groups[1], d.vulnerabilities) == "Updating curl to 7.88.1-10+deb12u8 fixes 2 high."
+    for (a, b, want) in [("3.0.9", "3.0.15", std.Ordering.Less), ("1.2", "1.2.1", std.Ordering.Less), ("2.0", "2.0", std.Ordering.Equal), ("1.10", "1.9", std.Ordering.Greater)] { assert compare_versions(a, b) == want }
+}
+
+test "the source and its age, and old scans" {
+    let list = six()
+    assert source_text(list[0], T0) == ("Trivy 0.69.3 through Trivy Operator, 2 days ago", false)
+    assert source_text(list[4], T0).1
+    assert source_text(list[5], T0).0 == "No VulnerabilityReport for it yet"
+    assert ago_text(30) == "just now" && ago_text(3600) == "1 hour ago" && ago_text(-5) == "just now"
+    let local = images.ImageVulns { source: .LocalScanner, ..list[0].clone() }
+    assert source_text(local, T0).0 == "Trivy 0.69.3 on this computer, 2 days ago"
+}
+
+test "the workloads of an image" {
+    assert workloads_text(six()[0].workloads) == "deploy/web in demo"
+    let list = [load_of("Pod", "x", "a"), load_of("Pod", "x", "b"), load_of("Pod", "y", "c"), load_of("Pod", "y", "d")].to_vec()
+    assert workloads_text(list) == "pod/a, pod/b, pod/c +1 more in 2 namespaces"
+    assert workloads_text([]) == ""
+}
+
+test "the empty states are told apart, and the notes speak the app's words" {
+    let of = images.VulnsSummary {}
+    assert state_message(of).is_none()
+    assert state_message(images.VulnsSummary { state: .NoOperator, ..of.clone() }) is .Some((a, b)) && a == "This cluster has no Trivy Operator reports" && b.contains("Kubescape")
+    assert state_message(images.VulnsSummary { state: .NoReports, ..of.clone() }) is .Some((a, _)) && a == "Not scanned yet"
+    assert state_message(images.VulnsSummary { state: .Forbidden, forbidden_namespaces: ["team-b"], ..of.clone() }) is .Some((a, _)) && a == "You are not allowed to list vulnerabilityreports in namespace team-b"
+    assert state_message(images.VulnsSummary { state: .Forbidden, ..of.clone() }) is .Some((a, _)) && a == "You are not allowed to list vulnerabilityreports in any namespace"
+    let notes = view_notes(images.VulnsSummary { forbidden_namespaces: ["a", "b"], notes: ["Only the first 2000 VulnerabilityReports were read; narrow with -n."], ..of.clone() })
+    assert notes == ["You are not allowed to list vulnerabilityreports in namespaces a and b.", "Only the first 2000 VulnerabilityReports were read; pick fewer namespaces to see the rest."]
+}
+
+test "Kubescape's counts claim no fix" {
+    let row = images.ImageVulns { source: .Kubescape, fixable: n_of(0, 0, 0, 0), fixes_known: false, scanner: "Kubescape", ..six()[0].clone() }
+    assert headline(image_rows([row.clone()], desk.ImageSecuritySettings {})) == "1 image has known vulnerabilities"
+    assert source_text(row, row.scanned_at + 3600).0 == "Kubescape scan, 1 hour ago"
+    assert source_text(images.ImageVulns { scanned: false, ..row.clone() }, 0).0 == "No Kubescape scan for it yet"
+    let no = state_message(images.VulnsSummary { source: .Kubescape, state: .Forbidden, forbidden_namespaces: ["a"], ..images.VulnsSummary {} })
+    assert no is .Some((a, b)) && a == "You are not allowed to list vulnerabilitymanifestsummaries in namespace a" && b.contains("vulnerabilitymanifestsummaries.spdx.softwarecomposition.kubescape.io")
+}
+
+test "only running images with a digest are scanned" {
+    let digest = "sha256:${"a".repeat(64)}"
+    let row = images.ImageVulns { source: .LocalScanner, image: "nginx:1.27", digest, running: true, ..images.ImageVulns {} }
+    let bare = images.ImageVulns { digest: "", ..row.clone() }
+    assert scannable(row) && !scannable(bare) && !scannable(images.ImageVulns { running: false, ..row.clone() })
+    let s = desk.ImageSecuritySettings {}
+    assert to_scan(image_rows([row.clone(), images.ImageVulns { scanned: true, ..row.clone() }, bare.clone()], s)).len() == 1
+    assert not_scannable_text(bare).contains("by digest") && not_scannable_text(row) == ""
+    assert unscannable(image_rows([row.clone(), bare.clone(), images.ImageVulns { scanned: true, ..bare.clone() }], s)) == 1
+    assert unscannable_text(1) == "1 image cannot be scanned: no pod reports which digest it runs."
+    assert progress_text(1, 5, "nginx:1.27") == "Scanning 2 of 5: nginx:1.27…" && progress_text(0, 1, "nginx:1.27") == "Scanning nginx:1.27…"
+    assert scans_text(.Cluster).contains("scans nothing") && scans_text(.Local).contains("scans an image only when you ask") && scans_text(.ClusterThenLocal).contains("the reports do not cover")
+}
+
+test "ignores: what they cover, the rule the form makes, and when they end" {
+    assert repo_name("ghcr.io/a/b:2.1@sha256:1") == "ghcr.io/a/b" && repo_name("registry.local:5000/app") == "registry.local:5000/app"
+    let row = images.ImageVulns { image: "nginx:1.27", workloads: [load_of("Deployment", "shop", "web")], ..images.ImageVulns {} }
+    let r = make_rule(" CVE-2026-1 ", .Image, row, " not reachable ", 30, "kind-dev", T0)
+    assert r.id == "CVE-2026-1" && r.image == "nginx:1.27" && r.context == "" && r.reason == "not reachable" && r.expires == T0 + 30 * DAY
+    assert scope_text(r) == "every nginx image"
+    let w = make_rule("CVE-2026-1", .Workload, row, "x", 0, "kind-dev", T0)
+    assert w.context == "kind-dev" && w.ns == "shop" && w.kind == "Deployment" && w.name == "web" && w.expires == 0
+    assert scope_text(w) == "Deployment web in shop" && scope_text(images.IgnoreRule { scope: .Namespace, ..w.clone() }) == "namespace shop"
+    assert r.same_target(images.IgnoreRule { reason: "other", image: "nginx:1.28", ..r.clone() }) && !r.same_target(w)
+    assert base.join(scope_choices(row, "x").map({ x => x.1.clone() }), "|") == "Every nginx image|Deployment web only|Namespace shop"
+    let two = images.ImageVulns { workloads: [load_of("Deployment", "shop", "web"), load_of("Deployment", "blog", "site")], ..row.clone() }
+    assert scope_choices(two, "x").len() == 1 && scope_choices(row, "").len() == 1
+    let at: i64 = 1_804_032_000
+    assert expiry_text(at, at - 10) == "until 3 Mar 2027" && expiry_text(at, at) == "expired on 3 Mar 2027" && expiry_text(0, T0) == ""
+}
+
+fn risky(epss: f64, rank: f64) -> images.Vulnerability { images.Vulnerability { exploit: images.Exploit { epss, epss_percentile: rank, ..images.Exploit {} }, ..images.Vulnerability {} } }
+
+test "EPSS is a percentage with its rank" {
+    assert epss_text(risky(0.5, 0.9)) == "EPSS 50% (top 10%)" && epss_text(risky(0.0123, 0.999)) == "EPSS 1.2% (top 1%)" && epss_text(risky(0.0, 0.0)) == ""
+    assert likeliest([risky(0.1, 0.0), risky(0.0, 0.0), risky(0.7, 0.0)]).map({ v => v.exploit.epss }) == [0.7, 0.1]
+    assert tenths(31.5) == "31.5" && tenths(42.0) == "42"
+}
+
+// ---- Configuration ----
+
+fn a_load(kind: str, ns: str, name: str, failed: images.SeverityCounts) -> images.WorkloadConfig {
+    images.WorkloadConfig { target: images.ConfigTarget { kind: kind.clone(), ns: ns.clone(), name: name.clone() }, failed, report_namespace: ns.clone(), report_name: "r-$name", reports: 1, scanner: "Trivy 0.69.3", scanned_at: T0 - DAY }
+}
+
+fn five() -> Vec<images.WorkloadConfig> {
+    [a_load("Deployment", "demo", "web", n_of(1, 2, 1, 2)), a_load("StatefulSet", "demo", "cache", n_of(0, 1, 0, 3)), a_load("Deployment", "demo", "logger", n_of(0, 0, 2, 4)), a_load("Service", "demo", "web", n_of(0, 0, 0, 0)), a_load("Deployment", "team-a", "app", n_of(0, 0, 0, 1))].to_vec()
+}
+
+fn a_check(id: str, severity: images.Severity) -> images.ConfigCheck { images.ConfigCheck { id: id.clone(), title: "", severity, category: "", description: "", remediation: "", messages: [], container: "" } }
+
+test "a workload leads with what it fails" {
+    let all = five()
+    let web = config_says(all[0], .High)
+    assert web.changes && web.alarm == .Critical && web.counted == 3 && web.text == "Fails 3 checks: 1 critical and 2 high."
+    let cache = config_says(all[1], .High)
+    assert cache.text == "Fails 1 high check." && cache.alarm == .High
+    let logger = config_says(all[2], .High)
+    assert !logger.changes && logger.alarm == .Neutral && logger.text == "No high or critical checks fail; 6 lower ones."
+    assert config_says(all[3], .High).text == "Passes every check."
+    assert config_says(all[2], .Unknown).text == "Fails 6 checks: 2 medium and 4 low."
+}
+
+test "workloads with something to change come first" {
+    let s = desk.ImageSecuritySettings {}
+    let rows = config_rows(five(), s)
+    assert base.join(rows.map({ r => target_text(r.row.target) }), " ") == "deploy/web sts/cache deploy/logger deploy/app svc/web"
+    assert config_headline(rows) == "2 workloads have settings to change"
+    assert config_detail_text(rows, s) == "5 workloads, 2 failing high or critical checks."
+    assert config_rows(five(), desk.ImageSecuritySettings { excluded_namespaces: ["team-a"], ..s.clone() }).len() == 4
+    assert matching(rows.map({ r => r.key.clone() }), bits.Filter.read("cache", false, false)) == [1]
+    assert config_headline(rows[4..].to_vec()) == "Nothing to change"
+}
+
+test "the checks, their source and the empty states" {
+    let (now, lower) = split_checks([a_check("KSV017", .Critical), a_check("KSV014", .High), a_check("KSV001", .Medium), a_check("KSV011", .Low)], .High)
+    assert now.map({ x => x.id.clone() }) == ["KSV017", "KSV014"] && lower.map({ x => x.id.clone() }) == ["KSV001", "KSV011"]
+    assert config_source(five()[4], T0 + 9 * DAY) == ("Trivy 0.69.3 through Trivy Operator, 10 days ago", true)
+    let of = images.ConfigSummary {}
+    assert config_message(of).is_none()
+    assert config_message(images.ConfigSummary { state: .NoOperator, ..of.clone() }) is .Some((a, _)) && a == "This cluster has no configuration audits"
+    assert config_message(images.ConfigSummary { state: .NoReports, ..of.clone() }) is .Some((a, _)) && a == "Not checked yet"
+    assert config_message(images.ConfigSummary { state: .Forbidden, forbidden_namespaces: ["a"], ..of.clone() }) is .Some((a, _)) && a == "You are not allowed to list configauditreports in namespace a"
+    assert config_notes(images.ConfigSummary { forbidden_namespaces: ["b"], notes: ["Only the first 2000 ConfigAuditReports were read; narrow with -n."], ..of.clone() }) == ["You are not allowed to list configauditreports in b.", "Only the first 2000 ConfigAuditReports were read; pick fewer namespaces to see the rest."]
+}

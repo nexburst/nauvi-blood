@@ -1,0 +1,50 @@
+namespace front
+
+const T0: i64 = 1_794_819_600_000
+
+test "a calm streak, its hours and its insignia" {
+    let l = WatchLog {}
+    assert l.observe([], 0, T0, "a", true).1 == "first-light"
+    assert l.calm_since == T0 && l.badges == ["first-light"]
+    for i in 1i64..15 { let _ = l.observe([], 0, T0 + i * 300_000, "a", false) }
+    assert l.calm_for(T0 + 4_200_000) == 4_200_000
+    assert l.badges == ["first-light", "calm-hour"]
+    assert l.progress("long-watch", T0 + 4_200_000).1 == "1 / 4 h"
+    // Nobody watched for a while: the streak starts over, the best one stays.
+    let _ = l.observe([], 0, T0 + 9_000_000, "a", false)
+    assert l.calm_since == T0 + 9_000_000 && l.best_calm == 4_200_000
+}
+
+test "a problem that leaves the list has cleared" {
+    let l = WatchLog {}
+    let _ = l.observe(["a/x", "a/y"], 2, T0, "a", true)
+    assert l.calm_since == 0 && l.hours[0].rough
+    assert l.observe(["a/y"], 1, T0 + 1000, "a", false).0 == ["a/x"]
+    assert l.cleared == 1 && l.cleared_today == 1 && l.knots[0].key == "a/x" && l.badges == ["steady-hand"]
+    // A list cut short, a new feed or a long gap says nothing about who left.
+    assert l.observe(["a/z"], 9, T0 + 2000, "a", false).0.is_empty()
+    assert l.observe([], 0, T0 + 3000, "a", false).0.is_empty()
+    let _ = l.observe(["a/z"], 1, T0 + 4000, "a", false)
+    assert l.observe([], 0, T0 + 5000, "a", true).0.is_empty()
+    let _ = l.observe(["a/z"], 1, T0 + 6000, "a", false)
+    assert l.observe([], 0, T0 + 900_000, "a", false).0.is_empty()
+    // Another day counts from nothing; the hour stays rough.
+    let _ = l.observe(["a/q"], 1, T0 + 901_000, "b", false)
+    assert l.cleared_today == 0 && l.cleared == 1
+    let _ = l.observe([], 0, T0 + 902_000, "b", false)
+    assert l.cleared_today == 1 && l.hours[0].rough
+    let back: WatchLog = std.json.decode<WatchLog>(std.json.encode(l)) ?? WatchLog {}
+    assert back.knots == l.knots && back.last_seen == l.last_seen && back.hours == l.hours
+}
+
+test "the last hours and the knots on their line" {
+    let l = WatchLog {}
+    let _ = l.observe(["a/x"], 1, T0 - 3_600_000, "a", true)
+    let _ = l.observe([], 0, T0, "a", true)
+    let h = l.recent_hours(T0, 12)
+    assert h.len() == 12 && h[11].1 == .Some(false) && h[10].1 == .Some(true) && h[9].1.is_none()
+    l.knots = [Knot { key: "old", at: T0 - 50_000_000 }, Knot { key: "k", at: T0 / 3_600_000 * 3_600_000 }]
+    let k = l.recent_knots(T0, 12)
+    assert k.len() == 1 && k[0].1 > 0.91 && k[0].1 < 0.92
+    assert streak_text(2_520_000) == "42m" && streak_text(11_100_000) == "3h 05m" && streak_text(187_200_000) == "2d 4h"
+}

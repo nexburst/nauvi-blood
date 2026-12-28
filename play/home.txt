@@ -1,0 +1,53 @@
+# The Overview, the workloads overview and the applications, on the kind cluster (with metrics-server).
+# Nothing is changed in the cluster. The first run (Welcome) needs no script: start with an empty --config-dir.
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/home.txt
+size 1280 800
+wait 2000
+quiet
+shot target/play/home-01-overview.png
+wheel 600 500 500
+wait 300
+quiet
+shot target/play/home-02-overview-below.png
+# The workloads: a bar per kind, what needs a look, the warnings in groups.
+key cmd+k
+text Workloads overview
+quiet
+key enter
+wait 900
+quiet
+shot target/play/home-03-workloads.png
+# The applications, the filter, nothing found, one application beside the list.
+key cmd+k
+text Applications
+quiet
+key enter
+wait 900
+quiet
+shot target/play/home-04-applications.png
+click 544 66
+text zzz
+wait 300
+quiet
+shot target/play/home-05-none.png
+key cmd+a
+key backspace
+wait 300
+quiet
+click 500 202
+wait 1200
+quiet
+shot target/play/home-06-application.png
+key escape
+quiet
+size 900 700
+wait 300
+quiet
+shot target/play/home-07-narrow.png
+size 1280 800
+# The usage charts: from the third sample on, one every 30 s while the Overview is shown.
+click 73 153
+move 640 760
+wait 65000
+quiet
+shot target/play/home-08-usage.png

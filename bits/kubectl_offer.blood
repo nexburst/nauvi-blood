@@ -1,0 +1,181 @@
+/// The offer of a kubectl that matches the cluster, above a local terminal: only while its setting is on, downloaded only on the
+/// button's click, and only ever put first on `PATH` in a local terminal's own environment.
+///
+/// The dock keeps a [[KubectlBar]] for each local terminal: a job calls [[kubectl_match]] when it opens and hands the answer to
+/// [[KubectlBar.looked]]; `.Download` of [[draw_kubectl_bar]] starts a job with [[fetch_kubectl]] ([[KubectlBar.fetched]]); `.New` opens
+/// another local terminal. [[terminal_kubectl]] is for the start of the shell, and [[kubectl_intro]] for its first line.
+namespace bits
+
+/// What a local terminal can offer for the cluster's kubectl.
+@derive(Eq)
+pub struct KubectlMatch {
+    /// The API server's release, `v1.31.2` (`""`: unknown).
+    server: str = ""
+    /// The release of the kubectl on `PATH` (`""`: none found).
+    installed: str = ""
+    /// That one is more than one minor version from the server, or missing.
+    skew: bool = false
+    /// The matching one was downloaded before.
+    downloaded: bool = false
+    /// Where it comes from (`""`: none to offer).
+    url: str = ""
+    /// Why there is nothing to offer.
+    note: str = ""
+}
+
+/// What the bar shows.
+@derive(Eq)
+pub enum KubectlOffer {
+    Nothing
+    Offer { version: str, url: str, text: str }
+    /// Downloaded, but this shell was started without it.
+    Ready { text: str }
+    /// Nothing to offer, and why.
+    Note { text: str }
+}
+
+/// `server` and `platform` are why they are not known, or what they are.
+fn match_of(server: Result<contexts.KubeVersion, str>, own: Option<contexts.KubeVersion>, platform: Result<contexts.Platform, str>, downloaded: bool) -> KubectlMatch {
+    let m = KubectlMatch { installed: own.map({ move v => v.tag() }) ?? "" }
+    match server {
+        .Err(e) => m.note = e.clone()
+        .Ok(v) => {
+            m.server = v.tag()
+            m.skew = contexts.skew_too_large(own, v)
+            m.downloaded = downloaded
+            if (try contexts.check_downloadable(v)) is .Err(e) {
+                // Only worth saying when there is a reason to offer one.
+                if m.skew { m.note = e.message() }
+                m.downloaded = false
+                return m
+            }
+            match platform {
+                .Ok(p) => m.url = (contexts.DownloadBase {}).binary_url(v, p)
+                .Err(e) => m.note = e.clone()
+            }
+        }
+    }
+    m
+}
+
+/// In a shell that uses the downloaded kubectl `used` (`""`: the user's own).
+pub fn kubectl_offer(m: KubectlMatch, used: str) -> KubectlOffer {
+    if !used.is_empty() && used == m.server { return .Nothing }
+    if !m.note.is_empty() { return .Note { text: "No matching kubectl to offer: ${m.note}" } }
+    if !m.skew || m.server.is_empty() { return .Nothing }
+    if m.downloaded { return .Ready { text: "kubectl ${m.server} is downloaded. Open a new local terminal to use it there." } }
+    if m.url.is_empty() { return .Nothing }
+    let own = if m.installed.is_empty() { "No kubectl was found on your PATH; kubectl is" } else { "Your kubectl ${m.installed} is" }
+    .Offer { version: m.server.clone(), url: m.url.clone(), text: "$own more than one minor version from the cluster's ${m.server}. Download kubectl ${m.server} from dl.k8s.io for this app's local terminals? Its SHA-256 is checked against the one dl.k8s.io publishes; your own kubectl is not changed." }
+}
+
+/// The first line of a shell that uses the downloaded kubectl `version`.
+pub fn kubectl_intro(version: str) -> str {
+    if version.is_empty() { return "" }
+    "\x1b[90mkubectl $version, downloaded to match the cluster, is first on PATH in this shell (unless your shell's profile puts another folder first: check with `command -v kubectl`).\x1b[0m\r\n"
+}
+
+fn cluster_release(d: desk.Desk, at: desk.Place, wait_ms: u64) -> contexts.KubeVersion needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    contexts.KubeVersion.parse(kube.server_version(c, wait_ms)?)?
+}
+
+fn downloads(d: desk.Desk) -> str fails { kube.Error } {
+    if d.dir.is_empty() { fail kube.said("cannot find the app's data folder") }
+    d.dir.clone()
+}
+
+/// Looks only: nothing is downloaded, and with the setting off nothing is asked.
+pub fn kubectl_match(d: desk.Desk, at: desk.Place) -> KubectlMatch needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    if !d.settings().kubectl_match { return KubectlMatch {} }
+    let data = downloads(d)?
+    let server: Result<contexts.KubeVersion, str> = match try cluster_release(d, at, 10_000) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.message()) }
+    let platform: Result<contexts.Platform, str> = match try contexts.Platform.current() { .Ok(p) => .Ok(p.clone()), .Err(e) => .Err(e.message()) }
+    let there = server is .Ok(v) && platform is .Ok(p) && contexts.installed_kubectl(data, v, p).is_some()
+    match_of(server, contexts.kubectl_version("kubectl"), platform, there)
+}
+
+/// Downloads the kubectl of the cluster's version, checks its SHA-256 against the published one and saves it. Only from the click.
+/// Through the cluster's proxy, if one is set.
+pub fn fetch_kubectl(d: desk.Desk, at: desk.Place) -> KubectlMatch needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    if !d.settings().kubectl_match { fail kube.said("Turn on \"Offer a kubectl that matches the cluster\" in Settings first.") }
+    let data = downloads(d)?
+    let v = cluster_release(d, at, 10_000)?
+    contexts.check_downloadable(v)?
+    let p = contexts.Platform.current()?
+    let from = contexts.DownloadBase {}
+    let proxy = d.proxy_of(at.cluster)
+    let path = contexts.download_kubectl({ url, cap => try tags.fetch_https(url, [contexts.KUBECTL_HOST], cap, 600, proxy) }, from, v, p, data)?
+    d.log(.Info, "downloaded kubectl ${v.tag()} from ${from.binary_url(v, p)} to $path")
+    kubectl_match(d, at)?
+}
+
+/// The release and the folder of the downloaded kubectl to put first on a local terminal's `PATH`: when the setting is on, the user's own is
+/// too far from the cluster, and the matching one is there.
+pub fn terminal_kubectl(d: desk.Desk, at: desk.Place) -> Option<(str, str)> needs { kube.Online, std.tasks.Tasks } {
+    if !d.settings().kubectl_match { return .None }
+    let v = cluster_release(d, at, 5_000) ?? return .None
+    let p = contexts.Platform.current() ?? return .None
+    let path = contexts.installed_kubectl(downloads(d) ?? return .None, v, p)?
+    if !contexts.skew_too_large(contexts.kubectl_version("kubectl"), v) { return .None }
+    .Some((v.tag(), contexts.kubectl_dir(d.dir, v)))
+}
+
+pub struct KubectlBar {
+    offer: KubectlOffer = .Nothing
+    busy: bool = false
+    error: str = ""
+    done: str = ""
+    dismissed: bool = false
+}
+
+pub enum KubectlDo { Download, New, Dismiss }
+
+pub fn KubectlBar.looked(mut b: KubectlBar, m: KubectlMatch, error: str, used: str) {
+    b.offer = if error.is_empty() { kubectl_offer(m, used) } else { .Note { text: "No matching kubectl to offer: $error" } }
+}
+
+pub fn KubectlBar.fetched(mut b: KubectlBar, m: KubectlMatch, error: str) {
+    b.busy = false
+    b.error = error.clone()
+    if error.is_empty() { b.done = "kubectl ${m.server} was downloaded and its SHA-256 checked. New local terminals use it." }
+}
+
+/// Nothing if there is nothing to say; `w` is how wide it may be, `ground` the terminal's background.
+pub fn draw_kubectl_bar<Msg>(b: KubectlBar, t: look.Theme, mut v: ui.View<Msg>, key: str, w: f32, ground: ui.Color, send: KubectlDo -> Msg) {
+    if b.dismissed || b.offer is .Nothing { return }
+    let failed = !b.error.is_empty()
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let red = ui.Color.srgb(229u8, 72u8, 77u8, 1.0)
+    let ink = if failed { ui.Color.srgb(255u8, 179u8, 181u8, 1.0) } else { ui.Color.srgb(215u8, 221u8, 227u8, 1.0) }
+    let (version, url, said) = match b.offer {
+        .Offer { version, url, text } => (version.clone(), url.clone(), text.clone())
+        .Ready { text } | .Note { text } => ("", "", text.clone())
+        .Nothing => ("", "", "")
+    }
+    let text = if !b.done.is_empty() { b.done } else if b.busy { "Downloading kubectl $version from dl.k8s.io and checking its SHA-256…" } else if failed { b.error } else { said }
+    let again = !b.done.is_empty() || b.offer is .Ready { .. }
+    let label = if again { "Open a new local terminal" } else if version.is_empty() { "" } else if failed { "Try again" } else { "Download kubectl $version" }
+    let side = 24.0 + if label.is_empty() { 0.0 } else { v.measure_text(label, ui.Font.sized(look.SM, look.SEMIBOLD)) + 30.0 }
+    let frame = ui.Style {
+        bg: .Some(if failed { look.mix(red, 0.18, ground) } else { look.mix(white, 0.06, ground) }), border_w: 1.0, border: .Some(if failed { red } else { look.mix(white, 0.16, ground) }), radius: 6.0
+        pad: ui.Insets.xy(11.0, 7.0), ..ui.Style.plain()
+    }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 12.0, style: v.style(frame) }) { mut v =>
+        v.col("text", ui.Box { h: .Hug }) { mut v =>
+            code_text(mut v, "t", text, w - 34.0 - side, look.SM, ink, 15.0, false)
+            if !url.is_empty() && b.done.is_empty() && !b.busy && !failed {
+                let small = ui.Font.sized(look.XS, look.MONO)
+                v.text("url", look.cut(mut v, url, w - 34.0 - side, small), v.style(look.ink(look.XS, look.MONO, ui.Color.srgb(139u8, 148u8, 158u8, 1.0))))
+                look.tip(mut v, url)
+            }
+        }
+        if !label.is_empty() { look.button(mut v, t, "do", label, "", look.ButtonSpec { kind: if again { .Plain } else { .Primary }, h: 24.0, disabled: b.busy }, send(if again { .New } else { .Download })) }
+        v.row("x", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(send(.Dismiss))
+            v.describe_click_label("Dismiss")
+            look.icon(mut v, "icon", .Close, 12.0, ink)
+        }
+    }
+}

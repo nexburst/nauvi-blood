@@ -1,0 +1,128 @@
+/// "Why it's failing": what the panel leads with for a pod that needs a look, from its containers' states, its phase and its newest
+/// warning. "Image registry.invalid/api:1.2 cannot be pulled: host registry.invalid not found" rather than "ImagePullBackOff".
+namespace panel
+
+@derive(Eq)
+struct PodWhy {
+    /// One line: what is wrong.
+    headline: str
+    /// The container it is about; empty when it is the pod itself.
+    container: str = ""
+    /// The reason as Kubernetes names it.
+    reason: str = ""
+    /// "Last run exited with code 1, 2m ago".
+    last_run: str = ""
+    /// What the container left as its message when it ended.
+    termination: str = ""
+    /// The raw message the headline sums up, when it is longer.
+    detail: str = ""
+    /// It runs again after a run that ended.
+    previous: bool = false
+    /// The newest warning event.
+    warning: Option<res.RelatedEvent> = .None
+}
+
+/// Why an image could not be pulled; empty when the message says nothing we know.
+fn pull_cause(message: str) -> str {
+    if rx("lookup (\\S+?)(?: on \\S+)?: no such host", message, false) is .Some(m) { return "host ${m[1]} not found" }
+    let known: [(str, str); 5] = [
+        ("pull access denied|unauthorized|authorization failed|authentication required|403 Forbidden", "access denied (does it need a pull secret?)")
+        ("toomanyrequests|rate limit", "the registry's rate limit was hit")
+        ("no match for platform", "no build of the image for this node's platform")
+        ("manifest unknown|: not found\\s*$$|code = NotFound", "no such image or tag")
+        ("i/o timeout|connection refused|TLS handshake timeout|deadline exceeded|network is unreachable", "the registry did not answer")
+    ]
+    for (p, w) in known { if rx_has(p, message) { return w.clone() } }
+    ""
+}
+
+fn pull_headline(c: res.ContainerDetail, message: str) -> str {
+    let image = c.image.clone()
+    if rx("image \"([^\"]+)\"", message, false) is .Some(m) { image = m[1].clone() }
+    let cause = pull_cause(message)
+    "Image $image cannot be pulled${if cause.is_empty() { "" } else { ": $cause" }}"
+}
+
+fn ended(s: res.StateInfo) -> bool { s.state == "terminated" }
+
+/// The container that fails, init containers first: they hold the others back.
+fn failing(all: Vec<res.ContainerDetail>) -> Option<res.ContainerDetail> {
+    let real = all.filter({ c => c.kind != .Ephemeral })
+    // A normal step, not a failure.
+    let starting: Vec<str> = ["", "ContainerCreating", "PodInitializing"]
+    if real.find({ c => c.state.state == "waiting" && !starting.contains(c.state.reason) }) is .Some(c) { return .Some(c.clone()) }
+    if real.find({ c => ended(c.state) && c.state.exit_code != 0 }) is .Some(c) { return .Some(c.clone()) }
+    // It runs again after a crash, and is not ready yet.
+    real.find({ c => c.state.state == "running" && !c.ready && ended(c.last_state) && c.last_state.exit_code != 0 })
+}
+
+fn container_headline(c: res.ContainerDetail) -> str {
+    let (s, last) = (c.state.clone(), c.last_state.clone())
+    let oom = "OOMKilled"
+    if s.state == "waiting" {
+        let more = if s.message.is_empty() { "" } else { ": ${s.message}" }
+        return match s.reason {
+            "ImagePullBackOff" | "ErrImagePull" => pull_headline(c, s.message)
+            "InvalidImageName" => "Image name ${c.image} is not valid"
+            "CrashLoopBackOff" => if last.reason == oom { "Container ${c.name} keeps running out of memory" } else { "Container ${c.name} keeps crashing" }
+            "CreateContainerConfigError" | "CreateContainerError" | "RunContainerError" => "Container ${c.name} cannot start$more"
+            _ => "Container ${c.name} is waiting: ${s.reason}${if s.message.is_empty() { "" } else { " (${s.message})" }}"
+        }
+    }
+    if ended(s) {
+        // Between two runs of a crash loop.
+        if c.restarts > 0 { return if s.reason == oom { "Container ${c.name} keeps running out of memory" } else { "Container ${c.name} keeps crashing" } }
+        return if s.reason == oom { "Container ${c.name} was killed: out of memory" } else { "Container ${c.name} ${ended_text(s)}" }
+    }
+    if last.reason == oom { "Container ${c.name} ran out of memory and restarted" } else { "Container ${c.name} restarted after it ${ended_text(last)}" }
+}
+
+fn already_said(headline: str, message: str) -> bool { message.is_empty() || headline.contains(message) }
+
+/// The newest warning that still applies (`events`: newest first): one about scheduling is over once the pod has a node.
+fn live_warning(pod: res.PodExtras, events: Vec<res.RelatedEvent>) -> Option<u64> {
+    events.find_index({ e => e.kind == "Warning" && !(e.reason == "FailedScheduling" && !pod.node.is_empty()) })
+}
+
+/// The newest warning if nothing normal happened after it: otherwise it is history. By time when both have one, else by their order.
+fn current_warning(pod: res.PodExtras, events: Vec<res.RelatedEvent>) -> Option<u64> {
+    let at = live_warning(pod, events)?
+    let w = events[at].time
+    for i in 0..events.len() {
+        let e = events[i].time
+        if events[i].kind != "Warning" && (if e > 0 && w > 0 { e > w } else { i < at }) { return .None }
+    }
+    .Some(at)
+}
+
+/// Nothing when nothing is wrong. `verdict`: what the table says is wrong with the row, so that a pod it flags always gets an answer.
+fn pod_why(pod: res.PodExtras, events: Vec<res.RelatedEvent>, verdict: str) -> Option<PodWhy> {
+    let c = failing(pod.containers)
+    // A crash loop has Started events between its back-offs, so its newest warning goes with it whatever followed.
+    let at = if c.is_some() { live_warning(pod, events) } else { current_warning(pod, events) }
+    let warning: Option<res.RelatedEvent> = if at is .Some(i) { .Some(events[i].clone()) } else { .None }
+    if c is .Some(c) {
+        let headline = container_headline(c)
+        let last: Option<res.StateInfo> = if ended(c.state) { .Some(c.state.clone()) } else if ended(c.last_state) { .Some(c.last_state.clone()) } else { .None }
+        // The back-off message of a crash loop says nothing new.
+        let message = if c.state.state == "waiting" && c.state.reason != "CrashLoopBackOff" { c.state.message.clone() } else { "" }
+        let why = PodWhy { headline: headline.clone(), container: c.name.clone(), reason: c.state.reason.clone(), detail: if already_said(headline, message) { "" } else { message }, previous: c.state.state == "running" && ended(c.last_state), warning }
+        if last is .Some(l) {
+            if why.reason.is_empty() { why.reason = l.reason.clone() }
+            if !headline.contains(ended_text(l)) { why.last_run = "Last run ${ended_text(l)}" }
+            if !already_said(headline, l.message) { why.termination = l.message.trim() }
+        }
+        return .Some(why)
+    }
+    if pod.phase == "Failed" {
+        let headline = if pod.reason == "Evicted" { "Evicted: ${pod.message}" } else { "The pod failed${if pod.reason.is_empty() { "" } else { ": ${pod.reason}" }}" }
+        return .Some(PodWhy { headline, reason: pod.reason.clone(), detail: if already_said(headline, pod.message) { "" } else { pod.message.clone() }, warning })
+    }
+    if warning is .Some(w) {
+        if !verdict.is_empty() || pod.phase == "Pending" {
+            let headline = capital(event_headline(w.reason, w.message))
+            return .Some(PodWhy { headline, reason: w.reason.clone(), detail: if already_said(headline, w.message) { "" } else { w.message.clone() }, warning })
+        }
+    }
+    if verdict.is_empty() { .None } else { .Some(PodWhy { headline: verdict.clone(), warning }) }
+}

@@ -1,0 +1,199 @@
+/// The rows of the overviews: Problem groups and Warning groups.
+namespace home
+
+/// The logs of what a row names: merged ones of a workload that has them, else those of its first pod that started.
+fn group_logs(c: front.Ctx, g: insight.ProblemGroup) -> Option<front.Want> {
+    let started = g.pods.find({ p => p.status != "Pending" })?
+    if group_target(c, g) is .Some(t) {
+        if t.is_pod() { return .Some(.Dock { pane: .PodLogs { pod: t, container: "", previous: false } }) }
+        if has_workload_logs(t.kind) { return .Some(.Dock { pane: .WorkloadLogs { target: t } }) }
+    }
+    .Some(pod_logs(started))
+}
+
+/// The kinds whose pods' logs show together.
+fn has_workload_logs(r: res.ResourceRef) -> bool { r.group == "apps" && (r.kind == "Deployment" || r.kind == "StatefulSet" || r.kind == "DaemonSet" || r.kind == "ReplicaSet") || r.is("batch", "Job") }
+
+fn pod_logs(p: insight.ProblemPod) -> front.Want { .Dock { pane: .PodLogs { pod: pod_target(p.ns, p.name), container: "", previous: false } } }
+
+fn open_want(t: front.Target) -> Msg { .Want { w: .Open { target: t.clone(), tab: "" } } }
+
+fn problem_groups(s: State, p: insight.PodCounts, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    if p.groups.is_empty() { calm_card(mut v, t, "calm", .Buoy, "None.") } else {
+        look.card(mut v, t, "problems") { mut v =>
+            for i in 0..std.num.min(p.groups.len(), GROUPS_SHOWN) {
+                if i > 0 { look.rule(mut v, "rule$i", t.border, true) }
+                v.col("group-${p.groups[i].key}", ui.Box { h: .Hug }) { mut v => problem_row(s, p.groups[i], c, mut v, w - 2.0) }
+            }
+        }
+    }
+    for i in 0..s.cleared.len() {
+        v.row_at("cleared", i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0, ..ui.Style.plain() }) }) { mut v =>
+            v.describe_live_polite()
+            look.icon(mut v, "tick", .Ok, 14.0, t.accent)
+            line(mut v, "who", s.cleared[i], look.BASE, look.REGULAR, t.accent, w - 100.0)
+            v.text("what", "cleared", v.style(inked(look.SM, look.MEDIUM, t.accent)))
+        }
+    }
+    let all = see_all_problems(p)
+    if !all.is_empty() && c.kinds.any({ k => k.id == "v1/pods" }) { see_all(mut v, t, "all-problems", all, .Want { w: .GoOnly { view: "v1/pods", status: bits.NEEDS_ATTENTION } }) }
+}
+
+fn problem_row(s: State, g: insight.ProblemGroup, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let tone = if g.error { t.red } else { t.amber }
+    let (target, name) = (group_target(c, g), group_name(g))
+    let kind = if g.owner_kind.is_empty() { "Pod" } else { g.owner_kind.clone() }
+    let label = "${g.ns}/$name"
+    let folds = !g.owner_kind.is_empty()
+    let open = folds && s.open.contains(g.key)
+    let counts = group_counts(g)
+    let show = group_logs(c, g)
+    let narrow = w + 2.0 <= 640.0
+    let small = ui.Font.sized(look.SM, look.REGULAR)
+    let counts_w = std.num.max(126.0f32, v.measure_text(counts, small).ceil())
+    let acts_w: f32 = -6.0
+    if show.is_some() { acts_w += act_w(mut v, "Logs") + 6.0 }
+    if target.is_some() { acts_w += act_w(mut v, "Describe") + 6.0 }
+    if c.ai_offered() { acts_w += ask_w(mut v) + 6.0 }
+    acts_w = std.num.max(146.0f32, acts_w)
+    // 12 before, 8 after, the icon, the arrow and what is between.
+    let what_w = std.num.max(0.0f32, if narrow { w - 80.0 } else { w - 100.0 - counts_w - acts_w })
+    v.row("row", ui.Box { h: .Hug, min_h: if open || narrow { 0.0 } else { 40.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 12.0, right: 8.0, top: 7.0, bottom: if narrow { 2.0 } else if open { 4.0 } else { 7.0 } } }) { mut v =>
+        v.row("state", ui.Box { w: .Fixed { pt: 18.0 }, h: .Hug, justify: .Center }) { mut v => look.icon(mut v, "icon", if g.error { .Error } else { .Pending }, 16.0, tone) }
+        v.row("what", ui.Box { w: .Fixed { pt: what_w }, h: .Hug, align: .Baseline, gap: 8.0 }) { mut v =>
+            // The kind and namespace give way first, then the name; the reason never.
+            let reason = base.single_line(g.reason)
+            let reason_w = v.measure_text(reason, ui.Font.sized(look.BASE, look.SEMIBOLD)).ceil()
+            let face = if target.is_some() { look.REGULAR } else { look.SEMIBOLD }
+            let room = std.num.max(14.0f32, what_w - reason_w - 8.0)
+            let name_w = std.num.min(room, v.measure_text(name, ui.Font.sized(look.BASE, face)).ceil())
+            if target is .Some(x) { name_link(mut v, t, "name", name, label, "Open $kind $label", look.BASE, face, name_w, open_want(x)) } else { line(mut v, "name", name, look.BASE, face, t.text, name_w) }
+            v.text("reason", reason, v.style(inked(look.BASE, look.SEMIBOLD, tone)))
+            if room - name_w > 72.0 { line(mut v, "where", "$kind · ${g.ns}", look.SM, look.REGULAR, t.muted, room - name_w - 8.0) }
+        }
+        if !narrow {
+            v.row("counts", ui.Box { w: .Fixed { pt: counts_w }, h: .Hug, justify: .End }) { mut v => v.text("t", counts, v.style(inked(look.SM, look.REGULAR, t.muted))) }
+            v.row("actions", ui.Box { w: .Fixed { pt: acts_w }, h: .Hug, gap: 6.0, justify: .End }) { mut v => group_acts(mut v, c, g, show, target, label) }
+        }
+        if !narrow { fold(mut v, t, folds, open, label, g.key) }
+    }
+    if narrow {
+        v.col("under", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 40.0, right: 8.0, bottom: if open { 4.0 } else { 7.0 } } }) { mut v =>
+            v.row("counts", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { right: 32.0 } }) { mut v => if !counts.is_empty() { v.text("t", counts, v.style(inked(look.SM, look.REGULAR, t.muted))) } }
+            v.row("line", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.row("actions", ui.Box { h: .Hug, gap: 6.0, justify: .End }) { mut v => group_acts(mut v, c, g, show, target, label) }
+                fold(mut v, t, folds, open, label, g.key)
+            }
+        }
+    }
+    if open { group_more(g, s.now, c, mut v, w - 48.0) }
+}
+
+/// The arrow that shows the pods; a pod of its own has none.
+fn fold(mut v: ui.View<Msg>, t: look.Theme, folds: bool, open: bool, label: str, key: str) {
+    if folds { chevron(mut v, t, open, "${if open { "Hide" } else { "Show" }} the pods of $label", if open { "Hide the pods" } else { "Show the pods" }, key) } else { v.spacer("none", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) }
+}
+
+fn group_acts(mut v: ui.View<Msg>, c: front.Ctx, g: insight.ProblemGroup, show: Option<front.Want>, target: Option<front.Target>, label: str) {
+    let t = c.theme
+    if show is .Some(x) { act(mut v, t, "logs", Act { icon: .Some(.Logs), label: "Logs", name: "Logs of $label" }, .Want { w: x.clone() }) }
+    if target is .Some(x) { act(mut v, t, "describe", Act { icon: .Some(.Describe), label: "Describe", name: "Describe $label" }, open_want(x)) }
+    if c.ai_offered() { ask_buttons(mut v, c, problem_ai(c, g), label) }
+}
+
+/// The pods of a group and what happened to them.
+fn group_more(g: insight.ProblemGroup, now: i64, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let medium = ui.Font.sized(look.SM, look.MEDIUM)
+    v.col("more", ui.Box { h: .Hug, pad: ui.Insets { left: 40.0, right: 8.0, bottom: 9.0 } }) { mut v =>
+        for i in 0..std.num.min(g.pods.len(), GROUP_PODS) {
+            let p = g.pods[i]
+            v.row_at("pod", i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                let logs_w = if p.status == "Pending" { 0.0f32 } else { act_w(mut v, "Logs") + 10.0 }
+                let name_w = std.num.min(v.measure_text(p.name, medium).ceil(), std.num.max(40.0f32, w - logs_w - 80.0))
+                name_link(mut v, t, "name", p.name, "${p.ns}/${p.name}", "", look.SM, look.MEDIUM, name_w, open_want(pod_target(p.ns, p.name)))
+                v.row("line", ui.Box { h: .Hug }) { mut v => line(mut v, "t", problem_line(p), look.SM, look.REGULAR, t.muted, w - logs_w - name_w - 10.0) }
+                if p.status != "Pending" { act(mut v, t, "logs", Act { icon: .Some(.Logs), label: "Logs", name: "Logs of ${p.ns}/${p.name}" }, .Want { w: pod_logs(p) }) }
+            }
+        }
+        if g.count > GROUP_PODS { v.text("rest", "And ${g.count - GROUP_PODS} more.", v.style(inked(look.SM, look.REGULAR, t.muted))) }
+        for i in 0..g.events.len() {
+            let e = g.events[i]
+            v.col_at("event", i, ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                v.row("head", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("reason", panel.reason_words(e.reason, e.message), v.style(inked(look.SM, look.SEMIBOLD, t.text)))
+                    link(mut v, "object", e.object_name, "", "", look.SM, look.REGULAR, t.accent, w * 0.5, open_want(pod_target(e.object_namespace, e.object_name)))
+                    v.text("times", bits.event_times(e.count, e.time, now, ""), v.style(inked(look.SM, look.REGULAR, t.muted)))
+                }
+                para(mut v, "message", strip_pod_ids(e.message), look.SM, look.MONO, t.muted)
+            }
+        }
+    }
+}
+
+fn warning_groups(s: State, events: Vec<insight.EventInfo>, limit: u64, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let all = group_warnings(events)
+    if all.is_empty() { calm_card(mut v, t, "calm", .Lighthouse, "No warnings."); return }
+    look.card(mut v, t, "warnings") { mut v =>
+        for i in 0..std.num.min(all.len(), limit) {
+            if i > 0 { look.rule(mut v, "rule$i", t.border, true) }
+            v.col("group-${all[i].key}", ui.Box { h: .Hug }) { mut v => warning_row(s, all[i], c, mut v, w - 2.0) }
+        }
+    }
+    let core = c.kinds.any({ k => k.id == "v1/events" })
+    if c.kinds.find({ k => if core { k.id == "v1/events" } else { k.resource.kind == "Event" } }) is .Some(k) { see_all(mut v, t, "all-warnings", "See all warnings →", .Want { w: .GoOnly { view: k.id.clone(), status: "Warning" } }) }
+}
+
+fn warning_row(s: State, g: Warnings, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let e = g.events[0]
+    // A key of its own beside the problems'.
+    let key = "warning ${g.key}"
+    let open = s.open.contains(key)
+    let summary = g.summary()
+    let target = event_target(c, e)
+    let small = ui.Font.sized(look.SM, look.REGULAR)
+    let (times, last) = (times_text(g.count), ago(g.time, s.now))
+    let when = if times.is_empty() || last.is_empty() { "$times$last" } else { "$times · $last" }
+    let when_w = v.measure_text(when, small).ceil()
+    let acts_w = if c.ai_offered() { ask_w(mut v) } else { 0.0f32 }
+    let what_w = std.num.max(0.0f32, w - 100.0 - when_w - acts_w)
+    v.row("row", ui.Box { h: .Hug, min_h: if open { 0.0 } else { 36.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 12.0, right: 8.0, top: 5.0, bottom: if open { 4.0 } else { 5.0 } } }) { mut v =>
+        look.tip(mut v, summary)
+        v.row("state", ui.Box { w: .Fixed { pt: 18.0 }, h: .Hug, justify: .Center }) { mut v => look.icon(mut v, "icon", .Warning, 16.0, t.amber) }
+        v.row("what", ui.Box { w: .Fixed { pt: what_w }, h: .Hug, align: .Baseline, gap: 6.0 }) { mut v =>
+            let words = g.words()
+            v.text("reason", words, v.style(inked(look.BASE, look.SEMIBOLD, t.text)))
+            look.tip(mut v, g.reason)
+            v.text("dot", "·", v.style(inked(look.BASE, look.REGULAR, t.muted)))
+            let room = what_w - v.measure_text(words, ui.Font.sized(look.BASE, look.SEMIBOLD)) - 18.0
+            if g.objects > 1 { line(mut v, "object", g.subject(), look.BASE, look.REGULAR, t.text, room) }
+            else if target is .Some(x) { link(mut v, "object", e.object, "", "", look.BASE, look.REGULAR, t.accent, room, open_want(x)) }
+            else { line(mut v, "object", e.object, look.BASE, look.REGULAR, t.muted, room) }
+        }
+        v.text("when", when, v.style(inked(look.SM, look.REGULAR, t.muted)))
+        v.row("actions", ui.Box { w: .Fixed { pt: acts_w }, h: .Hug, gap: 6.0, justify: .End }) { mut v => if c.ai_offered() { ask_buttons(mut v, c, warning_ai(c, g), "${g.words()} on ${g.subject()}") } }
+        chevron(mut v, t, open, "${if open { "Hide" } else { "Show" }} the message", if open { "Hide the message" } else { "Show the message" }, key)
+    }
+    if !open { return }
+    v.col("more", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 40.0, right: 8.0, top: 0.0, bottom: 9.0 } }) { mut v =>
+        if !summary.is_empty() { para(mut v, "summary", summary, look.BASE, look.MEDIUM, t.text) }
+        v.text_box("message", strip_pod_ids(e.message), .Fill, .Hug, v.style(ui.Style { font: ui.Font { line_height: 17.4, ..ui.Font.sized(look.SM, look.MONO) }, color: .Some(t.muted), ..ui.Style.plain() }))
+        if g.objects > 1 {
+            let list = g.objects_of()
+            let widths: Vec<f32> = []
+            for o in list { widths.push(std.num.min(v.measure_text(o.object_name, small).ceil(), w - 48.0)) }
+            for (a, b) in bits.flow_rows(widths, 12.0, w - 48.0) {
+                v.row_at("objects", a, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                    for i in a..b {
+                        if event_target(c, list[i]) is .Some(x) { link(mut v, "o$i", list[i].object_name, "", "", look.SM, look.REGULAR, t.accent, widths[i], open_want(x)) }
+                        else { line(mut v, "o$i", list[i].object_name, look.SM, look.REGULAR, t.text, widths[i]) }
+                    }
+                }
+            }
+        }
+    }
+}
