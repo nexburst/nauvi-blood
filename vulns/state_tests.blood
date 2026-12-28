@@ -1,0 +1,229 @@
+/// What the e2e specs image-security, image-scan, image-triage and image-config say, without a cluster.
+namespace vulns
+
+fn an_out() -> front.Out<Msg, Job> { front.Out.new<Msg, Job>() }
+
+fn has_job(o: front.Out<Msg, Job>, stream: str) -> bool { o.jobs.any({ j => j.stream == stream }) }
+
+fn counted(o: front.Out<Msg, Job>) -> str { base.join(o.wants.map({ w => if w is .Count { text } { text.clone() } else { "" } }).filter({ x => !x.is_empty() }), "|") }
+
+fn at_view(set: desk.ImageSecuritySettings) -> front.Ctx {
+    front.Ctx { view: front.SECURITY, cluster: "kind-dev", kinds_loaded: true, now_ms: T0 * 1000, settings: desk.Settings { image_security: set.clone(), ..desk.Settings {} }, ..front.Ctx {} }
+}
+
+fn on_set() -> desk.ImageSecuritySettings { desk.ImageSecuritySettings { enabled: true, ..desk.ImageSecuritySettings {} } }
+
+fn reports(list: Vec<images.ImageVulns>) -> desk.ImageReports { desk.ImageReports { list: images.VulnsSummary { images: list.clone(), ..images.VulnsSummary {} }, of: "", read_at: T0 } }
+
+/// The view open with the six images.
+fn seen_six(c: front.Ctx) -> State {
+    let s = State {}
+    tell(mut s, .View, c, mut an_out())
+    on(mut s, .Images { list: reports(six()) }, c, mut an_out())
+    s
+}
+
+const NGINX: str = "nginx:1.27@sha256:11"
+
+test "off: nothing is read; turning it on is for this cluster only" {
+    let s = State {}
+    let c = at_view(desk.ImageSecuritySettings {})
+    let o = an_out()
+    for e in [front.Event.View, front.Event.Namespaces, front.Event.Refresh, front.Event.Kinds] { tell(mut s, e, c, mut o) }
+    assert o.jobs.is_empty() && !s.on
+    on(mut s, .TurnOn, c, mut o)
+    assert o.wants.any({ w => w is .Settings { patch } && patch.contexts.len() == 1 && patch.contexts[0].0 == "kind-dev" && patch.contexts[0].1.image_security == .On && patch.image_security.is_none() })
+    // A cluster set to off stays off although the app has it on.
+    let c = at_view(on_set())
+    c.settings.contexts.insert("kind-dev", desk.ContextSettings { image_security: .Off, ..desk.ContextSettings {} })
+    let o = an_out()
+    tell(mut s, .Settings, c, mut o)
+    assert o.jobs.is_empty()
+}
+
+test "the list is read once the kinds are known, and the panel shows one image" {
+    let s = State {}
+    let c = at_view(on_set())
+    let o = an_out()
+    tell(mut s, .View, front.Ctx { kinds_loaded: false, ..c.clone() }, mut o)
+    assert s.on && o.jobs.is_empty()
+    tell(mut s, .Kinds, c, mut o)
+    assert has_job(o, "images") && s.pics.reading
+    let o = an_out()
+    on(mut s, .Images { list: reports(six()) }, c, mut o)
+    assert counted(o) == "6 of 6 images" && !has_job(o, "image")
+    let o = an_out()
+    on(mut s, .Pick { key: NGINX }, c, mut o)
+    assert has_job(o, "image") && s.picked().is_some()
+    on(mut s, .Found { d: nginx_detail() }, c, mut an_out())
+    assert s.ids().len() == 7
+    // Not scanned: there is nothing to read.
+    let o = an_out()
+    on(mut s, .Pick { key: "ghcr.io/team-a/worker:3@sha256:66" }, c, mut o)
+    assert !has_job(o, "image") && s.pics.detail.is_none()
+    assert key(mut s, .Escape, 0, c, mut an_out()) && s.picked().is_none() && !key(mut s, .Escape, 0, c, mut an_out())
+    let o = an_out()
+    tell(mut s, .Search, front.Ctx { search: "cache", ..c.clone() }, mut o)
+    assert counted(o) == "1 of 6 images"
+}
+
+test "other namespaces close the panel; Refresh reads again and keeps it" {
+    let c = at_view(on_set())
+    let s = seen_six(c)
+    on(mut s, .Pick { key: NGINX }, c, mut an_out())
+    let o = an_out()
+    tell(mut s, .Refresh, c, mut o)
+    assert o.jobs.any({ j => j.job is .Images { again, .. } && again })
+    let o = an_out()
+    on(mut s, .Images { list: reports(six()) }, c, mut o)
+    assert s.picked().is_some() && has_job(o, "image")
+    let c = front.Ctx { selected: ["demo"], ..c.clone() }
+    let o = an_out()
+    tell(mut s, .Namespaces, c, mut o)
+    assert o.jobs.any({ j => j.job is .Images { again, of, .. } && !again && of == ["demo"] })
+    on(mut s, .Images { list: reports(six()[..3].to_vec()) }, c, mut an_out())
+    assert s.picked().is_none() && s.pics.rows.len() == 3
+}
+
+test "a view that led here with an image's name opens it, once" {
+    let c = front.Ctx { search: "redis:7.2", ..at_view(on_set()) }
+    let s = seen_six(c)
+    assert s.pics.pick == "redis:7.2@sha256:22"
+    on(mut s, .Close, c, mut an_out())
+    on(mut s, .Images { list: reports(six()) }, c, mut an_out())
+    assert s.pics.pick == ""
+}
+
+test "settings change what the rows say, and another source starts over" {
+    let c = at_view(on_set())
+    let s = seen_six(c)
+    on(mut s, .Pick { key: NGINX }, c, mut an_out())
+    let c = at_view(desk.ImageSecuritySettings { min_severity: .Critical, only_fixable: true, excluded_namespaces: ["team-a"], ..on_set() })
+    let o = an_out()
+    tell(mut s, .Settings, c, mut o)
+    assert s.pics.rows.len() == 3 && s.pics.rows[0].says.text == "2 critical. Each has a fix." && has_job(o, "image") && !has_job(o, "images")
+    let c = at_view(desk.ImageSecuritySettings { source: .Local, ..on_set() })
+    let o = an_out()
+    tell(mut s, .Settings, c, mut o)
+    assert s.pics.list.is_none() && s.picked().is_none() && has_job(o, "images")
+    // Off again: nothing stays.
+    let o = an_out()
+    tell(mut s, .Settings, at_view(desk.ImageSecuritySettings {}), mut o)
+    assert !s.on && o.jobs.is_empty()
+}
+
+test "an error is no empty state, and Try again reads again" {
+    let c = at_view(on_set())
+    let s = seen_six(c)
+    on(mut s, .NoImages { error: "connection refused" }, c, mut an_out())
+    assert s.pics.error == "connection refused" && s.pics.list.is_none()
+    let o = an_out()
+    on(mut s, .Again, c, mut o)
+    assert has_job(o, "images")
+    on(mut s, .Images { list: reports(six()) }, c, mut an_out())
+    assert s.pics.error == "" && s.pics.rows.len() == 6
+}
+
+test "an ignore needs a reason, replaces one about the same thing and can be ended" {
+    let c = at_view(on_set())
+    let s = seen_six(c)
+    on(mut s, .Pick { key: NGINX }, c, mut an_out())
+    on(mut s, .Found { d: nginx_detail() }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Ignore, c, mut o)
+    assert o.wants.is_empty()
+    on(mut s, .Menu { of: .Where }, c, mut an_out())
+    assert s.choices(.Where, c) == ["Every nginx image", "Deployment web only", "Namespace demo"]
+    on(mut s, .Choose { i: 1 }, c, mut an_out())
+    assert s.menu.is_none() && s.form.scope == .Workload && s.chosen(.Until, c) == 1
+    s.form.reason.set("Not reachable: no TLS in this image")
+    let o = an_out()
+    on(mut s, .Ignore, c, mut o)
+    let rules: Vec<images.IgnoreRule> = []
+    for w in o.wants { if w is .Settings { patch } && patch.image_security is .Some(x) { rules = x.ignores.clone() } }
+    assert rules.len() == 1 && rules[0].id == "CVE-2026-1001" && rules[0].context == "kind-dev" && rules[0].name == "web" && rules[0].expires == T0 + 90 * DAY
+    assert s.form.reason.value == ""
+    // The list and the findings are read again.
+    let c = at_view(desk.ImageSecuritySettings { ignores: rules.clone(), ..on_set() })
+    let o = an_out()
+    tell(mut s, .Settings, c, mut o)
+    assert o.jobs.any({ j => j.job is .Images { again, .. } && !again })
+    let o = an_out()
+    on(mut s, .Images { list: reports(six()) }, c, mut o)
+    assert has_job(o, "image") && s.picked().is_some()
+    let hidden = images.IgnoredVuln { vulnerability: nginx_detail().vulnerabilities[0].clone(), reason: rules[0].reason.clone(), from_file: false, expires: rules[0].expires }
+    let own = own_rule(hidden, six()[0], rules, "kind-dev")
+    assert own is .Some(r) && r == rules[0] && own_rule(images.IgnoredVuln { from_file: true, ..hidden.clone() }, six()[0], rules, "kind-dev").is_none()
+    let o = an_out()
+    on(mut s, .Count { rule: rules[0].clone() }, c, mut o)
+    assert o.wants.any({ w => w is .Settings { patch } && patch.image_security is .Some(x) && x.ignores.is_empty() })
+}
+
+fn to_scan_six() -> Vec<images.ImageVulns> { six().map({ r => images.ImageVulns { source: .LocalScanner, scanned: false, ..r.clone() } }) }
+
+test "Scan all goes one after another, shows failures, and Cancel ends it" {
+    let c = at_view(desk.ImageSecuritySettings { source: .Local, ..on_set() })
+    let s = State {}
+    tell(mut s, .View, c, mut an_out())
+    on(mut s, .Images { list: reports(to_scan_six()) }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .ScanAll, c, mut o)
+    assert o.jobs.len() == 1 && s.scan.total == 6
+    let first = s.scan.now ?? Aim { image: "", digest: "" }
+    let row = six()[0].clone()
+    let i = to_scan_six().find_index({ r => image_key(r) == first.key() }) ?? 0
+    let done = images.ImageDetail { image: images.ImageVulns { image: first.image.clone(), digest: first.digest.clone(), source: .LocalScanner, ..row }, ..nginx_detail() }
+    let o = an_out()
+    on(mut s, .Scanned { gen: s.scan.gen, d: done }, c, mut o)
+    assert i < 6 && has_job(o, "scan") && s.scan.done == 1 && s.pics.rows.filter({ r => r.row.scanned }).len() == 1
+    on(mut s, .NotScanned { gen: s.scan.gen, error: "cannot reach the registry" }, c, mut an_out())
+    assert s.scan.errors.len() == 1 && s.scan.done == 2
+    let o = an_out()
+    on(mut s, .StopScan, c, mut o)
+    assert s.scan.now.is_none() && s.scan.next.is_empty() && s.scan.errors.len() == 2 && s.scan.errors[1].1 == CANCELLED && o.stops.contains("scan")
+}
+
+test "a scan from before the list was dropped changes nothing" {
+    let c = at_view(desk.ImageSecuritySettings { source: .Local, ..on_set() })
+    let s = State {}
+    tell(mut s, .View, c, mut an_out())
+    on(mut s, .Images { list: reports(to_scan_six()) }, c, mut an_out())
+    on(mut s, .ScanAll, c, mut an_out())
+    let old = s.scan.gen
+    tell(mut s, .Settings, at_view(desk.ImageSecuritySettings { source: .Local, scanner: .Grype, ..on_set() }), mut an_out())
+    assert s.scan.gen != old && s.scan.now.is_some() && s.scan.next.is_empty()
+    on(mut s, .Scanned { gen: old, d: nginx_detail() }, c, mut an_out())
+    assert s.scan.now.is_none() && s.scan.errors.is_empty() && s.pics.rows.is_empty()
+}
+
+test "the configuration tab is read when it opens, and not with a scanner on this computer only" {
+    let c = at_view(on_set())
+    let s = seen_six(c)
+    on(mut s, .Pick { key: NGINX }, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Show { tab: .Config }, c, mut o)
+    assert has_job(o, "configs") && s.pics.pick == ""
+    let o = an_out()
+    on(mut s, .Configs { list: desk.ConfigReports { list: images.ConfigSummary { workloads: five(), ..images.ConfigSummary {} }, of: "", read_at: T0 } }, c, mut o)
+    assert counted(o) == "5 of 5 workloads"
+    let o = an_out()
+    on(mut s, .Pick { key: "Deployment/demo/web" }, c, mut o)
+    assert has_job(o, "config") && s.picked_config().is_some()
+    let o = an_out()
+    on(mut s, .Show { tab: .Images }, c, mut o)
+    assert s.picked_config().is_none() && s.pics.rows.len() == 6
+    let c = at_view(desk.ImageSecuritySettings { source: .Local, ..on_set() })
+    tell(mut s, .Settings, c, mut an_out())
+    let o = an_out()
+    on(mut s, .Show { tab: .Config }, c, mut o)
+    assert !has_job(o, "configs")
+}
+
+test "another cluster forgets everything but the tab" {
+    let c = at_view(on_set())
+    let s = seen_six(c)
+    on(mut s, .Show { tab: .Config }, c, mut an_out())
+    let o = an_out()
+    tell(mut s, .Cluster, front.Ctx { cluster: "other", ..c.clone() }, mut o)
+    assert s.tab == .Config && s.pics.list.is_none() && has_job(o, "configs")
+}
