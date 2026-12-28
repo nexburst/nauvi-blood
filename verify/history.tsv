@@ -65,3 +65,10 @@ ts	id	event	commit	hash	note	result
 2026-12-28T18:07:08Z	request-names-object	run	4c6b465	3aff7a74ab9599e3	exit 0, 0.9 s	holds
 2026-12-28T18:07:09Z	words-to-request	run	4c6b465	1ce17612c1a08f41	exit 0, 2.4 s	holds
 2026-12-28T18:07:11Z	server-lost	run	4c6b465	61f3ea1a89839535	exit 0, 6.2 s	holds
+2026-12-28T18:48:58Z	target-login	run	a03455d	4245a6d260e08d6f	exit 0, 2.1 s	holds
+2026-12-28T18:49:00Z	target-context	run	a03455d	4245a6d260e08d6f	exit 0, 2.5 s	holds
+2026-12-28T18:49:03Z	target-no-fallback	run	a03455d	4245a6d260e08d6f	exit 0, 3.1 s	holds
+2026-12-28T18:49:06Z	server-checked	run	a03455d	4be415a7b32e53dd	exit 0, 4.9 s	holds
+2026-12-28T18:49:11Z	request-names-object	run	a03455d	3aff7a74ab9599e3	exit 0, 1.2 s	holds
+2026-12-28T18:49:12Z	words-to-request	run	a03455d	1ce17612c1a08f41	exit 0, 2.3 s	holds
+2026-12-28T18:49:14Z	server-lost	run	a03455d	61f3ea1a89839535	exit 0, 5.3 s	holds
