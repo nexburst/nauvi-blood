@@ -17,7 +17,7 @@ pub struct Rolled { dy: f32, view: f32 }
 /// `true` when it moved.
 pub fn Roll.on(mut r: Roll, e: Rolled, count: u64, row_h: f32) -> bool {
     r.view = e.view
-    r.to(r.y - e.dy, count, row_h)
+    r.to(r.y + e.dy, count, row_h)
 }
 
 /// Scroll to `y`, kept inside the list.
@@ -46,7 +46,8 @@ pub fn Roll.at(r: Roll, count: u64, row_h: f32, h: f32) -> ui.ListAt {
 }
 
 /// The list itself, as high as what is around it lets it be: `row(v, i)` builds row `i`, `roll` tells the
-/// view about the wheel.
+/// view about the wheel. The engine gives the wheel to the topmost node with an `on_input` of its own only: a row that has one sends
+/// its `.Wheel` on itself. `dy` is positive downwards.
 pub fn rows<Msg>(mut v: ui.View<Msg>, key: str, r: Roll, count: u64, row_h: f32, h: f32, roll: Rolled -> Msg, row: (mut ui.View<Msg>, u64) -> ()) {
     let at = r.at(count, row_h, h)
     v.list(key, ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }, at) { mut v =>
