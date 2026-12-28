@@ -1,0 +1,161 @@
+namespace desk
+
+fn parsed(text: str) -> Settings { parse_settings(text) ?? { assert false; Settings {} } }
+
+/// A folder of the test's own.
+pub fn scratch_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let dir = std.path.join(std.sys.temp_dir(), "nauvi-desk-${std.enc.hex_32(std.crypto.sha256((std.sys.Random.bytes(16) ?? [1u8]).view_of()))}")
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+fn patched(p: SettingsPatch) -> Settings { let s = Settings {}; s.apply(p); s }
+
+/// Saved and read again.
+fn again(s: Settings) -> Settings { parsed(std.json.encode(s)) }
+
+fn col(id: str, value: str) -> res.CustomColumn { res.CustomColumn { id: id.clone(), label: "Col $id", source: .Field, value: value.clone() } }
+
+fn one(id: str, target: str, remote: str, port: str) -> str {
+    "{\"id\":\"$id\",\"target\":{$target},\"remote\":\"$remote\",\"local_port\":\"$port\",\"https\":false,\"open_in_browser\":false,\"auto_start\":false}"
+}
+
+test "missing, unknown and bad fields" {
+    let s = parsed("{\"version\":1,\"theme\":\"light\"}")
+    assert s.theme == .Light && s.detail_width == 420 && s.logs == LogDefaults {} && s.check_updates && s.contexts.is_empty() && !s.tag_check_on_open
+    assert s.welcomed && s.tips_left == 0 && s.idle_disconnect_minutes == 10
+    let s = parsed("{\"contexts\":{\"kind\":{\"view\":\"v1/pods\"},\"prod\":{\"hide_metrics\":true}}}")
+    assert s.context("kind").view == "v1/pods" && s.context("kind").namespaces.is_empty()
+    assert s.metrics_hidden("prod") && !s.metrics_hidden("kind") && !s.metrics_hidden("unknown")
+    let s = parsed("{\"theme\":\"dark\",\"fromTheFuture\":[1,2],\"logs\":{\"wrap\":true,\"x\":1}}")
+    assert s.theme == .Dark && s.logs.wrap && s.logs.tail == "200"
+    let s = parsed("{\"theme\":\"purple\",\"detail_width\":\"wide\",\"last_context\":\"prod\"}")
+    assert s.theme == .System && s.detail_width == 420 && s.last_context == "prod"
+    let s = parsed("{\"time_zone\":\"mars\",\"row_height\":\"compact\",\"editor_tab_size\":4,\"hidden_contexts\":\"prod\",\"source_names\":[1],\"collapsed_sections\":3}")
+    assert s.time_zone == .Local && s.row_height == .Compact && s.editor_tab_size == 4
+    assert s.hidden_contexts.is_empty() && s.source_names.is_empty() && s.collapsed_sections.is_empty()
+    for bad in ["{not json", "[1,2]", ""] { assert parse_settings(bad).is_none() }
+}
+
+test "older versions" {
+    let s = parsed("{\"last_context\":\"kind-test\",\"kinds\":{\"v1/pods\":{\"sort_key\":\"age\",\"sort_desc\":true,\"hidden\":[\"node\"],\"widths\":{\"name\":320}}}}")
+    let k = s.kind("v1/pods")
+    assert s.version == SETTINGS_VERSION && s.last_context == "kind-test" && k.sort_key == "age" && k.sort_desc && k.shown.is_empty() && k.hidden == ["node"]
+    assert (k.widths.lookup("name") ?? 0) == 320 && k.order.is_empty() && k.custom.is_empty()
+    assert parsed("{\"version\":0}").version == SETTINGS_VERSION
+}
+
+test "automatic tag checks need look-ups allowed" {
+    let s = Settings {}
+    s.apply(SettingsPatch { registry_tags: .Some(true), tag_check_on_open: .Some(true) })
+    assert s.registry_tags && s.tag_check_on_open
+    s.apply(SettingsPatch { registry_tags: .Some(false) })
+    s.apply(SettingsPatch { registry_tags: .Some(true) })
+    assert s.registry_tags && !s.tag_check_on_open
+    s.apply(SettingsPatch { registry_tags: .Some(false) })
+    s.apply(SettingsPatch { tag_check_on_open: .Some(true) })
+    assert !s.tag_check_on_open
+}
+
+test "a patch keeps the context mode" {
+    let s = parsed("{\"contexts\":{\"prod\":{\"mode\":\"protected\",\"view\":\"v1/pods\",\"mode_source\":{\"file\":\"/k/work.yaml\",\"given\":\"/k/w.yaml\",\"context\":\"p\"}}}}")
+    assert s.context_mode("prod") == .Protected && s.context_mode("dev") == .Normal
+    s.apply(SettingsPatch { contexts: [("prod", ContextSettings {}), ("dev", ContextSettings { mode: .ReadOnly })] })
+    assert s.context_mode("prod") == .Protected && s.context("prod").mode_source.file == "/k/work.yaml" && s.context("prod").view == ""
+    assert s.context_mode("dev") == .Normal
+    // An unknown mode is read-only, and costs no other field; neither does a bad field cost the mode.
+    let s = parsed("{\"contexts\":{\"x\":{\"mode\":\"locked\",\"view\":\"v1/pods\"},\"y\":{\"mode\":\"protected\",\"view\":3}}}")
+    assert s.context_mode("x") == .ReadOnly && s.context("x").view == "v1/pods" && s.context_mode("y") == .Protected
+}
+
+test "lists of ids and source names" {
+    let s = patched(SettingsPatch { hidden_contexts: .Some(["prod", "", "dev", "prod"]), collapsed_sections: .Some(["network", "", "network", "helm"]) })
+    s.apply(SettingsPatch { source_names: [("", " Home "), ("/k/team.conf", "Team")] })
+    s.apply(SettingsPatch { theme: .Some(.Dark), source_names: [("", "")] })
+    let s = again(s)
+    assert s.hidden_contexts == ["prod", "dev"] && s.collapsed_sections == ["network", "helm"]
+    assert s.source_names.len() == 1 && (s.source_names.lookup("/k/team.conf") ?? "") == "Team"
+}
+
+test "numbers are kept in range" {
+    let s = patched(SettingsPatch { zoom: .Some(500), terminal_font_size: .Some(2), editor_font_size: .Some(99), editor_tab_size: .Some(0), idle_disconnect_minutes: .Some(100000), tips_left: .Some(99) })
+    assert s.zoom == 200 && s.terminal_font_size == 8 && s.editor_font_size == 32 && s.editor_tab_size == 1 && s.idle_disconnect_minutes == 1440 && s.tips_left == TIPS_SESSIONS
+    assert patched(SettingsPatch { idle_disconnect_minutes: .Some(0) }).idle_disconnect_minutes == 0
+}
+
+test "kinds are kept clean" {
+    let custom: Vec<res.CustomColumn> = []
+    custom.push(col("0", ".status.podIP"))
+    custom.push(col("bad", "status"))
+    custom.push(col("0", ".spec.nodeName"))
+    for i in 1..12 { custom.push(col("$i", ".status.podIP")) }
+    let s = patched(SettingsPatch { kinds: [("v1/pods", KindSettings { order: ["age", "name", "age", ""], custom })] })
+    let k = s.kind("v1/pods")
+    assert k.order == ["age", "name"] && base.join(k.custom.map({ c => c.id.clone() }), ",") == "0,1,2,3,4,5,6,7,8,9"
+    assert again(s).kind("v1/pods") == k
+    s.apply(SettingsPatch { kinds: [("a", KindSettings { sort_key: "name" })] })
+    assert s.kind("a").sort_key == "name" && s.kind("v1/pods") == k
+}
+
+test "a bad saved forward keeps the others" {
+    let pod = "\"kind\":\"pod\",\"namespace\":\"demo\",\"name\":\"web\""
+    let list = base.join([one("a", pod, "8080", ""), one("b", pod, "99999", ""), one("c", pod, "80", "x"),
+        one("d", "\"kind\":\"teapot\",\"namespace\":\"demo\",\"name\":\"web\"", "80", ""), "{\"id\":\"e\",\"remote\":\"80\"}", "\"nonsense\"",
+        one("f", "\"kind\":\"service\",\"namespace\":\"demo\",\"name\":\"api\"", "http", " 9000 ")], ",")
+    let s = parsed("{\"theme\":\"dark\",\"forwards\":{\"kind\":[$list],\"prod\":\"not a list\",\"empty\":[{\"id\":\"x\"}]}}")
+    let kept = s.saved_forwards("kind")
+    assert s.theme == .Dark && kept.len() == 2 && kept[0].id == "a" && kept[1].id == "f" && kept[1].local_port == "9000" && s.forwards.len() == 1
+    assert parsed("{\"theme\":\"light\",\"forwards\":[1,2]}").forwards.is_empty()
+    // Kept, replaced, dropped.
+    let f = kept[0].clone()
+    f.id = ""
+    f.remote = " 81 "
+    let new = s.keep_forward("kind", f, "fwd-1")?
+    assert new.id == "fwd-1" && new.remote == "81" && s.saved_forwards("kind").len() == 3
+    new.https = true
+    let _ = s.keep_forward("kind", new, "")?
+    assert (s.saved_forward("kind", "fwd-1") ?? f).https && matching_forward(s.saved_forwards("kind"), f.target, "81", .None).is_some()
+    assert matching_forward(s.saved_forwards("kind"), f.target, "81", .Some(81)).is_none()
+    for id in ["a", "f", "fwd-1"] { s.drop_forward("kind", id) }
+    assert s.forwards.is_empty() && (try s.keep_forward("kind", new, "")) is .Err(_)
+}
+
+test "searches are cleaned and capped" {
+    let recent: Vec<SavedSearch> = [SavedSearch { text: "q0" }, SavedSearch { text: "q0" }, SavedSearch { text: "  " }, SavedSearch { text: "x".repeat(MAX_SEARCH_LEN + 1) }]
+    for i in 1..15 { recent.push(SavedSearch { text: "q$i" }) }
+    let s = patched(SettingsPatch { searches: .Some(SearchHistory { recent, starred: [SavedSearch { text: "^web-", regex: true }, SavedSearch { text: "^web-" }] }) })
+    assert base.join(s.searches.recent.map({ r => r.text.clone() }), " ") == "q0 q1 q2 q3 q4 q5 q6 q7 q8 q9" && s.searches.starred.len() == 2
+    let s = parsed("{\"theme\":\"dark\",\"searches\":{\"recent\":[{\"text\":3},{\"text\":\"web\"},\"nonsense\",{\"text\":\"\"},{\"text\":\"web\"}],\"starred\":[{\"text\":\"^db-\",\"regex\":true},{\"regex\":\"yes\"}]}}")
+    assert s.theme == .Dark && s.searches.recent == [SavedSearch { text: "web" }] && s.searches.starred.len() == 1 && s.searches.starred[0].regex
+    assert parsed("{\"searches\":[1,2]}").searches == SearchHistory {}
+    assert parsed("{\"searches\":{\"recent\":\"x\",\"starred\":[{\"text\":\"a\"}]}}").searches.starred.len() == 1
+}
+
+test "the hotbar and image security" {
+    let s = patched(SettingsPatch {
+        hotbar: .Some([HotbarItem { context: "a", label: " prod1 " }, HotbarItem { context: "", label: "x" }, HotbarItem { context: "a" }, HotbarItem { context: "b", label: "a\u{7}b" }]),
+        image_security: .Some(ImageSecuritySettings { enabled: true, cache_ttl_hours: 9000, excluded_namespaces: [" kube-system ", "", "kube-system"], server_url: " http://t " }),
+    })
+    assert s.hotbar == [HotbarItem { context: "a", label: "prod" }, HotbarItem { context: "b", label: "ab" }]
+    assert s.image_security.cache_ttl_hours == 168 && s.image_security.excluded_namespaces == ["kube-system"] && s.image_security.server_url == "http://t"
+    s.contexts.insert("off", ContextSettings { image_security: .Off })
+    assert s.image_security_enabled("x") && !s.image_security_enabled("off") && again(s) == s
+    assert parsed("{\"hotbar\":[3,{\"context\":\"c\"}]}").hotbar.len() == 1
+}
+
+test "files" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/deep/settings.json"
+        let (s, _) = load_settings(path)
+        assert s == Settings.first_run() && !s.welcomed && s.tips_left == TIPS_SESSIONS
+        s.apply(SettingsPatch { theme: .Some(.Light), favourites: .Some(["kind", "prod (work.yaml)"]), contexts: [("kind", ContextSettings { view: "apps/v1/deployments", namespaces: ["demo"], last_used: 1700000000000, image_security: .On })] })
+        save_settings(path, s)?
+        let (back, said) = load_settings(path)
+        assert back == s && said.is_empty() && std.sys.Fs.list("$dir/deep")?.len() == 1
+        std.sys.Fs.write(path, std.bytes.of_str("{\"theme\": "))?
+        let (back, said) = load_settings(path)
+        assert back == Settings {} && said.contains("is not valid settings JSON") && !std.sys.Fs.exists(path)? && std.sys.Fs.read_text("$path.corrupt")? == "{\"theme\": "
+    }
+}

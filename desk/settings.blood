@@ -1,0 +1,371 @@
+/// What the app remembers across restarts, saved as JSON in `settings.json` in its config directory.
+/// The format is the original's. Reading never fails: a missing file gives the defaults, a field that
+/// is missing or does not parse keeps its default, unknown fields are ignored, and a file that is not
+/// JSON is set aside as `settings.json.corrupt`.
+namespace desk
+
+pub const SETTINGS_VERSION: u32 = 1
+
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum ThemeChoice { System, Dark, Light }
+
+/// The zone times are shown in: charts, notifications, the footer, "Jump to time" in the logs.
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TimeZone { Local, Utc }
+
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum RowHeight { Normal, Compact }
+
+/// Where vulnerabilities come from: the Trivy Operator's reports, a scanner on this computer, or the
+/// reports first and the scanner for images they do not cover.
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "snake_case")
+pub enum VulnSource { Cluster, Local, ClusterThenLocal }
+
+pub fn VulnSource.uses_cluster(s: VulnSource) -> bool { s != .Local }
+pub fn VulnSource.uses_local(s: VulnSource) -> bool { s != .Cluster }
+
+/// A cluster's own choice about image security, over the app's.
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum ImageSecurityMode { Default, On, Off }
+
+/// Defaults of the log viewer's controls.
+@derive(Eq, std.Json)
+pub struct LogDefaults {
+    /// Lines to start with: a number, or `all`.
+    tail: str = "200"
+    timestamps: bool = false
+    wrap: bool = false
+}
+
+/// What is remembered per context, by its catalog id.
+@derive(Eq, std.Json)
+pub struct ContextSettings {
+    /// The last view: `overview` or a kind id.
+    view: str = ""
+    /// The selected namespaces; empty is all.
+    namespaces: Vec<str> = []
+    /// Namespaces typed in by a user who may not list them.
+    typed_namespaces: Vec<str> = []
+    /// The Prometheus Service for usage charts: `""` detects one, `off`, or `namespace/service:port`.
+    prometheus: str = ""
+    display_name: str = ""
+    /// A CSS colour marking the cluster.
+    color: str = ""
+    default_namespace: str = ""
+    /// Where local shells start.
+    shell_cwd: str = ""
+    /// When a window last connected to it, epoch milliseconds.
+    last_used: u64 = 0
+    hide_metrics: bool = false
+    /// Changed only through [[Store.set_mode]]: a patch keeps it.
+    mode: shell.ContextMode = .Normal
+    /// What the mode was set for; `nauvi mcp` matches the mode by it.
+    mode_source: shell.ModeSource = shell.ModeSource {}
+    image_security: ImageSecurityMode = .Default
+}
+
+/// What is remembered per kind, by its id.
+@derive(Eq, std.Json)
+pub struct KindSettings {
+    /// The column the table is sorted by, `""` for none.
+    sort_key: str = ""
+    sort_desc: bool = false
+    /// The columns the user hid.
+    hidden: Vec<str> = []
+    /// The off-by-default columns the user turned on.
+    shown: Vec<str> = []
+    /// Widths the user dragged columns to; the others fit their values.
+    widths: std.Map<str, u32> = std.Map.new()
+    /// The columns in the user's order; one not in it stays after the one it follows by itself.
+    order: Vec<str> = []
+    custom: Vec<res.CustomColumn> = []
+}
+
+/// One search of the table filter.
+@derive(Eq, std.Json)
+pub struct SavedSearch { text: str = "", regex: bool = false, match_case: bool = false }
+
+/// The last searches, newest first, and the starred ones.
+@derive(Eq, std.Json)
+pub struct SearchHistory { recent: Vec<SavedSearch> = [], starred: Vec<SavedSearch> = [] }
+
+pub const MAX_RECENT: u64 = 10
+pub const MAX_STARRED: u64 = 50
+/// Longer searches are not kept.
+pub const MAX_SEARCH_LEN: u64 = 200
+
+/// A port-forward kept across restarts: only what starting it again needs.
+@derive(Eq, std.Json)
+pub struct SavedForward {
+    /// `""` for a new one.
+    id: str
+    target: shell.ForwardTarget
+    /// The remote port: a number or a port name.
+    remote: str
+    /// The local port as typed: `""` automatic, `0` any free port.
+    local_port: str
+    https: bool
+    open_in_browser: bool
+    /// Start it when a window connects to its context.
+    auto_start: bool
+}
+
+/// One cluster on the hotbar, with the label the user typed (`""`: made from its name).
+@derive(Eq, std.Json)
+pub struct HotbarItem { context: str = "", label: str = "" }
+
+pub const HOTBAR_MAX: u64 = 30
+pub const HOTBAR_LABEL_MAX: u64 = 4
+
+/// Settings, Image security. Off by default.
+@derive(Eq, std.Json)
+pub struct ImageSecuritySettings {
+    enabled: bool = false
+    /// Show only vulnerabilities this bad or worse.
+    min_severity: images.Severity = .High
+    only_fixable: bool = false
+    excluded_namespaces: Vec<str> = []
+    /// How long a listing is reused.
+    cache_ttl_hours: u32 = 24
+    source: VulnSource = .Cluster
+    scanner: images.ScannerKind = .Trivy
+    db_repository: str = ""
+    skip_db_update: bool = false
+    /// A Trivy server, empty to scan on this computer.
+    server_url: str = ""
+    /// A `.trivyignore` whose ids are ignored everywhere.
+    ignore_file: str = ""
+    ignores: Vec<images.IgnoreRule> = []
+    kev_download: bool = false
+}
+
+/// The starts that show the tips strip on a first run.
+pub const TIPS_SESSIONS: u32 = 5
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    version: u32 = SETTINGS_VERSION
+    /// The context to start in, `""` for the kubeconfig's current one.
+    last_context: str = ""
+    theme: ThemeChoice = .System
+    logs: LogDefaults = LogDefaults {}
+    check_updates: bool = true
+    detail_width: u32 = 420
+    /// Height of the bottom dock, 0 for its default.
+    dock_height: u32 = 0
+    contexts: std.Map<str, ContextSettings> = std.Map.new()
+    kinds: std.Map<str, KindSettings> = std.Map.new()
+    /// The contexts of the extra windows open when the app quit.
+    windows: Vec<str> = []
+    /// Kubeconfig files and folders added in the catalog, pasted files included.
+    kubeconfig_sources: Vec<str> = []
+    /// Names the user gave sources, by path (`""`: the default kubeconfig).
+    source_names: std.Map<str, str> = std.Map.new()
+    favourites: Vec<str> = []
+    hidden_contexts: Vec<str> = []
+    /// Percent.
+    zoom: u32 = 100
+    terminal_font_size: u32 = 12
+    editor_font_size: u32 = 12
+    editor_tab_size: u32 = 2
+    time_zone: TimeZone = .Local
+    row_height: RowHeight = .Normal
+    /// Disconnect a cluster no window shows and nothing keeps connected after this long; 0 is never.
+    idle_disconnect_minutes: u32 = 10
+    /// By context id. Changed only through the port-forward functions.
+    forwards: std.Map<str, Vec<SavedForward>> = std.Map.new()
+    searches: SearchHistory = SearchHistory {}
+    /// Offer a kubectl of the cluster's version in the local terminal.
+    kubectl_match: bool = false
+    /// The available-tags buttons: they ask registries from this machine.
+    registry_tags: bool = false
+    /// Check the images shown when a list opens. Only while `registry_tags` is on.
+    tag_check_on_open: bool = false
+    collapsed_sections: Vec<str> = []
+    /// The sidebar sections with "More" open.
+    open_more_sections: Vec<str> = []
+    /// `claude`, `codex`, `gemini`, `custom`, or `""` for the first one found.
+    ask_ai_cli: str = ""
+    ask_ai_command: str = ""
+    ask_ai_open_views: bool = false
+    /// The welcome screen was left once. False only on a first run.
+    welcomed: bool = true
+    /// How many more starts show the tips strip.
+    tips_left: u32 = 0
+    image_security: ImageSecuritySettings = ImageSecuritySettings {}
+    k9s_keys: bool = false
+    hotbar: Vec<HotbarItem> = []
+}
+
+/// The settings when there is no file yet: the welcome screen and the tips show.
+pub fn Settings.first_run() -> Settings { Settings { welcomed: false, tips_left: TIPS_SESSIONS } }
+
+/// What is remembered of context `id`; the defaults if nothing is.
+pub fn Settings.context(s: Settings, id: str) -> ContextSettings { s.contexts.lookup(id) ?? ContextSettings {} }
+
+pub fn Settings.kind(s: Settings, id: str) -> KindSettings { s.kinds.lookup(id) ?? KindSettings {} }
+
+pub fn Settings.context_mode(s: Settings, id: str) -> shell.ContextMode { s.context(id).mode }
+
+pub fn Settings.metrics_hidden(s: Settings, id: str) -> bool { s.context(id).hide_metrics }
+
+/// Whether image security reads reports for the context `id`.
+pub fn Settings.image_security_enabled(s: Settings, id: str) -> bool {
+    match s.context(id).image_security { .Default => s.image_security.enabled, .On => true, .Off => false }
+}
+
+/// A change to the settings. What is `None` stays; `contexts` and `kinds` replace only the entries
+/// they name, and `source_names` sets the names it has (an empty one goes back to the file name).
+pub struct SettingsPatch {
+    last_context: Option<str> = .None
+    theme: Option<ThemeChoice> = .None
+    logs: Option<LogDefaults> = .None
+    check_updates: Option<bool> = .None
+    detail_width: Option<u32> = .None
+    dock_height: Option<u32> = .None
+    contexts: Vec<(str, ContextSettings)> = []
+    kinds: Vec<(str, KindSettings)> = []
+    windows: Option<Vec<str>> = .None
+    source_names: Vec<(str, str)> = []
+    favourites: Option<Vec<str>> = .None
+    hidden_contexts: Option<Vec<str>> = .None
+    zoom: Option<u32> = .None
+    terminal_font_size: Option<u32> = .None
+    editor_font_size: Option<u32> = .None
+    editor_tab_size: Option<u32> = .None
+    time_zone: Option<TimeZone> = .None
+    row_height: Option<RowHeight> = .None
+    idle_disconnect_minutes: Option<u32> = .None
+    searches: Option<SearchHistory> = .None
+    kubectl_match: Option<bool> = .None
+    registry_tags: Option<bool> = .None
+    tag_check_on_open: Option<bool> = .None
+    collapsed_sections: Option<Vec<str>> = .None
+    open_more_sections: Option<Vec<str>> = .None
+    ask_ai_cli: Option<str> = .None
+    ask_ai_command: Option<str> = .None
+    ask_ai_open_views: Option<bool> = .None
+    welcomed: Option<bool> = .None
+    tips_left: Option<u32> = .None
+    image_security: Option<ImageSecuritySettings> = .None
+    k9s_keys: Option<bool> = .None
+    hotbar: Option<Vec<HotbarItem>> = .None
+}
+
+fn clamped(v: u32, low: u32, high: u32) -> u32 { std.num.min(std.num.max(v, low), high) }
+
+pub fn Settings.apply(mut s: Settings, p: SettingsPatch) {
+    if p.last_context is .Some(v) { s.last_context = v.clone() }
+    if p.theme is .Some(v) { s.theme = v }
+    if p.logs is .Some(v) { s.logs = v.clone() }
+    if p.check_updates is .Some(v) { s.check_updates = v }
+    if p.detail_width is .Some(v) { s.detail_width = v }
+    if p.dock_height is .Some(v) { s.dock_height = v }
+    if p.windows is .Some(v) { s.windows = v.clone() }
+    if p.favourites is .Some(v) { s.favourites = v.clone() }
+    for (source, name) in p.source_names {
+        let name = name.trim()
+        if name.is_empty() { let _ = s.source_names.shift_remove(source) } else { s.source_names.insert(source.clone(), name.clone()) }
+    }
+    if p.hidden_contexts is .Some(v) { s.hidden_contexts = unique_ids(v) }
+    if p.zoom is .Some(v) { s.zoom = clamped(v, 50, 200) }
+    if p.terminal_font_size is .Some(v) { s.terminal_font_size = clamped(v, 8, 32) }
+    if p.editor_font_size is .Some(v) { s.editor_font_size = clamped(v, 8, 32) }
+    if p.editor_tab_size is .Some(v) { s.editor_tab_size = clamped(v, 1, 8) }
+    if p.time_zone is .Some(v) { s.time_zone = v }
+    if p.row_height is .Some(v) { s.row_height = v }
+    if p.idle_disconnect_minutes is .Some(v) { s.idle_disconnect_minutes = clamped(v, 0, 24 * 60) }
+    if p.searches is .Some(v) { s.searches = v.normalized() }
+    if p.kubectl_match is .Some(v) { s.kubectl_match = v }
+    if p.registry_tags is .Some(v) { s.registry_tags = v }
+    if p.tag_check_on_open is .Some(v) { s.tag_check_on_open = v }
+    // Turning look-ups off clears the automatic checks too, so turning them on again does not quietly
+    // bring those back.
+    if !s.registry_tags { s.tag_check_on_open = false }
+    if p.collapsed_sections is .Some(v) { s.collapsed_sections = unique_ids(v) }
+    if p.open_more_sections is .Some(v) { s.open_more_sections = unique_ids(v) }
+    if p.ask_ai_cli is .Some(v) { s.ask_ai_cli = v.trim().clone() }
+    if p.ask_ai_command is .Some(v) { s.ask_ai_command = v.trim().clone() }
+    if p.ask_ai_open_views is .Some(v) { s.ask_ai_open_views = v }
+    if p.welcomed is .Some(v) { s.welcomed = v }
+    if p.tips_left is .Some(v) { s.tips_left = std.num.min(v, TIPS_SESSIONS) }
+    if p.image_security is .Some(v) { s.image_security = v.normalized() }
+    if p.k9s_keys is .Some(v) { s.k9s_keys = v }
+    if p.hotbar is .Some(v) { s.hotbar = hotbar_normalized(v) }
+    for (id, given) in p.contexts {
+        let next = given.clone()
+        // The mode has its own function, so an older copy of the settings cannot turn it off.
+        let old = s.context(id)
+        next.mode = old.mode
+        next.mode_source = old.mode_source
+        s.contexts.insert(id.clone(), next)
+    }
+    for (id, k) in p.kinds { s.kinds.insert(id.clone(), k.cleaned()) }
+}
+
+/// `ids` without empty and repeated ones, in their first order.
+fn unique_ids(ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { if !id.is_empty() && !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// Without repeated order keys and custom columns that are not valid or are past the limit.
+fn KindSettings.cleaned(k: KindSettings) -> KindSettings {
+    let out = k.clone()
+    out.order = unique_ids(k.order)
+    let ids: Vec<str> = []
+    out.custom = []
+    for c in k.custom {
+        if (try res.check_custom_column(c)) is .Ok(_) && !ids.contains(c.id) && out.custom.len() < res.MAX_CUSTOM_COLUMNS { out.custom.push(c.clone()) }
+        ids.push(c.id.clone())
+    }
+    out
+}
+
+/// Without empty, too long and repeated searches, both lists capped.
+pub fn SearchHistory.normalized(h: SearchHistory) -> SearchHistory {
+    SearchHistory { recent: searches_clean(h.recent, MAX_RECENT), starred: searches_clean(h.starred, MAX_STARRED) }
+}
+
+fn searches_clean(list: Vec<SavedSearch>, max: u64) -> Vec<SavedSearch> {
+    let out: Vec<SavedSearch> = []
+    for s in list {
+        if s.text.trim().is_empty() || base.chars_len(s.text) > MAX_SEARCH_LEN || out.contains(s) || out.len() == max { continue }
+        out.push(s.clone())
+    }
+    out
+}
+
+fn hotbar_normalized(items: Vec<HotbarItem>) -> Vec<HotbarItem> {
+    let out: Vec<HotbarItem> = []
+    for item in items {
+        if item.context.is_empty() || out.len() == HOTBAR_MAX || out.any({ o => o.context == item.context }) { continue }
+        let shown = ""
+        for c in item.label.chars() { if !(c < 0x20 || (c >= 0x7f && c < 0xa0)) { shown.push_char(c) } }
+        let label = ""
+        let n: u64 = 0
+        for c in shown.trim().chars() { if n < HOTBAR_LABEL_MAX { label.push_char(c); n = n + 1 } }
+        out.push(HotbarItem { context: item.context.clone(), label: label.trim().clone() })
+    }
+    out
+}
+
+/// In range, the namespaces trimmed, without empty or repeated ones, the file's own ignores left out.
+fn ImageSecuritySettings.normalized(s: ImageSecuritySettings) -> ImageSecuritySettings {
+    let out = s.clone()
+    out.cache_ttl_hours = clamped(s.cache_ttl_hours, 1, 7 * 24)
+    let names: Vec<str> = []
+    for ns in s.excluded_namespaces { names.push(ns.trim().clone()) }
+    out.excluded_namespaces = unique_ids(names)
+    out.db_repository = s.db_repository.trim().clone()
+    out.server_url = s.server_url.trim().clone()
+    out.ignore_file = s.ignore_file.trim().clone()
+    out.ignores = images.normalized_rules(s.ignores.clone().filter({ r => !r.from_file }))
+    out
+}

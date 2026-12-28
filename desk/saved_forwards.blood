@@ -1,0 +1,56 @@
+/// Saved port-forwards: kept per context in the settings, so they come back after a restart.
+namespace desk
+
+/// The local port field: `""` is automatic (`None`), `0` any free port.
+pub fn parse_local_port(text: str) -> Option<u16> fails { kube.Error } {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let n = std.text.parse_u64(if s.starts_with("+") { s[1..s.len()] } else { s }) ?? 65536
+    if n > 65535 { fail kube.said("the local port must be a number between 0 and 65535, or empty, not \"$s\"") }
+    .Some(n.to_u16())
+}
+
+/// The local port as stored: what [[parse_local_port]] reads back.
+fn local_port_text(port: Option<u16>) -> str { if port is .Some(n) { "$n" } else { "" } }
+
+/// Checks a forward and brings it to its stored form.
+pub fn SavedForward.checked(f: SavedForward) -> SavedForward fails { kube.Error } {
+    if f.target.name.trim().is_empty() || f.target.r#namespace.trim().is_empty() { fail kube.said("a port-forward needs a namespace and a name to forward to") }
+    let _ = shell.RemotePort.parse(f.remote)?
+    let out = f.clone()
+    out.remote = f.remote.trim().clone()
+    out.local_port = local_port_text(parse_local_port(f.local_port)?)
+    out
+}
+
+/// The saved forwards of context `ctx`, in the order they were added.
+pub fn Settings.saved_forwards(s: Settings, ctx: str) -> Vec<SavedForward> { s.forwards.lookup(ctx) ?? [] }
+
+pub fn Settings.saved_forward(s: Settings, ctx: str, id: str) -> Option<SavedForward> { s.saved_forwards(ctx).find({ f => f.id == id }) }
+
+/// Adds `f` or replaces the saved one with its id. `new_id` names a new one. Returns what was stored.
+pub fn Settings.keep_forward(mut s: Settings, ctx: str, f: SavedForward, new_id: str) -> SavedForward fails { kube.Error } {
+    let f = f.checked()?
+    let saved = s.saved_forwards(ctx)
+    if f.id.is_empty() {
+        f.id = new_id.clone()
+        saved.push(f.clone())
+    } else {
+        let i = saved.find_index({ g => g.id == f.id }) ?? fail kube.said("this port-forward was deleted in the meantime")
+        saved[i] = f.clone()
+    }
+    s.forwards.insert(ctx.clone(), saved)
+    f
+}
+
+/// Forgets the saved forward `id`; one that is gone is no error.
+pub fn Settings.drop_forward(mut s: Settings, ctx: str, id: str) {
+    let left = s.saved_forwards(ctx).filter({ f => f.id != id })
+    if left.is_empty() { let _ = s.forwards.shift_remove(ctx) } else { s.forwards.insert(ctx.clone(), left) }
+}
+
+/// The saved forward a quick start from an object's details matches.
+pub fn matching_forward(saved: Vec<SavedForward>, target: shell.ForwardTarget, remote: str, local: Option<u16>) -> Option<SavedForward> {
+    let local = local_port_text(local)
+    saved.find({ f => f.target == target && f.remote == remote && f.local_port == local })
+}

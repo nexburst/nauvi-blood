@@ -1,0 +1,88 @@
+/// Reading and writing the settings file.
+namespace desk
+
+/// Read by hand, so that one bad entry does not cost the others.
+const BY_HAND: [str; 4] = ["contexts", "forwards", "searches", "hotbar"]
+
+/// Parses a settings file, keeping every field that parses and the defaults for the rest. `None` if
+/// the text is not a JSON object. Version 1 is the first format, so there is nothing to convert yet.
+pub fn parse_settings(text: str) -> Option<Settings> {
+    let j = match move (try base.Json.parse_text(text)) { .Ok(j) => j, .Err(_) => return .None }
+    if j.kind(j.root()) != .Object { return .None }
+    let s = object_lenient<Settings>(j, j.root(), BY_HAND) ?? Settings {}
+    s.version = SETTINGS_VERSION
+    let contexts = j.get(j.root(), "contexts")
+    if j.kind(contexts) == .Object { for n in j.items(contexts) {
+        if j.kind(n) != .Object { continue }
+        let c = object_lenient<ContextSettings>(j, n, ["mode"]) ?? ContextSettings {}
+        // A mode this version does not know is read-only.
+        c.mode = shell.ContextMode.read(j, j.get(n, "mode"))
+        s.contexts.insert(j.key(n), c)
+    } }
+    let forwards = j.get(j.root(), "forwards")
+    if j.kind(forwards) == .Object { for list in j.items(forwards) {
+        let good: Vec<SavedForward> = []
+        for f in entries_lenient<SavedForward>(j, list) {
+            if f.id.is_empty() { continue }
+            if move (try f.checked()) is .Ok(f) { good.push(f) }
+        }
+        if !good.is_empty() { s.forwards.insert(j.key(list), good) }
+    } }
+    let searches = j.get(j.root(), "searches")
+    s.searches = SearchHistory {
+        recent: entries_lenient<SavedSearch>(j, j.get(searches, "recent")), starred: entries_lenient<SavedSearch>(j, j.get(searches, "starred")),
+    }.normalized()
+    s.hotbar = hotbar_normalized(entries_lenient<HotbarItem>(j, j.get(j.root(), "hotbar")))
+    .Some(s)
+}
+
+/// The JSON text of the value at `n`.
+fn raw_text(j: base.Json, n: u32) -> str {
+    let raw = std.text.from_utf8_lossy(j.raw(n))
+    if j.kind(n) == .Text { "\"$raw\"" } else { raw }
+}
+
+/// The object at `n` with the fields that decode on their own, `except` those named.
+fn object_lenient<T: std.Json>(j: base.Json, n: u32, except: [str]) -> Option<T> {
+    let out = "{"
+    for f in j.items(n) {
+        let key = j.key(f)
+        if except.any({ x => x == key }) { continue }
+        let one = "${std.json.encode(key)}:${raw_text(j, f)}"
+        if (try std.json.decode<T>("{$one}")) is .Err(_) { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(one)
+    }
+    out.push("}")
+    (try std.json.decode<T>(out)).ok()
+}
+
+/// The entries of the list at `n` that decode.
+fn entries_lenient<T: std.Json>(j: base.Json, n: u32) -> Vec<T> {
+    let out: Vec<T> = []
+    if j.kind(n) != .List { return out }
+    for e in j.items(n) { if move (try std.json.decode<T>(raw_text(j, e))) is .Ok(v) { out.push(v) } }
+    out
+}
+
+/// The settings at `path`, and what to say in the log. A missing file is a first run; one that is not
+/// JSON is renamed to `<path>.corrupt`.
+pub fn load_settings(path: str) -> (Settings, str) needs { std.sys.Fs } {
+    let text = ""
+    match move (try std.sys.Fs.read(path)) {
+        .Err(e) => return if e.kind == .NotFound { (Settings.first_run(), "") } else { (Settings {}, "could not read $path: $e") }
+        .Ok(bytes) => {
+            if !std.bytes.is_valid_utf8(bytes.view_of()) { return (Settings {}, "could not read $path: stream did not contain valid UTF-8") }
+            text = std.text.from_utf8_lossy(bytes.view_of())
+        }
+    }
+    if move parse_settings(text) is .Some(s) { return (s, "") }
+    let _ = try std.sys.Fs.rename(path, "$path.corrupt")
+    (Settings {}, "$path is not valid settings JSON; moved it to $path.corrupt and started with the defaults")
+}
+
+/// Writes them atomically: a temp file next to it, then a rename over it.
+pub fn save_settings(path: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode_pretty(s)).view_of())?
+}
