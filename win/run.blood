@@ -120,7 +120,8 @@ fn fonts_dir() -> str needs { std.sys.Fs, std.sys.Process } {
 const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
 struct Pool {
-    work: std.sync.Channel<Work>
+    /// What the jobs that were just started have to do; each takes its own, by its number.
+    work: std.sync.Mutex<Vec<Work>>
     news: std.sync.Channel<Said>
     /// A window's handle for the jobs' wake-ups; 0 until it is open.
     host: std.sync.Atomic<u64>
@@ -134,12 +135,12 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
     defer r.close()
     if script is .Some(_) { r.set_idle_wait_ms(4) }
     set_fonts(mut r)
-    let pool = Pool { work: std.sync.Channel.unbounded<Work>(), news: std.sync.Channel.unbounded<Said>(), host: std.sync.Atomic.new(0u64) }
+    let pool = Pool { work: std.sync.Mutex.new<Vec<Work>>([]), news: std.sync.Channel.unbounded<Said>(), host: std.sync.Atomic.new(0u64) }
     provide { std.sys.Env.Snapshot } { scope {
         let tasks: Vec<Running> = []
         let count: u64 = 1
-        let _ = pool.work.send(Work { task: count, at: front.At { place: desk.Place {} }, all: true, job: .Keep })
-        tasks.push(Running { task: count, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d) } })
+        pool.give(Work { task: 1, at: front.At { place: desk.Place {} }, all: true, job: .Keep })
+        tasks.push(Running { task: 1, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d, 1) } })
         while r.next(mut app, shell, draw, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) {
             let said = false
             let i: u64 = 0
@@ -161,8 +162,9 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
                         let shown = cluster.is_none()
                         let cluster = cluster ?? app.wins[w].c.cluster.clone()
                         count = count + 1
-                        let _ = pool.work.send(Work { task: count, at: front.At { place: desk.Place { win: id, cluster: cluster.clone() }, confirm: move confirm }, all: false, job: move job })
-                        tasks.push(Running { task: count, win: id, cluster, shown, stream: move stream, handle: fork { work_one(pool, d) } })
+                        let mine = count
+                        pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id, cluster: cluster.clone() }, confirm: move confirm }, all: false, job: move job })
+                        tasks.push(Running { task: mine, win: id, cluster, shown, stream: move stream, handle: fork { work_one(pool, d, mine) } })
                     }
                 }
                 if i == PER_TURN { break }
@@ -222,8 +224,9 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
                 if !app.wins.is_empty() {
                     changed = true
                     count = count + 1
-                    let _ = pool.work.send(Work { task: count, at: front.At { place: desk.Place { win: id } }, all: false, job: .CloseWindow })
-                    tasks.push(Running { task: count, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d) } })
+                    let mine = count
+                    pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id } }, all: false, job: .CloseWindow })
+                    tasks.push(Running { task: mine, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d, mine) } })
                 }
             }
             if changed {
@@ -235,7 +238,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
         for t in move tasks { t.end(true) }
     } }
     let Pool { work, news, .. } = pool
-    work.release()
+    let _ = move work.into_inner()
     news.release()
     rc
 }
@@ -315,8 +318,14 @@ fn end_all(mut tasks: Vec<Running>, which: (Running) -> bool) needs { std.tasks.
     while tasks.find_index({ t => which(t) }) is .Some(i) { end_at(mut tasks, i, true) }
 }
 
-fn work_one(p: Pool, d: desk.Desk) needs { kube.Online, WakePost, std.tasks.Tasks } {
-    let .Ok(w) = move p.work.try_recv() else { return }
+fn Pool.give(p: Pool, move w: Work) { p.work.with({ mut l => l.push(move w) }) }
+
+fn Pool.take(p: Pool, task: u64) -> Option<Work> {
+    p.work.with({ mut l => if l.find_index({ w => w.task == task }) is .Some(i) { (try l.swap_remove(i)).ok() } else { .None } })
+}
+
+fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks } {
+    let .Some(w) = move p.take(task) else { return }
     let Work { task, at, all, job } = w
     let win = at.place.win
     run_job(move job, d, at, { move m => tell(p, Said { task, msg: .Some(if all { .All { m: move m } } else { .At { win, m: move m } }) }) })
