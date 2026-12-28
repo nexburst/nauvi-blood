@@ -110,8 +110,15 @@ fn fit_in(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Fit {
     let gaps = 24.0
     let full = switch_w(c, mut v)
     let pill = ui.Font.sized(look.SM, look.MEDIUM)
-    let steps: Vec<f32> = [if chips.is_empty() { 0.0 } else { words + 2.0 }, brand + 8.0, if listed(c).len() <= 1 { full } else { std.num.max(0.0f32, full - SWITCH_MIN) }, v.measure_text(pill_text(total), pill) - v.measure_text(pill_count(total), pill), status + 10.0]
-    head_fit(c.w, lead + gaps, tools + 5.0 + v.measure_text("Terminal", small) + 72.0, tools + 48.0, 14.0 + words, chips, steps)
+    let steps: Vec<f32> = [if chips.is_empty() { 0.0 } else { words + 2.0 }, brand + 8.0, std.num.max(0.0f32, full - SWITCH_MIN), v.measure_text(pill_text(total), pill) - v.measure_text(pill_count(total), pill), status + 10.0]
+    let wide = tools + 5.0 + v.measure_text("Terminal", small) + 72.0
+    let fit = head_fit(c.w, lead + gaps, wide, tools + 48.0, 14.0 + words, chips, steps)
+    // Without a choice the switcher's place is empty: the first thing to go.
+    if !fit.narrow || listed(c).len() > 1 { return fit }
+    steps[2] = 0.0
+    fit = head_fit(c.w, lead + gaps - full, wide, tools + 48.0, 14.0 + words, chips, steps)
+    fit.cut = full
+    fit
 }
 
 fn header(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
@@ -169,9 +176,21 @@ fn lead(s: State, c: front.Ctx, fit: Fit, mut v: ui.View<Msg>) {
             if others.len() > chips {
                 let rest: Vec<str> = []
                 for i in chips..others.len() { rest.push(c.label(others[i])) }
+                let items: Vec<Entry> = []
+                for i in chips..others.len() { items.push(Entry { label: "Show ${c.label(others[i])}", group: "show", act: .Show { id: others[i].clone(), view: "" } }) }
+                for i in chips..others.len() { items.push(Entry { label: "Disconnect ${c.label(others[i])}", group: "leave", act: .Leave { id: others[i].clone() } }) }
                 gap(mut v, "g16", 6.0)
-                v.row("rest", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("n", "+${rest.len()}", v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
-                look.tip(mut v, "Also connected: ${base.join(rest, ", ")}")
+                v.row("rest", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }) }) { mut v => 
+                    v.describe_click_label("Also connected: ${base.join(rest, ", ")}")
+                    look.tip(mut v, "Also connected: ${base.join(rest, ", ")}")
+                    v.text("n", "+${rest.len()}", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                }
+                let from = v.scope_id().child("rest")
+                v.on_input({ move e => match e.kind {
+                    .Down { button: .Left, .. } => .Send(.OpenMenu { m: Menu { title: "Also connected", x: e.rect.x, y: 38.0, items: items.clone(), from: ui.Id.none() } })
+                    .Key { key, .. } => if key is .Enter | .Space | .Down { .Send(.OpenMenu { m: Menu { title: "Also connected", x: e.rect.x, y: 38.0, items: items.clone(), from } }) } else { .Pass }
+                    _ => .Pass
+                } })
             }
         }
         if c.settings.context_mode(c.cluster) != .Normal {

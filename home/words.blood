@@ -103,7 +103,7 @@ fn see_all_problems(p: insight.PodCounts) -> str {
 /// What the footer counts.
 fn overview_count(pods: Option<insight.PodCounts>, nodes: Option<insight.NodeCounts>) -> str {
     let parts: Vec<str> = []
-    if pods is .Some(p) { parts.push("${p.total} pods") }
+    if pods is .Some(p) { parts.push("${p.total} pod${s_of(p.total)}") }
     if nodes is .Some(n) { parts.push("${n.total} nodes") }
     base.join(parts, ", ")
 }

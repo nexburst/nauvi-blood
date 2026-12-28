@@ -55,7 +55,7 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 web view, it does not install updates by itself, clicked `nauvi://` links do not reach it, and only macOS has the app. The command line also builds for Linux on ARM
 (`scripts/linux.sh`), where a dozen commands gave the same output as on the Mac.
 
-[BUGS.md](BUGS.md) lists the 31 bugs of the original that turned up on the way. They are fixed here. Two of them show Kubernetes Secrets in
+[BUGS.md](BUGS.md) lists the 32 bugs of the original that turned up on the way. They are fixed here. Two of them show Kubernetes Secrets in
 clear (1 and 27), so they are worth a look if you use the original.
 
 ## Which one is faster?

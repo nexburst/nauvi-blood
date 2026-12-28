@@ -54,6 +54,7 @@ test "cards flag errors and failures" {
     assert said == "Running 3 false Running false\nPending 1 false Pending false\nErrors 1 true needs attention false\nFailed 0 false Failed true\nSucceeded 0 false Succeeded true"
     p.failed = 2
     assert pod_cards(p)[3].alert && !pod_cards(p)[3].quiet
+    assert overview_count(.Some(insight.PodCounts { total: 1, ..p.clone() }), .None) == "1 pod"
     assert overview_count(.Some(p.clone()), .Some(insight.NodeCounts { total: 2, ready: 2 })) == "5 pods, 2 nodes" && overview_count(.Some(p), .None) == "5 pods" && overview_count(.None, .None) == ""
 }
 

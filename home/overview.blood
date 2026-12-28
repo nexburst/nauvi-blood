@@ -243,7 +243,7 @@ fn pods_by_namespace(p: insight.PodCounts, t: look.Theme, mut v: ui.View<Msg>, w
     let (rest, pods) = (list.len() - NAMESPACES_SHOWN, 0u64)
     for i in NAMESPACES_SHOWN..list.len() { pods += list[i].count }
     gap(mut v, "more-gap", 6.0)
-    muted(mut v, t, "more", "$rest more namespace${s_of(rest)}, $pods pods")
+    muted(mut v, t, "more", "$rest more namespace${s_of(rest)}, $pods pod${s_of(pods)}")
 }
 
 /// Before the first summary, or while the cluster cannot be reached.
