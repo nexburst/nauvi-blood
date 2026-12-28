@@ -237,6 +237,8 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
 }
 
 pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    // What opens under the toolbar needs to know where that is.
+    if e is .Cluster || e is .View { out.want(.Watch { part: "sheet", ids: [bar_id()] }) }
     match e {
         .View | .Kinds | .Cluster => if e is .Cluster || s.kind != kind_now(c) || s.cluster != c.cluster { open(mut s, c, mut out) }
         .Refresh => {

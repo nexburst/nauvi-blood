@@ -6,7 +6,6 @@ const HEAD_H: f32 = 29.0
 const CHECK_W: i64 = 32
 /// A quick action, and the ⋮ button.
 const ACT_W: i64 = 24
-const NOTE_H: f32 = 30.0
 const BULK_H: f32 = 36.0
 const KEYS_H: f32 = 23.0
 
@@ -33,7 +32,10 @@ fn metrics_note(s: State) -> bool {
 }
 
 /// What lies above the header.
-fn above(s: State) -> f32 { (if metrics_note(s) { NOTE_H } else { 0.0 }) + if s.marks.is_empty() { 0.0 } else { BULK_H } }
+/// The note says that metrics are hidden, or offers to install them.
+fn note_h(s: State) -> f32 { if !metrics_note(s) { 0.0 } else if s.data.hidden { 27.0 } else { 37.0 } }
+
+fn above(s: State) -> f32 { note_h(s) + if s.marks.is_empty() { 0.0 } else { BULK_H } }
 
 fn keys_shown(s: State) -> bool { !s.focus.is_empty() && s.rows.len() > 0 }
 
@@ -102,14 +104,14 @@ fn shifted(mut v: ui.View<Msg>, key: str, h: f32, side: f32, points: f32, body: 
 }
 
 fn metrics_line(s: State, t: look.Theme, mut v: ui.View<Msg>) {
-    v.row("metrics", ui.Box { h: .Fixed { pt: NOTE_H }, align: .Center, gap: 4.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+    v.row("metrics", ui.Box { h: .Fixed { pt: note_h(s) }, align: .Center, gap: 4.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         if s.data.hidden {
             v.text("t", "Metrics hidden for this cluster —", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
             word_link(mut v, "settings", "Settings", look.SM, t.accent, t.accent, .ClusterSettings)
         } else {
             v.text("t", "CPU and memory are empty: this cluster has no metrics API (metrics-server).", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
-            gap(mut v, "g", 4.0)
-            look.button(mut v, t, "install", "Install metrics-server…", "", look.ButtonSpec { h: 22.0 }, .InstallMetrics)
+            gap(mut v, "g", 2.0)
+            look.button(mut v, t, "install", "Install metrics-server…", "", look.ButtonSpec { h: 24.0 }, .InstallMetrics)
         }
     }
     if !s.data.hidden { v.col("line", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v => look.rule(mut v, "l", t.border, true) } }

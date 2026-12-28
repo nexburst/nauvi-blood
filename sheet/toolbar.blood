@@ -7,7 +7,7 @@ enum Piece { Name, Spaces, Filter, Faults, Only, Columns, Note, Csv, Check, Crea
 
 /// A piece of the toolbar, in points from its top left.
 @derive(Copy)
-struct At { piece: Piece, x: f32, y: f32, w: f32, line: u64 }
+struct At { piece: Piece, x: f32, y: f32, w: f32, line: u64, h: f32 = LINE_H }
 
 const BAR_PAD: f32 = 16.0
 const LINE_H: f32 = 29.0
@@ -70,13 +70,20 @@ fn pieces(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Vec<At> {
     if c.view != front.WORKLOADS && c.view != front.CHARTS && c.view != front.SECURITY { list.push((.Create, btn_w(mut v, "+ Create", false) - 2.0)) }
 
     let out: Vec<At> = []
-    let (x, y): (f32, f32) = (0.0, 0.0)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
     let line: u64 = 0
     for (p, w) in list {
         let wide = std.num.min(w, room)
-        if x > 0.0 && x + wide > room { x = 0.0; line += 1; y = y + LINE_H + LINE_GAP }
-        out.push(At { piece: p, x, y, w: wide, line })
+        if x > 0.0 && x + wide > room { x = 0.0; line += 1 }
+        out.push(At { piece: p, x, y: 0.0, w: wide, line })
         x = x + wide + gap_x
+    }
+    // A line of buttons only is lower than one with a field.
+    for l in 0..=line {
+        let h = if out.any({ a => a.line == l && (a.piece == .Spaces || a.piece == .Filter) }) { LINE_H } else { BTN_H }
+        for i in 0..out.len() { if out[i].line == l { out[i].y = y; out[i].h = h } }
+        y = y + h + LINE_GAP
     }
     // The filter takes the width left in its line; "+ Create" goes to the right end.
     let most: f32 = if s.box.error.is_empty() { 520.0 } else { 680.0 }
@@ -109,7 +116,7 @@ fn pieces(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Vec<At> {
             if w > 40.0 {
                 let at = out[i].x
                 for k in i..=last { out[k].x = out[k].x + w + gap_x }
-                let _ = try out.insert(i, At { piece: .Note, x: at, y: out[i].y, w, line: out[i].line })
+                let _ = try out.insert(i, At { piece: .Note, x: at, w, ..out[i] })
             }
         }
     }
@@ -119,13 +126,12 @@ fn pieces(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Vec<At> {
 pub fn toolbar(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let list = pieces(s, c, mut v)
-    let lines = if list.is_empty() { 1u64 } else { list[list.len() - 1].line + 1 }
-    let h = lines.to_f32() * (LINE_H + LINE_GAP) - LINE_GAP + 24.0
+    let h = 24.0 + if list.is_empty() { LINE_H } else { list[list.len() - 1].y + list[list.len() - 1].h }
     v.stack("bar", ui.Box { h: .Fixed { pt: h } }) { mut v =>
         for a in list {
             let key = match a.piece { .Name => "name", .Spaces => "spaces", .Filter => "filter", .Faults => "faults", .Only => "only", .Columns => "columns", .Note => "note", .Csv => "csv", .Check => "check", .Create => "create" }
             v.row(key, ui.Box { h: .Fill, pad: ui.Insets { left: BAR_PAD + a.x, top: 12.0 + a.y } }) { mut v =>
-                v.row("in", ui.Box { w: .Fixed { pt: a.w }, h: .Fixed { pt: LINE_H }, align: .Center }) { mut v => piece(s, c, a, t, mut v) }
+                v.row("in", ui.Box { w: .Fixed { pt: a.w }, h: .Fixed { pt: a.h }, align: .Center }) { mut v => piece(s, c, a, t, mut v) }
             }
         }
     }
@@ -232,7 +238,7 @@ fn toggle(mut v: ui.View<Msg>, key: str, on: bool, off: bool, w: ui.Sizing, pad:
     let st = ui.Style {
         bg: if on { .Some(t.accent_soft) } else { .None }, 
         border_w: 1.0, border: .Some(if on { look.mix(t.accent, 0.55, t.bg) } else { t.border }), hover_border: if off { .None } else { .Some(t.border_strong) }
-        radius: 7.0, opacity: if off { 0.45 } else { 1.0 }, pad: ui.Insets.xy(pad + 1.0, 0.0), ..ui.Style.plain()
+        radius: 7.0, opacity: if off { look.faded(t, 0.45) } else { 1.0 }, pad: ui.Insets.xy(pad + 1.0, 0.0), ..ui.Style.plain()
     }
     v.row(key, ui.Box { w, h: .Fixed { pt: BTN_H }, align: .Center, style: v.style(st) }) { mut v =>
         if off { let _ = move msg } else { v.on_click(move msg) }
@@ -305,15 +311,26 @@ fn filter(s: State, c: front.Ctx, a: At, t: look.Theme, mut v: ui.View<Msg>) {
     let field_w = std.num.max(a.w - toggles - if bad { why + 4.0 } else { 0.0 }, 96.0f32)
     let st = v.style(ui.Style {
         bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else if s.bar.typing { look.mix(t.accent, 0.6, t.border) } else { t.border }), hover_border: .Some(if bad { t.red } else if s.bar.typing { look.mix(t.accent, 0.6, t.border) } else { t.border_strong })
-        radius: 7.0, color: .Some(if s.bar.field.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 6.0), font: body_font(), ..ui.Style.plain()
+        radius: 7.0, color: .Some(if s.bar.field.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets { left: 10.0, right: if s.bar.field.value.is_empty() { 10.0 } else { 26.0 }, top: 6.0, bottom: 6.0 }, font: body_font(), ..ui.Style.plain()
     })
-    v.text_field("field", if c.regex { "Filter (regex)…" } else { "Filter…" }, s.bar.field, ui.FieldSpec { w: .Fixed { pt: field_w }, h: .Fixed { pt: LINE_H }, font: .Some(body_font()), style: st }, { move change => .Bar { m: .Type { change: move change } } })
-    v.on_key(.Down, ui.Mods {}, .Bar { m: .Arrow { down: true, alt: false } })
-    v.on_key(.Down, ui.Mods { opt: true }, .Bar { m: .Arrow { down: true, alt: true } })
-    v.on_key(.Up, ui.Mods {}, .Bar { m: .Arrow { down: false, alt: false } })
-    v.on_key(.Enter, ui.Mods {}, .Bar { m: .Enter })
-    v.on_key(.Escape, ui.Mods {}, .Bar { m: .Escape })
-    v.on_input({ move e => match e.kind { .Focus => .Send(.Bar { m: .Typing { on: true } }), .Blur => .Send(.Bar { m: .Typing { on: false } }), _ => .Pass } })
+    v.stack("box", ui.Box { w: .Fixed { pt: field_w }, h: .Fixed { pt: LINE_H } }) { mut v =>
+        v.text_field("field", if c.regex { "Filter (regex)…" } else { "Filter…" }, s.bar.field, ui.FieldSpec { w: .Fixed { pt: field_w }, h: .Fixed { pt: LINE_H }, font: .Some(body_font()), style: st }, { move change => .Bar { m: .Type { change: move change } } })
+        v.on_key(.Down, ui.Mods {}, .Bar { m: .Arrow { down: true, alt: false } })
+        v.on_key(.Down, ui.Mods { opt: true }, .Bar { m: .Arrow { down: true, alt: true } })
+        v.on_key(.Up, ui.Mods {}, .Bar { m: .Arrow { down: false, alt: false } })
+        v.on_key(.Enter, ui.Mods {}, .Bar { m: .Enter })
+        v.on_key(.Escape, ui.Mods {}, .Bar { m: .Escape })
+        v.on_input({ move e => match e.kind { .Focus => .Send(.Bar { m: .Typing { on: true } }), .Blur => .Send(.Bar { m: .Typing { on: false } }), _ => .Pass } })
+        if !s.bar.field.value.is_empty() {
+            v.row("end", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 11.0 } }) { mut v =>
+                v.row("clear", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center }) { mut v =>
+                    // Not a stop for Tab, as in a search field: the keyboard stays where it is.
+                    v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.Bar { m: .Clear }), _ => .Pass } })
+                    v.canvas_static("x", ui.Size { w: 8.0, h: 8.0 }) { mut g => for (a, b) in [(1.0f32, 7.0f32), (7.0, 1.0)] { g.line(ui.canvas.Pt.new(a, 1.0), ui.canvas.Pt.new(b, 7.0), ui.canvas.StrokeStyle { width: 2.2, ink: t.text }) } }
+                }
+            }
+        }
+    }
     flag(mut v, "Aa", "Match case", "Match case", if c.match_case { "Match case: on (Aa ≠ aa)" } else { "Match case: off" }, words, c.match_case, false, t, .Bar { m: .Case })
     flag(mut v, ".*", "Regex", "Regex (regular expression)", if c.regex { "Regular expression: on, the filter is a regex" } else { "Regular expression: off" }, words, c.regex, false, t, .Bar { m: .Regex })
     let tip = if !can { "Star a search to keep it in the suggestions (type one first)" } else if starred { "Starred: kept in the suggestions. Click to unstar." } else { "Star this search: it stays in the suggestions" }
@@ -352,7 +369,7 @@ fn under(s: State, c: front.Ctx, p: Piece, mut v: ui.View<Msg>) -> Option<(f32, 
     let a = pieces(s, c, mut v).find({ x => x.piece == p })?
     let top = match c.rect(bar_id()) { .Some(r) => r.y, .None => c.room.y - 55.0 }
     let x = c.room.x + BAR_PAD + a.x
-    .Some((x, x + a.w, top + 12.0 + a.y + LINE_H + 4.0))
+    .Some((x, x + a.w, top + 12.0 + a.y + a.h + 4.0))
 }
 
 /// A frame at `x`, `y`, and all around it a place to press to shut it.
@@ -426,7 +443,7 @@ const OPTION_H: f32 = 27.0
 
 /// A checkbox and its label, both to press.
 fn option(mut v: ui.View<Msg>, key: str, label: str, on: bool, off: bool, lit: bool, t: look.Theme, move msg: Msg) {
-    v.row(key, ui.Box { h: .Fixed { pt: OPTION_H }, align: .Center, gap: 11.0, style: v.style(ui.Style { bg: if lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets { left: 10.0, right: 6.0 }, opacity: if off { 0.6 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed { pt: OPTION_H }, align: .Center, gap: 11.0, style: v.style(ui.Style { bg: if lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets { left: 10.0, right: 6.0 }, opacity: if off { look.faded(t, 0.6) } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
         if !off { v.on_click(msg.clone()) }
         look.check(mut v, t, "box", label, on, false, move msg)
         v.text("t", look.cut(mut v, label, 200.0, body_font()), v.style(look.ink(look.BASE, look.REGULAR, if off { t.muted } else { t.text })))
@@ -509,7 +526,7 @@ fn choice(s: State, list: Vec<Column>, i: u64, movable: bool, k: desk.KindSettin
     let held = s.bar.held is .Some(h) && h.0 == key
     let mark = movable && s.bar.held is .Some(h) && h.1 == i
     if movable { v.rect("drop$i", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(if mark { ui.Style.plain().with_bg(t.accent) } else { ui.Style.plain() }) }) }
-    v.row("col:$key", ui.Box { h: .Fixed { pt: if movable { 28.0 } else { 30.0 } }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, opacity: if held { 0.5 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+    v.row("col:$key", ui.Box { h: .Fixed { pt: if movable { 28.0 } else { 30.0 } }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, opacity: if held { look.faded(t, 0.5) } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
         if movable {
             v.row("handle", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.canvas_static("d", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
@@ -526,7 +543,7 @@ fn choice(s: State, list: Vec<Column>, i: u64, movable: bool, k: desk.KindSettin
         } else { gap(mut v, "lead", 16.0) }
         let fixed = key == "name"
         let act: Msg = .Bar { m: .Col { key: key.clone() } }
-        v.row("label", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: if movable { 9.0 } else { 11.0 }, right: 6.0 }, style: v.style(ui.Style { opacity: if fixed { 0.6 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+        v.row("label", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: if movable { 9.0 } else { 11.0 }, right: 6.0 }, style: v.style(ui.Style { opacity: if fixed { look.faded(t, 0.6) } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
             if !fixed { v.on_click(act.clone()) }
             look.check(mut v, t, "box", col.label, column_on(k, col), false, if fixed { .Bar { m: .ColMove { key: key.clone(), by: 0 } } } else { act })
             if movable {

@@ -45,6 +45,7 @@ pub struct SaveBox {
 }
 
 pub enum BarMsg {
+    Clear
     Type { change: ui.FieldChange }
     Typing { on: bool }
     Left
@@ -98,7 +99,7 @@ const NOTE_MS: u64 = 8000
 fn has_filter(c: front.Ctx) -> bool { c.view != front.WORKLOADS && !(c.view == front.CATALOG || c.view == "overview" || c.view == front.FORWARDS || c.view == front.WELCOME) }
 
 fn bar_id() -> ui.Id { front.root().child("page").child("main").child("sheet").child("part").child("sheet").child("bar") }
-fn filter_id() -> ui.Id { bar_id().child("filter").child("in").child("field") }
+fn filter_id() -> ui.Id { bar_id().child("filter").child("in").child("box").child("field") }
 fn over_id() -> ui.Id { front.root().child("part").child("sheet") }
 /// Taking the keyboard from the filter: the rows have it then.
 fn rows_id() -> ui.Id { front.root().child("page").child("main").child("sheet").child("view").child("part").child("sheet").child("table") }
@@ -143,6 +144,11 @@ fn to_rows(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
 
 fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match move m {
+        .Clear => {
+            s.bar.field = ui.TextField {}
+            out.want(.Search { text: "" })
+            out.focus = .Some(filter_id())
+        }
         .Type { change } => {
             let was = s.bar.field.value.clone()
             let _ = s.bar.field.apply_change(change)
