@@ -135,3 +135,22 @@ test "findings are read again when image security is set to read them another wa
     }
     assert reads == [1, 0, 1]
 }
+
+test "a check says how many workloads have newer tags; the pods of one count once" {
+    let s = filled(["web-5d4f8b7c9d-aaaaa", "web-5d4f8b7c9d-bbbbb", "solo"], "Running")
+    s.how.kind = kind_of("Pod", "", [("name", "text"), ("owner", "owner"), ("image", "image")])
+    s.cols = columns_of(s.how.kind)
+    for i in 0..s.rows.slots.len() {
+        let r = s.rows.slots[i].row.clone()
+        r.cells = [r.name.clone(), if r.name == "solo" { "" } else { "ReplicaSet/web-5d4f8b7c9d" }, if r.name == "solo" { "busybox\nbusybox:1" } else { "nginx\nnginx:1.27.0" }]
+        s.rows.slots[i].row = move r
+    }
+    s.checks.kind = s.kind.clone()
+    s.checks.results.insert(bits.tag_key("nginx:1.27.0"), tags.TagCheckResult { image: "nginx:1.27.0", report: tags.TagReport { patch: tags.TagGroup { tags: [tags.TagInfo { tag: "1.27.1" }] } } })
+    s.checks.results.insert(bits.tag_key("busybox:1"), tags.TagCheckResult { image: "busybox:1", error: "no" })
+    let out = front.Out.new<Msg, Job>()
+    on_check(mut s, .End, front.Ctx { cluster: "kind" }, mut out)
+    let said = ""
+    for w in out.wants { if w is .TagNews { text } { said = text.clone() } }
+    assert said == "1 workload has newer patch tags · 1 could not be checked"
+}

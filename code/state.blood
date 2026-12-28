@@ -441,7 +441,8 @@ fn State.numbers(s: State, cw: f32) -> f32 {
     let digits: u64 = 1
     let n = s.text.lines()
     while n >= 10 { digits += 1; n = n / 10 }
-    8.0 + digits.to_f32() * cw
+    // CodeMirror gives it 20 px at least.
+    std.num.max(20.0f32, 8.0 + digits.to_f32() * cw)
 }
 
 const FOLD_W: f32 = 9.2

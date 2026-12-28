@@ -25,6 +25,8 @@ pub struct Checks {
     first: bool = false
     tried: std.Set<str> = std.Set.new()
     sent: u64 = 0
+    /// Per cluster, the workloads of the rows checked: their steps, and whether an image of them could not be checked.
+    workloads: Map<str, Map<str, (Vec<bits.Step>, bool)>> = Map.new()
 }
 
 pub enum CheckMsg {
@@ -104,10 +106,38 @@ fn on_check(mut s: State, move m: CheckMsg, c: front.Ctx, mut out: front.Out<Msg
             let (asked, bad) = (0u64, 0u64)
             for k in images_shown(s) { if s.checks.results.get_view(k) is .Some(r) { asked += 1; if !r.error.is_empty() { bad += 1 } } }
             s.checks.notes.insert(s.kind.clone(), bits.check_note(asked, bad, s.checks.skipped))
+            let seen = s.checks.workloads.lookup(c.cluster) ?? Map.new<str, (Vec<bits.Step>, bool)>()
+            for (k, w) in workloads_checked(s).entries() { seen.insert(k.clone(), w.clone()) }
+            out.want(.TagNews { text: bits.overview_line(seen.values()) })
+            s.checks.workloads.insert(c.cluster.clone(), seen)
             if s.checks.first { s.checks.first = false; tail(mut s, c) }
             if s.checks.sent >= AUTO_MAX { s.checks.until = 0 }
         }
     }
+}
+
+/// What the results say about each workload on screen; the pods of one add up.
+fn workloads_checked(s: State) -> Map<str, (Vec<bits.Step>, bool)> {
+    let out: Map<str, (Vec<bits.Step>, bool)> = Map.new()
+    let .Some(col) = s.cols.find({ x => x.kind == .Image }) else { return out }
+    let kind = s.how.kind.resource.kind
+    let owner_at = s.how.kind.columns.find_index({ x => x.kind == .Owner })
+    for i in 0..s.rows.len() {
+        let r = s.rows.row(i)
+        let w = (kind.clone(), r.name.clone())
+        if kind == "Pod" {
+            let owner = if owner_at is .Some(at) && at < r.cells.len() { r.cells[at].clone() } else { "" }
+            w = bits.pod_workload(r.name, owner, { _k, _n => false })
+        }
+        let key = "${w.0}/${r.ns}/${w.1}"
+        for image in image_refs(col.cell(r)) {
+            let .Some(got) = s.checks.results.get_view(bits.tag_key(image)) else { continue }
+            let (steps, failed) = out.lookup(key) ?? ([], false)
+            if got.error.is_empty() { for x in bits.steps_of(got.report) { if !steps.contains(x) { steps.push(x) } } } else { failed = true }
+            out.insert(key.clone(), (steps, failed))
+        }
+    }
+    out
 }
 
 fn begin(mut s: State, images: Vec<str>, auto: bool, mut out: front.Out<Msg, Job>) {
