@@ -129,7 +129,7 @@ struct Pool {
 }
 
 /// `script`: play it without a window ([[Player]]).
-pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<desk.Door>) -> u8 needs { ui.WindowHost, kube.Online, std.sys.Unix, std.tasks.Tasks, WakePost, std.sys.Stdio } {
+pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<desk.Door>) -> u8 needs { ui.WindowHost, kube.Online, std.sys.Unix, std.tasks.Tasks, WakePost, std.sys.Stdio, pty.PtySys, std.os.Libc } {
     let rc: u8 = 0
     let player = Player.new(script ?? "")
     let r = if script is .Some(_) { ui.app.Runner.open_headless<u64, Root>() } else { ui.app.Runner.open<u64, Root>() }
@@ -380,7 +380,7 @@ fn Pool.take(p: Pool, task: u64) -> Option<Work> {
 }
 
 /// A job runs in a scope of its own, which its source ends.
-fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks } {
+fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     if move p.stop_of(task) is .Some(stop) {
         race { work_in(p, d, task), stop.token().wait() }
         stop.close()
@@ -390,7 +390,7 @@ fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std
 
 fn Pool.stop_of(p: Pool, task: u64) -> Option<std.tasks.CancelSource> { p.work.with({ mut l => { for w in l { if w.task == task { return .Some(w.stop.share()) } }; .None } }) }
 
-fn work_in(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks } {
+fn work_in(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let .Some(w) = move p.take(task) else { return }
     let Work { task, at, all, job, stop } = w
     stop.close()

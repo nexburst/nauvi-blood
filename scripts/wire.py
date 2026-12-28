@@ -9,7 +9,7 @@ o = ["/// The parts of the window. Written by scripts/wire.py, not by hand.", "n
 o += ["pub struct Parts {"] + [f"    {p}: {p}.State = {p}.State {{}}" for p in PARTS] + ["}", ""]
 o += ["pub enum PartMsg {"] + [f"    {cap(p)} {{ m: {p}.Msg }}" for p in PARTS] + ["}", ""]
 o += ["pub enum PartJob {"] + [f"    {cap(p)} {{ j: {p}.Job }}" for p in PARTS] + ["}", ""]
-o += ["fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {", "    match move job {"]
+o += ["fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {", "    match move job {"]
 o += [f"        .{cap(p)} {{ j }} => {p}.run(move j, d, at, {{ move m => say(.{cap(p)} {{ m: move m }}) }})" for p in PARTS] + ["    }", "}", ""]
 A = lambda p, call, ind="    ": [f"{ind}let o = front.Out.new<{p}.Msg, {p}.Job>()", f"{ind}{call}",
     f"{ind}out.adopt(\"{p}\", move o, {{ move m => .{cap(p)} {{ m: move m }} }}, {{ move j => .{cap(p)} {{ j: move j }} }})"]

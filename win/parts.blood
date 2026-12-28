@@ -43,7 +43,7 @@ pub enum PartJob {
     Sheet { j: sheet.Job }
 }
 
-fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     match move job {
         .Act { j } => act.run(move j, d, at, { move m => say(.Act { m: move m }) })
         .Prefs { j } => prefs.run(move j, d, at, { move m => say(.Prefs { m: move m }) })

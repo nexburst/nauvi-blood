@@ -1,7 +1,7 @@
 /// The window's own work, off the UI thread.
 namespace win
 
-fn run_job(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+fn run_job(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let id = at.place.cluster.clone()
     match move job {
         .Part { j } => run_part(move j, d, at, { move m => say(.Part { m: move m }) })

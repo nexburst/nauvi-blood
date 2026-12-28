@@ -7,7 +7,7 @@
 namespace win
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakePost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakePost, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         let dir = value(args, "--config-dir") ?? (provide { std.sys.Env.Snapshot } { std.path.parent(shell.app_settings_path() ?? "") ?? "" })
         let script = value(args, "--play").map({ move f => std.sys.Fs.read_text(f) ?? "" })
