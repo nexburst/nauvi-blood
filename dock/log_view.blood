@@ -64,7 +64,7 @@ fn Log.choice(l: Log, mut v: ui.View<LogMsg>, t: look.Theme, key: str, name: str
 fn field(mut v: ui.View<LogMsg>, t: look.Theme, key: str, hint: str, tip: str, f: ui.TextField, w: f32, bad: bool, send: (move ui.FieldChange) -> LogMsg) {
     let edge = if bad { t.red } else { t.border }
     let st = v.style(ui.Style {
-        border_w: 1.0, border: .Some(edge), hover_border: .Some(edge), radius: 6.0, color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent)
+        bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(edge), hover_border: .Some(edge), radius: 6.0, color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent)
         pad: ui.Insets.xy(6.0, 3.0), font: font(look.SM), ..ui.Style.plain()
     })
     v.text_field(key, hint, f, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, font: .Some(font(look.SM)), style: st }, send)
