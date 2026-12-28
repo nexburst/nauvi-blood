@@ -110,3 +110,14 @@ different sizes, positions over 1 px, colours, words or missing states are not.
 3. You looked at your pictures next to the original's in both themes, and fixed what differed.
 4. Bugs of the original are fixed and written down in `BUGS.md`.
 5. Committed with only your own folders, plus the lines you added in `front`/`win`.
+
+## Dragged edges, Ask AI, links
+
+- What is dragged sideways gets `look.tip(mut v, look.WIDTH_GRIP)` instead of a tip (`HEIGHT_GRIP` for up and down): the pointer
+  changes, nothing pops up. The edge of the detail panel is done by the window.
+- An Ask AI terminal started while `settings.ask_ai_open_views` is on: `d.grant_show(at.place)` gives a token for its environment
+  (`contexts.SHOW_SESSION_ENV`, and `contexts.SHOW_APP_ENV` with this program's path); `d.revoke_show(token)` when its process ends.
+  The window does the rest. `front.Event.AskAiSaid { token, line }`: write `\r\n\x1b[90m$line\x1b[0m\r\n` in the terminal with that token.
+- `c.ai_shown` is the object `nauvi show` opened, while the panel shows it: the panel then says "Opened by Ask AI".
+- Never start the app without `--play` in a test: it opens a window on the user's screen. `--hand-over` with a link only talks to an
+  app that runs with the same `--config-dir`.
