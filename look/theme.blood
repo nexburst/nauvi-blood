@@ -142,3 +142,6 @@ pub fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style {
 
 /// `color-mix(in srgb, a share, b)`.
 pub fn mix(a: ui.Color, share: f32, b: ui.Color) -> ui.Color { ui.Color.mix_srgb(b, a, share) }
+
+/// The `opacity` that looks like the original's `share`: the engine blends in linear light, browsers in sRGB. Exact for text on the page.
+pub fn faded(t: Theme, share: f32) -> f32 { (mix(t.text, share, t.bg).g - t.bg.g) / (t.text.g - t.bg.g) }
