@@ -123,6 +123,21 @@ pub struct Ctx {
     ai_about: Vec<AiObject> = []
     /// Where the view is in the window, as it was drawn last: a part may lay out by it. `Event.Room` when it changes.
     room: ui.Rect = ui.Rect { x: 220.0, y: 91.0, w: 1060.0, h: 682.0 }
+    /// The list of objects collected for Ask AI is open.
+    ai_open: bool = false
+    /// The table on screen, as `sheet` said it after [[Event.AskRows]].
+    rows: Option<Rows> = .None
+    /// The dock shows its tabs, not only their names.
+    dock_open: bool = false
+}
+
+/// The table on screen, for the command palette.
+@derive(Eq)
+pub struct Rows {
+    /// The rows selected, or else the focused one: what an action is about.
+    targets: Vec<Target> = []
+    /// Every row shown.
+    shown: Vec<Target> = []
 }
 
 /// Something changed around a part. The state it is about is in `Ctx` already.
@@ -159,6 +174,10 @@ pub enum Event {
     Pasted { to: ui.Id, text: str }
     /// `nauvi show` was refused: a line for the Ask AI terminal that holds this token ([[desk.Desk.grant_show]]).
     AskAiSaid { token: str, line: str }
+    /// The palette opens: the table on screen answers with [[Want.Rows]].
+    AskRows
+    /// `Ctx.rows` is there.
+    Rows
 }
 
 /// What a dock tab shows.
@@ -272,6 +291,17 @@ pub enum Want {
     SearchHow { regex: bool, match_case: bool }
     /// Send [[Event.Pasted]] with the text of the clipboard, for the node that asks.
     Paste { to: ui.Id }
+    /// Open or close the list of objects collected for Ask AI.
+    AiOpen { on: bool }
+    /// Send [[Event.AskRows]], and the answer to it.
+    AskRows
+    Rows { rows: Rows }
+    /// From the dock: it shows its tabs, or only their names.
+    DockOpen { on: bool }
+    /// As if the shortcut of this command was pressed.
+    Press { command: Command }
+    /// Ask the cluster for its namespaces again.
+    NamespacesAgain
 }
 
 @derive(Eq, Copy)

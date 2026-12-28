@@ -123,3 +123,6 @@ different sizes, positions over 1 px, colours, words or missing states are not.
 - `c.ai_shown` is the object `nauvi show` opened, while the panel shows it: the panel then says "Opened by Ask AI".
 - Never start the app without `--play` in a test: it opens a window on the user's screen. `--hand-over` with a link only talks to an
   app that runs with the same `--config-dir`.
+- The command palette asks the table on screen with `Event.AskRows`: `sheet` answers with `Want.Rows` (what is selected or focused, and
+  every row shown). `dock` says with `Want.DockOpen` whether it shows its tabs. `Want.Press` does what a shortcut does.
+- `AiObject.issue` is a reason (a word, a state), `how` where it comes from: `prefs` writes the prompt's words around it.

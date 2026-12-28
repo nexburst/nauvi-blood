@@ -1,9 +1,22 @@
 /// Objects for the next Ask AI: one list per cluster, in memory only. References, never their YAML or logs.
 namespace front
 
-/// `issue`: what the table says is wrong with it.
+/// Where a reason comes from, for the words around it.
 @derive(Eq)
-pub struct AiObject { target: Target, issue: str = "" }
+pub enum AiHow {
+    /// The row of a table.
+    Row
+    /// `count` of the `of` pods of a workload (or a lone pod), restarted `restarts` times in all.
+    Problem { count: u64, of: u64, restarts: u64 }
+    /// Warning events, seen `times` times, about `objects` objects of this kind (more than one: of the owner that is the target).
+    Warning { times: u64, objects: u64, object_kind: str }
+    /// A workload of the Workloads view.
+    Workload
+}
+
+/// `issue`: the reason nauvi shows for it, a word or a state. Never a log line or the text of an event.
+@derive(Eq)
+pub struct AiObject { target: Target, issue: str = "", how: AiHow = .Row }
 
 pub const AI_LIST_MAX: u64 = 20
 
