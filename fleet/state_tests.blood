@@ -1,0 +1,150 @@
+/// What the catalog asks for: above all, that no login command of an added kubeconfig runs before the user allowed it.
+namespace fleet
+
+fn st_ctx() -> front.Ctx {
+    let eks = ctx("eks")
+    eks.source = "/w/eks.yaml"
+    eks.file = "/w/eks.yaml"
+    eks.login_command = "aws eks get-token"
+    eks.login_plugin = true
+    front.Ctx { cluster: "kind", view: front.CATALOG, ready: true, contexts: [ctx("kind"), eks], sources: [contexts.SourceInfo { path: "/w/eks.yaml", kind: .File, contexts: 1, files: 1, error: "" }] }
+}
+
+fn st_on(mut s: State, move m: Msg, c: front.Ctx) -> front.Out<Msg, Job> {
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, move m, c, mut o)
+    o
+}
+
+fn st_tell(mut s: State, e: front.Event, c: front.Ctx) -> front.Out<Msg, Job> {
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, e, c, mut o)
+    o
+}
+
+/// The contexts whose check was started.
+fn st_checks(o: front.Out<Msg, Job>) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in o.jobs { if j.job is .Check { id, asked } { out.push("$id${if asked { " asked" } else { "" }}") } }
+    out
+}
+
+fn st_patch(o: front.Out<Msg, Job>) -> desk.SettingsPatch {
+    for w in o.wants { if w is .Settings { patch } { return patch.clone() } }
+    desk.SettingsPatch {}
+}
+
+fn st_asked(s: State) -> str { if s.prompt is .Some(p) { base.join(p.form.ask.map({ e => e.command.clone() }), ";") } else { "" } }
+
+test "opening the catalog checks only what runs nothing; Check asks before it runs a command" {
+    let c = st_ctx()
+    let s = State {}
+    assert st_checks(st_tell(mut s, .View, c)) == ["kind"]
+    let o = st_on(mut s, .Check { id: "eks" }, c)
+    assert st_checks(o).is_empty()
+    assert o.jobs[0].job is .Commands { .. }
+    let o = st_on(mut s, .Commands { id: "eks", source: "/w/eks.yaml", list: [desk.ExecCommand { command: "aws eks get-token", contexts: ["eks"], answer: .Unanswered }] }, c)
+    assert st_checks(o).is_empty()
+    assert st_asked(s) == "aws eks get-token"
+    // Enter never allows by accident.
+    assert o.focus == .Some(catalog_id().child("prompt").child("ask").child("buttons").child("no"))
+}
+
+test "the check waits until the answer is kept, and does not run when it could not be" {
+    let c = st_ctx()
+    for (error, want) in [("", "eks asked"), ("could not write", "")] {
+        let s = State {}
+        let _ = st_on(mut s, .Commands { id: "eks", source: "/w/eks.yaml", list: [desk.ExecCommand { command: "aws eks get-token", contexts: ["eks"], answer: .Unanswered }] }, c)
+        let o = st_on(mut s, .Form { m: .Answer { allow: true } }, c)
+        assert st_checks(o).is_empty()
+        assert o.jobs.len() == 1 && o.jobs[0].job is .Form { j: .Answer { allow: true, .. } }
+        assert s.prompt.is_none()
+        let o = st_on(mut s, .Form { m: .Answered { error: error.clone() } }, c)
+        assert base.join(st_checks(o), " ") == want
+        assert s.error == error
+    }
+}
+
+test "a command already allowed is not asked about again" {
+    let c = st_ctx()
+    let s = State {}
+    let o = st_on(mut s, .Commands { id: "eks", source: "/w/eks.yaml", list: [desk.ExecCommand { command: "aws eks get-token", contexts: ["eks"], answer: .Allowed }] }, c)
+    assert st_checks(o) == ["eks asked"] && s.prompt.is_none()
+}
+
+test "four checks run at once, the next starts when one ends" {
+    let names: Vec<str> = ["a", "b", "c", "d", "e", "f"]
+    let c = front.Ctx { view: front.CATALOG, ready: true, contexts: names.map({ n => ctx(n) }) }
+    let s = State {}
+    assert st_checks(st_tell(mut s, .View, c)) == ["a", "b", "c", "d"]
+    assert st_checks(st_on(mut s, .Checked { check: contexts.ContextCheck { name: "b", state: .Connected, message: "", version: "v1" } }, c)) == ["e"]
+}
+
+test "a source brings its contexts: they are checked, unless that runs something" {
+    let c = st_ctx()
+    let s = State {}
+    let _ = st_tell(mut s, .View, c)
+    let _ = st_on(mut s, .Checked { check: contexts.ContextCheck { name: "kind", state: .Connected, message: "", version: "v1" } }, c)
+    let more = c.clone()
+    more.contexts.push(ctx("new"))
+    let gke = ctx("gke")
+    gke.login_plugin = true
+    more.contexts.push(gke)
+    assert st_checks(st_tell(mut s, .Contexts, more)) == ["new"]
+}
+
+test "a source is removed after a question" {
+    let c = st_ctx()
+    let s = State {}
+    assert st_on(mut s, .AskRemove { path: "/w/eks.yaml" }, c).jobs.is_empty()
+    let _ = st_on(mut s, .Keep, c)
+    assert st_on(mut s, .Remove, c).jobs.is_empty()
+    let _ = st_on(mut s, .AskRemove { path: "/w/eks.yaml" }, c)
+    assert st_on(mut s, .Remove, c).jobs[0].job is .Remove { .. }
+}
+
+test "the menu of the cluster shown does not hide it, and only an added one is removed" {
+    let c = st_ctx()
+    let s = State {}
+    assert s.actions("kind", c).map({ x => x.label.clone() }) == ["Open in new window", "Check connection", "Settings…", "Hide… (shown here)"]
+    assert s.actions("eks", c).map({ x => x.label.clone() }) == ["Open in new window", "Check connection", "Settings…", "Hide…", "Remove source…"]
+}
+
+fn st_page(c: front.Ctx) -> State {
+    let s = State {}
+    let _ = st_on(mut s, .Settings { id: "eks" }, c)
+    s
+}
+
+fn st_type(mut s: State, key: str, text: str) {
+    let .Some(p) = std.mem.replace(mut s.page, .None) else { return }
+    let f = ui.TextField {}
+    f.set(text)
+    p.fields.insert(key.clone(), f)
+    s.page = .Some(p)
+}
+
+test "a field is saved when it is valid, and Close saves what was typed last" {
+    let c = st_ctx()
+    let s = st_page(c)
+    st_type(mut s, "namespace", "Not Valid")
+    assert st_patch(st_on(mut s, .Page { m: .Save { key: "namespace" } }, c)).contexts.is_empty()
+    st_type(mut s, "namespace", "team-a")
+    let p = st_patch(st_on(mut s, .Page { m: .Save { key: "namespace" } }, c))
+    assert p.contexts[0].0 == "eks" && p.contexts[0].1.default_namespace == "team-a"
+    st_type(mut s, "namespace", "")
+    st_type(mut s, "name", "Production")
+    p = st_patch(st_on(mut s, .Page { m: .Close }, c))
+    assert p.contexts[0].1.display_name == "Production" && s.page.is_none()
+}
+
+test "a proxy typed is sent once and leaves the field" {
+    let c = st_ctx()
+    let s = st_page(c)
+    st_type(mut s, "proxy", "http://me:secret@proxy:3128")
+    let o = st_on(mut s, .Page { m: .SaveProxy }, c)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .SetProxy { url: .Some("http://me:secret@proxy:3128"), .. }
+    assert st_on(mut s, .Page { m: .SaveProxy }, c).jobs.is_empty()
+    let _ = st_on(mut s, .Page { m: .Proxy { id: "eks", info: desk.ProxyInfo { url: "http://***@proxy:3128" }, saved: true } }, c)
+    assert s.page is .Some(p) && p.text("proxy") == ""
+}

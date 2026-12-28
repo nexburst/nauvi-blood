@@ -74,3 +74,45 @@ pub fn cut<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
     }
     if ends.is_empty() { "" } else { "${s[0..ends[lo]]}…" }
 }
+
+/// `s` with line breaks put in, so that a text box `w` points wide measures as many lines as it paints: the engine measures
+/// breaks at spaces only, macOS also breaks after `/` and `-`, and the last line of a long path would be lost.
+pub fn fold<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
+    fold_with(s, w - 1.0, { move p => v.measure_text(p, font) })
+}
+
+pub fn fold_with(s: str, w: f32, wide: (move str) -> f32) -> str {
+    let out = ""
+    let line: f32 = 0.0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' { out.push(s[from..i + 1]); from = i + 1; line = 0.0; continue }
+        if b != ' ' && b != '/' && b != '-' && i + 1 < s.len() { continue }
+        let piece = s[from..i + 1].clone()
+        from = i + 1
+        let one = wide(piece.clone())
+        // A space at the end of a line hangs over it.
+        let ink = if b == ' ' { wide(piece[0..piece.len() - 1].clone()) } else { one }
+        if line > 0.0 && line + ink > w { out.push("\n"); line = 0.0 }
+        if ink <= w { out.push(piece); line = line + one; continue }
+        for ch in piece.chars() {
+            let c = ""
+            c.push_scalar(ch)
+            let step = wide(c.clone())
+            if line > 0.0 && line + step > w { out.push("\n"); line = 0.0 }
+            out.push(c)
+            line = line + step
+        }
+    }
+    out
+}
+
+test "a long path is folded so that no line is wider than the box and nothing is lost" {
+    let long = "Sends local files: /private/tmp/claude-501/-Users-name--t3-worktrees/abcdefghijklmnopqrstuvwxyz/token --cluster-name prod"
+    let got = fold_with(long, 20.0, { move p => p.len().to_f32() })
+    for l in got.split("\n") { assert l.trim().len() <= 20 }
+    assert got.replace("\n", "") == long
+    assert fold_with("a\nb c", 20.0, { move p => p.len().to_f32() }) == "a\nb c"
+    assert fold_with("", 20.0, { move p => p.len().to_f32() }) == ""
+}

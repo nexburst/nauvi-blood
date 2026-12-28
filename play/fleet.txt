@@ -1,0 +1,43 @@
+# The catalog of clusters and the settings of one. Needs a config directory whose settings.json has "kubeconfig_sources" (a
+# folder, a file whose user logs in with a command, a file whose user has a tokenFile), a favourite with a display name, colour
+# and mode in "contexts", and "view": "catalog" for the cluster shown. Never your own kubeconfig.
+size 1280 800
+quiet
+wait 1500
+quiet
+shot target/play/fleet-01-catalog.png
+tap root/page/main/sheet/view/part/fleet/catalog/all/head/add
+quiet
+shot target/play/fleet-02-add.png
+tap root/page/main/sheet/view/part/fleet/catalog/all/form/add/choices/paste
+quiet
+shot target/play/fleet-03-paste.png
+tap root/page/main/sheet/view/part/fleet/catalog/all/form/add/buttons/cancel
+tap root/page/main/sheet/view/part/fleet/catalog/all/r3/about/status/check
+quiet
+wait 300
+shot target/play/fleet-04-prompt.png
+tap root/page/main/sheet/view/part/fleet/catalog/all/prompt/ask/buttons/no
+quiet
+wait 500
+shot target/play/fleet-05-refused.png
+tap root/page/main/sheet/view/part/fleet/catalog/all/r0/acts/more
+quiet
+shot target/play/fleet-06-menu.png
+key down
+key down
+key enter
+quiet
+wait 300
+shot target/play/fleet-07-settings.png
+wheel 640 500 5000
+quiet
+shot target/play/fleet-08-network.png
+key escape
+quiet
+tap root/page/main/sheet/view/part/fleet/catalog/all/r0/acts/more
+quiet
+key up
+key enter
+quiet
+shot target/play/fleet-09-remove.png

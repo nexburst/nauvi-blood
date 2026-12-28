@@ -219,7 +219,7 @@ fn status(s: State, c: front.Ctx, x: contexts.ContextInfo, name: str, w: f32, mu
     // What logging in sends is said whole.
     if !x.local_files.is_empty() {
         let list = base.single_line(base.join(x.local_files, ", "))
-        para(mut v, "files", "Sends local files: $list", look.XS, look.REGULAR, t.muted)
+        para(mut v, "files", look.fold(mut v, "Sends local files: $list", w, ui.Font.sized(look.XS, look.REGULAR)), look.XS, look.REGULAR, t.muted)
         look.tip(mut v, "Logging in sends $list")
     } else if !why.is_empty() { two_lines(mut v, t, "files", why, why, w) }
 }
