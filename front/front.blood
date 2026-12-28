@@ -340,6 +340,8 @@ pub struct Out<Msg, Job> {
     wants: Vec<Want> = []
     later: Vec<Later<Msg>> = []
     focus: Option<ui.Id> = .None
+    /// For jobs that go on, by the name of their wire ([[desk.Desk.open_wire]]).
+    feeds: Vec<(str, desk.Feed)> = []
 }
 
 pub struct Started<Msg, Job> {
@@ -390,7 +392,7 @@ pub fn Out.after<Msg, Job>(mut o: Out<Msg, Job>, ms: u64, move msg: Msg) { o.lat
 
 /// Hands what a part asked for to the `Out` of what is around it, in the outer types. `part` keeps the names of its streams apart.
 pub fn Out.adopt<Msg, Job, M, J>(mut o: Out<Msg, Job>, part: str, move from: Out<M, J>, msg: (move M) -> Msg, job: (move J) -> Job) {
-    let Out { jobs, stops, wants, later, focus } = from
+    let Out { jobs, stops, wants, later, focus, feeds } = from
     for x in stops { o.stop("$part/$x") }
     for x in move jobs {
         let Started { stream, job: j, cluster, change, refused, confirm } = x
@@ -407,4 +409,5 @@ pub fn Out.adopt<Msg, Job, M, J>(mut o: Out<Msg, Job>, part: str, move from: Out
         o.later.push(Later { ms, msg: msg(move m) })
     }
     if focus is .Some(id) { o.focus = .Some(id) }
+    for x in move feeds { o.feeds.push(move x) }
 }

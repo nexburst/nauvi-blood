@@ -24,6 +24,7 @@ pub struct Desk {
     priv serial: std.sync.Atomic<u64>
     priv log_state: std.sync.Mutex<LogState>
     priv shared: std.sync.Mutex<Shared>
+    priv wires: std.sync.Mutex<Vec<Wire>>
 }
 
 /// What the app tells a window without being asked.
@@ -50,6 +51,7 @@ pub fn Desk.open(dir: str, kubeconfig: Option<str>) -> Desk needs { std.sys.Fs }
         serial: std.sync.Atomic.new(0u64),
         log_state: std.sync.Mutex.new(LogState {}),
         shared: std.sync.Mutex.new(Shared { tags: tags.TagCache.new() }),
+        wires: std.sync.Mutex.new<Vec<Wire>>([]),
     }
 }
 
@@ -80,7 +82,7 @@ pub fn Desk.take_news(d: Desk, win: u64) -> Vec<News> {
 /// Writes what is not saved yet and closes every connection.
 pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let _ = d.save()
-    let Desk { settings, sources, links, news, lines, grants, log_state, shared, .. } = d
+    let Desk { settings, sources, links, news, lines, grants, log_state, shared, wires, .. } = d
     let _ = shared.into_inner()
     let _ = settings.into_inner()
     let _ = sources.into_inner()
@@ -88,5 +90,6 @@ pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, s
     let _ = lines.into_inner()
     let _ = grants.into_inner()
     let _ = log_state.into_inner()
+    for w in move (wires.into_inner()) { w.end() }
     for l in move (links.into_inner()) { l.close() }
 }

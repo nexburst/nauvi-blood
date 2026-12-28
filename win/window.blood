@@ -146,7 +146,8 @@ fn Win.tell(mut w: Win, d: desk.Desk, e: front.Event) {
 fn Win.adopt(mut w: Win, d: desk.Desk, move o: front.Out<PartMsg, PartJob>) {
     let part = front.Out.new<Msg, Job>()
     part.adopt("part", move o, { move m => .Part { m: move m } }, { move j => .Part { j: move j } })
-    let front.Out { jobs, stops, wants, later, focus } = part
+    let front.Out { jobs, stops, wants, later, focus, feeds } = part
+    for (id, f) in move feeds { d.feed(id, move f) }
     for x in stops { w.out.stop(x) }
     for x in move jobs { w.job(move x) }
     for x in move later { w.out.later.push(move x) }
