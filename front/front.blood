@@ -111,6 +111,9 @@ pub struct Ctx {
     earned: str = ""
     /// The notifications are open.
     bell: bool = false
+    /// How the filter is read: as a regular expression, and with its case ([[Want.SearchHow]]).
+    regex: bool = false
+    match_case: bool = false
 }
 
 /// Something changed around a part. The state it is about is in `Ctx` already.
@@ -240,6 +243,8 @@ pub enum Want {
     ClearNotes
     /// An entry of the Help menu.
     Help { item: HelpItem }
+    /// Read the filter as a regular expression, and with its case.
+    SearchHow { regex: bool, match_case: bool }
 }
 
 @derive(Eq, Copy)

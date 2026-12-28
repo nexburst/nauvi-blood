@@ -310,6 +310,11 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             w.c.unread = 0
         }
         .Help { item } => w.ask(d, { mut p, c, mut o => prefs_help(mut p, item, c, mut o) })
+        .SearchHow { regex, match_case } => {
+            w.c.regex = regex
+            w.c.match_case = match_case
+            w.tell(d, .Search)
+        }
     }
 }
 
@@ -366,7 +371,7 @@ fn Win.open(mut w: Win, d: desk.Desk, move t: front.Target, tab: str) {
     let kind = w.c.kinds.find({ k => k.resource.group == t.kind.group && k.resource.kind == t.kind.kind })
     if kind is .Some(k) && k.id != w.c.view {
         // The filter is shared by the tables: it stays only if the object's row is still there.
-        if !w.c.search.is_empty() && !t.name.contains(w.c.search) {
+        if !w.c.search.is_empty() && !w.c.search_keeps(t.name) {
             w.c.search = ""
             w.tell(d, .Search)
         }
