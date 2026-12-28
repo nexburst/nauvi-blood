@@ -175,6 +175,9 @@ test "the dialog reads its fields, remembers a choice, and starts an edited one 
     on(mut s, .Edit { id: "f1" }, c, mut o)
     assert s.dialog is .Some(b) && b.restart && b.local.value == "9000"
     let seq = s.seq
+    // Its port is not among the Service's: it stays as it was saved, in a field.
+    on(mut s, .Ports { seq, list: [shell.ServicePortInfo { port: 8001, name: "http", protocol: "TCP", target_port: "web" }] }, c, mut o)
+    assert s.dialog is .Some(b) && b.remote.value == "80" && !b.listed()
     on(mut s, .Kept { f: a_saved("f1", "9001", false), then: .Dialog { seq } }, c, mut o)
     assert s.starting("f1") && s.runs.len() == 1
     let o = front.Out.new<Msg, Job>()
