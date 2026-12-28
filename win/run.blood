@@ -164,6 +164,8 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
                         if s.starts_with("@") { end_all(mut tasks, { t => t.win == id && t.cluster == s[1..] }) } else { end_all(mut tasks, { t => t.win == id && t.stream == s }) }
                     }
                     for j in move (std.mem.replace<Vec<front.Started<Msg, Job>>>(mut app.wins[w].out.jobs, [])) {
+                        // A test never opens the user's browser.
+                        if script.is_some() && j.job is .Browse { url } { std.sys.Stdio.eprintln("play: opened $url"); continue }
                         let front.Started { job, stream, cluster, confirm, .. } = j
                         if !stream.is_empty() { end_all(mut tasks, { t => t.win == id && t.stream == stream }) }
                         let shown = cluster.is_none()
