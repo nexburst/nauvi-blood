@@ -109,8 +109,10 @@ pub struct Win {
     presses: bool = false
     ring: Option<Ring> = .None
     given: ui.Id = ui.Id.none()
+    /// The same, until something has the keyboard.
+    due: ui.Id = ui.Id.none()
     cursor: ui.PointerCursor = .Default
-    title: str = "nauvi"
+    title: str = "nauvi (Blood)"
     /// The cluster changed: the loop ends its streams.
     cut: bool = false
     saving: bool = false
@@ -532,7 +534,8 @@ fn Win.show(mut w: Win, d: desk.Desk, id: str, view: str, again: bool) {
     w.c.earned = ""
     let s = w.c.own()
     w.c.view = if !view.is_empty() { view.clone() } else if s.view.is_empty() { "overview" } else { s.view.clone() }
-    w.title = if id.is_empty() { "nauvi" } else { base.single_line(id) }
+    // Not to be taken for the original, which may be open next to it.
+    w.title = if id.is_empty() { "nauvi (Blood)" } else { "${base.single_line(id)} - nauvi (Blood)" }
     if w.c.main && w.c.settings.last_context != id { w.patch(d, desk.SettingsPatch { last_context: .Some(id.clone()) }) }
     w.tell(d, .Cluster)
     w.only("land", .Land { fallback: s.namespaces.is_empty() && s.default_namespace.is_empty(), again })

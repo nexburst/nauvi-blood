@@ -1,8 +1,8 @@
 namespace prefs
 
 test "a check for updates says what it found" {
-    assert (Checked.Available { version: "9.0.0" }).summary() == "nauvi 9.0.0 is available (you have ${desk.VERSION})."
-    assert Checked.UpToDate.summary() == "nauvi ${desk.VERSION} is the latest version."
+    assert (Checked.Available { version: "9.0.0" }).summary() == "The original nauvi 9.0.0 is out (this port to Blood is ${desk.VERSION})."
+    assert Checked.UpToDate.summary() == "nauvi ${desk.VERSION} is the latest version of the original too."
     assert (Checked.Skipped { why: "Development builds do not check." }).summary() == "Development builds do not check."
     assert release_page("0.2.0") == "https://github.com/nexburst/nauvi/releases/tag/v0.2.0" && release_page("v0.2.0") == release_page("0.2.0")
 }

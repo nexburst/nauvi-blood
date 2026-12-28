@@ -1,5 +1,5 @@
-/// Newer releases: a check of the release's `latest.json` on start, every 12 hours and on a wake, and what the banner says. This port
-/// downloads and installs nothing: the button opens the release page.
+/// Newer releases: a check of the release's `latest.json` on start, every 12 hours and on a wake, and what the banner says. They
+/// are releases of the original, so this port only says so and opens the release page.
 namespace prefs
 
 const RELEASES_URL: str = "https://github.com/nexburst/nauvi/releases"
@@ -25,8 +25,8 @@ fn release_page(version: str) -> str { "$RELEASES_URL/tag/v${version.strip_prefi
 
 fn Checked.summary(k: Checked) -> str {
     match k {
-        .Available { version } => "nauvi $version is available (you have ${desk.VERSION})."
-        .UpToDate => "nauvi ${desk.VERSION} is the latest version."
+        .Available { version } => "The original nauvi $version is out (this port to Blood is ${desk.VERSION})."
+        .UpToDate => "nauvi ${desk.VERSION} is the latest version of the original too."
         .Skipped { why } => why.clone()
     }
 }
@@ -98,7 +98,7 @@ fn lines_of(widths: Vec<f32>, gap: f32, room: f32) -> Vec<u64> {
     out
 }
 
-const HOW: str = "nauvi does not update itself yet: install the new version over this one."
+const HOW: str = "It is the one in Rust: this port to Blood is at ${desk.VERSION}."
 
 fn update_banner(u: Updates, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
@@ -107,9 +107,9 @@ fn update_banner(u: Updates, c: front.Ctx, mut v: ui.View<Msg>) {
     if version.is_empty() && said.is_empty() { return }
     let bad = version.is_empty() && !u.error.is_empty()
     let ink = if bad { t.error_text } else { t.text }
-    let (head, page) = ("nauvi $version is available —", release_page(version))
+    let (head, page) = ("The original nauvi $version is out —", release_page(version))
     let font = ui.Font.sized(look.BASE, look.REGULAR)
-    let widths: Vec<f32> = [v.measure_text(head, font), v.measure_text("Release notes", font) + 5.0 + v.measure_text("·", font), v.measure_text("Download from the release page", font)]
+    let widths: Vec<f32> = [v.measure_text(head, font), v.measure_text("Release notes", font) + 5.0 + v.measure_text("·", font), v.measure_text("Open the release page", font)]
     let inner = c.room.w - 58.0
     let on = lines_of(widths, 5.0, inner - 27.0)
     // The note stays beside the text while it has 240 points there.
@@ -129,7 +129,7 @@ fn update_banner(u: Updates, c: front.Ctx, mut v: ui.View<Msg>) {
                                 v.text("dot", "·", v.style(look.ink(look.BASE, look.REGULAR, ink)))
                             }
                             if k == on[2] {
-                                link(mut v, t, "page", "Download from the release page", look.BASE, false, .Want { w: .Browse { url: page.clone() } })
+                                link(mut v, t, "page", "Open the release page", look.BASE, false, .Want { w: .Browse { url: page.clone() } })
                                 if beside {
                                     room(mut v, "g", 7.0)
                                     say(mut v, "how", HOW, look.SM, t.muted)

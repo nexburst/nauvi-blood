@@ -10,8 +10,6 @@ pub const CELL_PAD: i64 = 16
 const SETTLE: u64 = 6
 /// The ranks that go before a whole Name is cut: Node, IP, QoS. Metrics and Namespace only when even cut columns do not fit.
 const HIDE_EARLY: u8 = 4
-/// The longest last part of a name (`-x7k2p`) kept whole.
-const MAX_SUFFIX: u64 = 12
 
 @derive(Eq, Copy)
 pub struct Fit {
@@ -135,31 +133,7 @@ fn hide_until(cols: Vec<Want>, mut out: Vec<bool>, need: i64, avail: i64, last: 
     }
 }
 
-/// `text` cut to `width` points with the ellipsis in the middle: the end stays, whole after its last `-`, `.` or `/` when that is
-/// short (a pod's random suffix).
-fn middle_cut(text: str, width: f32, measure: str -> f32) -> str {
-    if measure(text) <= width { return text.clone() }
-    let ends: Vec<u64> = []
-    for (i, _) in text.char_indices() { ends.push(i) }
-    let n = ends.len()
-    ends.push(text.len())
-    let last: u64 = 0
-    for i in 0..n { if text.byte(ends[i]) == '-' || text.byte(ends[i]) == '.' || text.byte(ends[i]) == '/' { last = i } }
-    let suffix = if last > 0 { n - last } else { 0 }
-    let lo: u64 = 0
-    let hi = if n > 0 { n - 1 } else { 0 }
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2
-        if measure(cut_to(text, ends, mid, suffix)) <= width { lo = mid } else { hi = mid - 1 }
-    }
-    cut_to(text, ends, lo, suffix)
-}
 
-/// `k` characters of `text` around an ellipsis.
-fn cut_to(text: str, ends: Vec<u64>, k: u64, suffix: u64) -> str {
-    let tail = if suffix > 0 && suffix <= MAX_SUFFIX && suffix + 4 <= k { suffix } else { k * 45 / 100 }
-    "${text[..ends[k - tail]]}…${text[ends[ends.len() - 1 - tail]..]}"
-}
 
 /// Which rows are shown, whatever their order: a new set of rows is fitted afresh, the same rows with new values are settled.
 fn rows_mark(keys: Vec<str>) -> u64 {

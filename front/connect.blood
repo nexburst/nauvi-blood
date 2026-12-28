@@ -15,8 +15,14 @@ fn host_port(server: str) -> str {
 /// Retrying (attempt 3)…".
 pub fn connecting_text(trouble: str, server: str) -> str {
     let at = trouble.find(" ") ?? 0
-    let failed = std.num.parse_u64(trouble[..at]) ?? 0
-    "${connect_reason(trouble[at..].trim(), server)} Retrying (attempt ${failed + 1})…"
+    "${connect_reason(trouble[at..].trim(), server)} ${next_try(trouble)}"
+}
+
+/// What comes after the failed attempt of `trouble`. A refused login is not tried again by itself ([[Said.retry]]).
+pub fn next_try(trouble: str) -> str {
+    let at = trouble.find(" ") ?? 0
+    if cluster_error(trouble[at..].trim()).status == "Login failed" { return RETRY_STOPPED }
+    "Retrying (attempt ${(std.num.parse_u64(trouble[..at]) ?? 0) + 1})…"
 }
 
 /// The reason, short. The server comes from the kubeconfig, never from the message, where anyone's name comes first.
@@ -47,5 +53,6 @@ test "a cluster that cannot connect says why in a few words" {
     let e = "Cannot reach the cluster \"a\" (https://10.0.0.1): timed out (timed out after 30 s)"
     assert connecting_text("2 $e", "https://10.0.0.1") == "Cannot reach 10.0.0.1:443: timed out after 30 s. Retrying (attempt 3)…"
     assert connect_reason("Cannot reach the cluster \"a\" (http://h:80/x): Connection refused", "http://h:80/x") == "Cannot reach h:80: connection refused."
+    assert connecting_text("1 Login to `a` failed: expired token.", "") == "Login to `a` failed: expired token. Stopped retrying."
     assert connect_reason("You are not logged in", "") == "You are not logged in"
 }

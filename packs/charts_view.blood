@@ -10,7 +10,7 @@ fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let w = c.room.w - 32.0
     v.col("charts", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
         if !s.missing.is_empty() { above(mut v, "missing", s.missing, t.error_text, w) }
-        if l.bare() { no_repos(l, t, std.num.min(560.0, w), mut v); return }
+        if l.bare() { no_repos(l, t, !s.missing.is_empty(), std.num.min(560.0, w), mut v); return }
         v.row("repobar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0 }) { mut v =>
             let said = if !l.repos_loaded { "Reading repositories…" } else if l.repos.is_empty() { "No chart repositories configured." } else { "${if l.repos.len() == 1 { "Repository" } else { "Repositories" }}: ${base.join(l.repos.map({ r => r.name.clone() }), ", ")}" }
             v.row("said", ui.Box { h: .Hug }) { mut v => line(mut v, "t", said, look.SM, look.REGULAR, t.muted, w - 170.0) }
@@ -18,7 +18,7 @@ fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             v.describe_switch(l.is_open())
         }
         if l.is_open() {
-            draw_repos(l, t, true, w, mut v)
+            draw_repos(l, t, true, !s.missing.is_empty(), w, mut v)
             gap(mut v, "g-repos", 8.0)
         }
         if !l.error.is_empty() { above(mut v, "error", "Could not search the repositories: ${l.error}", t.error_text, w) }
@@ -42,7 +42,7 @@ fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 }
 
 /// No repository yet: well-known ones, one click each, and the form for any other.
-fn no_repos(l: Shelf, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
+fn no_repos(l: Shelf, t: look.Theme, off: bool, w: f32, mut v: ui.View<Msg>) {
     v.col("start", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: 40.0 } }) { mut v =>
         let detail = "Charts come from repositories, as with helm repo add. Add a well-known one, or any other by its URL below."
         let picture = bits.water_width(w - 32.0, v.measure_text(detail, ui.Font.sized(look.BASE, look.REGULAR)))
@@ -62,7 +62,7 @@ fn no_repos(l: Shelf, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
                     v.row("row$i", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
                         for j in rows[i].0..rows[i].1 {
                             let x = SUGGESTED[j].clone()
-                            look.button(mut v, t, x.0, "Add ${x.0}", "", look.ButtonSpec { disabled: l.busy, h: BTN_H }, .Shelf { m: .Do { ask: .Add { name: x.0.clone(), url: x.1.clone() } } })
+                            look.button(mut v, t, x.0, "Add ${x.0}", "", look.ButtonSpec { disabled: l.busy || off, h: BTN_H }, .Shelf { m: .Do { ask: .Add { name: x.0.clone(), url: x.1.clone() } } })
                             look.tip(mut v, x.1)
                         }
                     }
@@ -70,16 +70,16 @@ fn no_repos(l: Shelf, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
             }
         }
         gap(mut v, "g", 14.0)
-        v.col("form", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v => draw_repos(l, t, false, w, mut v) }
+        v.col("form", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v => draw_repos(l, t, false, off, w, mut v) }
     }
 }
 
-/// The repositories in the user's helm configuration: add, remove, update.
-fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) {
-    let small = look.ButtonSpec { disabled: l.busy, h: 20.0 }
+/// The repositories in the user's helm configuration: add, remove, update. `off`: there is no helm to do it, which the page says above.
+fn draw_repos(l: Shelf, t: look.Theme, hint: bool, off: bool, w: f32, mut v: ui.View<Msg>) {
+    let small = look.ButtonSpec { disabled: l.busy || off, h: 20.0 }
     v.col("repos", ui.Box { h: .Hug, gap: 6.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(13.0, 9.0), ..ui.Style.plain() }) }) { mut v =>
         v.describe_pane_title("Chart repositories")
-        wrong(mut v, t, "error", l.repos_error, look.SM, w - 28.0)
+        if !off { wrong(mut v, t, "error", l.repos_error, look.SM, w - 28.0) }
         if !l.repos.is_empty() {
             v.col("list", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
                 for r in l.repos {
@@ -104,8 +104,8 @@ fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) 
             look.input(mut v, t, "url", "https://…", l.url, .Fill, 29.0, { move change => .Shelf { m: .Url { change: move change } } })
             v.describe_pane_title("Repository URL")
             v.on_key(.Enter, ui.Mods {}, .Shelf { m: .Add })
-            look.button(mut v, t, "go", if l.busy { "Working…" } else { "Add" }, "", look.ButtonSpec { disabled: !l.can_add(), h: BTN_H }, .Shelf { m: .Add })
-            look.button(mut v, t, "all", "Update all", "", look.ButtonSpec { disabled: l.busy || l.repos.is_empty(), h: BTN_H }, .Shelf { m: .Do { ask: .Update { names: [] } } })
+            look.button(mut v, t, "go", if l.busy { "Working…" } else { "Add" }, "", look.ButtonSpec { disabled: off || !l.can_add(), h: BTN_H }, .Shelf { m: .Add })
+            look.button(mut v, t, "all", "Update all", "", look.ButtonSpec { disabled: off || l.busy || l.repos.is_empty(), h: BTN_H }, .Shelf { m: .Do { ask: .Update { names: [] } } })
             look.tip(mut v, "Download the newest index of every repository")
         }
     }

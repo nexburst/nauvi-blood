@@ -97,13 +97,19 @@ test "why a cluster cannot connect: its own server, never one a name brings" {
     for (error, server, want) in cases { assert connect_reason(error, server) == want }
 }
 
-test "in a narrow window the panel leaves the table 240 points" {
+test "in a narrow window the panel takes the place of the table" {
     let c = Ctx { w: 1280.0 }
-    assert c.panel_most() == 960.0
-    c.w = 760.0
-    assert c.panel_most() == 320.0
-    c.w = 860.0
-    assert c.panel_most() == 400.0
-    c.column = false
-    assert c.panel_most() == 564.0
+    assert c.panel_most() == 960.0 && !c.covered()
+    c.w = 1000.0
+    assert !c.covered()
+    c.w = 999.0
+    assert c.covered()
+    c.w = 1280.0
+    c.wide = true
+    assert c.covered() && !c.narrow()
+}
+
+test "a refused login is not tried again by itself" {
+    assert cluster_error("Login to `prod` failed: the cluster rejected the credentials (expired token?).").retry(1).is_none()
+    assert cluster_error("Cannot reach the cluster for `prod`").retry(1) == .Some(5000)
 }

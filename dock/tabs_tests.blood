@@ -60,5 +60,5 @@ test "tabs are labelled when their clusters differ, or are not the one shown" {
 
 test "heights" {
     for (h, most, want) in [(10.0f32, 800.0f32, 120.0f32), (400.4f32, 800.0f32, 400.0f32), (2000.0f32, 800.0f32, 800.0f32), (300.0f32, 50.0f32, 120.0f32)] { assert clamp_height(h, most) == want }
-    for (now, window, want) in [(240.0f32, 800.0f32, 360.0f32), (500.0f32, 800.0f32, 500.0f32), (240.0f32, 300.0f32, 140.0f32)] { assert log_height(now, window) == want }
+    for (now, window, want) in [(240.0f32, 800.0f32, 360.0f32), (500.0f32, 800.0f32, 500.0f32), (240.0f32, 480.0f32, 192.0f32), (240.0f32, 300.0f32, 120.0f32)] { assert log_height(now, window) == want }
 }

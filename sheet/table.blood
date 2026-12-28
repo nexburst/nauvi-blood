@@ -317,7 +317,7 @@ fn cell(s: State, c: front.Ctx, col: Column, w: f32, r: res.ResourceRow, bg: ui.
     let full = if badge is .Some(b) { first_line(col.cell(r)) } else { text.clone() }
     let left = room - if col.leads() { STATUS_ICON.to_f32() } else { 0.0 } - if spark.len() > 1 { SPARK.to_f32() } else { 0.0 } - match badge { .Some(b) => v.measure_text(b.text, ui.Font.sized(look.XS, look.MONO)) + 18.0, .None => 0.0 }
     // Half a point over is a rounding of the measure, not a cut.
-    let shown = if col.fit.middle { middle_cut(full, left + 0.5, { x => v.measure_text(x, font) }) } else { look.cut(mut v, full, left + 0.5, font) }
+    let shown = if col.fit.middle { look.middle_cut(full, left + 0.5, { x => v.measure_text(x, font) }) } else { look.cut(mut v, full, left + 0.5, font) }
     let cut = shown != full
     let hit = cut && s.how.filter.cut_hit(full, shown)
     let color = match state { .Some(x) => x.1, .None => if col.leads() { bits.phase_color(phase, t) ?? t.text } else if col.kind == .Vulns { vulns_color(col, r, s, t) } else { t.text } }

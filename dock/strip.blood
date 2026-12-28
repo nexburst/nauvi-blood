@@ -68,7 +68,7 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             let now = s.tall(c)
             v.on_key(.Up, ui.Mods {}, .Drag { dy: -16.0, done: true })
             v.on_key(.Down, ui.Mods {}, .Drag { dy: 16.0, done: true })
-            v.describe_range(now, MIN_HEIGHT, std.num.max(MIN_HEIGHT, c.h - KEEP_ABOVE), true, true)
+            v.describe_range(now, MIN_HEIGHT, std.num.max(MIN_HEIGHT, dock_most(c.h)), true, true)
             look.tip(mut v, look.HEIGHT_GRIP)
         }
     }

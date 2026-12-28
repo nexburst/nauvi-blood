@@ -12,7 +12,7 @@ fn Fieldset.words(f: Fieldset) -> str {
         match r {
             .Setting { name, about, .. } => { out.push(name.clone()); out.push(about.clone()) }
             .Line { label, .. } | .Choice { label, .. } => out.push(label.clone())
-            .Version { commit } => out.push("nauvi ${desk.VERSION} commit $commit")
+            .Version { commit } => out.push("${desk.NAME} commit $commit")
             .Text { text, .. } => out.push(bits.without_backticks(text))
             .Status { text, list, .. } => { out.push(bits.without_backticks(text)); for b in list { out.push(b.label.clone()) } }
             .Buttons { list } => for b in list { out.push(b.label.clone()) }
@@ -217,7 +217,7 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
             }
         }
         .Version { commit } => v.row(key, ui.Box { h: .Hug }) { mut v =>
-            v.text("name", "nauvi ${desk.VERSION} ", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            v.text("name", "${desk.NAME} ", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
             bits.code_text(mut v, "commit", "· commit `$commit`", 300.0, look.BASE, t.muted, 19.0, false)
         }
         .Text { text, ink } => bits.code_text(mut v, key, text, w, look.SM, ink.color(t), if f.gap > 8.0 { 18.0 } else { 15.0 }, false)

@@ -147,12 +147,14 @@ pub struct Ctx {
     dock_full: bool = false
 }
 
-/// The widest a panel may be. In a narrow window it gives way, so that the table beside it keeps 240 points.
-pub fn Ctx.panel_most(c: Ctx) -> f32 {
-    let most = c.w * 0.75
-    if c.w < 1000.0 { most = std.num.min(most, c.w - if c.column { 460.0 } else { 296.0 } - if c.settings.hotbar.is_empty() { 0.0 } else { 48.0 }) }
-    std.num.max(320.0f32, most)
-}
+/// The widest a panel may be.
+pub fn Ctx.panel_most(c: Ctx) -> f32 { std.num.max(320.0f32, c.w * 0.75) }
+
+/// Too narrow for the panel and the table side by side: the panel takes the place of the table until it is closed.
+pub fn Ctx.narrow(c: Ctx) -> bool { c.w < 1000.0 }
+
+/// The panel covers the table.
+pub fn Ctx.covered(c: Ctx) -> bool { c.wide || c.narrow() }
 
 pub fn Ctx.rect(c: Ctx, id: ui.Id) -> Option<ui.Rect> { for x in c.laid { if x.0 == id { return .Some(x.1) } }; .None }
 

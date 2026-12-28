@@ -274,9 +274,10 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
             s.roll.view = list_h(s, c)
             let n = s.rows.len()
             let _ = s.roll.to(s.roll.y, n, row_h(c))
-            // The dock opened over the row of the panel: it stays in sight.
-            if s.roll.view < was && c.target is .Some(t) {
-                if s.rows.find(s.how, t.key()) is .Some(i) {
+            // The dock opened over the row of the panel, or the one with the keyboard: it stays in sight.
+            let mine = if c.target is .Some(t) { t.key() } else { s.focus.clone() }
+            if s.roll.view < was && !mine.is_empty() {
+                if s.rows.find(s.how, mine) is .Some(i) {
                     let top = i.to_f32() * row_h(c) - s.roll.y
                     if top >= 0.0 && top + row_h(c) <= was { let _ = s.roll.show(i, n, row_h(c)) }
                 }
@@ -494,7 +495,7 @@ fn failed(mut s: State, ns: str, error: str, c: front.Ctx, mut out: front.Out<Ms
     let said = front.cluster_error(error)
     s.watches[i].tries += 1
     s.watches[i].since = 0
-    if front.retry_delay(s.watches[i].tries) is .Some(ms) {
+    if said.retry(s.watches[i].tries) is .Some(ms) {
         s.watches[i].state = .Failed { error: said.text, status: said.status }
         out.after(ms, .Retry { ns: ns.clone(), tries: s.watches[i].tries })
     } else { s.watches[i].state = .Failed { error: front.stopped_message(said.text), status: said.status } }
@@ -726,6 +727,8 @@ fn focus(mut s: State, key: str, by_key: bool, c: front.Ctx) {
     s.focus = key.clone()
     s.focus_at = i
     s.by_key = by_key
+    // The strip of keys comes with the first focus and takes its height from the list.
+    s.roll.view = list_h(s, c)
     if by_key { let _ = s.roll.show(i, s.rows.len(), row_h(c)) }
 }
 

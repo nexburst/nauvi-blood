@@ -1,0 +1,26 @@
+# The tips over a table: a cut cell says all of it, "+1" which columns are hidden, and a button its name.
+#   env -i HOME=/some/scratch PATH=/usr/bin:/bin target/nauvi-desktop --kubeconfig KIND --config-dir /some/scratch/cfg --play play/tips.txt
+size 1280 800
+quiet
+wait 1000
+key 2
+quiet
+wait 800
+move 590 306
+wait 1200
+shot target/play/tips-01-namespace.png
+move 1256 108
+wait 1200
+shot target/play/tips-02-hidden.png
+move 420 446
+wait 1200
+shot target/play/tips-03-name.png
+move 888 67
+wait 1200
+shot target/play/tips-04-button.png
+click 888 67
+quiet
+shot target/play/tips-05-columns.png
+move 700 400
+wait 1200
+shot target/play/tips-06-under-a-menu.png

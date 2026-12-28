@@ -247,7 +247,7 @@ fn got(mut s: State, move g: Got, c: front.Ctx, mut out: front.Out<Msg, Job>) {
             s.over = .None
             s.feed.halted = true
             s.feed.tries += 1
-            if front.retry_delay(s.feed.tries) is .Some(ms) {
+            if said.retry(s.feed.tries) is .Some(ms) {
                 wrong(mut s, said.text, mut out)
                 out.after(ms, .Retry { turn: s.feed.turn })
             } else { wrong(mut s, front.stopped_message(said.text), mut out) }

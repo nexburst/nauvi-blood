@@ -4,7 +4,7 @@ namespace dock
 pub const MIN_HEIGHT: f32 = 120.0
 pub const DEFAULT_HEIGHT: f32 = 240.0
 /// Room kept for the header and the tables above the dock.
-pub const KEEP_ABOVE: f32 = 160.0
+const KEEP_ABOVE: f32 = 160.0
 /// The share of the window a log tab opens the dock to while the user has not sized it.
 const LOG_SHARE: f32 = 0.45
 /// The container picked in a log: all of them.
@@ -107,5 +107,8 @@ pub fn after_close(n: u64, active: u64, i: u64) -> u64 {
 /// A dragged height, between the least and `most`.
 pub fn clamp_height(h: f32, most: f32) -> f32 { std.f32.round(std.num.max(MIN_HEIGHT, std.num.min(h, std.num.max(MIN_HEIGHT, most)))) }
 
+/// The highest a dock may be. In a low window it leaves the table more than half: "Maximize dock" is one click away.
+pub fn dock_most(window: f32) -> f32 { std.num.min(window - KEEP_ABOVE, if window < 640.0 { window * 0.4 } else { window }) }
+
 /// The height a log tab opens a dock nobody sized to: never lower than now.
-pub fn log_height(now: f32, window: f32) -> f32 { clamp_height(std.num.max(now, window * LOG_SHARE), window - KEEP_ABOVE) }
+pub fn log_height(now: f32, window: f32) -> f32 { clamp_height(std.num.max(now, window * LOG_SHARE), dock_most(window)) }

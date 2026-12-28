@@ -31,15 +31,15 @@ test "columns get their content's width, the spare goes to Name, a shortfall is 
 fn mono(s: str) -> f32 { base.chars_len(s).to_f32() * 7.0 }
 
 test "a cut name keeps its generated end" {
-    assert middle_cut("web-1", 100.0, mono) == "web-1"
-    let a = middle_cut("payments-worker-canary-7d9f8b6c5-x7k2p", 140.0, mono)
+    assert look.middle_cut("web-1", 100.0, mono) == "web-1"
+    let a = look.middle_cut("payments-worker-canary-7d9f8b6c5-x7k2p", 140.0, mono)
     assert mono(a) <= 140.0 && a.starts_with("payments") && a.ends_with("-x7k2p") && a.contains("…")
-    let b = middle_cut("payments-worker-7d9f8b6c5-q2w3e", 140.0, mono)
+    let b = look.middle_cut("payments-worker-7d9f8b6c5-q2w3e", 140.0, mono)
     assert b.ends_with("-q2w3e") && a != b
-    assert middle_cut("payments-worker-canary-7d9f8b6c5-x7k2p", 210.0, mono) == "payments-worker-canary-…-x7k2p"
-    let c = middle_cut("abcdefghijklmnopqrstuvwxyz", 70.0, mono)
+    assert look.middle_cut("payments-worker-canary-7d9f8b6c5-x7k2p", 210.0, mono) == "payments-worker-canary-…-x7k2p"
+    let c = look.middle_cut("abcdefghijklmnopqrstuvwxyz", 70.0, mono)
     assert base.chars_len(c) == 10 && c.starts_with("abcde") && c.ends_with("wxyz")
-    assert middle_cut("abcdef", 0.0, mono) == "…"
+    assert look.middle_cut("abcdef", 0.0, mono) == "…"
 }
 
 test "rows are told apart whatever their order" {

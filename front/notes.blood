@@ -39,6 +39,10 @@ pub const NO_KUBECONFIG_HINT: str = "Open the cluster catalog (the grid button i
 /// What the top bar and the banner say for a failure to load something of the cluster. The prefixes are those of `kube.Error.message`.
 pub struct Said { status: str, text: str }
 
+/// How long until it is tried again by itself. A refused login is not: it would be refused again, and each try runs the login
+/// command, which may open a browser window.
+pub fn Said.retry(s: Said, tries: u64) -> Option<u64> { if s.status == "Login failed" { .None } else { retry_delay(tries) } }
+
 pub fn cluster_error(message: str) -> Said {
     if message.starts_with("Login to `") { return Said { status: "Login failed", text: message.clone() } }
     if message.starts_with("Certificate problem") { return Said { status: "Certificate problem", text: message.clone() } }

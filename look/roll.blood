@@ -75,21 +75,56 @@ pub fn cut<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
     if ends.is_empty() { "" } else { "${s[0..ends[lo]]}…" }
 }
 
+/// The longest last part of a name (`-x7k2p`) kept whole.
+const MAX_SUFFIX: u64 = 12
+
+/// `text` cut to `width` points with the ellipsis in the middle: the end stays, whole after its last `-`, `.` or `/` when that is
+/// short (a pod's random suffix).
+pub fn middle_cut(text: str, width: f32, measure: str -> f32) -> str {
+    if measure(text) <= width { return text.clone() }
+    let ends: Vec<u64> = []
+    for (i, _) in text.char_indices() { ends.push(i) }
+    let n = ends.len()
+    ends.push(text.len())
+    let last: u64 = 0
+    for i in 0..n { if text.byte(ends[i]) == '-' || text.byte(ends[i]) == '.' || text.byte(ends[i]) == '/' { last = i } }
+    let suffix = if last > 0 { n - last } else { 0 }
+    let lo: u64 = 0
+    let hi = if n > 0 { n - 1 } else { 0 }
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if measure(cut_to(text, ends, mid, suffix)) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    cut_to(text, ends, lo, suffix)
+}
+
+/// `k` characters of `text` around an ellipsis.
+fn cut_to(text: str, ends: Vec<u64>, k: u64, suffix: u64) -> str {
+    let tail = if suffix > 0 && suffix <= MAX_SUFFIX && suffix + 4 <= k { suffix } else { k * 45 / 100 }
+    "${text[..ends[k - tail]]}…${text[ends[ends.len() - 1 - tail]..]}"
+}
+
 /// `s` with line breaks put in, so that a text box `w` points wide measures as many lines as it paints: the engine measures
 /// breaks at spaces only, macOS also breaks after `/` and `-`, and the last line of a long path would be lost.
 pub fn fold<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
     fold_with(s, w - 1.0, { move p => v.measure_text(p, font) })
 }
 
-/// A command the user is asked about: all of it, never cut, in a box `w` wide that scrolls when it is long. Each line is drawn by itself:
-/// two lines in one text box are painted as one.
-pub fn command<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: str, w: f32) {
-    v.scroll(key, ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+/// All of `s`, folded, each line `h` points high and drawn by itself: two lines in one text box are painted as one.
+pub fn folded<Msg>(mut v: ui.View<Msg>, key: str, s: str, w: f32, h: f32, st: ui.Style) {
+    v.col(key, ui.Box { h: .Hug }) { mut v =>
         let n: u64 = 0
-        for l in fold(mut v, s, w - 16.0, ui.Font.sized(SM, MONO)).split("\n") {
-            v.row_ix(n, ui.Box { h: .Fixed { pt: 15.0 }, align: .Center }) { mut v => v.text("t", l, v.style(ink(SM, MONO, t.text))) }
+        for l in fold(mut v, s, w, st.font).split("\n") {
+            v.row_ix(n, ui.Box { h: .Fixed { pt: h }, align: .Center }) { mut v => v.text("t", l, v.style(st)) }
             n = n + 1
         }
+    }
+}
+
+/// A command the user is asked about: all of it, never cut, in a box `w` wide that scrolls when it is long.
+pub fn command<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: str, w: f32) {
+    v.scroll(key, ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+        folded(mut v, "all", s, w - 16.0, 15.0, ink(SM, MONO, t.text))
     }
 }
 

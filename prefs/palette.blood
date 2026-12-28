@@ -85,6 +85,7 @@ fn completed(raw: str, e: Entry) -> Option<str> {
 
 const PALETTE_MAX: u64 = 50
 const RECENT_BONUS: f64 = 40.0
+const EXACT_BONUS: f64 = 50.0
 /// A match this good has the query inside a label or a term; below it the letters are only scattered.
 const STRONG_MATCH: f64 = 400.0
 const RECENTS: u64 = 10
@@ -109,6 +110,8 @@ fn rank(all: Vec<Entry>, raw: str, recent: Vec<str>) -> Vec<Hit> {
     for ix in 0..all.len() {
         if !reach.has(all[ix].kin) { continue }
         let best = fuzzy(text, all[ix].label)
+        // What is called that comes before what only has to do with it: "deployments" is the kind, not the overview of workloads.
+        if best is .Some(s) && all[ix].label.lower() == text.lower() { best = .Some(s + EXACT_BONUS) }
         for t in all[ix].terms { if fuzzy(text, t) is .Some(s) && s > (best ?? -1_000_000.0) { best = .Some(s) } }
         let .Some(s) = best else { continue }
         let bonus = if recent.find_index({ id => id == all[ix].id }) is .Some(i) { RECENT_BONUS - i.to_f64() } else { 0.0 }

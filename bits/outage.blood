@@ -113,8 +113,7 @@ pub fn out_of_reach<Msg>(c: front.Ctx, mut v: ui.View<Msg>, move retry: Msg, mov
                 code_text(mut v, "cause", if o.hint.is_empty() { o.cause.clone() } else { "${o.cause} ${o.hint}" }, 488.0, look.MD, t.muted, 21.0, true)
                 let small = v.style(ui.Style { font: ui.Font { line_height: 18.0, trim_line_height: false, ..ui.Font.sized(12.0, look.MONO) }, color: .Some(look.mix(t.muted, 0.85, t.bg)), ..text })
                 if c.trouble.lookup(c.cluster) is .Some(x) && !c.error.contains(front.RETRY_STOPPED) {
-                    let failed = std.num.parse_u64(x[..x.find(" ") ?? 0]) ?? 0
-                    v.text("retrying", "Retrying (attempt ${failed + 1})…", small)
+                    v.text("retrying", front.next_try(x), small)
                 }
                 // Line by line: a text of several keeps the font's own pitch.
                 if !o.detail.is_empty() {

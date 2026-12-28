@@ -59,7 +59,7 @@ fn State.expanded(s: State) -> bool { !s.tabs.is_empty() && !s.collapsed }
 
 fn State.tall(s: State, c: front.Ctx) -> f32 {
     let h = if s.height > 0.0 { s.height } else if c.settings.dock_height > 0 { c.settings.dock_height.to_f32() } else { DEFAULT_HEIGHT }
-    clamp_height(h, c.h - KEEP_ABOVE)
+    clamp_height(h, dock_most(c.h))
 }
 
 /// What a tab asks for goes on when the window shows another cluster, and ends with its own.
@@ -160,7 +160,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         .Drag { dy, done } => {
             let was = s.dragged ?? s.tall(c)
             s.dragged = if done { .None } else { .Some(was) }
-            s.height = clamp_height(was - dy, c.h - KEEP_ABOVE)
+            s.height = clamp_height(was - dy, dock_most(c.h))
             if done && s.height != was { out.want(.Settings { patch: desk.SettingsPatch { dock_height: .Some(s.height.to_u32()) } }) }
         }
         .Slide { x } => { s.slide = std.num.max(x, 0.0f32); s.reveal = false }

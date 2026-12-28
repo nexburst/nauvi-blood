@@ -5,6 +5,8 @@ namespace home
 pub struct Welcome {
     /// It is on screen.
     on: bool = false
+    /// The keyboard was put on "Open the Overview".
+    aimed: bool = false
     /// The cluster that is being opened.
     opening: str = ""
     form: SourceForm = SourceForm {}
@@ -60,9 +62,11 @@ fn to_pick(all: Vec<contexts.ContextInfo>, s: desk.Settings, shown: str) -> Vec<
     few
 }
 
+fn column_id() -> ui.Id { front.root().child("page").child("main").child("sheet").child("view").child("part").child("home").child("welcome").child("column") }
+
 /// Where the form that adds a kubeconfig starts to be filled in.
 fn field_id(paste: bool) -> ui.Id {
-    let form = front.root().child("page").child("main").child("sheet").child("view").child("part").child("home").child("welcome").child("column").child("add-card").child("in").child("form").child("add")
+    let form = column_id().child("add-card").child("in").child("form").child("add")
     if paste { form.child("yaml").child("ed").child("ed").child("text") } else { form.child("path-field") }
 }
 
@@ -74,7 +78,9 @@ fn Welcome.tell(mut w: Welcome, e: front.Event, c: front.Ctx, mut out: front.Out
         return
     }
     if !here { return }
+    // The keyboard starts on what most want next, not on the header: once the clusters are read.
     if !w.on && c.contexts.is_empty() { out.focus = .Some(field_id(false)) }
+    if !w.aimed && c.info(c.cluster).is_some() { w.aimed = true; out.focus = .Some(column_id().child("intro").child("go").child("overview")) }
     w.on = true
     code.tell(mut w.form.yaml, e, c)
     if !(e is .Contexts | .View | .Cluster) { return }

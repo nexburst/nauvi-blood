@@ -6,6 +6,7 @@ fn some_entries() -> Vec<Entry> {
     [
         entry("cmd:create", .Command, "Create resource…", [])
         entry("action:delete", .Action, "Delete", [])
+        entry("cmd:workloads", .Command, "Go to Workloads overview", ["status", "deployments", "problems"])
         entry("kind:pods", .Kind, "Pods", ["pods", "Pod", "po"])
         entry("kind:deploy", .Kind, "Deployments", ["deployments", "Deployment", "deploy"])
         entry("kind:ds", .Kind, "DaemonSets", ["daemonsets", "DaemonSet", "ds"])
@@ -34,8 +35,9 @@ test "the prefixes of a query" {
 }
 
 test "a query picks" {
+    assert picked("deployments", [])[0] == "kind:deploy" && picked("problems", [])[0] == "cmd:workloads"
     assert picked("deploy", [])[0] == "kind:deploy" && picked("po", [])[0] == "kind:pods" && picked("ns", [])[0] == "kind:ns"
-    assert picked(">", []) == ["cmd:create", "action:delete"]
+    assert picked(">", []) == ["cmd:create", "action:delete", "cmd:workloads"]
     assert picked("ns ", []) == ["ns:demo"] && picked("ctx ", []) == ["ctx:kind"] && picked("ns dem", []) == ["ns:demo"]
     assert !picked("", []).contains("obj:web") && picked("web", []) == ["obj:web"]
 }

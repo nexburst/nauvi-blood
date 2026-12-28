@@ -13,7 +13,7 @@ const PAD: f32 = 16.0
 /// The width of the panel: as it was drawn, else as it will be.
 fn width(c: front.Ctx) -> f32 {
     if c.rect(home()) is .Some(r) { if r.w > 0.0 { return r.w } }
-    if c.wide { c.room.w } else { std.num.max(320.0f32, std.num.min(c.settings.detail_width.to_f32(), c.panel_most())) - 3.0 }
+    if c.covered() { c.room.w } else { std.num.max(320.0f32, std.num.min(c.settings.detail_width.to_f32(), c.panel_most())) - 3.0 }
 }
 
 pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
@@ -44,14 +44,16 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 
 fn top(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
     let th = c.theme
+    let font = ui.Font.sized(look.LG, look.SEMIBOLD)
+    // The Widen button lies on the right end.
+    let room = w - 2.0 * PAD - 8.0 - 12.0 - 34.0
+    // Two lines of it at most: the row "Name" below has all of it.
+    let name = look.middle_cut(base.single_line(t.name), room * 1.8, { x => v.measure_text(x, font) })
     v.col("top", ui.Box { h: .Hug }) { mut v =>
         v.row("header", ui.Box { h: .Hug, pad: ui.Insets { left: PAD, top: 11.0, right: PAD, bottom: 5.0 } }) { mut v =>
-            // The kind, then the object: a long title breaks after the namespace first. The Widen button lies on the right end.
-            let room = w - 2.0 * PAD - 8.0 - 12.0 - 34.0
+            // The kind, then the object: a long title breaks after the namespace first.
             v.col("name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                let font = ui.Font.sized(look.LG, look.SEMIBOLD)
                 let ns = if t.ns.is_empty() { "" } else { "${base.single_line(t.ns)}/" }
-                let name = base.single_line(t.name)
                 let kind = Bit { s: "${t.kind.kind} ", ink: th.muted, size: look.SM }
                 let whole = v.measure_text(kind.s, kind.font()) + v.measure_text(" $ns$name", font) <= room
                 let title: Vec<Bit> = [move kind, Bit { s: if whole || ns.is_empty() { " $ns$name" } else { " $ns\n$name" }, ink: th.text, face: look.SEMIBOLD, size: look.LG }]

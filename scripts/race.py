@@ -22,6 +22,8 @@ def main(kubeconfig, *command):
     command = command or ("problems",)
     if no := [w for w in command if w in NOT_RACED]:
         sys.exit(f"{no[0]} is not raced: both programs run the command {ROUNDS + 1} times, so it has to be one that only reads and ends")
+    if not os.path.isfile(kubeconfig):
+        sys.exit(f"{kubeconfig} is not a file: the first argument is a kubeconfig")
     for _, path, _ in WHO:
         if not os.path.exists(path):
             sys.exit(f"{path} is missing: run scripts/setup.sh and scripts/app.sh")
@@ -58,18 +60,24 @@ def main(kubeconfig, *command):
         print("\x1b[2A\x1b[J", end="")
     ms = {n: statistics.median(t) for n, t in took.items()}
     print(paint("\x1b[1m", f"$ nauvi {' '.join(command)}"))
-    print(" │ ".join(paint(c, f"{n}  {ms[n]:.1f} ms".ljust(half)) for n, _, c in WHO))
-    print("─" * (half + 1) + "┼" + "─" * (half + 1))
-    left, right = said["Rust"][0].splitlines(), said["Blood"][0].splitlines()
-    lines = max(len(left), len(right))
-    for i in range(min(lines, MOST)):
-        print(" │ ".join((l if len(l) <= half else l[:half - 1] + "…").ljust(half) for l in (side[i] if i < len(side) else "" for side in (left, right))))
-    if lines > MOST:
-        print(f"… {lines - MOST} more lines on each side, compared too")
-    print("\n" + bars(), end="")
     ages = lambda s: re.sub(r"\b\d+[smhd](\d+[smh])?( \d+[smh])?\b|\d+ times", "AGE", s)
     same = said["Rust"] == said["Blood"]
     near = said["Rust"][1] == said["Blood"][1] and ages(said["Rust"][0]) == ages(said["Blood"][0])
+    cut = lambda l, w: l if len(l) <= w else l[: w - 1] + "…"
+    left, right = said["Rust"][0].splitlines(), said["Blood"][0].splitlines()
+    if same or near:  # one answer: once, as wide as the terminal
+        print("\n".join(cut(l, width) for l in right[:MOST]))
+        if len(right) > MOST:
+            print(f"… {len(right) - MOST} more lines, compared too")
+    else:
+        print(" │ ".join(paint(c, f"{n}  {ms[n]:.1f} ms".ljust(half)) for n, _, c in WHO))
+        print("─" * (half + 1) + "┼" + "─" * (half + 1))
+        lines = max(len(left), len(right))
+        for i in range(min(lines, MOST)):
+            print(" │ ".join(cut(l, half).ljust(half) for l in (side[i] if i < len(side) else "" for side in (left, right))))
+        if lines > MOST:
+            print(f"… {lines - MOST} more lines on each side, compared too")
+    print("\n" + bars(), end="")
     a, b = ms["Rust"], ms["Blood"]
     if same and said["Rust"][1]:
         print(f"\nNo race: both refused it with the same words and exit code {said['Rust'][1]}.")
@@ -80,4 +88,4 @@ def main(kubeconfig, *command):
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:]) if len(sys.argv) > 1 else __doc__)
+    sys.exit(main(*sys.argv[1:]) if len(sys.argv) > 1 and sys.argv[1] not in ("-h", "--help") else __doc__)

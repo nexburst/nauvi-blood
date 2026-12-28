@@ -34,7 +34,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         // First of all: an argument that is not known must never end in an app on the default cluster.
         if args.contains("--version") || args.contains("--help") {
-            let said = if args.contains("--version") { "nauvi-desktop ${desk.VERSION}\n" } else { "$USAGE\n" }
+            let said = if args.contains("--version") { "nauvi-desktop ${desk.VERSION}, the port to Blood\n" } else { "$USAGE\n" }
             let _ = try std.sys.Stdio.write_out(std.bytes.of_str(said).view_of())
             return 0
         }

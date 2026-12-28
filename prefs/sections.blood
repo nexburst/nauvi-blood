@@ -82,7 +82,7 @@ fn fieldsets(s: State, p: Page, c: front.Ctx) -> Vec<Fieldset> {
             Btn { label: "Open log folder", msg: .Want { w: .Help { item: .LogFolder } } }
             Btn { label: "Copy diagnostics", off: s.facts.is_none(), msg: page(.Copy { id: "facts", text: s.facts.clone().map({ move f => f.text() }) ?? "" }) }
         ] }
-        muted("The diagnostics are the version, commit and OS, nothing about your clusters. Help → Report a bug opens a GitHub issue with them filled in.")
+        muted("The diagnostics are the version, commit and OS, nothing about your clusters. Help → Report a bug opens an issue of this port on GitHub with them filled in.")
     ] })
     out
 }

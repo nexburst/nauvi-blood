@@ -2,7 +2,8 @@
 /// name the user), no contexts, servers, settings or environment values.
 namespace prefs
 
-const REPO_URL: str = "https://github.com/nexburst/nauvi"
+/// Where its bugs go: not to the original, which has another code and other bugs.
+const REPO_URL: str = "https://github.com/Arturou/nauvi-blood"
 const DOCS_SITE: str = "https://nexburst.github.io/nauvi/docs/"
 const AI_DOCS: str = "reference/app/ask-ai.html"
 @derive(Eq)
@@ -52,10 +53,10 @@ fn os_release_name(text: str) -> str {
     ""
 }
 
-fn Facts.text(f: Facts) -> str { "nauvi ${desk.VERSION}\nCommit: ${f.commit}\nOS: ${f.os} (${f.arch})" }
+fn Facts.text(f: Facts) -> str { "${desk.NAME}\nCommit: ${f.commit}\nOS: ${f.os} (${f.arch})" }
 
 /// The first line of every run's log.
-fn Facts.line(f: Facts) -> str { "nauvi ${desk.VERSION} (${f.commit}) starting on ${f.os} (${f.arch})" }
+fn Facts.line(f: Facts) -> str { "${desk.NAME} (${f.commit}) starting on ${f.os} (${f.arch})" }
 
 /// A new issue with the diagnostics filled in.
 fn bug_report_url(f: Facts) -> str {

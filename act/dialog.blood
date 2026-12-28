@@ -176,7 +176,7 @@ fn draw_question(a: Ask, copy: Copy, c: front.Ctx, w: f32, mut v: ui.View<Msg>) 
     if a.targets.len() > 1 || a.action.id != .Delete {
         list_box(mut v, t, "Objects") { mut v =>
             let names = list_targets(a.targets)
-            for i in 0..names.len() { v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => v.text_box("t", names[i], .Fill, .Hug, v.style(mono(look.SM, t.text))) } }
+            for i in 0..names.len() { v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => look.folded(mut v, "t", names[i], w - 24.0, look.SM + 2.0, mono(look.SM, t.text)) } }
         }
     }
     if a.action.input == .Replicas {

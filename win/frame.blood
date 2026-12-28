@@ -61,7 +61,7 @@ fn part(mut v: ui.View<Msg>, body: (mut ui.View<PartMsg>) -> ()) { v.scope("part
 fn stage(w: Win, mut v: ui.View<Msg>) {
     let t = w.c.theme
     let panel = w.c.target.is_some() && w.c.kind().is_some()
-    if !(panel && w.c.wide) {
+    if !(panel && w.c.covered()) {
         v.col("sheet", ui.Box { h: .Fill, w: .Fill }) { mut v =>
             if has_toolbar(w.c.view) { part(mut v) { mut v => toolbar_sheet(w.parts, w.c, mut v) } }
             if !w.c.adrift() { trouble(w, mut v) }
@@ -84,14 +84,14 @@ fn stage(w: Win, mut v: ui.View<Msg>) {
     }
     if panel {
         let width = panel_width(w.panel_w, w.c.panel_most())
-        if !w.c.wide { edge(w, width, mut v) }
-        v.stack("panel", ui.Box { h: .Fill, w: if w.c.wide { .Fill } else { .Fixed { pt: width } } }) { mut v =>
+        if !w.c.covered() { edge(w, width, mut v) }
+        v.stack("panel", ui.Box { h: .Fill, w: if w.c.covered() { .Fill } else { .Fixed { pt: width } } }) { mut v =>
             v.col("body", ui.Box { h: .Fill }) { mut v => part(mut v) { mut v => draw_panel(w.parts, w.c, mut v) } }
-            // Beside the panel's close mark.
-            v.row("widen", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 8.0, right: 44.0 } }) { mut v =>
+            // Beside the panel's close mark. In a narrow window the panel is as wide as it gets.
+            if !w.c.narrow() { v.row("widen", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 8.0, right: 44.0 } }) { mut v =>
                 look.icon_button(mut v, t, "wide", if w.c.wide { .Narrow } else { .Widen }, if w.c.wide { "Show the table again" } else { "Give the object the whole sheet" }, w.c.wide, .Key { k: .Widen, ix: 0 })
                 look.tip(mut v, if w.c.wide { "Show the table again (W)" } else { "Give the object the whole sheet (W)" })
-            }
+            } }
         }
     }
     part(mut v) { mut v =>
@@ -133,8 +133,10 @@ fn trouble(w: Win, mut v: ui.View<Msg>) {
     v.col("trouble", ui.Box { h: .Hug, style: v.style(ui.Style { bg: .Some(look.mix(t.red, 0.12, t.bg)), ..ui.Style.plain() }) }) { mut v =>
         v.row("line", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
             v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(t.red), radius: 3.5, ..ui.Style.plain() }) })
-            v.text_box("message", text, .Fill, .Hug, v.style(look.ink(12.5, look.REGULAR, t.error_text)))
-            v.describe_live_polite()
+            v.col("message", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                bits.code_text(mut v, "text", text, std.num.max(120.0f32, w.c.room.w - 150.0), 12.5, t.error_text, 17.0, false)
+                v.describe_live_polite()
+            }
             if connecting is .Some(_) { look.button(mut v, t, "now", "Retry now", "Retry now", look.ButtonSpec { kind: .Danger, h: 21.0 }, .Retry { now: true }) } else if front.offers_retry(w.c.error, w.c.status.ok) {
                 look.button(mut v, t, "retry", "Retry", "Retry", look.ButtonSpec { kind: .Danger, h: 21.0 }, .Retry { now: false })
             }

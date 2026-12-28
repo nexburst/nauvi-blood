@@ -62,7 +62,6 @@ fn pieces(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Vec<At> {
     if kind {
         let n = match c.badges.get_view(s.kind) { .Some(b) => b.count, .None => 0u64 }
         if !tight { list.push((.Faults, 28.0 + if n > 0 { 5.0 + v.measure_text("$n", ui.Font.sized(look.XS, look.MONO)).ceil() } else { 0.0 })) }
-        if !c.only.is_empty() { list.push((.Only, (v.measure_text("Status: ${c.only}", small()) + 38.0).ceil())) }
         list.push((.Columns, if tight { 32.0 + if hidden_count(s, c) > 0 { 14.0 } else { 0.0 } } else { btn_w(mut v, columns_label(s, c), false) }))
         list.push((.Csv, if tight { 32.0 } else { btn_w(mut v, "Export CSV", false) }))
         if can_check(s.how.kind.resource) { list.push((.Check, if tight { 32.0 } else { btn_w(mut v, check_label(s), true) })) }
@@ -119,6 +118,14 @@ fn pieces(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Vec<At> {
                 let _ = try out.insert(i, At { piece: .Note, x: at, w, ..out[i] })
             }
         }
+    }
+    // The status chip goes where there is room after the rest, else on a line of its own: the buttons, "needs attention" among them,
+    // stay under the pointer that pressed them.
+    if kind && !c.only.is_empty() {
+        let w = std.num.min((v.measure_text("Status: ${c.only}", small()) + 38.0).ceil(), room)
+        let (from, stop, last) = (0.0f32, room, out[out.len() - 1])
+        for a in out { if a.line == last.line { if a.piece == .Create { stop = a.x - gap_x } else { from = std.num.max(from, a.x + a.w + gap_x) } } }
+        out.push(if from + w <= stop { At { piece: .Only, x: from, w, ..last } } else { At { piece: .Only, x: 0.0, y: last.y + last.h + LINE_GAP, w, line: last.line + 1, h: BTN_H } })
     }
     out
 }
@@ -497,16 +504,17 @@ fn chooser(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
     let k = c.settings.kind(s.kind)
     let changed = columns_changed(k, choices(s))
     let rows = listed.len() + more.len()
-    let need: f32 = 18.0 + rows.to_f32() * COL_ROW + if more.is_empty() { 0.0 } else { 31.0 } + if find { 34.0 } else { 0.0 } + if rows == 0 { 28.0 } else { 0.0 } + 50.0
-    float(mut v, t, "chooser", "Columns", x, y, 260.0, .Some(std.num.min(need, c.h * 0.7)), move shut) { mut v =>
+    let need: f32 = rows.to_f32() * COL_ROW + if more.is_empty() { 0.0 } else { 31.0 } + if rows == 0 { 24.0 } else { 0.0 }
+    float(mut v, t, "chooser", "Columns", x, y, 260.0, .None, move shut) { mut v =>
         if find {
             v.stack("top", ui.Box { h: .Fixed { pt: LINE_H } }) { mut v =>
                 look.input(mut v, t, "find", "Find a column", s.bar.find, .Fill, LINE_H, { move change => .Bar { m: .FindType { change: move change } } })
                 v.on_key(.Escape, ui.Mods {}, .Bar { m: .Chooser { on: false } })
                 if !s.bar.find.value.is_empty() { look.search_clear(mut v, t, LINE_H, .Bar { m: .FindNone }) }
             }
-            gap(mut v, "fg", 2.0)
         }
+        // Only the columns scroll: the buttons below them are always in sight.
+        v.scroll("columns", ui.Box { h: .Fixed { pt: std.num.min(need, c.h * 0.7 - 90.0) } }) { mut v =>
         v.col("list", ui.Box { h: .Hug }) { mut v => for i in 0..listed.len() { choice(s, listed, i, true, k, t, mut v) } }
         if !more.is_empty() {
             gap(mut v, "mg", 4.0)
@@ -515,9 +523,8 @@ fn chooser(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
             v.col("others", ui.Box { h: .Hug }) { mut v => for i in 0..more.len() { choice(s, more, i, false, k, t, mut v) } }
         }
         if rows == 0 { v.row("none", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.text("t", "No column matches “${s.bar.find.value.trim()}”.", v.style(look.ink(look.SM, look.REGULAR, t.muted))) } }
-        gap(mut v, "eg", 2.0)
+        }
         look.rule(mut v, "el", t.border, true)
-        gap(mut v, "eg2", 2.0)
         v.row("end", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
             let full = k.custom.len() >= res.MAX_CUSTOM_COLUMNS
             look.button(mut v, t, "add", "+ Add column…", "", look.ButtonSpec { disabled: full, h: BTN_H }, .Bar { m: .DraftNew })
@@ -633,6 +640,8 @@ fn consent(s: State, c: front.Ctx, p: tags.TagCheckPlan, t: look.Theme, mut v: u
 /// Where to save the table: the window system has no save panel here, so it asks before it replaces a file.
 fn save_box(b: SaveBox, t: look.Theme, mut v: ui.View<Msg>) {
     look.dialog(mut v, t, "save", "Export to CSV", 460.0, .Bar { m: .SaveShut }) { mut v =>
+        // The field shows the end of a long path: here is the folder.
+        look.folded(mut v, "place", "In ${std.path.parent(b.path.value.trim()) ?? "/"}", 418.0, 16.0, look.ink(look.SM, look.REGULAR, t.muted))
         look.input(mut v, t, "path", "Path of the file", b.path, .Fill, 30.0, { move change => .Bar { m: .SaveType { change: move change } } })
         v.on_key(.Enter, ui.Mods {}, .Bar { m: .SaveGo })
         v.on_key(.Escape, ui.Mods {}, .Bar { m: .SaveShut })

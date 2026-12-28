@@ -343,7 +343,8 @@ The desktop app, everywhere:
 - The position of the window is not remembered (its size is), and the app quits when its last window closes.
 - A clicked `nauvi://` link does not reach it: Blood's windows do not get the system's "open this address" event. `nauvi-desktop nauvi://...` and `nauvi show` work.
 - It has a settings folder, a socket, a log and a cache of its own (`com.nauvi.blood`), so it does not see what was set in the original. `nauvi mcp` reads both settings files, the original's only to obey a read-only or protected mode set there.
-- "Update" opens the release page; it does not install by itself.
+- It says that it is the port: the title of its windows ends with "nauvi (Blood)", About and the diagnostics say "the port to Blood", and Report a bug opens an issue in this repository.
+- The update note tells of releases of the original, and opens their page; it does not install anything.
 - News from the cluster shows up to 1 second late, and a job that another window started is told after 2 seconds.
 - Scrollbars lie over the content; selects are drawn, not the system's; number fields have no arrows; text areas have no resize handle; the Menu key does nothing (Shift+F10 does).
 - Nothing blurs behind a dialog, buttons do not shrink when pressed, and the calm water of an empty list is there at once instead of drawing in the first time.
@@ -351,12 +352,12 @@ The desktop app, everywhere:
 
 The desktop app, by part:
 
-- YAML editor: no dragging of selected text, no selection in the comparison of two versions, Ctrl+arrow moves by word, Chinese and Japanese are always two columns wide, and a search has no look-behind, `\p{..}` or named groups.
-- Details: text cannot be selected in the panel (it can be copied with the buttons and menus); long values scroll sideways.
+- YAML editor: no dragging of selected text, no selection in the comparison of two versions, letters that join (Arabic) are drawn apart because each has a cell of its own, Ctrl+arrow moves by word, Chinese and Japanese are always two columns wide, and a search has no look-behind, `\p{..}` or named groups.
+- Details: a name too long for two lines is cut in the middle, whole in its tip. Text cannot be selected in the panel (it can be copied with the buttons and menus); long values scroll sideways.
 - Logs: a flood of lines waits at its source, so nothing is skipped and there is no "skipped" line; only the text colours of ANSI codes are shown.
 - Port-forwards: an address of this machine with letters outside ASCII is refused.
 - Tables: the stripe of a row stays at the left when it scrolls sideways; the dialogs for paths are the app's own; a file cannot be dropped into Create.
-- Small windows: the window does not get smaller than 760 x 480, and under 1,000 points the panel gives way to the table (bug 29 in `BUGS.md`). The header gives up words, never a button: "Also connected", the name of the app, part of the cluster's name, the words of the problem pill, those of the connection.
+- Small windows: the window does not get smaller than 760 x 480, and under 1,000 points an open panel covers the table until it is closed (bug 29 in `BUGS.md`). In a window under 640 points high the dock opens at most 40% high. The header gives up words, never a button: "Also connected", the name of the app, part of the cluster's name, the words of the problem pill, those of the connection.
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
 - Windows and Linux: the app was only built and run on macOS on Apple silicon. The command line also builds for Linux on ARM (`scripts/linux.sh`); a dozen commands gave the same output there. Windows was not tried.

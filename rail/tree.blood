@@ -216,11 +216,10 @@ fn note(mut v: ui.View<Msg>, key: str, s: str, w: f32, ink: ui.Color) {
 /// Why the last attempt failed, which one comes next, and a button for now.
 fn connecting(mut v: ui.View<Msg>, t: look.Theme, id: str, trouble: str, server: str, w: f32, stopped: bool) {
     let at = trouble.find(" ") ?? 0
-    let failed = std.num.parse_u64(trouble[..at]) ?? 0
     v.col("trouble", ui.Box { h: .Hug, align: .Start, gap: 2.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 6.0 } }) { mut v =>
         bits.code_text(mut v, "why", front.connect_reason(trouble[at..].trim(), server), w - 16.0, look.SM, t.error_text, 17.0, false)
         look.tip(mut v, base.multi_line(trouble[at..].trim()))
-        v.text("next", if stopped { front.RETRY_STOPPED } else { "Retrying (attempt ${failed + 1})…" }, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        v.text("next", if stopped { front.RETRY_STOPPED } else { front.next_try(trouble) }, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
         v.describe_live_polite()
         gap(mut v, "g3", 2.0)
         look.button(mut v, t, "now", "Retry now", "Retry now", look.ButtonSpec {}, .RetryNode { id: id.clone() })
