@@ -1,0 +1,65 @@
+# The YAML editor: typing, indents, undo, search and replace, comments, lines moved.
+# On the kind cluster, after `kubectl apply -f play/panel.yaml` (delete the namespace nbp-panel afterwards):
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/code.txt nauvi://CONTEXT/core/v1/ConfigMap/nbp-panel/settings
+size 1280 900
+quiet
+wait 800
+quiet
+
+tap root/page/main/panel/body/part/panel/panel/top/tabs/YAML
+quiet
+wait 500
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/pane/code/ed/text
+quiet
+# Enter after a key that opens a block indents the next line; the next one keeps the indent.
+key cmd+down
+quiet
+text extra:
+quiet
+key enter
+quiet
+text block:
+quiet
+key enter
+quiet
+text x: 1
+quiet
+key enter
+quiet
+text y: 2
+quiet
+shot target/play/code-01-indent.png
+key cmd+/
+quiet
+shot target/play/code-02-comment.png
+key cmd+/
+quiet
+key opt+up
+quiet
+shot target/play/code-03-line-up.png
+key shift+tab
+quiet
+shot target/play/code-04-dedent.png
+key cmd+z
+key cmd+z
+key cmd+z
+quiet
+shot target/play/code-05-undo.png
+key cmd+shift+z
+quiet
+shot target/play/code-06-redo.png
+# Search: the matches, the next one, replace them all.
+key cmd+f
+quiet
+text a
+quiet
+key enter
+key enter
+quiet
+shot target/play/code-07-search.png
+key escape
+quiet
+key cmd+a
+quiet
+shot target/play/code-08-all.png

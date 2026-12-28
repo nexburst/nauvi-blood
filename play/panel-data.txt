@@ -1,0 +1,55 @@
+# The keys of a Secret: reveal, edit, add, remove, and nothing saved.
+# On the kind cluster, after `kubectl apply -f play/panel.yaml` (delete the namespace nbp-panel afterwards):
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/panel-data.txt nauvi://CONTEXT/core/v1/Secret/nbp-panel/db-creds
+size 1280 1200
+quiet
+wait 800
+quiet
+
+shot target/play/panel-data-01-hidden.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/key-password/row/tools/reveal
+quiet
+wait 500
+quiet
+shot target/play/panel-data-02-revealed.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/key-password/row/tools/hide
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/key-password/row/tools/edit
+quiet
+wait 500
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/key-password/box/code/ed/text
+quiet
+key cmd+a
+quiet
+text changed
+quiet
+shot target/play/panel-data-03-edited.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/key-user/row/tools/remove
+quiet
+shot target/play/panel-data-04-removed.png
+# A name that is taken.
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/add-key/b
+quiet
+text tls
+quiet
+shot target/play/panel-data-05-add-taken.png
+# The YAML tab and back: the edits stay, the values do not.
+tap root/page/main/panel/body/part/panel/panel/top/tabs/YAML
+quiet
+wait 500
+quiet
+shot target/play/panel-data-06-yaml-locked.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/head/reveal
+quiet
+wait 500
+quiet
+shot target/play/panel-data-07-yaml-revealed.png
+tap root/page/main/panel/body/part/panel/panel/top/tabs/Overview
+quiet
+wait 500
+quiet
+shot target/play/panel-data-08-edits-kept.png
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/overview/data/save/discard
+quiet
+shot target/play/panel-data-09-discarded.png

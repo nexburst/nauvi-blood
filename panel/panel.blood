@@ -281,7 +281,7 @@ fn happened(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job
             let all = s.menu(c)
             if i < all.len() && s.denied(all[i], c).is_empty() { s.more = false; act(mut s, all[i].act, c, mut out) }
         }
-        .Shut => s.more = false
+        .Shut => { s.more = false; out.focus = .Some(more_id()) }
         .Fold { key } => if s.unfolded.contains(key) { let _ = s.unfolded.remove(key) } else { let _ = s.unfolded.insert(move key) }
         .Open { t } => out.want(.Open { target: move t, tab: "" })
         .View { id } => out.want(.Go { view: move id })
@@ -483,7 +483,7 @@ pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: front
     match k {
         .Escape => {
             if s.asked.is_some() { s.asked = .None; return true }
-            if s.more { s.more = false; return true }
+            if s.more { s.more = false; out.focus = .Some(more_id()); return true }
             false
         }
         .DetailTab => {
