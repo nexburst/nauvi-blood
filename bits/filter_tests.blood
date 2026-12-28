@@ -1,0 +1,80 @@
+namespace bits
+
+const FULL: str = "redis-cache-7d9f8b6c5-burst-x2k4p"
+const SHOWN: str = "redis-c…x2k4p"
+
+fn hit(text: str, regex: bool, case: bool, hay: str) -> bool { Filter.read(text, regex, case).hit(hay) }
+
+test "plain text is trimmed and takes any case, ! turns it around" {
+    for (text, case, hay, want) in [
+        ("  WEB ", false, "web-1", true), ("   ", false, "x", true), ("", false, "x", true)
+        (" Web", true, "web-1", false), (" Web", true, "Web-1", true), ("web-.", false, "web-1", false)
+        ("!Completed", false, "job-completed-1", false), ("!Completed", false, "web-1", true), ("!", false, "web", true)
+    ] { assert hit(text, false, case, hay) == want }
+}
+
+test "a cut cell is marked when only its hidden part matches" {
+    for (text, regex, case, want) in [
+        ("burst", false, false, true), ("BURST", false, false, true), ("redis", false, false, false), ("nginx", false, false, false)
+        ("BURST", false, true, false), ("!burst", false, false, false), ("burst", true, false, false), ("", false, false, false)
+    ] { assert Filter.read(text, regex, case).cut_hit(FULL, SHOWN) == want }
+}
+
+test "a wrong regular expression says why and the last good filter stays" {
+    for (s, why) in [("web-(", "missing )"), ("a)", "unmatched parentheses"), ("[a", "missing terminating ] for character class"), ("*a", "nothing to repeat"), ("a++", "nothing to repeat"), ("a\\", "\\ at end of pattern"), ("a+?(?:b)[*+]", "it cannot be read")] { assert regex_wrong(s) == why }
+    let b = FilterBox {}
+    assert b.set(front.Ctx { search: "^web", regex: true })
+    assert !b.set(front.Ctx { search: "^web-(", regex: true })
+    assert b.error == "Invalid regex: missing )"
+    assert b.now is .Regex { .. }
+    assert b.set(front.Ctx { search: "(" })
+    assert b.error == ""
+}
+
+fn plain(text: str) -> desk.SavedSearch { desk.SavedSearch { text: text.clone(), regex: false, match_case: false } }
+fn re(text: str) -> desk.SavedSearch { desk.SavedSearch { text: text.clone(), regex: true, match_case: false } }
+fn texts(l: Vec<desk.SavedSearch>) -> str { base.join(l.map({ s => s.text.clone() }), " ") }
+
+test "searches are kept: the newest first, once, ten of them" {
+    assert kept_search(plain("  web ")) == .Some(plain("web"))
+    assert kept_search(re("web- ")) == .Some(re("web- "))
+    for s in ["", "   "] { assert kept_search(plain(s)).is_none() && kept_search(re(s)).is_none() }
+    let long = ""
+    for _ in 0..200 { long.push("x") }
+    assert kept_search(plain(long)).is_some()
+    long.push("x")
+    assert kept_search(plain(long)).is_none()
+    let h = desk.SearchHistory {}
+    for s in ["web", "db", " web "] { h = remember_search(h, plain(s)) ?? h.clone() }
+    assert texts(h.recent) == "web db"
+    assert remember_search(h, plain("web")).is_none()
+    assert remember_search(h, plain("")).is_none()
+    for i in 0..20 { h = remember_search(h, plain("q$i")) ?? h.clone() }
+    assert h.recent.len() == 10 && h.recent[0].text == "q19"
+}
+
+test "searches are starred in their order, and forgotten ones keep their star" {
+    let h = desk.SearchHistory {}
+    h = toggle_star(h, re("^web-")) ?? h.clone()
+    h = toggle_star(h, plain("db")) ?? h.clone()
+    assert texts(h.starred) == "^web- db"
+    assert is_starred(h, re("^web-")) && !is_starred(h, plain("^web-"))
+    h = toggle_star(h, re("^web-")) ?? h.clone()
+    assert texts(h.starred) == "db"
+    assert toggle_star(h, plain(" ")).is_none()
+    for i in 0..60 { h = toggle_star(h, plain("s$i")) ?? h.clone() }
+    assert h.starred.len() == 50
+    let f = desk.SearchHistory { recent: [plain("db"), plain("web")], starred: [plain("web")] }
+    f = forget_search(f, plain("web"))
+    assert texts(f.recent) == "db" && texts(f.starred) == "web"
+}
+
+test "suggestions: starred first, then recent ones with the text, not the one in the box" {
+    let h = desk.SearchHistory {}
+    for s in ["web-1", "db", "Web-2", "cache"] { h = remember_search(h, plain(s)) ?? h.clone() }
+    h = toggle_star(h, plain("db")) ?? h.clone()
+    h = toggle_star(h, re("^web")) ?? h.clone()
+    for (now, want) in [("", "*db */^web/ cache Web-2 web-1"), (" WEB ", "*/^web/ Web-2 web-1"), ("web-1", ""), ("nothing", "")] {
+        assert base.join(suggestions(h, plain(now)).map({ s => { let (x, star) = s; "${if star { "*" } else { "" }}${search_label(x)}" } }), " ") == want
+    }
+}
