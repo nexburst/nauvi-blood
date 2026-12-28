@@ -173,6 +173,8 @@ pub enum LogMsg {
     HideSaved { n: u64 }
     // The toolbar.
     Filter { change: ui.FieldChange }
+    FilterNone
+    ExcludeNone
     Exclude { change: ui.FieldChange }
     Jump { change: ui.FieldChange }
     Typed { n: u64 }
@@ -500,6 +502,8 @@ pub fn on_log(mut l: Log, move m: LogMsg, c: front.Ctx, mut out: front.Out<LogMs
         .NotSaved { why } => l.say("Could not save logs: $why", .Bad, mut out)
         .HideSaved { n } => if n == l.saves { l.saved = "" }
         .Filter { change } => { let _ = l.filter.apply_change(change); l.typing(mut out) }
+        .FilterNone => { l.filter = ui.TextField {}; l.apply(false, mut out) }
+        .ExcludeNone => { l.exclude = ui.TextField {}; l.apply(false, mut out) }
         .Exclude { change } => { let _ = l.exclude.apply_change(change); l.typing(mut out) }
         .Jump { change } => { let _ = l.jump.apply_change(change) }
         .Typed { n } => if n == l.typed { l.apply(false, mut out) }

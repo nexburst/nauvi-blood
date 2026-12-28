@@ -306,11 +306,12 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
         app.wins[w].cursor = cursor
         let _ = r.with_window(id, { mut win => { let _ = win.set_cursor(cursor) } })
     }
-    // The words of a tip can change under the pointer: a button that says what the next click does.
-    if on_it == app.wins[w].tip.id && (on_it.is_none() || text == app.wins[w].tip.text) { return }
+    // A button can change its words or its place under the pointer: "Maximize dock" becomes "Restore dock" at the top.
+    let there = at ?? NOWHERE
+    if on_it == app.wins[w].tip.id && (on_it.is_none() || text == app.wins[w].tip.text && there == app.wins[w].tip.at) { return }
     let next = if text.is_empty() || cursor != .Default { ui.Id.none() } else { on_it }
-    if next == app.wins[w].tip.id && text == app.wins[w].tip.text { return }
-    let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: at ?? NOWHERE, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
+    if next == app.wins[w].tip.id && (next.is_none() || text == app.wins[w].tip.text && there == app.wins[w].tip.at) { return }
+    let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: there, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
 }
 
 /// Whether Enter and Space are for the node with the keyboard: a field, or a button reached with the keyboard. The rows of a table take

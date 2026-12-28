@@ -39,7 +39,7 @@ wait 100
 wheel 640 700 100000
 wait 200
 shot target/play/dock-logs-02-colours.png
-tap root/page/part/dock/frame/inner/body1/in/bar/one/filter
+tap root/page/part/dock/frame/inner/body1/in/bar/one/search/filter
 wait 100
 text item/5
 wait 500
@@ -80,7 +80,7 @@ shot target/play/dock-logs-05-flood.png
 wheel 640 700 10000000
 wait 200
 shot target/play/dock-logs-06-first.png
-tap root/page/part/dock/frame/inner/body2/in/bar/one/filter
+tap root/page/part/dock/frame/inner/body2/in/bar/one/search/filter
 wait 100
 text line 99999
 wait 700

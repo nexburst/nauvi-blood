@@ -111,9 +111,12 @@ fn Log.left(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, w: f32) {
         }
     }
     let wide = std.num.min(std.num.max(w * 0.24, 140.0f32), 360.0f32)
-    field(mut v, t, "filter", if l.highlight { "Find in logs…" } else { "Filter logs…" }, "Enter: next match, Shift+Enter: previous", l.filter, wide, !l.error.is_empty(), { move change => .Filter { change: move change } })
-    v.on_key(.Enter, ui.Mods {}, .Step { ahead: true })
-    v.on_key(.Enter, ui.Mods { shift: true }, .Step { ahead: false })
+    v.stack("search", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        field(mut v, t, "filter", if l.highlight { "Find in logs…" } else { "Filter logs…" }, "Enter: next match, Shift+Enter: previous", l.filter, wide, !l.error.is_empty(), { move change => .Filter { change: move change } })
+        v.on_key(.Enter, ui.Mods {}, .Step { ahead: true })
+        v.on_key(.Enter, ui.Mods { shift: true }, .Step { ahead: false })
+        if !l.filter.value.is_empty() { look.search_clear(mut v, t, 22.0, .FilterNone) }
+    }
     btn(mut v, t, "case", "Aa", "Match case", Btn { on: l.case, h: 21.0 }, .Case)
     v.describe_switch(l.case)
     btn(mut v, t, "regex", ".*", "Regular expression", Btn { on: l.regex, h: 21.0, mono: true }, .Regex)
@@ -284,14 +287,7 @@ pub fn Log.menus(l: Log, n: u64, c: front.Ctx, mut v: ui.View<LogMsg>) {
         let all = l.choices(p)
         let items: Vec<look.Item> = []
         for i in 0..all.len() { items.push(look.Item { label: all[i].clone(), checked: i == now }) }
-        look.menu(mut v, c.theme, "pick", at, ui.Size { w: c.w, h: c.h }, items, .Some(l.lit), .Shut, { i => .Choose { i } })
-        // Over the menu, or it would keep them.
-        v.stack("keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
-            v.key(.Down, ui.Mods {}, .Lit { down: true })
-            v.key(.Up, ui.Mods {}, .Lit { down: false })
-            v.key(.Enter, ui.Mods {}, .Choose { i: l.lit })
-            v.key(.Space, ui.Mods {}, .Choose { i: l.lit })
-        }
+        look.menu_keyed(mut v, c.theme, "pick", at, ui.Size { w: c.w, h: c.h }, items, l.lit, .Shut, { i => .Choose { i } }, { by => .Lit { down: by > 0 } })
     }
 }
 
@@ -331,7 +327,10 @@ fn Log.options_menu(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, at: look.Spot)
                     tick(mut v, t, "timestamps", "Timestamps", "Show each line's time, as Kubernetes recorded it (needed to jump to a time)", l.timestamps, .Timestamps)
                     tick(mut v, t, "wrap", "Wrap", "Wrap long lines instead of scrolling sideways", l.wrap, .Wrap)
                 }
-                option_row(mut v, t, "exclude", "Exclude", 22.0) { mut v => field(mut v, t, "text", "Exclude…", "Hide the lines that match (like grep -v); uses the Aa and .* toggles", l.exclude, 210.0, !l.except_error.is_empty(), { move change => .Exclude { change: move change } }) }
+                option_row(mut v, t, "exclude", "Exclude", 22.0) { mut v => v.stack("search", ui.Box { w: .Fixed { pt: 210.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+                    field(mut v, t, "text", "Exclude…", "Hide the lines that match (like grep -v); uses the Aa and .* toggles", l.exclude, 210.0, !l.except_error.is_empty(), { move change => .Exclude { change: move change } })
+                    if !l.exclude.value.is_empty() { look.search_clear(mut v, t, 22.0, .ExcludeNone) }
+                } }
                 option_row(mut v, t, "level", "Level", 19.0) { mut v => tick(mut v, t, "warn", "Level ≥ warn", "Only the lines whose level (in JSON or logfmt) is warn, error or fatal; hides plain lines", l.warn_only, .WarnOnly) }
                 option_row(mut v, t, "around", "Context", 24.0) { mut v => l.choice(mut v, t, "lines", if l.highlight { "Context lines are for filtering: Highlight keeps every line" } else { "Lines of context before and after each match (like grep -C)" }, .Around, l.highlight) }
                 option_row(mut v, t, "jump", "Jump", 22.0) { mut v =>

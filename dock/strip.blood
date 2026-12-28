@@ -9,11 +9,18 @@ fn frame_id() -> ui.Id { front.root().child("page").child("part").child("dock").
 
 pub fn pane_id(n: u64) -> ui.Id { frame_id().child("inner").child("body$n").child("in").child("lines") }
 
+fn bar_id(n: u64) -> ui.Id { frame_id().child("inner").child("body$n").child("in").child("bar") }
+fn box_id(n: u64) -> ui.Id { front.root().child("part").child("dock").child("menus$n").child("options").child("place").child("box") }
+
 /// What opens the menus of a log: in its toolbar, which may have two rows, and in the options.
 fn menu_ids(n: u64) -> Vec<ui.Id> {
-    let bar = frame_id().child("inner").child("body$n").child("in").child("bar")
-    let box = front.root().child("part").child("dock").child("menus$n").child("options").child("place").child("box")
+    let (bar, box) = (bar_id(n), box_id(n))
     [bar.child("one").child("pod"), bar.child("one").child("container"), box.child("show").child("tail"), box.child("show").child("since"), box.child("around").child("lines"), bar.child("one").child("options"), bar.child("two").child("options")]
+}
+
+/// The search of a log, or the lines to leave out in its options.
+fn search_id(n: u64, except: bool) -> ui.Id {
+    if except { box_id(n).child("exclude").child("search").child("text") } else { bar_id(n).child("one").child("search").child("filter") }
 }
 
 /// What opened a menu; `None`: the options.

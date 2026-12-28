@@ -101,8 +101,12 @@ fn on_debug(mut s: State, move m: DebugMsg, mut out: front.Out<Msg, Job>) {
             let all = b.choices(m.of)
             if i < all.len() { if m.of == .Container { b.target = all[i].clone() } else { b.image.set(all[i]) } }
             b.menu = .None
+            out.focus = .Some(pick_id(m.of))
         }
-        .Shut => b.menu = .None
+        .Shut => if b.menu is .Some(m) {
+            b.menu = .None
+            out.focus = .Some(pick_id(m.of))
+        }
         .Go => {
             if !b.can_start() { return }
             let image = b.image.value.trim().clone()
@@ -128,7 +132,7 @@ fn draw_debug(b: DebugBox, c: front.Ctx, mut v: ui.View<Msg>) {
             v.row("pick", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
                 v.on_click(debug(.Menu { of: .Container }))
                 v.describe_click_label("Target container")
-                pick_keys(b, .Container, mut v)
+                if b.menu.is_none() { v.on_key(.Down, ui.Mods {}, debug(.Menu { of: .Container })) }
                 v.text("t", if b.target.is_empty() { "First container" } else { shown(b.target) }, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
                 look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
             }
@@ -143,7 +147,7 @@ fn draw_debug(b: DebugBox, c: front.Ctx, mut v: ui.View<Msg>) {
         v.col("image", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
             line(mut v, "label", "Image", look.BASE, t.text)
             field(mut v, t, "field", "Debug image", b.image, look.MONO, debug(if b.menu is .Some(m) { .Pick { i: m.lit } } else { .Go }), debug(if b.menu.is_some() { .Shut } else { .Close }), { move change => debug(.Image { change: move change }) })
-            pick_keys(b, .Image, mut v)
+            if b.menu.is_none() { v.on_key(.Down, ui.Mods {}, debug(.Menu { of: .Image })) }
             line(mut v, "hint", "It needs a shell. nicolaka/netshoot has network tools.", look.SM, t.muted)
         }
         gap(mut v, "g-image", 12.0)
@@ -154,17 +158,8 @@ fn draw_debug(b: DebugBox, c: front.Ctx, mut v: ui.View<Msg>) {
         let all = b.choices(m.of)
         let now = if m.of == .Container { b.target.clone() } else { b.image.value.clone() }
         let at = c.rect(pick_id(m.of)) ?? ui.Rect { x: c.w / 2.0, y: c.h / 2.0, w: 220.0, h: 0.0 }
-        look.menu(mut v, t, "choices", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, all.map({ x => look.Item { label: shown(x), checked: x == now } }), .Some(m.lit), debug(.Shut), { i => debug(.Pick { i }) })
+        look.menu_keyed(mut v, t, "choices", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, all.map({ x => look.Item { label: shown(x), checked: x == now } }), m.lit, debug(.Shut), { i => debug(.Pick { i }) }, { by => debug(.Step { by }) })
     }
-}
-
-fn pick_keys(b: DebugBox, of: Pick, mut v: ui.View<Msg>) {
-    let .Some(m) = b.menu else { v.on_key(.Down, ui.Mods {}, debug(.Menu { of })); return }
-    if m.of != of { return }
-    v.on_key(.Down, ui.Mods {}, debug(.Step { by: 1 }))
-    v.on_key(.Up, ui.Mods {}, debug(.Step { by: -1 }))
-    v.on_key(.Enter, ui.Mods {}, debug(.Pick { i: m.lit }))
-    v.on_key(.Escape, ui.Mods {}, debug(.Shut))
 }
 
 // ---- Node shells left behind ----

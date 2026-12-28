@@ -765,7 +765,10 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             w.news(d)
             w.tell(d, .Tick)
         }
-        .Hover { id, at, text } => if id == w.tip.id { w.tip.text = move text } else {
+        .Hover { id, at, text } => if id == w.tip.id {
+            w.tip.text = move text
+            w.tip.at = at
+        } else {
             let warm = w.tip.shown || w.c.now_ms - w.tip.since < 600
             w.tip = Tip { id, at, text: move text, shown: false, since: if w.tip.shown { w.c.now_ms } else { w.tip.since } }
             if !id.is_none() { w.out.after(if warm { 60 } else { 300 }, .TipDue { id }) }
