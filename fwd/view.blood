@@ -1,0 +1,187 @@
+/// Network → Port Forwards: the ones saved for this cluster, and the ones running in this window, with how they are. They outlive the
+/// view.
+namespace fwd
+
+const AWAY: str = "Running in another window: stop it there to start it here"
+const PAD: f32 = 16.0
+const CELL: f32 = 16.0
+
+/// One line of the table, in words.
+struct Line {
+    key: str
+    cluster: str
+    target: str
+    remote: str
+    tags: Vec<str> = []
+    ports: str
+    url: str
+    pod: str
+    status: str
+    tone: Tone
+    /// Of the buttons: a running one, a saved one, and that it may start.
+    runs: bool = false
+    saved: bool = false
+    may_start: bool = true
+    away: bool = false
+}
+
+@derive(Eq, Copy)
+enum Tone { Ok, Bad, Muted }
+
+fn run_line(r: Run) -> Line {
+    let bad = !r.status.last_error.is_empty()
+    Line { key: r.f.id.clone(), cluster: r.cluster.clone(), target: label(r.f.target), remote: r.f.remote.clone(), ports: ports(r), url: url_of(r.f.https, "${r.local}"), pod: r.status.pod.clone(), status: state_text(r.status), tone: if bad { .Bad } else { .Ok }, runs: true }
+}
+
+fn State.lines(s: State, c: front.Ctx) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for r in s.here(c) {
+        let l = if r.run is .Some(run) { run_line(run) } else if r.saved is .Some(f) {
+            let away = s.away.contains(f.id)
+            let error = s.bad.lookup(f.id) ?? ""
+            let starting = s.starting(f.id)
+            // One that starts holds its name already.
+            let (status, tone): (str, Tone) = if starting { ("Starting…", .Muted) } else if away { ("Running in another window", .Muted) } else if !error.is_empty() { (error, .Bad) } else { ("Stopped", .Muted) }
+            Line { key: f.id.clone(), cluster: c.cluster.clone(), target: label(f.target), remote: f.remote.clone(), ports: saved_ports(f), url: planned_url(f), pod: "", status, tone, may_start: !away && !starting, away: away && !starting }
+        } else { continue }
+        if r.saved is .Some(f) {
+            l.saved = true
+            if f.https { l.tags.push("https") }
+            if f.auto_start { l.tags.push("auto-start") }
+        }
+        out.push(l)
+    }
+    for r in s.others(c) { out.push(run_line(r)) }
+    out
+}
+
+/// The widths of columns in `w`: what each would like, stretched to fill it, or squeezed towards the least each can do with.
+fn widths(least: Vec<f32>, most: Vec<f32>, w: f32) -> Vec<f32> {
+    let (a, b) = (0.0f32, 0.0f32)
+    for x in least { a += x }
+    for x in most { b += x }
+    let out: Vec<f32> = []
+    for i in 0..most.len() { out.push(if b <= w { most[i] * w / b } else if a >= w { least[i] } else { least[i] + (most[i] - least[i]) * (w - a) / (b - a) }) }
+    out
+}
+
+const PLAIN: ui.Font = ui.Font.sized(look.BASE, look.REGULAR)
+
+fn buttons_of(l: Line) -> Vec<str> {
+    let out: Vec<str> = if l.runs { ["Open", "Copy", "Stop"] } else { ["Start"] }
+    if l.saved { out.push("Edit"); out.push("Delete") }
+    out
+}
+
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = c.room.w - 2.0 * PAD
+    v.scroll("forwards", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(PAD, 12.0), ..ui.Style.plain() }) }) { mut v =>
+        v.row("lead", ui.Box { h: .Hug, align: .Baseline, gap: 16.0 }) { mut v =>
+            v.text("title", "Port forwards", v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+            v.describe_heading()
+            v.text_box("note", "Forwards are saved per cluster. Each keeps running $STOPS.", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            look.tip(mut v, "Closing panels, leaving this view or showing another cluster leaves them running (they are listed here with their cluster). A stopped forward stays saved; it starts again when the app connects to its cluster only if you check Start automatically.")
+        }
+        gap(mut v, "g-lead", 12.0)
+        let lines = s.lines(c)
+        if lines.is_empty() { empty(t, mut v) } else { table(lines, c, w, mut v) }
+    }
+}
+
+fn empty(t: look.Theme, mut v: ui.View<Msg>) {
+    v.row("empty", ui.Box { h: .Hug, align: .Center, gap: 14.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        bits.water(mut v, t, .Lighthouse)
+        v.text_box("t", "No port-forwards. Start one from a pod, Service or workload: right-click it and pick Port forward…, or use the Forward buttons in its details.", .Fixed { pt: 520.0 }, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.muted)))
+    }
+}
+
+fn table(lines: Vec<Line>, c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let named = lines.any({ l => l.cluster != c.cluster })
+    let code = ui.Font.sized(look.SM, look.MONO)
+    let head = ui.Font.sized(look.SM, look.MEDIUM)
+    // Cluster, target, ports, URL, pod, status, buttons.
+    let names = ["Cluster", "Target", "Ports", "Local URL", "Pod", "Status", ""]
+    let most: Vec<f32> = names[..].to_vec().map({ n => v.measure_text(n, head) + CELL })
+    let least = most.clone()
+    for l in lines {
+        let presses: f32 = CELL - 8.0
+        for b in buttons_of(l) { presses += v.measure_text(b, ui.Font.sized(look.SM, look.REGULAR)) + 22.0 + 8.0 }
+        let tags: f32 = CELL
+        for x in l.tags { tags += v.measure_text(x, ui.Font.sized(look.XS, look.MONO)) + 18.0 }
+        let want: [f32; 7] = [
+            std.num.min(v.measure_text(c.label(l.cluster), PLAIN) + CELL + 14.0, 160.0f32)
+            std.num.min(std.num.max(v.measure_text(l.target, code) + CELL, tags), 280.0f32)
+            v.measure_text(l.ports, code) + CELL
+            v.measure_text(if l.url.is_empty() { "—" } else { l.url }, code) + CELL
+            v.measure_text(if l.pod.is_empty() { "—" } else { l.pod }, code) + CELL
+            std.num.max(v.measure_text(l.status, PLAIN) + CELL, 160.0f32)
+            presses
+        ]
+        for i in 0..7 { most[i] = std.num.max(most[i], want[i]) }
+        least[0] = most[0]
+        least[1] = std.num.min(most[1], 110.0f32)
+        least[2] = most[2]
+        least[3] = most[3]
+        least[4] = std.num.min(most[4], 70.0f32)
+        least[5] = 120.0
+        least[6] = most[6]
+    }
+    if !named { most[0] = 0.0; least[0] = 0.0 }
+    let cols = widths(least, most, w)
+    v.row("head", ui.Box { h: .Fixed { pt: 26.5 }, align: .Center }) { mut v =>
+        let first: u64 = if named { 0 } else { 1 }
+        for i in first..6 { v.row_ix(i, ui.Box { w: .Fixed { pt: cols[i] }, h: .Hug, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", names[i], v.style(look.ink(look.SM, look.MEDIUM, t.muted))) } }
+    }
+    look.rule(mut v, "rule", t.border, true)
+    for l in lines {
+        v.col("row-${l.key}", ui.Box { h: .Hug }) { mut v =>
+            v.row("cells", ui.Box { h: .Hug, align: .Center }) { mut v => cells(l, cols, named, c, mut v) }
+            look.rule(mut v, "rule", t.border, true)
+        }
+    }
+}
+
+fn cell(mut v: ui.View<Msg>, key: str, w: f32, body: (mut ui.View<Msg>) -> ()) { v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.xy(8.0, 6.0) }, body) }
+
+fn cells(l: Line, cols: Vec<f32>, named: bool, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let code = mono(t.text, look.SM)
+    if named { cell(mut v, "cluster", cols[0]) { mut v => bits.cluster_label(c, mut v, "c", l.cluster, "", look.ink(look.BASE, look.REGULAR, t.text)) } }
+    cell(mut v, "target", cols[1]) { mut v =>
+        v.text_box("t", look.fold(mut v, l.target, cols[1] - CELL, code.font), .Fill, .Hug, v.style(code))
+        if !l.tags.is_empty() {
+            gap(mut v, "g", 3.0)
+            v.row("tags", ui.Box { h: .Hug, gap: 6.0 }) { mut v => for x in l.tags {
+                v.row(x, ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 3.0, pad: ui.Insets.xy(6.0, 1.0), ..ui.Style.plain() }) }) { mut v => v.text("t", x, v.style(mono(t.muted, look.XS))) }
+            } }
+        }
+    }
+    cell(mut v, "ports", cols[2]) { mut v => v.text("t", l.ports, v.style(code)) }
+    cell(mut v, "url", cols[3]) { mut v => v.text("t", if l.url.is_empty() { "—" } else { l.url }, v.style(code)) }
+    cell(mut v, "pod", cols[4]) { mut v => v.text_box("t", if l.pod.is_empty() { "—" } else { look.fold(mut v, l.pod, cols[4] - CELL, code.font) }, .Fill, .Hug, v.style(code)) }
+    cell(mut v, "status", cols[5]) { mut v =>
+        let ink = match l.tone { .Ok => t.green, .Bad => t.error_text, .Muted => t.muted }
+        v.text_box("t", look.fold(mut v, l.status, cols[5] - CELL, PLAIN), .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, ink)))
+    }
+    v.row("acts", ui.Box { w: .Fixed { pt: cols[6] }, h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        let plain = look.ButtonSpec { h: 24.0 }
+        let id = l.key.clone()
+        if l.runs {
+            look.button(mut v, t, "open", "Open", "Open ${l.url} in the browser", plain, .Want { w: .Browse { url: l.url.clone() } })
+            look.button(mut v, t, "copy", "Copy", "Copy ${l.url}", plain, .Want { w: .Copy { text: l.url.clone(), what: l.url.clone() } })
+            look.button(mut v, t, "stop", "Stop", if l.cluster == c.cluster { "Stop ${l.url}" } else { "Stop ${l.url} on ${c.label(l.cluster)}" }, plain, .Stop { id: id.clone() })
+        } else {
+            look.button(mut v, t, "start", "Start", "Start ${l.name()}", look.ButtonSpec { kind: .Accent, disabled: !l.may_start, h: 24.0 }, .Start { id: id.clone() })
+            if l.away { look.tip(mut v, AWAY) }
+        }
+        if l.saved {
+            look.button(mut v, t, "edit", "Edit", "Edit ${l.name()}", plain, .Edit { id: id.clone() })
+            look.button(mut v, t, "delete", "Delete", "Delete ${l.name()}", plain, .Delete { id })
+        }
+    }
+}
+
+/// `svc/demo/api:80`.
+fn Line.name(l: Line) -> str { "${l.target}:${l.remote}" }

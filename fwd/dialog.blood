@@ -1,0 +1,207 @@
+/// The dialog of a port-forward: which port, which one here, and how to open it.
+namespace fwd
+
+fn field_id(row: str, key: str) -> ui.Id { front.root().child("fwd").child("forward").child("place").child("dialog").child(row).child(key) }
+
+/// `f` without an id is a new one.
+fn State.open(mut s: State, f: desk.SavedForward, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.seq += 1
+    let b = Dialog {
+        seq: s.seq, target: f.target.clone(), edit: f.id.clone(), restart: s.runs.any({ r => r.f.id == f.id })
+        https: f.https, browser: f.open_in_browser, auto: f.auto_start
+    }
+    b.remote.set(f.remote)
+    b.local.set(f.local_port)
+    b.follow(c)
+    if f.target.kind == .Service { out.run(.Ports { seq: s.seq, ns: f.target.r#namespace.clone(), name: f.target.name.clone() }) }
+    s.dialog = .Some(b)
+    out.focus = .Some(field_id("remote", "field"))
+    out.want(.Watch { part: "fwd", ids: [field_id("remote", "pick")] })
+}
+
+fn State.shut(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.dialog.is_none() { return }
+    s.dialog = .None
+    out.want(.Watch { part: "fwd", ids: [] })
+    out.focus = .Some(ui.Id.none())
+}
+
+/// The Service port that is typed or chosen.
+fn Dialog.port(b: Dialog) -> Option<u64> { b.ports.find_index({ p => "${p.port}" == b.remote.value.trim() }) }
+
+fn Dialog.port_name(b: Dialog) -> str { if b.port() is .Some(i) { b.ports[i].name.clone() } else { "" } }
+
+/// The ports are chosen from a list; one that is typed and not in it stays a field.
+fn Dialog.listed(b: Dialog) -> bool { b.port().is_some() }
+
+/// "Open in browser" of a new one follows the port until the user sets it.
+fn Dialog.follow(mut b: Dialog, c: front.Ctx) { if b.edit.is_empty() && !b.touched { b.browser = opens_browser(c.memory, b.remote.value, b.port_name()) } }
+
+fn State.on_dialog(mut s: State, m: DialogMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(b) = s.dialog.clone() else { return }
+    match m {
+        .Close => { s.shut(mut out); return }
+        .Remote { change } => { let _ = b.remote.apply_change(change); b.follow(c) }
+        .Local { change } => { let _ = b.local.apply_change(change) }
+        .Https => b.https = !b.https
+        .Browser => { b.browser = !b.browser; b.touched = true }
+        .Auto => b.auto = !b.auto
+        .Menu => b.menu = if b.menu.is_some() { .None } else { b.port() }
+        .Step { by } => if b.menu is .Some(i) {
+            let to = i.to_i64() + by
+            if to >= 0 && to < b.ports.len().to_i64() { b.menu = .Some(to.to_u64()) }
+        }
+        .Pick { i } => {
+            if i < b.ports.len() { b.remote.set("${b.ports[i].port}") }
+            b.menu = .None
+            b.follow(c)
+        }
+        .Shut => b.menu = .None
+        .Go => {
+            if b.busy { return }
+            match move (try b.read()) {
+                .Ok(f) => {
+                    b.busy = true
+                    b.error = ""
+                    out.run(.Keep { f, then: .Dialog { seq: b.seq } })
+                }
+                .Err(e) => b.error = e.message()
+            }
+        }
+    }
+    s.dialog = .Some(b)
+}
+
+fn Dialog.read(b: Dialog) -> desk.SavedForward fails { kube.Error } {
+    desk.SavedForward {
+        id: b.edit.clone(), target: b.target.clone(), remote: parse_remote(b.remote.value)?, local_port: parse_local(b.local.value)?
+        https: b.https, open_in_browser: b.browser, auto_start: b.auto
+    }
+}
+
+/// It is saved: now it starts, unless it was stopped when its edit began.
+fn State.saved(mut s: State, f: desk.SavedForward, seq: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    // Closed meanwhile: the user changed their mind about a new one, not about an edit.
+    let .Some(b) = s.dialog.clone() else { s.launch(f, c.cluster, .Quick { made: true }, mut out); return }
+    if b.seq != seq { return }
+    // Only a choice the user made is remembered, not a default they left.
+    if b.touched { out.want(.Remember { key: open_key(looks_like_web(f.remote, b.port_name())), value: "${f.open_in_browser}" }) }
+    if b.edit.is_empty() || b.restart {
+        s.launch(f, c.cluster, .Dialog { made: b.edit.is_empty(), seq }, mut out)
+        return
+    }
+    out.want(.Notice { level: .Success, text: "Saved the port-forward to ${label(f.target)}:${f.remote}", actions: [] })
+    s.shut(mut out)
+}
+
+fn send(move m: DialogMsg) -> Msg { .Dialog { m } }
+
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.rect(key, ui.Box { h: .Fixed { pt: h } }) }
+
+fn said(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(look.ink(size, look.REGULAR, color))) }
+
+fn mono(color: ui.Color, size: f32) -> ui.Style { ui.Style { font: ui.Font { line_height: size + 2.0, trim_line_height: false, ..ui.Font.sized(size, look.MONO) }, color: .Some(color) } }
+
+fn text_field(mut v: ui.View<Msg>, t: look.Theme, name: str, hint: str, f: ui.TextField, change: (move ui.FieldChange) -> Msg) {
+    look.input(mut v, t, "field", hint, f, .Fill, 29.0, change)
+    v.describe_pane_title(name)
+    v.on_key(.Enter, ui.Mods {}, send(.Go))
+    v.on_key(.Escape, ui.Mods {}, send(.Close))
+}
+
+/// A box with what it says beside it: a click on either sets it.
+fn tick(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, words: str, more: str, on: bool, m: DialogMsg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 19.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        look.check(mut v, t, "box", name, on, false, send(m.clone()))
+        v.row("words", ui.Box { h: .Hug, align: .Baseline, gap: 4.0 }) { mut v =>
+            v.on_click(send(m.clone()))
+            v.decorative()
+            v.text("t", words, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            if !more.is_empty() { v.text("more", more, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+        }
+    }
+    gap(mut v, "g-$key", 8.0)
+}
+
+fn port_words(p: shell.ServicePortInfo) -> str { "${p.port}${if p.name.is_empty() { "" } else { "/${p.name}" }} → ${p.target_port}" }
+
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let .Some(b) = s.dialog else { return }
+    let t = c.theme
+    let close = send(if b.menu.is_some() { .Shut } else { .Close })
+    v.stack("forward", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if t.dark { 0.68 } else { 0.82 })), ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.xy(21.0, 19.0)
+                shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, clip_children: true, fade_enter: true, ..ui.Style.plain()
+            })
+            v.col("dialog", ui.Box { w: .Fixed { pt: std.num.min(420.0f32, c.w - 32.0) }, h: .Hug, style: st }) { mut v => body(b, t, mut v) }
+        }
+    }
+    if b.menu is .Some(lit) {
+        let at = c.rect(field_id("remote", "pick")) ?? ui.Rect { x: c.w / 2.0, y: c.h / 2.0, w: 220.0, h: 0.0 }
+        let now = b.port()
+        let items: Vec<look.Item> = []
+        for i in 0..b.ports.len() { items.push(look.Item { label: port_words(b.ports[i]), checked: now == .Some(i) }) }
+        look.menu(mut v, t, "ports", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, items, .Some(lit), send(.Shut), { i => send(.Pick { i }) })
+    }
+}
+
+fn body(b: Dialog, t: look.Theme, mut v: ui.View<Msg>) {
+    let title = if b.edit.is_empty() { "Port forward" } else { "Edit port forward" }
+    v.describe_dialog()
+    v.describe_pane_title(title)
+    v.text_box("title", title, .Fill, .Hug, v.style(look.ink(look.LG, look.BOLD, t.text)))
+    v.describe_heading()
+    gap(mut v, "g-title", 10.0)
+    let lead = mono(t.text, look.BASE)
+    v.text_box("lead", look.fold(mut v, label(b.target), 378.0, lead.font), .Fill, .Hug, v.style(lead))
+    gap(mut v, "g-lead", 12.0)
+    v.col("remote", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        said(mut v, "label", if b.listed() { "Service port" } else { "Remote port" }, look.BASE, t.text)
+        if b.port() is .Some(i) {
+            let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+            v.row("pick", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+                v.on_click(send(.Menu))
+                v.describe_click_label("Service port")
+                if b.menu is .Some(lit) {
+                    v.on_key(.Down, ui.Mods {}, send(.Step { by: 1 }))
+                    v.on_key(.Up, ui.Mods {}, send(.Step { by: -1 }))
+                    v.on_key(.Enter, ui.Mods {}, send(.Pick { i: lit }))
+                    v.on_key(.Escape, ui.Mods {}, send(.Shut))
+                } else { v.on_key(.Down, ui.Mods {}, send(.Menu)) }
+                v.text("t", port_words(b.ports[i]), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+                look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
+            }
+        } else { text_field(mut v, t, "Remote port", "80 or a port name", b.remote, { move change => send(.Remote { change }) }) }
+    }
+    gap(mut v, "g-remote", 12.0)
+    v.col("local", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        said(mut v, "label", "Local port", look.BASE, t.text)
+        text_field(mut v, t, "Local port", "automatic", b.local, { move change => send(.Local { change }) })
+        said(mut v, "hint", "Leave empty to pick one for you (the same port when it is free and ≥ 1024).", look.SM, t.muted)
+    }
+    gap(mut v, "g-local", 12.0)
+    tick(mut v, t, "https", "https", "https", "(the target speaks TLS: open and copy an https:// URL)", b.https, .Https)
+    tick(mut v, t, "browser", "Open in browser", "Open in browser when it starts", "", b.browser, .Browser)
+    tick(mut v, t, "auto", "Start automatically", "Start automatically", "(when the app connects to this cluster)", b.auto, .Auto)
+    said(mut v, "lifetime", "Saved for this cluster in Network → Port Forwards. It keeps running $STOPS.", look.SM, t.muted)
+    gap(mut v, "g-lifetime", 8.0)
+    if !b.error.is_empty() {
+        v.text_box("error", look.fold(mut v, b.error, 378.0, ui.Font.sized(look.BASE, look.REGULAR)), .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.error_text)))
+        gap(mut v, "g-error", 8.0)
+    }
+    gap(mut v, "g-buttons", 8.0)
+    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+        let go = if b.edit.is_empty() { if b.busy { "Starting…" } else { "Start" } } else if b.busy { "Saving…" } else if b.restart { "Save and restart" } else { "Save" }
+        let row = v.scope_id()
+        look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { disabled: b.busy, h: 24.0 }, send(.Close))
+        if !b.busy { v.on_key(.Right, ui.Mods {}, .Focus { id: row.child("go") }) }
+        look.button(mut v, t, "go", go, "", look.ButtonSpec { kind: .Primary, disabled: b.busy, h: 24.0 }, send(.Go))
+        if !b.busy { v.on_key(.Left, ui.Mods {}, .Focus { id: row.child("cancel") }) }
+    }
+}

@@ -1,0 +1,183 @@
+/// lib/forwards.test.ts, and what the window sees of a forward from its start to its end.
+namespace fwd
+
+fn a_saved(id: str, local: str, https: bool) -> desk.SavedForward {
+    desk.SavedForward { id: id.clone(), target: shell.ForwardTarget { kind: .Service, r#namespace: "demo", name: "web" }, remote: "80", local_port: local.clone(), https, open_in_browser: false, auto_start: false }
+}
+
+fn an_auto(id: str) -> desk.SavedForward { desk.SavedForward { auto_start: true, open_in_browser: true, ..a_saved(id, "", false) } }
+
+fn a_run(id: str, remote: str) -> Run { Run { f: desk.SavedForward { remote: remote.clone(), ..a_saved(id, "", false) }, cluster: "k", how: .Hand, up: true, remote_port: 80, local: 40080, status: shell.ForwardStatus { pod: "api-1" } } }
+
+fn a_target(group: str, kind: str) -> front.Target { front.Target { kind: res.ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: "x", namespaced: true }, ns: "demo", name: "web" } }
+
+test "the browser is offered for ports that look like HTTP" {
+    for p in ["80", "443", "8080", "3000", "9090", "http", "https", "web", "http-api", "grpc-http"] { assert looks_like_web(p, "") }
+    for p in ["5432", "6379", "22", "metrics", "grpc", "postgres", ""] { assert !looks_like_web(p, "") }
+    assert looks_like_web("8001", "http") && !looks_like_web("5432", "tcp-postgresql")
+    let none: std.Map<str, str> = std.Map.new()
+    assert opens_browser(none, "80", "") && !opens_browser(none, "5432", "") && opens_browser(none, "8001", "http")
+    let web = none.clone()
+    web.insert("forward.open.web", "false")
+    assert !opens_browser(web, "80", "") && !opens_browser(web, "5432", "")
+    let other = none.clone()
+    other.insert("forward.open.other", "true")
+    assert opens_browser(other, "5432", "") && opens_browser(other, "80", "")
+}
+
+test "what can be forwarded, and its name" {
+    assert kind_of(a_target("", "Pod")) == .Some(.Pod) && kind_of(a_target("", "Service")) == .Some(.Service)
+    assert kind_of(a_target("apps", "Deployment")) == .Some(.Deployment) && kind_of(a_target("apps", "StatefulSet")) == .Some(.StatefulSet)
+    assert kind_of(a_target("", "ConfigMap")).is_none() && kind_of(a_target("example.com", "Service")).is_none()
+    assert label(a_saved("a", "", false).target) == "svc/demo/web"
+    assert label(shell.ForwardTarget { kind: .Deployment, r#namespace: "demo", name: "api" }) == "deploy/demo/api"
+}
+
+test "the port fields" {
+    for (typed, kept) in [("", ""), (" 8080 ", "8080"), ("0", "0")] { assert (try parse_local(typed)) is .Ok(x) && x == kept }
+    for bad in ["65536", "abc", "-1", "8080:80", "99999999999999999999999"] { assert (try parse_local(bad)) is .Err(e) && e.message() == "The local port must be a number between 0 and 65535, or empty." }
+    for good in ["80", "http", "http-alt"] { assert (try parse_remote(good)) is .Ok(x) && x == good }
+    for (bad, why) in [
+        ("", "Enter the remote port: a number or a port name."), ("0", "The remote port must be between 1 and 65535."), ("70000", "The remote port must be between 1 and 65535.")
+        ("HTTP", "\"HTTP\" is neither a port number nor a port name."), ("-a", "\"-a\" is neither a port number nor a port name.")
+        ("a--b", "\"a--b\" is neither a port number nor a port name."), ("averyveryverylongname", "\"averyveryverylongname\" is neither a port number nor a port name.")
+    ] { assert (try parse_remote(bad)) is .Err(e) && e.message() == why }
+    assert (try parse_pair("9000:http")) is .Ok(x) && x == ("http", "9000")
+    assert (try parse_pair("8080")) is .Ok(x) && x == ("8080", "")
+    assert (try parse_pair("x:80")) is .Err(_) && (try parse_pair("9000:")) is .Err(_)
+}
+
+test "ports, addresses and states in words" {
+    assert state_text(shell.ForwardStatus {}) == "Listening" && state_text(shell.ForwardStatus { connections: 1 }) == "Active, 1 connection"
+    assert state_text(shell.ForwardStatus { connections: 2 }) == "Active, 2 connections" && state_text(shell.ForwardStatus { connections: 2, last_error: "no ready pod" }) == "no ready pod"
+    assert ports(a_run("a", "80")) == "40080 → 80" && ports(a_run("a", "http")) == "40080 → http (80)"
+    assert planned_url(a_saved("a", "8080", false)) == "http://127.0.0.1:8080" && planned_url(a_saved("a", "8443", true)) == "https://127.0.0.1:8443"
+    assert planned_url(a_saved("a", "", false)).is_empty() && planned_url(a_saved("a", "0", false)).is_empty()
+    assert saved_ports(a_saved("a", "", false)) == "auto → 80" && saved_ports(a_saved("a", "0", false)) == "any → 80" && saved_ports(a_saved("a", "9000", false)) == "9000 → 80"
+}
+
+test "a saved forward is paired with its run, and the footer counts them" {
+    let saved: Vec<desk.SavedForward> = [a_saved("a", "", false), a_saved("b", "8080", false)]
+    let rows = rows_of(saved, [a_run("b", "80"), a_run("gone", "80")])
+    assert rows.len() == 3 && rows[0].run.is_none() && rows[1].run is .Some(r) && r.f.id == "b" && rows[2].saved.is_none() && rows[2].run is .Some(g) && g.f.id == "gone"
+    let three = rows_of([a_saved("a", "", false), a_saved("b", "8080", false), a_saved("c", "", false)], [a_run("b", "80")])
+    assert count_text(three, []) == "3 forwards, 1 running"
+    assert count_text(three, ["a", "gone"]) == "3 forwards, 1 running, 1 in another window"
+    // A run here wins over the same id among those of all windows.
+    assert count_text(three, ["b"]) == "3 forwards, 1 running"
+    assert count_text(rows_of([a_saved("a", "", false)], []), ["a"]) == "1 forward, 0 running, 1 in another window"
+    assert count_text([], []) == "0 forwards, 0 running"
+}
+
+test "the columns fill the width, or are squeezed towards the least they need" {
+    assert widths([10.0, 10.0], [30.0, 10.0], 80.0) == [60.0, 20.0]
+    assert widths([10.0, 10.0], [30.0, 10.0], 30.0) == [20.0, 10.0]
+    assert widths([10.0, 10.0], [30.0, 10.0], 5.0) == [10.0, 10.0]
+}
+
+fn a_window(saved: Vec<desk.SavedForward>) -> front.Ctx {
+    let c = front.Ctx { cluster: "k", connected: ["k"], ready: true, view: front.FORWARDS }
+    c.settings.forwards.insert("k", saved.clone())
+    c
+}
+
+/// The text of the notice asked for, if any.
+fn told(o: front.Out<Msg, Job>) -> str {
+    for w in o.wants { if w is .Notice { text, .. } { return text.clone() } }
+    ""
+}
+
+test "a quick start is saved, runs, says where, and is stopped by its port" {
+    let (s, c) = (State {}, a_window([]))
+    let o = front.Out.new<Msg, Job>()
+    ask(mut s, a_target("", "Service"), "9000:80", c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Keep { f, then } && f.local_port == "9000" && f.remote == "80" && then == .Quick
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Kept { f: a_saved("f1", "9000", false), then: .Quick }, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].stream == "run/f1" && o.jobs[0].cluster == .Some("k") && o.jobs[0].change == .Some("Start a port-forward to svc/demo/web port 80")
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Up { id: "f1", remote_port: 80, local: 9000, status: shell.ForwardStatus {} }, c, mut o)
+    assert told(o) == "Forwarding http://127.0.0.1:9000 → svc/demo/web:80"
+    assert o.wants.any({ w => w is .Forwards { list } && list.len() == 1 && list[0].url() == "http://127.0.0.1:9000" }) && !o.wants.any({ w => w is .Browse { .. } })
+    // Asked for again: it says where it is, and starts nothing.
+    let o = front.Out.new<Msg, Job>()
+    ask(mut s, a_target("", "Service"), "80", c, mut o)
+    assert o.jobs.is_empty() && told(o) == "Forwarding http://127.0.0.1:9000 → svc/demo/web:80"
+    let o = front.Out.new<Msg, Job>()
+    ask(mut s, a_target("", "Service"), "-80", c, mut o)
+    assert o.stops == ["run/f1"] && s.runs.is_empty()
+}
+
+test "a new one that never starts is forgotten, a saved one keeps why" {
+    let (s, c) = (State {}, a_window([a_saved("old", "", false)]))
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Kept { f: a_saved("new", "1", false), then: .Quick }, c, mut o)
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Down { id: "new", error: "port 1 is taken" }, c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Drop { id } && id == "new" && told(o) == "Could not start port-forward: port 1 is taken"
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Start { id: "old" }, c, mut o)
+    assert o.jobs[0].change == .Some("Start a saved port-forward") && s.lines(c)[0].status == "Starting…"
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Down { id: "old", error: "no ready pod" }, c, mut o)
+    assert o.jobs.is_empty() && s.lines(c)[0].status == "no ready pod" && s.lines(c)[0].tone == .Bad
+}
+
+test "the automatic ones start once for each connection, and those that fail are told together" {
+    let (s, c) = (State {}, a_window([an_auto("a"), a_saved("b", "", false), an_auto("d")]))
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, .Namespaces, c, mut o)
+    assert o.jobs.len() == 2 && o.jobs[0].stream == "run/a" && o.jobs[1].stream == "run/d" && o.jobs[0].change.is_none()
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Down { id: "a", error: "x" }, c, mut o)
+    assert told(o).is_empty()
+    on(mut s, .Up { id: "d", remote_port: 80, local: 9000, status: shell.ForwardStatus {} }, c, mut o)
+    assert told(o) == "A saved port-forward did not start: see Network → Port Forwards." && !o.wants.any({ w => w is .Browse { .. } })
+    // Another choice of namespaces, or another cluster shown: nothing starts again. Connected again: they do.
+    let o = front.Out.new<Msg, Job>()
+    tell(mut s, .Namespaces, c, mut o)
+    assert o.jobs.is_empty()
+    tell(mut s, .Gone { cluster: "k" }, c, mut o)
+    assert s.runs.is_empty()
+    tell(mut s, .Namespaces, c, mut o)
+    assert o.jobs.len() == 2
+}
+
+test "the dialog reads its fields, remembers a choice, and starts an edited one over" {
+    let (s, c) = (State {}, a_window([a_saved("f1", "9000", false)]))
+    let o = front.Out.new<Msg, Job>()
+    ask(mut s, a_target("", "Service"), "", c, mut o)
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Ports { name, .. } && name == "web"
+    on(mut s, .Dialog { m: .Go }, c, mut o)
+    assert s.dialog is .Some(b) && b.error == "Enter the remote port: a number or a port name." && !b.busy
+    let seq = s.seq
+    let two: Vec<shell.ServicePortInfo> = [shell.ServicePortInfo { port: 8001, name: "http", protocol: "TCP", target_port: "web" }, shell.ServicePortInfo { port: 5432, name: "db", protocol: "TCP", target_port: "db" }]
+    on(mut s, .Ports { seq, list: two }, c, mut o)
+    assert s.dialog is .Some(b) && b.remote.value == "8001" && b.listed() && b.browser
+    on(mut s, .Dialog { m: .Menu }, c, mut o)
+    on(mut s, .Dialog { m: .Step { by: 1 } }, c, mut o)
+    on(mut s, .Dialog { m: .Pick { i: 1 } }, c, mut o)
+    assert s.dialog is .Some(b) && b.remote.value == "5432" && !b.browser && b.menu.is_none()
+    on(mut s, .Dialog { m: .Browser }, c, mut o)
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Dialog { m: .Go }, c, mut o)
+    assert o.jobs[0].job is .Keep { f, .. } && f.remote == "5432" && f.open_in_browser
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Kept { f: desk.SavedForward { remote: "5432", open_in_browser: true, ..a_saved("f2", "", false) }, then: .Dialog { seq } }, c, mut o)
+    assert o.wants.any({ w => w is .Remember { key, value } && key == "forward.open.other" && value == "true" }) && s.dialog.is_some()
+    // It does not start: the dialog says so, and the new one is not kept.
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Down { id: "f2", error: "no" }, c, mut o)
+    assert s.dialog is .Some(b) && b.error == "no" && !b.busy && o.jobs[0].job is .Drop { .. }
+    // An edit of one that runs.
+    s.runs.push(a_run("f1", "80"))
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Edit { id: "f1" }, c, mut o)
+    assert s.dialog is .Some(b) && b.restart && b.local.value == "9000"
+    let seq = s.seq
+    on(mut s, .Kept { f: a_saved("f1", "9001", false), then: .Dialog { seq } }, c, mut o)
+    assert s.starting("f1") && s.runs.len() == 1
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Up { id: "f1", remote_port: 80, local: 9001, status: shell.ForwardStatus {} }, c, mut o)
+    assert s.dialog.is_none() && told(o) == "Forwarding http://127.0.0.1:9001 → svc/demo/web:80"
+}

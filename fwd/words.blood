@@ -1,0 +1,97 @@
+/// What a port-forward is called and how its ports are read: lib/forwards.ts.
+namespace fwd
+
+/// What stops a forward, said the same way in the dialog and in the view.
+const STOPS: str = "until you stop it, disconnect its cluster, close this window or quit nauvi"
+/// Ports that usually serve a web page or an HTTP API.
+const WEB_PORTS: [u64; 13] = [80, 443, 3000, 4200, 5000, 5173, 8000, 8080, 8081, 8443, 8888, 9000, 9090]
+
+/// A name such as `http`, `https`, `web`, `ui-admin` or `grpc-http`.
+fn web_name(name: str) -> bool {
+    let n = name.lower()
+    n.contains("http") || ["web", "ui"].any({ w => n == w || n.starts_with("$w-") })
+}
+
+/// A port, by its number or name, looks like HTTP. `name`: that of the Service's port, if known.
+fn looks_like_web(remote: str, name: str) -> bool {
+    let s = remote.trim()
+    if digits(s) is .Some(n) { WEB_PORTS.any({ p => p == n }) || web_name(name) } else { web_name(s) || web_name(name) }
+}
+
+fn open_key(web: bool) -> str { if web { "forward.open.web" } else { "forward.open.other" } }
+
+/// Whether "Open in browser when it starts" starts checked: what the user last chose for this sort of port, else on for HTTP.
+fn opens_browser(memory: std.Map<str, str>, remote: str, name: str) -> bool {
+    let web = looks_like_web(remote, name)
+    match memory.lookup(open_key(web)) { .Some("true") => true, .Some("false") => false, _ => web }
+}
+
+fn kind_of(t: front.Target) -> Option<shell.ForwardKind> {
+    match (t.kind.group, t.kind.kind) {
+        ("", "Pod") => .Some(.Pod)
+        ("", "Service") => .Some(.Service)
+        ("apps", "Deployment") => .Some(.Deployment)
+        ("apps", "StatefulSet") => .Some(.StatefulSet)
+        ("apps", "ReplicaSet") => .Some(.ReplicaSet)
+        ("apps", "DaemonSet") => .Some(.DaemonSet)
+        _ => .None
+    }
+}
+
+/// `svc/demo/api`.
+fn label(t: shell.ForwardTarget) -> str { "${t.kind.short()}/${t.r#namespace}/${t.name}" }
+
+/// The local port field: empty is automatic (`""`), `0` any free one.
+fn parse_local(text: str) -> str fails { kube.Error } {
+    let s = text.trim()
+    if s.is_empty() { return "" }
+    match digits(s) { .Some(n) => if n <= 65535 { return "$n" }, .None => () }
+    fail kube.said("The local port must be a number between 0 and 65535, or empty.")
+}
+
+/// The remote port field: a number or a port name (IANA_SVC_NAME).
+fn parse_remote(text: str) -> str fails { kube.Error } {
+    let s = text.trim()
+    if s.is_empty() { fail kube.said("Enter the remote port: a number or a port name.") }
+    if digits(s) is .Some(n) { if n >= 1 && n <= 65535 { return "$n" }; fail kube.said("The remote port must be between 1 and 65535.") }
+    if (try shell.RemotePort.parse(s)) is .Err(_) { fail kube.said("\"$s\" is neither a port number nor a port name.") }
+    s.clone()
+}
+
+/// Of decimal digits only; one too big for a port is 65536.
+fn digits(s: str) -> Option<u64> {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return .None } }
+    .Some(std.num.min(std.text.parse_u64(s) ?? 65536, 65536))
+}
+
+fn url_of(https: bool, port: str) -> str { "${if https { "https" } else { "http" }}://127.0.0.1:$port" }
+
+/// The address of a stopped forward, if its local port is fixed.
+fn planned_url(f: desk.SavedForward) -> str { if f.local_port.is_empty() || f.local_port == "0" { "" } else { url_of(f.https, f.local_port) } }
+
+/// `8080 → 80`, `auto → 80`.
+fn saved_ports(f: desk.SavedForward) -> str { "${if f.local_port.is_empty() { "auto" } else if f.local_port == "0" { "any" } else { f.local_port.clone() }} → ${f.remote}" }
+
+/// `8080 → 80`, or `8080 → http (80)` for a named port.
+fn ports(r: Run) -> str { "${r.local} → ${if r.f.remote == "${r.remote_port}" { r.f.remote.clone() } else { "${r.f.remote} (${r.remote_port})" }}" }
+
+/// What the status column says of one that runs.
+fn state_text(s: shell.ForwardStatus) -> str {
+    if !s.last_error.is_empty() { s.last_error.clone() } else if s.connections == 0 { "Listening" } else { "Active, ${s.connections} connection${if s.connections == 1 { "" } else { "s" }}" }
+}
+
+/// `2 forwards, 1 running, 1 in another window`.
+fn count_text(rows: Vec<Row>, away: Vec<str>) -> str {
+    let (n, running, other) = (rows.len(), 0u64, 0u64)
+    for r in rows { if r.run.is_some() { running += 1 } else if r.saved is .Some(f) && away.contains(f.id) { other += 1 } }
+    "$n forward${if n == 1 { "" } else { "s" }}, $running running${if other > 0 { ", $other in another window" } else { "" }}"
+}
+
+/// A row of the view: a saved forward and its run in this window, if any. A run whose saved one was deleted meanwhile still has a row.
+struct Row { saved: Option<desk.SavedForward> = .None, run: Option<Run> = .None }
+
+fn rows_of(saved: Vec<desk.SavedForward>, runs: Vec<Run>) -> Vec<Row> {
+    let out = saved.map({ f => Row { saved: .Some(f.clone()), run: runs.find({ r => r.f.id == f.id }) } })
+    for r in runs { if !saved.any({ f => f.id == r.f.id }) { out.push(Row { run: .Some(r.clone()) }) } }
+    out
+}
