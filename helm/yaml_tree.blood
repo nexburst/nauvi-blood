@@ -1,0 +1,216 @@
+/// YAML documents that keep the order of their fields and are written back like serde_yaml writes
+/// its `Value`: what a manifest with hidden values, compared manifests and edited chart values need.
+namespace helm
+
+enum YamlNode {
+    /// `yaml`: as it is written; `raw`: the text it stands for, `text` when it is a string.
+    Leaf { yaml: str, raw: str, text: bool }
+    List { items: Vec<YamlNode> }
+    Map { keys: Vec<YamlNode>, values: Vec<YamlNode> }
+}
+
+priv const MAX_YAML_DEPTH: u64 = 128
+
+struct YamlReader { doc: yaml.Doc, strict: bool, left: u64 }
+
+/// The one document of `text`. `strict` also refuses what only serde_yaml refuses: a repeated key and
+/// a number of more than 64 bits.
+fn read_yaml(text: str, strict: bool) -> YamlNode fails { kube.Error } {
+    let doc = try { yaml.parse_all_with(text, yaml.Options { allow_duplicate_keys: !strict, validate_aliases: true })? } catch {
+        e => fail kube.said(yaml_fault(e))
+    }
+    if doc.doc_count() > 1 { fail kube.said("deserializing from YAML containing more than one document is not supported") }
+    let root = doc.doc_root(0) ?? return null_leaf()
+    // An alias repeats what it names: stop before a few lines become gigabytes.
+    let r = YamlReader { left: doc.node_count() * 100 + 1000, doc, strict }
+    read_yaml_node(mut r, root, 0)?
+}
+
+fn yaml_fault(e: yaml.Error) -> str { "${e.msg} at line ${e.line} column ${e.col}" }
+
+fn null_leaf() -> YamlNode { YamlNode.Leaf { yaml: "null", raw: "", text: false } }
+
+fn read_yaml_node(mut r: YamlReader, at: yaml.NodeId, depth: u64) -> YamlNode fails { kube.Error } {
+    if depth > MAX_YAML_DEPTH { fail kube.said("recursion limit exceeded") }
+    if r.left == 0 { fail kube.said("repetition limit exceeded") }
+    r.left = r.left - 1
+    let id = r.doc.resolve(at) ?? at
+    match r.doc.kind(id) {
+        .Map => {
+            let keys: Vec<YamlNode> = []
+            let values: Vec<YamlNode> = []
+            // A mapping's children alternate key and value.
+            let cur = r.doc.first_child(id)
+            while cur is .Some(c) {
+                let x = read_yaml_node(mut r, c, depth + 1)?
+                if keys.len() == values.len() { keys.push(x) } else { values.push(x) }
+                cur = r.doc.next_child(id, c)
+            }
+            if values.len() < keys.len() { values.push(null_leaf()) }
+            .Map { keys, values }
+        }
+        .Seq => {
+            let items: Vec<YamlNode> = []
+            let cur = r.doc.first_child(id)
+            while cur is .Some(c) {
+                items.push(read_yaml_node(mut r, c, depth + 1)?)
+                cur = r.doc.next_child(id, c)
+            }
+            .List { items }
+        }
+        _ => read_leaf(r, id)?
+    }
+}
+
+fn read_leaf(r: YamlReader, id: yaml.NodeId) -> YamlNode fails { kube.Error } {
+    let raw = r.doc.as_str(id) ?? ""
+    let core = match r.doc.tag(id) { .Some(t) => { let t = std.text.from_utf8_lossy(t); t.starts_with("tag:yaml.org,2002:") && !t.ends_with(":str") }, .None => r.doc.scalar_style(id) == .Plain }
+    if !core { return text_leaf(raw) }
+    match raw {
+        "" | "~" | "null" | "Null" | "NULL" => return .Leaf { yaml: "null", raw, text: false }
+        "true" | "True" | "TRUE" => return .Leaf { yaml: "true", raw, text: false }
+        "false" | "False" | "FALSE" => return .Leaf { yaml: "false", raw, text: false }
+        _ => ()
+    }
+    match read_number(raw) {
+        .Number { yaml } => return .Leaf { yaml, raw, text: false }
+        .TooLong => {
+            if r.strict { fail kube.said("invalid type: integer `$raw` as ${if raw.starts_with("-") { "i128" } else { "u128" }}, expected any YAML value") }
+            return .Leaf { yaml: raw.clone(), raw, text: false }
+        }
+        .Text => return text_leaf(raw)
+        .Other => ()
+    }
+    let bare = raw.strip_prefix("+") ?? raw
+    if bare == ".inf" || bare == ".Inf" || bare == ".INF" { return .Leaf { yaml: ".inf", raw, text: false } }
+    if raw == "-.inf" || raw == "-.Inf" || raw == "-.INF" { return .Leaf { yaml: "-.inf", raw, text: false } }
+    if raw == ".nan" || raw == ".NaN" || raw == ".NAN" { return .Leaf { yaml: ".nan", raw, text: false } }
+    match r.doc.as_f64(id) {
+        .Some(f) if f.is_finite() => .Leaf { yaml: yaml_line(base.Json.of(std.json.Value.from_f64(f))), raw, text: false }
+        _ => text_leaf(raw)
+    }
+}
+
+/// The YAML of a JSON scalar, without the line's end.
+fn yaml_line(j: base.Json) -> str {
+    let s = res.yaml_of(j, j.root(), false)
+    (s.strip_suffix("\n") ?? s).clone()
+}
+
+fn json_string(s: str) -> base.Json { base.Json.parse_text(std.json.encode(s)) ?? base.Json.empty() }
+
+fn text_leaf(s: str) -> YamlNode { YamlNode.Leaf { yaml: yaml_line(json_string(s)), raw: s.clone(), text: true } }
+
+enum YamlNumber {
+    Number { yaml: str }
+    /// More than 64 bits.
+    TooLong
+    /// Digits that are text: `0123`.
+    Text
+    Other
+}
+
+/// An integer of serde_yaml's: decimal, `0x`, `0o` or `0b`, with a sign.
+fn read_number(v: str) -> YamlNumber {
+    let neg = v.starts_with("-")
+    let bare = if neg || v.starts_with("+") { v[1..].clone() } else { v.clone() }
+    if bare.is_empty() { return .Other }
+    let radix: u64 = 10
+    let digits = bare.clone()
+    for (prefix, r) in [("0x", 16u64), ("0o", 8u64), ("0b", 2u64)] {
+        if bare.starts_with(prefix) && bare.len() > 2 {
+            radix = r
+            digits = bare[2..].clone()
+        }
+    }
+    let n: u64 = 0
+    let long = false
+    for i in 0..digits.len() {
+        let d = match std.enc.hex_nibble(digits.byte(i)) { .Some(d) if d.to_u64() < radix => d.to_u64(), _ => return .Other }
+        if n > (std.u64.MAX - d) / radix { long = true } else { n = n * radix + d }
+    }
+    if radix == 10 && digits.len() > 1 && digits.byte(0) == '0' { return .Text }
+    // Over 128 bits serde_yaml reads a decimal as a float.
+    let most = if neg { "170141183460469231731687303715884105728" } else { "340282366920938463463374607431768211455" }
+    if radix == 10 && (digits.len() > most.len() || (digits.len() == most.len() && digits > most)) { return .Other }
+    if long || (neg && n > 9_223_372_036_854_775_808) { return .TooLong }
+    .Number { yaml: if neg && n > 0 { "-$n" } else { "$n" } }
+}
+
+/// The value of the field `key`, `None` when `n` is no mapping or has none.
+fn YamlNode.get(n: YamlNode, key: str) -> Option<YamlNode> {
+    if n is .Map { keys, values } {
+        for i in 0..keys.len() { if keys[i].text() == .Some(key.clone()) { return .Some(values[i].clone()) } }
+    }
+    .None
+}
+
+/// The string `n` is.
+fn YamlNode.text(n: YamlNode) -> Option<str> { match n { .Leaf { yaml: _, raw, text } if text => .Some(raw.clone()), _ => .None } }
+
+fn YamlNode.is_map(n: YamlNode) -> bool { match n { .Map { keys: _, values: _ } => true, _ => false } }
+
+fn is_inline(n: YamlNode) -> bool {
+    match n { .Leaf { yaml: _, raw: _, text: _ } => true, .List { items } => items.is_empty(), .Map { keys, values: _ } => keys.is_empty() }
+}
+
+/// The lines of `block` behind `head`, which is two columns wide.
+fn hang(head: str, block: str) -> str {
+    let s = shifted(block)
+    "$head${s[2..]}"
+}
+
+fn shifted(block: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..block.len() {
+        if block.byte(i) != '\n' { continue }
+        if i > start { out.push("  ") }
+        out.push(block[start..i + 1])
+        start = i + 1
+    }
+    out
+}
+
+/// The key as it is written, with what goes between it and an inline value.
+fn yaml_key(k: YamlNode, sorted: bool) -> str {
+    match k {
+        .Leaf { yaml, raw, text } => {
+            if !text { return "$yaml: " }
+            let s = res.yaml_of(base.Json.parse_text("{${std.json.encode(raw)}:null}") ?? base.Json.empty(), 1, false)
+            (s.strip_suffix("null\n") ?? s).clone()
+        }
+        _ => "${hang("? ", yaml_block(k, sorted))}: "
+    }
+}
+
+/// `n` as serde_yaml writes it; with `sorted` the fields in the order of their names, so that equal
+/// documents have equal text.
+fn yaml_block(n: YamlNode, sorted: bool) -> str {
+    match n {
+        .Leaf { yaml, raw: _, text: _ } => "$yaml\n"
+        .List { items } => {
+            if items.is_empty() { return "[]\n" }
+            let out = ""
+            for x in items { out.push(if is_inline(x) { "- ${yaml_block(x, sorted)}" } else { hang("- ", yaml_block(x, sorted)) }) }
+            out
+        }
+        .Map { keys, values } => {
+            if keys.is_empty() { return "{}\n" }
+            let fields: Vec<str> = []
+            for i in 0..keys.len() {
+                let head = yaml_key(keys[i], sorted)
+                let block = yaml_block(values[i], sorted)
+                fields.push(if is_inline(values[i]) { "$head$block" } else if head.starts_with("? ") {
+                    let s = shifted(block)
+                    "$head${s[2..]}"
+                } else {
+                    let list = values[i] is .List { items: _ }
+                    "${head.trim_end()}\n${if list { block } else { shifted(block) }}"
+                })
+            }
+            if sorted { fields.sort() }
+            base.join(fields, "")
+        }
+    }
+}

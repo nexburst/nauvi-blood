@@ -1,0 +1,97 @@
+/// What `nauvi helm list` and `nauvi helm get` print.
+namespace helm
+
+/// What `nauvi helm get` prints.
+@derive(Eq, Copy)
+pub enum HelmSection {
+    /// Status, chart, history and notes
+    All
+    /// The user-supplied values (with --all, merged with the chart defaults)
+    Values
+    /// The rendered manifest (Secret values hidden unless --reveal)
+    Manifest
+    /// The chart's notes
+    Notes
+    /// The stored revisions
+    History
+}
+
+/// The output of a command: lines for stderr, then `out` for stdout, then more lines for stderr.
+@derive(Eq)
+pub struct HelmText { before: Vec<str> = [], out: str = "", after: Vec<str> = [] }
+
+fn chart_label(name: str, version: str) -> str { if name.is_empty() || version.is_empty() { name.clone() } else { "$name-$version" } }
+
+/// `charts`: chart and app version of each row.
+fn list_table(rows: Vec<HelmReleaseRow>, charts: Vec<HelmChartInfo>) -> str needs { std.sys.Clock } {
+    let table: Vec<Vec<str>> = [["NAME", "NAMESPACE", "REVISION", "STATUS", "CHART", "APP VERSION", "UPDATED"]]
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        table.push([r.name.clone(), r.ns.clone(), "${r.revision}", r.status.clone(), chart_label(charts[i].chart, charts[i].chart_version), charts[i].app_version.clone(), base.age_of_secs(r.updated)])
+    }
+    res.align_columns(table)
+}
+
+/// Oldest first.
+fn history_table(history: Vec<HelmRevision>) -> str needs { std.sys.Clock } {
+    let table: Vec<Vec<str>> = [["REVISION", "STATUS", "UPDATED"]]
+    for i in 0..history.len() {
+        let h = history[history.len() - 1 - i].clone()
+        table.push(["${h.revision}", h.status.clone(), base.age_of_secs(h.updated)])
+    }
+    res.align_columns(table)
+}
+
+/// `nauvi helm list [-n ns]`: all namespaces by default.
+pub fn print_helm_list(mut c: kube.Client, ns: Option<str>) -> HelmText needs { kube.Online } fails { kube.Error } {
+    let namespaces: Vec<str> = []
+    if ns is .Some(n) { namespaces.push(n.clone()) }
+    let list = list_helm_releases(mut c, namespaces)?
+    let text = HelmText {}
+    for w in list.warnings { text.before.push("warning: $w") }
+    let keys: Vec<HelmRevisionKey> = []
+    for r in list.releases { keys.push(HelmRevisionKey { ns: r.ns.clone(), name: r.name.clone(), revision: r.revision, storage: r.storage }) }
+    let charts = release_charts(mut c, keys)
+    for i in charts { if !i.error.is_empty() { text.before.push("warning: ${i.ns}/${i.name}: ${i.error}") } }
+    if list.releases.is_empty() { text.before.push("No Helm releases found.") } else { text.out = list_table(list.releases, charts) }
+    text
+}
+
+fn helm_summary(r: HelmRelease) -> str needs { std.sys.Clock } {
+    let out = ""
+    for (k, v) in [
+        ("NAME", r.name.clone()), ("NAMESPACE", r.ns.clone()), ("REVISION", "${r.revision}"), ("STATUS", r.status.clone())
+        ("CHART", chart_label(r.chart, r.chart_version)), ("APP VERSION", r.app_version.clone())
+        ("FIRST DEPLOYED", r.first_deployed.clone()), ("LAST DEPLOYED", r.last_deployed.clone()), ("DESCRIPTION", r.description.clone())
+    ] { out.push("$k: $v\n") }
+    out.push("\nHISTORY:\n${history_table(r.history)}")
+    if !r.notes.trim().is_empty() { out.push("\nNOTES:\n${r.notes.trim_end()}\n") }
+    out
+}
+
+/// What `nauvi helm get` takes besides the client.
+@derive(Eq)
+pub struct HelmGetOptions {
+    ns: str
+    revision: Option<u32> = .None
+    section: HelmSection = .All
+    /// Values: the chart defaults merged in.
+    all_values: bool = false
+    /// Manifest: show Secret values.
+    reveal: bool = false
+}
+
+/// `nauvi helm get <release> [section]`.
+pub fn print_helm_get(mut c: kube.Client, name: str, opts: HelmGetOptions) -> HelmText needs { kube.Online } fails { kube.Error } {
+    let r = get_helm_release(mut c, opts.ns, name, opts.revision, opts.reveal)?
+    match opts.section {
+        .All => HelmText { out: helm_summary(r) }
+        .Values => {
+            let values = if opts.all_values { r.computed_values.clone() } else { r.values.clone() }
+            HelmText { before: if values.is_empty() { ["No user-supplied values (use --all to include the chart defaults)."] } else { [] }, out: values }
+        }
+        .Manifest => HelmText { out: r.manifest.clone(), after: if r.secrets_hidden { ["Secret values are hidden: add --reveal to show them."] } else { [] } }
+        .Notes => HelmText { out: r.notes.clone() }
+        .History => HelmText { out: history_table(r.history) }
+    }
+}

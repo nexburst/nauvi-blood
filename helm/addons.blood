@@ -1,0 +1,219 @@
+/// One-click metrics: install metrics-server, or a small Prometheus stack (Prometheus,
+/// kube-state-metrics and node-exporter), when a cluster has none, through the same `helm install` as
+/// any chart (dry run first).
+///
+/// Only the charts named here, from their projects' own repositories and pinned to an exact version.
+/// The repository is passed to helm with `--repo` and is never added to the user's helm
+/// configuration; the frontend names an add-on by its id and cannot choose another chart, repository
+/// or version. The values start from the small defaults below, which the user sees and edits before
+/// the dry run.
+namespace helm
+
+/// The add-ons nauvi offers.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum MetricsAddonId { MetricsServer, Prometheus }
+
+pub fn MetricsAddonId.name(id: MetricsAddonId) -> str { match id { .MetricsServer => "metrics-server", .Prometheus => "prometheus" } }
+
+/// A setting of an add-on that is off unless the user ticks it, shown as its own checkbox (never
+/// applied silently).
+@derive(Eq, std.Json)
+pub struct MetricsAddonOption {
+    id: str
+    label: str
+    /// What it does and when it is needed.
+    detail: str
+    /// The container argument it adds to the chart's `args`.
+    arg: str
+}
+
+/// One add-on: what it installs, from where, and its starting values.
+@derive(Eq, std.Json)
+pub struct MetricsAddon {
+    id: MetricsAddonId
+    title: str
+    /// One sentence: what the app gets from it.
+    summary: str
+    /// What runs in the cluster afterwards.
+    components: Vec<str>
+    /// The chart repository (the project's own), as helm's `--repo`.
+    repo_url: str
+    chart: str
+    /// The exact chart version installed.
+    version: str
+    app_version: str
+    /// The suggested release name and namespace.
+    release: str
+    @std.Json(rename: "namespace")
+    ns: str
+    /// The starting values (YAML), shown and editable.
+    values: str
+    options: Vec<MetricsAddonOption>
+}
+
+/// What the user chose for an add-on install (or its dry run).
+@derive(Eq, std.Json)
+pub struct MetricsAddonRequest {
+    addon: MetricsAddonId
+    /// The release name.
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    /// The edited values (YAML).
+    values: str
+    /// Ids of the ticked [[MetricsAddonOption]]s.
+    options: Vec<str>
+    create_namespace: bool
+    dry_run: bool
+    /// Show Secret values in the returned manifest.
+    reveal: bool
+}
+
+/// The kind option: metrics-server checks each kubelet's serving certificate, which kind (and other
+/// local clusters) sign themselves.
+pub const KUBELET_INSECURE_TLS: str = "kubelet-insecure-tls"
+
+priv const METRICS_SERVER_VALUES: str = "# Changes to the chart's defaults; everything else is as the chart sets it.\nreplicas: 1\nresources:\n  requests:\n    cpu: 100m\n    memory: 200Mi\n"
+
+priv const PROMETHEUS_VALUES: str = r#"# A small Prometheus: the server, kube-state-metrics and node-exporter.
+# Changes to the chart's defaults; everything else is as the chart sets it.
+alertmanager:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false
+kube-state-metrics:
+  enabled: true
+prometheus-node-exporter:
+  enabled: true
+server:
+  retention: 7d
+  persistentVolume:
+    # No volume: the data is lost when the pod restarts. Set true (and a
+    # size) to keep it on a cluster with a default StorageClass.
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+"#
+
+/// Every add-on, metrics-server first.
+pub fn metrics_addons() -> Vec<MetricsAddon> { [metrics_addon(.MetricsServer), metrics_addon(.Prometheus)] }
+
+/// The add-on `id`.
+pub fn metrics_addon(id: MetricsAddonId) -> MetricsAddon {
+    match id {
+        .MetricsServer => MetricsAddon {
+            id, title: "metrics-server"
+            summary: "Live CPU and memory of pods and nodes: the usage columns, the overview's usage bars and kubectl top."
+            components: ["metrics-server (a Deployment and the metrics.k8s.io API)"]
+            repo_url: "https://kubernetes-sigs.github.io/metrics-server/", chart: "metrics-server", version: "3.14.0", app_version: "0.9.0"
+            release: "metrics-server", ns: "kube-system", values: METRICS_SERVER_VALUES
+            options: [MetricsAddonOption {
+                id: KUBELET_INSECURE_TLS, label: "Skip kubelet TLS verification (--kubelet-insecure-tls)"
+                detail: "Needed on kind, minikube and other clusters whose kubelets have self-signed certificates. metrics-server then trusts any kubelet certificate; leave it off on other clusters."
+                arg: "--kubelet-insecure-tls"
+            }]
+        }
+        .Prometheus => MetricsAddon {
+            id, title: "Prometheus"
+            summary: "Usage history (1h, 6h, 24h) in the charts and a Disk column on Nodes."
+            components: ["Prometheus server", "kube-state-metrics", "node-exporter (a DaemonSet on every node)"]
+            repo_url: "https://prometheus-community.github.io/helm-charts", chart: "prometheus", version: "29.47.2", app_version: "v3.16.0"
+            release: "prometheus", ns: "monitoring", values: PROMETHEUS_VALUES, options: []
+        }
+    }
+}
+
+/// The values helm gets: the user's, with the ticked options' arguments added to `args` (created if
+/// missing). Unchanged without options.
+pub fn values_with_options(addon: MetricsAddon, values: str, options: Vec<str>) -> str fails { kube.Error } {
+    let args: Vec<str> = []
+    for id in options {
+        let arg = ""
+        for o in addon.options { if o.id == id { arg = o.arg.clone() } }
+        if arg.is_empty() { fail kube.said("${addon.title} has no option ${debug_text(id)}") }
+        args.push(arg)
+    }
+    if args.is_empty() { return values.clone() }
+    let doc = if values.trim().is_empty() { null_leaf() } else {
+        match move (try read_yaml(values, true)) { .Ok(n) => n, .Err(e) => fail kube.said("The values are not valid YAML: ${e.message()}") }
+    }
+    let keys: Vec<YamlNode> = []
+    let fields: Vec<YamlNode> = []
+    if !is_null(doc) {
+        let .Map { keys: k, values: v } = doc else { fail kube.said("The values must be a YAML mapping (key: value)") }
+        keys = k.clone()
+        fields = v.clone()
+    }
+    let at = keys.len()
+    for i in 0..keys.len() { if keys[i].text() == .Some("args") { at = i } }
+    if at == keys.len() {
+        keys.push(text_leaf("args"))
+        fields.push(null_leaf())
+    }
+    let list: Vec<YamlNode> = match fields[at] {
+        .List { items } => items.clone()
+        _ => if is_null(fields[at]) { [] } else { fail kube.said("args in the values must be a list to add ${base.join(args, " ")}") }
+    }
+    for a in args { if !list.any({ (x: YamlNode) -> bool => x.text() == .Some(a.clone()) }) { list.push(text_leaf(a)) } }
+    fields[at] = YamlNode.List { items: list }
+    yaml_block(.Map { keys, values: fields }, false)
+}
+
+fn is_null(n: YamlNode) -> bool { match n { .Leaf { yaml, raw: _, text } => yaml == "null" && !text, _ => false } }
+
+/// The `helm install` request for `r`: the add-on's chart and version, the user's release name,
+/// namespace and values (with the options).
+pub fn addon_deploy_request(r: MetricsAddonRequest) -> HelmDeployRequest fails { kube.Error } {
+    let addon = metrics_addon(r.addon)
+    let values = values_with_options(addon, r.values, r.options)?
+    HelmDeployRequest {
+        name: r.name.trim().clone(), ns: r.ns.trim().clone(), chart: addon.chart.clone(), version: addon.version.clone(), values
+        create_namespace: r.create_namespace, dry_run: r.dry_run, reveal: r.reveal
+    }
+}
+
+/// `helm install` (or its server-side dry run) of an add-on, with its chart from its own repository.
+pub fn install_metrics_addon(target: HelmTarget, r: MetricsAddonRequest) -> HelmDeployResult needs { RunsHelm } fails { kube.Error } {
+    deploy(false, target, addon_deploy_request(r)?, .Some(metrics_addon(r.addon).repo_url.clone()))?
+}
+
+fn create_perm(group: str, resource: str, ns: Option<str>) -> res.Permission {
+    res.Permission { verb: "create", group: group.clone(), resource: resource.clone(), subresource: "", ns: ns.clone() }
+}
+
+/// What installing `addon` into `ns` creates, cluster-scoped objects first (the reason most users
+/// cannot install these).
+pub fn addon_permissions(addon: MetricsAddonId, ns: str) -> Vec<res.Permission> {
+    let rbac = "rbac.authorization.k8s.io"
+    let here: Option<str> = .Some(ns.clone())
+    let out: Vec<res.Permission> = [create_perm(rbac, "clusterroles", .None), create_perm(rbac, "clusterrolebindings", .None)]
+    if addon == .MetricsServer {
+        out.push(create_perm("apiregistration.k8s.io", "apiservices", .None))
+        // Read access to the API server's client CA, always in kube-system.
+        out.push(create_perm(rbac, "rolebindings", .Some("kube-system")))
+    }
+    out.push(create_perm("apps", "deployments", here))
+    // The last: where helm keeps the release.
+    for r in ["services", "serviceaccounts", "secrets"] { out.push(create_perm("", r, here)) }
+    if addon == .Prometheus {
+        out.push(create_perm("apps", "daemonsets", here))
+        out.push(create_perm("", "configmaps", here))
+    }
+    out
+}
+
+/// Whether the user may install `addon` into `ns`; the reason names the first object RBAC refuses. A
+/// check that cannot be made counts as allowed: the dry run still asks the API server.
+pub fn metrics_addon_access(mut c: kube.Client, addon: MetricsAddonId, ns: str) -> res.ActionAccess needs { kube.Online } fails { kube.Error } {
+    let here = ns.trim().clone()
+    if here.is_empty() { fail kube.said("Choose a namespace first") }
+    for p in addon_permissions(addon, here) {
+        if !res.can_i(mut c, p.verb, p.group, p.resource, p.subresource, p.ns) {
+            return res.ActionAccess { id: addon.name(), allowed: false, reason: res.denied_reason(p) }
+        }
+    }
+    res.ActionAccess { id: addon.name(), allowed: true, reason: "" }
+}

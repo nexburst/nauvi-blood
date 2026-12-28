@@ -1,0 +1,58 @@
+namespace helm
+
+test "parses helm repo update" {
+    let r = parse_update("Hang tight while we grab the latest from your chart repositories...\n...Unable to get an update from the \"bad\" chart repository (http://127.0.0.1:1):\n\tGet \"http://127.0.0.1:1/index.yaml\": dial tcp 127.0.0.1:1: connect: connection refused\n...Successfully got an update from the \"local\" chart repository\nUpdate Complete. ⎈Happy Helming!⎈")
+    assert base.join(r.updated, " ") == "local"
+    std.test.assert_eq("failed", base.join(r.failed, "; "), "Repository bad could not be reached: Get \"http://127.0.0.1:1/index.yaml\": dial tcp 127.0.0.1:1: connect: connection refused")
+    // The last line, without a reason.
+    std.test.assert_eq("no reason", base.join(parse_update("...Unable to get an update from the \"x\" chart repository").failed, "; "), "Repository x could not be reached.")
+}
+
+test "checks names and urls" {
+    for ok in ["bitnami", "my-repo", "a.b_c", "0"] { std.test.assert_eq(ok, failed(try check_repo_name(ok)), "") }
+    for bad in ["", "-x", "a/b", "a b", "--help"] { std.test.assert_eq(bad, failed(try check_repo_name(bad)) != "", true) }
+    for ok in ["https://charts.example.com/x", "http://127.0.0.1:8080"] { std.test.assert_eq(ok, failed(try check_repo_url(ok)), "") }
+    for bad in ["", "ftp://x", "https://", "https://a b", "--insecure", "oci://r"] { std.test.assert_eq(bad, failed(try check_repo_url(bad)) != "", true) }
+    assert failed(try check_word("chart name", "repo/chart")) == ""
+    std.test.assert_eq("flag", failed(try check_word("chart name", "-f")), "\"-f\" is not a valid chart name")
+    std.test.assert_eq("space", failed(try check_word("chart version", "1.0 2")), "\"1.0 2\" is not a valid chart version")
+}
+
+test "matches charts by full or bare name" {
+    assert matches_chart("local/demo", "local/demo") && !matches_chart("other/demo", "local/demo") && matches_chart("other/demo", "demo") && !matches_chart("other/demo-x", "demo")
+}
+
+test "search results tolerate missing fields" {
+    let v = parse_search("[{\"name\":\"r/c\",\"version\":\"1.0.0\"}]")?
+    assert v[0].name == "r/c" && v[0].app_version == "" && v[0].description == "" && parse_search("")?.is_empty()
+    assert failed(try parse_search("oops")).starts_with("cannot read the output of helm search repo: ")
+}
+
+test "repositories and charts are checked before helm runs" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    // Never a real helm on the machine's own kubeconfig, should a check be missing.
+    std.sys.Env.Test.set("NAUVI_HELM", "/nonexistent/helm")
+    assert failed(try add_repo("ok", "file:///etc")) != "" && failed(try add_repo("-x", "https://a.example")) != "" && failed(try remove_repo("")) != ""
+    assert failed(try chart_details("-x", "")) != "" && failed(try chart_details("r/c", "--devel")) != ""
+} } }
+
+/// A `helm` that records what it got, in a folder of its own.
+fn fake_helm(dir: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(dir, "helm")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n").view_of())?
+    p
+}
+
+test "charts and repositories through helm" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-helm")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let helm = fake_helm(t.path(), "case \"$$1 $$2\" in\n'show chart') printf 'name: demo\\nversion: 0.10\\nappVersion: 1.36\\ndescription: a chart\\n';;\n'show values') printf 'a: 1\\n';;\n'show readme') echo '# Demo';;\n'repo list') echo '[{\"name\":\"local\",\"url\":\"http://x\"}]';;\n'search repo') echo '[{\"name\":\"local/demo\",\"version\":\"2\"},{\"name\":\"local/demo-x\",\"version\":\"1\"}]';;\n*) echo \"Error: no repositories found\" >&2; exit 1;;\nesac")?
+    std.sys.Env.Test.set("NAUVI_HELM", helm)
+    // Numbers in Chart.yaml stay as they were written.
+    assert chart_details("local/demo", "0.10")? == HelmChartDetails { chart: "local/demo", version: "0.10", app_version: "1.36", description: "a chart", home: "", readme: "# Demo", values: "a: 1\n" }
+    assert list_repos()?[0] == HelmRepo { name: "local", url: "http://x" } && chart_versions("demo")?.len() == 1
+    std.test.assert_eq("update", failed(try update_repos([])), "No chart repositories are configured: add one first.")
+    std.sys.Env.Test.set("NAUVI_HELM", "${t.path()}/gone")
+    std.test.assert_eq("gone", failed(try helm_version()), HELM_NOT_INSTALLED)
+} } }

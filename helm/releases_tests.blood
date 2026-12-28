@@ -1,0 +1,45 @@
+namespace helm
+
+fn stored_of(name: str, ns: str, labels: str, storage: HelmStorage) -> Option<StoredRevision> {
+    let j = base.Json.parse_text("{\"name\":\"$name\",\"namespace\":\"$ns\",\"creationTimestamp\":\"1970-01-01T00:01:40Z\",\"labels\":$labels}") ?? base.Json.empty()
+    stored_from_meta(j, j.root(), storage)
+}
+
+test "reads revisions from labels or the object's name" {
+    let s = stored_of("sh.helm.release.v1.web.v3", "apps", "{\"name\":\"web\",\"version\":\"3\",\"status\":\"deployed\",\"modifiedAt\":\"1700\"}", .Secret) ?? fail kube.said("none")
+    assert s.release == "web" && s.ns == "apps" && s.rev == HelmRevision { revision: 3, status: "deployed", updated: 1700 }
+    let n = stored_of("sh.helm.release.v1.my.app.v12", "x", "{}", .ConfigMap) ?? fail kube.said("none")
+    assert n.release == "my.app" && n.rev == HelmRevision { revision: 12, status: "", updated: 100 }
+    for name in ["random", "sh.helm.release.v1.a", "sh.helm.release.v1.a.vx", "sh.helm.release.v1.a.v-1", "sh.helm.release.v1.a.v4294967296"] {
+        std.test.assert_eq(name, stored_of(name, "x", "{}", .Secret).is_none(), true)
+    }
+}
+
+test "groups by release with the newest revision first" {
+    let all: Vec<StoredRevision> = []
+    for (ns, name, version, status, storage) in [
+        ("b", "web", "1", "superseded", HelmStorage.Secret), ("b", "web", "10", "deployed", HelmStorage.Secret), ("b", "web", "2", "superseded", HelmStorage.Secret)
+        ("a", "db", "1", "failed", HelmStorage.Secret), ("b", "web", "1", "deployed", HelmStorage.ConfigMap), ("c", "cm", "1", "deployed", HelmStorage.ConfigMap)
+    ] { if stored_of("sh.helm.release.v1.$name.v$version", ns, "{\"status\":\"$status\"}", storage) is .Some(s) { all.push(s) } }
+    let rows = group_releases(all)
+    let short: Vec<str> = []
+    for r in rows { short.push("${r.ns}/${r.name} v${r.revision} ${r.status} ${r.storage.driver()}") }
+    std.test.assert_eq("rows", base.join(short, ", "), "a/db v1 failed secret, b/web v10 deployed secret, c/cm v1 deployed configmap")
+    let revs: Vec<str> = []
+    for h in rows[1].history { revs.push("${h.revision}") }
+    std.test.assert_eq("history", base.join(revs, " "), "10 2 1")
+}
+
+fn name_error(name: str) -> str { match (try check_release_name(name)) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "release names are checked" {
+    for ok in ["web", "my-app.v2", "0x"] { std.test.assert_eq(ok, name_error(ok), "") }
+    for bad in ["", "-rf", "Web", "a,b=c", "a b", "x".repeat(54), "é"] { std.test.assert_eq(bad, name_error(bad), "${debug_text(bad)} is not a valid Helm release name") }
+}
+
+test "storage is written in lowercase" {
+    assert std.json.encode(HelmStorage.ConfigMap) == "\"configmap\"" && std.json.encode(HelmStorage.Secret) == "\"secret\""
+    // The names the app's other half knows.
+    assert std.json.encode(HelmRevisionKey { ns: "a", name: "b", revision: 1, storage: .Secret }) == "{\"namespace\":\"a\",\"name\":\"b\",\"revision\":1,\"storage\":\"secret\"}"
+    assert std.json.encode(MetricsAddonId.MetricsServer) == "\"metrics-server\""
+}

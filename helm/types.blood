@@ -1,0 +1,119 @@
+/// Helm 3 releases, read from the cluster without the `helm` program ([[get_helm_release]]);
+/// rollback, uninstall, install, upgrade and chart repositories through it ([[run_helm]]).
+///
+/// Helm keeps one object per release revision: a Secret of type `helm.sh/release.v1` named
+/// `sh.helm.release.v1.<release>.v<revision>` (or a ConfigMap with `HELM_DRIVER=configmap`),
+/// labelled `owner=helm`, `name`, `status`, `version` and `modifiedAt`. Listing reads only that
+/// metadata; a revision's payload is downloaded only when it is shown.
+namespace helm
+
+/// Where a release is stored: Helm's default Secret driver or the ConfigMap one. (Its `sql` driver
+/// keeps releases outside the cluster, where nauvi does not look.)
+@derive(Eq, Ord, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum HelmStorage { Secret, ConfigMap }
+
+/// The `HELM_DRIVER` value that makes helm use this storage.
+pub fn HelmStorage.driver(s: HelmStorage) -> str { match s { .Secret => "secret", .ConfigMap => "configmap" } }
+
+/// The objects it keeps revisions in, for messages.
+pub fn HelmStorage.objects(s: HelmStorage) -> str { match s { .Secret => "Secrets", .ConfigMap => "ConfigMaps" } }
+
+/// One revision, from its labels.
+@derive(Eq, std.Json)
+pub struct HelmRevision {
+    revision: u32
+    /// `deployed`, `superseded`, `failed`, `pending-upgrade`, ..
+    status: str
+    /// Unix seconds of the last change (the `modifiedAt` label, else the object's creation); 0 if
+    /// unknown.
+    updated: i64
+}
+
+/// A release in a list: its newest revision and all revisions' labels.
+@derive(Eq, std.Json)
+pub struct HelmReleaseRow {
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    revision: u32
+    status: str
+    updated: i64
+    storage: HelmStorage
+    /// Every stored revision, newest first.
+    history: Vec<HelmRevision>
+}
+
+/// The releases in the asked namespaces, and the namespaces that could not be read, in plain words.
+@derive(Eq, std.Json)
+pub struct HelmReleaseList {
+    /// Sorted by namespace, then name.
+    releases: Vec<HelmReleaseRow>
+    warnings: Vec<str>
+}
+
+/// Which revision to fetch for [[release_charts]].
+@derive(Eq, std.Json)
+pub struct HelmRevisionKey {
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    revision: u32
+    storage: HelmStorage
+}
+
+/// The chart of one revision, for the list's chart columns.
+@derive(Eq, std.Json)
+pub struct HelmChartInfo {
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    revision: u32
+    chart: str = ""
+    chart_version: str = ""
+    app_version: str = ""
+    /// Why the payload could not be read; empty on success.
+    error: str = ""
+}
+
+/// One object of a release's manifest.
+@derive(Eq, std.Json)
+pub struct HelmResource {
+    api_version: str
+    kind: str
+    /// As in the manifest, else the release's namespace (also for cluster-scoped kinds: callers that
+    /// know the kind ignore it).
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+}
+
+/// One revision of a release, decoded.
+@derive(Eq, std.Json)
+pub struct HelmRelease {
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    revision: u32
+    status: str
+    storage: HelmStorage
+    chart: str
+    chart_version: str
+    app_version: str
+    description: str
+    notes: str
+    /// As Helm stores them (RFC 3339); empty if unknown.
+    first_deployed: str
+    last_deployed: str
+    /// The user-supplied values as YAML; empty if there are none.
+    values: str
+    /// The chart defaults with the user values on top, as YAML.
+    computed_values: str
+    /// The rendered manifest; Secret values hidden unless revealed.
+    manifest: str
+    /// Whether `manifest` has hidden Secret values.
+    secrets_hidden: bool
+    resources: Vec<HelmResource>
+    /// Every stored revision, newest first.
+    history: Vec<HelmRevision>
+}

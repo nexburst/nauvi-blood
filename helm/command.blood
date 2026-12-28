@@ -1,0 +1,173 @@
+/// Running the `helm` program: rollback, uninstall, and what the other files need.
+///
+/// Reading releases is done here ([[get_helm_release]]); changing them is left to Helm itself, which
+/// knows how to render, hook and record a revision. The program is `helm` on `PATH`, or `NAUVI_HELM`
+/// if set. Helm reads its repositories from its own configuration (`HELM_REPOSITORY_CONFIG`,
+/// `HELM_CONFIG_HOME`, ..), which it inherits. Commands on a release set `HELM_DRIVER` to where that
+/// release is stored.
+namespace helm
+
+/// Give up on a helm command after this many seconds (it does not `--wait`).
+priv const HELM_TIMEOUT: u64 = 300
+
+/// What running helm needs.
+pub bundle RunsHelm = { std.sys.Process, std.sys.Clock, std.sys.Env }
+
+/// The cluster helm should talk to: the same kubeconfig file and context as nauvi. `None` leaves
+/// helm's default (`KUBECONFIG`, then `~/.kube/config`; the current context).
+@derive(Eq)
+pub struct HelmTarget { kubeconfig: Option<str> = .None, context: Option<str> = .None }
+
+fn HelmTarget.args(t: HelmTarget) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.context is .Some(c) { out.append_move(["--kube-context", c.clone()]) }
+    if t.kubeconfig is .Some(p) { out.append_move(["--kubeconfig", p.clone()]) }
+    out
+}
+
+priv const HELM_NOT_INSTALLED: str = "helm is not installed or not on PATH. Install it (https://helm.sh/docs/intro/install/) to install, upgrade, roll back or uninstall releases and to browse charts."
+
+/// An exit as Rust's `ExitStatus` words it.
+fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => {
+            let name = match number { 1 => " (SIGHUP)", 2 => " (SIGINT)", 3 => " (SIGQUIT)", 6 => " (SIGABRT)", 9 => " (SIGKILL)", 11 => " (SIGSEGV)", 13 => " (SIGPIPE)", 15 => " (SIGTERM)", _ => "" }
+            "signal: $number$name"
+        }
+        .Unknown => "an unknown status"
+    }
+}
+
+/// Helm's own error text without its `Error: ` prefix, else the exit status.
+fn failure_text(stderr: str, exit: std.sys.Exit) -> str {
+    let text = without_prefix(stderr.trim(), ["Error: "])
+    if text.is_empty() { "helm exited with ${exit_text(exit)}" } else { text }
+}
+
+/// `s` without the first of `prefixes` it starts with.
+fn without_prefix(s: str, prefixes: [str]) -> str {
+    for p in prefixes { if s.starts_with(p) { return s[p.len()..].clone() } }
+    s.clone()
+}
+
+/// Helm's error about release `name` in plain words: without the helm command's name in front
+/// (`uninstall: `), and a missing release said as where helm looked.
+fn release_failure(given: str, ns: str, name: str, storage: HelmStorage) -> str {
+    let text = without_prefix(without_prefix(given.trim(), ["Error: "]), ["uninstall: ", "rollback: ", "upgrade: "])
+    if text == "release: not found" || text == "Release not loaded: $name: release: not found" || text == "\"$name\" has no deployed releases" {
+        return "release $name was not found in namespace $ns (helm looked in its ${storage.objects()})"
+    }
+    text
+}
+
+fn cannot_run(e: std.sys.IoError) -> kube.Error { kube.said("cannot run helm: ${kube.io_text(e)}") }
+
+/// The child's stdout, once it ended with success.
+fn follow_helm(mut child: std.sys.IoChild, input: Option<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { kube.Error } {
+    if input is .Some(text) {
+        // A helm that exits early closes the pipe; its stderr says why.
+        let _ = try child.write_all(std.bytes.of_str(text).view_of())
+        child.close_stdin()
+    }
+    let until = std.sys.Clock.now() + HELM_TIMEOUT * 1_000_000_000
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let exit: Option<std.sys.Exit> = .None
+    while out_open || err_open || exit.is_none() {
+        if std.sys.Clock.now() >= until { fail kube.said("helm did not finish within $HELM_TIMEOUT s") }
+        // Turns of a tenth of a second, so that neither pipe fills up; at once when there is more.
+        if out_open { out_open = helm_read(try child.read_stdout_within(mut out, if err_open { 20_000_000 } else { 100_000_000 }))? }
+        if err_open { err_open = helm_read(try child.read_stderr_within(mut err, if out_open { 1_000_000 } else { 100_000_000 }))? }
+        if !out_open && !err_open { exit = match move (try child.wait_within(100_000_000)) { .Ok(x) => x, .Err(e) => fail cannot_run(e) } }
+    }
+    let ended = exit ?? .Unknown
+    if ended != (std.sys.Exit.Code { code: 0 }) { fail kube.said(failure_text(std.text.from_utf8_lossy(err.view_of()), ended)) }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+/// Whether the pipe is still open after a read.
+fn helm_read(move got: Result<u64, std.sys.IoError>) -> bool fails { kube.Error } {
+    match move got { .Ok(n) => n > 0, .Err(e) => if e.kind == .TimedOut { true } else { fail cannot_run(e) } }
+}
+
+/// Runs helm with `args`, writing `input` to its stdin (for `--values -`). With `storage`, helm keeps
+/// releases there (`HELM_DRIVER`); without, it inherits the environment's. Returns its stdout,
+/// trimmed; fails with helm's own error text. Cancelling the task ends helm.
+fn run_helm(args: Vec<str>, input: Option<str>, storage: Option<HelmStorage>) -> str needs { RunsHelm } fails { kube.Error } {
+    let own = std.sys.Env.var("NAUVI_HELM") ?? ""
+    let cmd = std.sys.command(if own.is_empty() { "helm" } else { own })
+    cmd.args = args.clone()
+    if storage is .Some(s) {
+        let env: Vec<str> = ["HELM_DRIVER=${s.driver()}"]
+        for v in std.sys.Env.vars() { if v.0 != "HELM_DRIVER" { env.push("${v.0}=${v.1}") } }
+        cmd.env = .Some(env)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = if input.is_some() { .Pipe } else { .Null }
+    let child = match move (try std.sys.spawn_io(cmd, options)) {
+        .Ok(c) => c
+        .Err(e) => fail if e.kind == .NotFound { kube.said(HELM_NOT_INSTALLED) } else { cannot_run(e) }
+    }
+    let r = try follow_helm(mut child, input)
+    if r.is_ok() { let _ = try child.close_exit() } else { child.abort() }
+    match move r { .Ok(s) => s, .Err(e) => fail e }
+}
+
+/// The installed helm's version (`v3.16.4+g7877b45`), or why there is none.
+pub fn helm_version() -> str needs { RunsHelm } fails { kube.Error } { run_helm(["version", "--short"], .None, .None)? }
+
+/// `verb` on the release `name`, and helm's arguments for where it is.
+fn release_args(head: Vec<str>, ns: str, target: HelmTarget) -> Vec<str> {
+    let args = head.clone()
+    args.push("--namespace")
+    args.push(ns.clone())
+    args.append_move(target.args())
+    args
+}
+
+fn check_namespace(ns: str) fails { kube.Error } {
+    if ns.is_empty() || ns.starts_with("-") { fail kube.said("${debug_text(ns)} is not a valid namespace") }
+}
+
+/// `s` as Rust's `{:?}` writes it.
+fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            0 => out.push("\\0")
+            _ => if c < 32 || base.is_hidden(c) { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else { out.push_scalar(c) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// `helm rollback <name> <revision> -n <namespace>` of a release kept in `storage`. Returns a short
+/// summary.
+pub fn helm_rollback(target: HelmTarget, ns: str, name: str, revision: u32, storage: HelmStorage) -> str needs { RunsHelm } fails { kube.Error } {
+    check_release_name(name)?
+    check_namespace(ns)?
+    if revision == 0 { fail kube.said("revision must be 1 or more") }
+    match move (try run_helm(release_args(["rollback", name.clone(), "$revision"], ns, target), .None, .Some(storage))) {
+        .Ok(_) => "Rolled back $ns/$name to revision $revision"
+        .Err(e) => fail kube.said("Rollback of $name failed: ${release_failure(e.message(), ns, name, storage)}")
+    }
+}
+
+/// `helm uninstall <name> -n <namespace>` of a release kept in `storage`. Returns a short summary.
+pub fn helm_uninstall(target: HelmTarget, ns: str, name: str, storage: HelmStorage) -> str needs { RunsHelm } fails { kube.Error } {
+    check_release_name(name)?
+    check_namespace(ns)?
+    match move (try run_helm(release_args(["uninstall", name.clone()], ns, target), .None, .Some(storage))) {
+        .Ok(_) => "Uninstalled $ns/$name"
+        .Err(e) => fail kube.said("Uninstall of $name failed: ${release_failure(e.message(), ns, name, storage)}")
+    }
+}

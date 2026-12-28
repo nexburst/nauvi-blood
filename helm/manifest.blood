@@ -1,0 +1,173 @@
+/// A release's rendered manifest: hiding Secret values, listing the objects it creates and comparing
+/// two of them.
+namespace helm
+
+struct ManifestDoc { sep: str, body: str }
+
+/// The documents of a multi-document YAML text, each with the `---` line before it (empty for the
+/// first one if the text does not start with a separator).
+fn documents(text: str) -> Vec<ManifestDoc> {
+    let out: Vec<ManifestDoc> = []
+    let sep = ""
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let end = pos
+        while end < text.len() && text.byte(end) != '\n' { end = end + 1 }
+        if end < text.len() { end = end + 1 }
+        let line = text[pos..end]
+        let bare = line.trim_end()
+        if bare == "---" || bare.starts_with("--- ") {
+            if start > 0 || pos > 0 { out.push(ManifestDoc { sep, body: text[start..pos].clone() }) }
+            sep = line.clone()
+            start = end
+        }
+        pos = end
+    }
+    if !(sep.is_empty() && start == text.len()) { out.push(ManifestDoc { sep, body: text[start..].clone() }) }
+    out
+}
+
+/// The document as a mapping. A repeated field does not make it unreadable, as it does in the
+/// original: Helm accepts one, and a Secret with one must be hidden too.
+fn read_document(body: str) -> Option<YamlNode> {
+    match move (try read_yaml(body, false)) { .Ok(n) if n.is_map() => .Some(n), _ => .None }
+}
+
+fn is_secret(doc: YamlNode) -> bool {
+    if doc.get("kind") is .Some(k) { if k.text() != .Some("Secret") { return false } } else { return false }
+    match doc.get("apiVersion") { .Some(v) => (v.text() ?? "v1") == "v1", .None => true }
+}
+
+/// `doc` with the values of `data` and `stringData` replaced; `None` when there are none.
+fn redacted(doc: YamlNode) -> Option<YamlNode> {
+    let .Map { keys, values } = doc else { return .None }
+    let hid = false
+    let out: Vec<YamlNode> = []
+    for i in 0..keys.len() {
+        let field = keys[i].text() ?? ""
+        match values[i] {
+            .Map { keys: names, values: _ } if (field == "data" || field == "stringData") && !names.is_empty() => {
+                hid = true
+                let hidden: Vec<YamlNode> = []
+                for _ in 0..names.len() { hidden.push(text_leaf(res.REDACTED)) }
+                out.push(.Map { keys: names.clone(), values: hidden })
+            }
+            _ => out.push(values[i].clone())
+        }
+    }
+    if hid { .Some(YamlNode.Map { keys: keys.clone(), values: out }) } else { .None }
+}
+
+/// Whether a document that cannot be read may be a Secret. The parser here refuses some YAML that
+/// Helm accepts, so such a document is hidden as a whole; the original shows what it cannot read.
+fn maybe_secret(body: str) -> bool {
+    if !body.contains("kind") { return false }
+    let parts = body.split("Secret")
+    for i in 1..parts.len() {
+        let next = if parts[i].is_empty() { 32u8 } else { parts[i].byte(0) }
+        if !std.text.is_ascii_alnum(next) { return true }
+    }
+    false
+}
+
+/// The manifest with every Secret's `data` and `stringData` values replaced by `res.REDACTED`, and
+/// whether anything was hidden. Other documents are kept byte for byte; a Secret keeps its leading
+/// comments (Helm's `# Source:` line) and is written again.
+pub fn redact_manifest(manifest: str) -> (str, bool) {
+    let out = ""
+    let any = false
+    for d in documents(manifest) {
+        out.push(d.sep)
+        let shown: Option<str> = match move (try read_yaml(d.body, false)) {
+            .Ok(x) if is_secret(x) => match redacted(x) { .Some(r) => .Some(yaml_block(r, false)), .None => .None }
+            .Ok(_) => .None
+            .Err(_) if maybe_secret(d.body) => .Some(yaml_block(text_leaf(res.REDACTED), false))
+            .Err(_) => .None
+        }
+        match shown {
+            .None => out.push(d.body)
+            .Some(x) => {
+                any = true
+                for line in std.text.lines(d.body) {
+                    let t = line.trim_start()
+                    if !t.is_empty() && !t.starts_with("#") { break }
+                    out.push("$line\n")
+                }
+                out.push(x)
+            }
+        }
+    }
+    (out, any)
+}
+
+struct ManifestObject { r: HelmResource, doc: YamlNode }
+
+/// The objects in a manifest, in order, each with its document. Documents without a kind and a name
+/// are skipped; `List` documents are not expanded.
+fn manifest_objects(manifest: str, release_ns: str) -> Vec<ManifestObject> {
+    let out: Vec<ManifestObject> = []
+    for d in documents(manifest) {
+        let doc = read_document(d.body) ?? continue
+        let meta = doc.get("metadata") ?? continue
+        let kind = field_text(doc, "kind") ?? continue
+        let name = field_text(meta, "name") ?? continue
+        let r = HelmResource { api_version: field_text(doc, "apiVersion") ?? "", kind, name, ns: field_text(meta, "namespace") ?? release_ns.clone() }
+        out.push(ManifestObject { r, doc })
+    }
+    out
+}
+
+fn field_text(n: YamlNode, key: str) -> Option<str> { match n.get(key) { .Some(x) => x.text(), .None => .None } }
+
+/// The objects in a manifest, in order, without empty documents.
+pub fn manifest_resources(manifest: str, release_ns: str) -> Vec<HelmResource> {
+    let out: Vec<HelmResource> = []
+    for o in manifest_objects(manifest, release_ns) { out.push(o.r.clone()) }
+    out
+}
+
+/// What applying the manifest `new` over the release's current manifest `old` would do to each
+/// object.
+@derive(Eq)
+pub struct ManifestChanges {
+    /// In `new` only.
+    created: Vec<HelmResource> = []
+    /// In both, with different content.
+    changed: Vec<HelmResource> = []
+    /// In `old` only.
+    deleted: Vec<HelmResource> = []
+    /// The objects in `new`.
+    total: u64 = 0
+}
+
+pub fn ManifestChanges.is_empty(c: ManifestChanges) -> bool { c.created.is_empty() && c.changed.is_empty() && c.deleted.is_empty() }
+
+/// The API group of an `apiVersion` (`apps/v1` -> `apps`; core `v1` -> `""`).
+fn api_group(api_version: str) -> str { match (try api_version.rfind("/")) { .Ok(at) => api_version[..at].clone(), .Err(_) => "" } }
+
+/// What identifies an object across revisions: API group, kind, namespace and name.
+fn object_key(r: HelmResource) -> str { "${api_group(r.api_version)}\0${r.kind}\0${r.ns}\0${r.name}" }
+
+/// Compares two manifests object by object. An object is the same one when its API group, kind,
+/// namespace and name match (a version change within the group is a change to it); it changed when
+/// its documents differ, so comments, indentation, quoting and key order do not count. Compare both
+/// sides with the same redaction, or none.
+pub fn manifest_changes(old: str, new: str, release_ns: str) -> ManifestChanges {
+    let before = Map.new<str, str>()
+    let old_objects = manifest_objects(old, release_ns)
+    for o in old_objects { let _ = before.insert(object_key(o.r), yaml_block(o.doc, true)) }
+    let kept = Set.new<str>()
+    let out = ManifestChanges {}
+    for o in manifest_objects(new, release_ns) {
+        out.total = out.total + 1
+        let k = object_key(o.r)
+        match before.lookup(k) {
+            .None => out.created.push(o.r.clone())
+            .Some(text) => if text != yaml_block(o.doc, true) { out.changed.push(o.r.clone()) }
+        }
+        let _ = kept.insert(k)
+    }
+    for o in old_objects { if !kept.contains(object_key(o.r)) { out.deleted.push(o.r.clone()) } }
+    out
+}

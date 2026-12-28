@@ -1,0 +1,157 @@
+namespace helm
+
+priv const MANIFEST: str = r#"---
+# Source: demo/templates/secret.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: fx-secret
+type: Opaque
+stringData:
+  password: "hunter2"
+data:
+  token: aHVudGVyMg==
+---
+# Source: demo/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fx-config   # keep me
+  namespace: other
+data:
+  greeting: "bye"
+---
+# Source: demo/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fx-app
+"#
+
+fn docs_text(text: str) -> str {
+    let out = ""
+    for d in documents(text) { out.push("[${d.sep}|${d.body}]") }
+    out
+}
+
+/// `kind ns/name` of each.
+fn listed(objects: Vec<HelmResource>) -> str {
+    let out: Vec<str> = []
+    for r in objects { out.push("${r.kind} ${r.ns}/${r.name}") }
+    base.join(out, ", ")
+}
+
+fn counts_of(c: ManifestChanges) -> str { "${c.created.len()} ${c.changed.len()} ${c.deleted.len()} ${c.total}" }
+
+test "splits documents with their separators" {
+    for c in [("a: 1\n---\nb: 2\n--- # c\nc: 3", "[|a: 1\n][---\n|b: 2\n][--- # c\n|c: 3]"), ("---\nx: 1\n", "[---\n|x: 1\n]"), ("", ""), ("---\n---\n", "[---\n|][---\n|]")] {
+        std.test.assert_eq(c.0, docs_text(c.0), c.1)
+    }
+}
+
+test "hides secret values and keeps everything else" {
+    let (out, hidden) = redact_manifest(MANIFEST)
+    assert hidden && !out.contains("hunter2") && !out.contains("aHVudGVyMg==")
+    assert out.contains("password: '${res.REDACTED}'") && out.contains("token: '${res.REDACTED}'")
+    assert out.starts_with("---\n# Source: demo/templates/secret.yaml\napiVersion: v1\n")
+    // Other documents are untouched, comments included.
+    let at = MANIFEST.find("---\n# Source: demo/templates/configmap") ?? 0
+    assert at > 0 && out.ends_with(MANIFEST[at..])
+    std.test.assert_eq("documents", documents(out).len(), 3)
+}
+
+test "nothing to hide" {
+    for text in [
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: empty\n---\nkind: ConfigMap\n"
+        // Not the core Secret kind.
+        "apiVersion: example.com/v1\nkind: Secret\ndata:\n  a: b\n"
+        // Documents that cannot be read pass through, unless they may be a Secret (the next tests).
+        "kind: ConfigMap\ndata: [unclosed\n"
+    ] {
+        let (out, hidden) = redact_manifest(text)
+        std.test.assert_eq(text, out, text)
+        assert !hidden
+    }
+}
+
+test "a repeated field does not show a secret" {
+    let (out, hidden) = redact_manifest("kind: Secret\nkind: Secret\ndata:\n  a: aHVudGVyMg==\n  a: aHVudGVyMg==\n")
+    assert hidden && !out.contains("aHVudGVyMg==")
+}
+
+test "a secret that cannot be read is hidden as a whole" {
+    // The original shows this one. Its parser reads more YAML than the one here, so what cannot be
+    // read here may well be a Secret it hides.
+    assert redact_manifest("kind: Secret\ndata: [unclosed\n").0 == "'${res.REDACTED}'\n"
+    let (out, hid) = redact_manifest("---\n# Source: x\nkind: \"Secret\"\ndata:\n  a: b\nx: [1, 2\n---\nkind: SecretStore\nx: [1\n")
+    std.test.assert_eq("hidden", out, "---\n# Source: x\n'${res.REDACTED}'\n---\nkind: SecretStore\nx: [1\n")
+    assert hid
+}
+
+test "a secret is written again like serde_yaml writes it" {
+    let given = "apiVersion: v1\nkind: Secret\nmetadata:\n    name: s\n    labels: {b: \"1\", a: yes, 3: 0x10}\n    list: [a, {k: v, l: [1, 2]}, [x, [y]], []]\n    text: |\n      one\n\n      two\n    mode: 0644\n    n: ~\n    f: 1.0\n    e: 1e3\n    neg: -5\n    d: {}\n    t: !!str 12\ntype: Opaque\ndata: {1: YQ==, \"x y\": Yg==}\n"
+    let want = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  labels:\n    b: '1'\n    a: yes\n    3: 16\n  list:\n  - a\n  - k: v\n    l:\n    - 1\n    - 2\n  - - x\n    - - y\n  - []\n  text: |\n    one\n\n    two\n  mode: '0644'\n  n: null\n  f: 1.0\n  e: 1000.0\n  neg: -5\n  d: {}\n  t: '12'\ntype: Opaque\ndata:\n  1: '${res.REDACTED}'\n  x y: '${res.REDACTED}'\n"
+    std.test.assert_eq("secret", redact_manifest(given).0, want)
+}
+
+test "an alias that repeats itself without end is not followed" {
+    let bomb = "a: &a [x, x, x, x, x, x, x, x, x]\n"
+    let last = "a"
+    for n in ["b", "c", "d", "e", "f", "g", "h"] {
+        bomb.push("$n: &$n [*$last, *$last, *$last, *$last, *$last, *$last, *$last, *$last, *$last]\n")
+        last = n.clone()
+    }
+    assert read_document(bomb).is_none()
+}
+
+test "lists the objects" {
+    let r = manifest_resources(MANIFEST, "rel-ns")
+    std.test.assert_eq("objects", listed(r), "Secret rel-ns/fx-secret, ConfigMap other/fx-config, Deployment rel-ns/fx-app")
+    assert r[0].api_version == "v1" && r[2].api_version == "apps/v1"
+    assert manifest_resources("---\n# only a comment\n---\n", "x").is_empty()
+}
+
+test "compares objects, not text" {
+    let old = "---\n# Source: a.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  greeting: \"hello\"\n  other: x\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"
+    // Other comments, quoting, indentation and key order: no change.
+    let same = "# Source: b.yaml\nkind: ConfigMap\napiVersion: v1\nmetadata: {name: cfg}\ndata:\n    other: 'x'\n    greeting: hello\n---\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"
+    let c = manifest_changes(old, same, "ns")
+    assert c.is_empty() && c.total == 2
+    let changed = manifest_changes(old, old.replace("hello", "hola"), "ns")
+    assert listed(changed.changed) == "ConfigMap ns/cfg" && counts_of(changed) == "0 1 0 2"
+    // A number is not the same text.
+    std.test.assert_eq("types", counts_of(manifest_changes(old.replace("other: x", "other: 1"), old.replace("other: x", "other: '1'"), "ns")), "0 1 0 2")
+}
+
+test "finds created and deleted objects" {
+    let old = "kind: ConfigMap\nmetadata:\n  name: a\n---\nkind: ConfigMap\nmetadata:\n  name: b\n"
+    // The same name in another namespace is another object; an apiVersion change is a change.
+    let c = manifest_changes(old, "kind: ConfigMap\nmetadata:\n  name: a\n  namespace: other\n---\napiVersion: v2\nkind: ConfigMap\nmetadata:\n  name: b\n", "ns")
+    assert listed(c.created) == "ConfigMap other/a" && listed(c.changed) == "ConfigMap ns/b" && listed(c.deleted) == "ConfigMap ns/a"
+    // An install: everything is created.
+    assert counts_of(manifest_changes("", MANIFEST, "ns")) == "3 0 0 3"
+    // Explicit and implied release namespace are the same object (whose document changed).
+    let d = manifest_changes(old, old.replace("name: a\n", "name: a\n  namespace: ns\n"), "ns")
+    assert listed(d.changed) == "ConfigMap ns/a" && d.created.is_empty() && d.deleted.is_empty()
+}
+
+test "objects are matched by API group and kind" {
+    assert api_group("apps/v1") == "apps" && api_group("v1") == "" && api_group("") == ""
+    let old = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: d\n"
+    // Of another API group: another object. Another version in the same group: the same, changed.
+    std.test.assert_eq("group", counts_of(manifest_changes(old, old.replace("apps/v1", "example.com/v1"), "ns")), "1 0 1 1")
+    std.test.assert_eq("version", counts_of(manifest_changes(old, old.replace("apps/v1", "apps/v1beta2"), "ns")), "0 1 0 1")
+}
+
+fn many_docs(from: u64, to: u64, other: u64) -> str {
+    let out = ""
+    for i in from..to { out.push("---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c$i\ndata:\n  v: \"${if i == other { "b" } else { "a" }}\"\n") }
+    out
+}
+
+test "compares thousands of objects" {
+    let new = many_docs(0, 4999, 1234)
+    new.push(many_docs(5000, 5001, 0))
+    let c = manifest_changes(many_docs(0, 5000, 5000), new, "ns")
+    assert listed(c.changed) == "ConfigMap ns/c1234" && listed(c.created) == "ConfigMap ns/c5000" && listed(c.deleted) == "ConfigMap ns/c4999" && c.total == 5000
+}

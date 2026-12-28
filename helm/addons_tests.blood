@@ -1,0 +1,78 @@
+namespace helm
+
+fn addon_request(id: MetricsAddonId) -> MetricsAddonRequest {
+    let a = metrics_addon(id)
+    MetricsAddonRequest { addon: id, name: a.release.clone(), ns: a.ns.clone(), values: a.values.clone(), options: [], create_namespace: true, dry_run: true, reveal: false }
+}
+
+test "charts are pinned and from their projects" {
+    for a in metrics_addons() {
+        assert a.repo_url.starts_with("https://") && parse_dots(a.version) == 3
+        assert read_yaml(a.values, true)?.is_map()
+    }
+    let ms = metrics_addon(.MetricsServer)
+    assert ms.repo_url == "https://kubernetes-sigs.github.io/metrics-server/" && ms.ns == "kube-system"
+    let prom = metrics_addon(.Prometheus)
+    // The release name makes the Service `prometheus-server`, which the detection knows.
+    assert prom.repo_url == "https://prometheus-community.github.io/helm-charts" && prom.ns == "monitoring" && prom.release == "prometheus"
+}
+
+/// How many numbers an exact version has, 0 for another text.
+fn parse_dots(v: str) -> u64 {
+    let parts = std.text.split(v, ".")
+    for p in parts { if (try { std.num.parse_u64(p)?; true } catch { _ => false }) == false { return 0 } }
+    parts.len()
+}
+
+test "the request uses the add-on's chart and version" {
+    let r = addon_request(.Prometheus)
+    r.name = " my-prom "
+    let d = addon_deploy_request(r)?
+    assert d.name == "my-prom" && d.chart == "prometheus" && d.version == "29.47.2" && d.dry_run && d.create_namespace
+    // No options: the values as typed.
+    assert d.values == r.values
+}
+
+fn with_tls(values: str) -> str {
+    match (try values_with_options(metrics_addon(.MetricsServer), values, [KUBELET_INSECURE_TLS])) { .Ok(v) => v, .Err(e) => "! ${e.message()}" }
+}
+
+test "the kind option adds one argument" {
+    for c in [
+        (METRICS_SERVER_VALUES, "replicas: 1\nresources:\n  requests:\n    cpu: 100m\n    memory: 200Mi\nargs:\n- --kubelet-insecure-tls\n")
+        // Kept, and not twice.
+        ("args: [--v=2, --kubelet-insecure-tls]\n", "args:\n- --v=2\n- --kubelet-insecure-tls\n")
+        ("", "args:\n- --kubelet-insecure-tls\n")
+        ("args:\nb: 010\n", "args:\n- --kubelet-insecure-tls\nb: '010'\n")
+        ("args: nope\n", "! args in the values must be a list to add --kubelet-insecure-tls")
+        ("- a\n", "! The values must be a YAML mapping (key: value)")
+    ] { std.test.assert_eq(c.0, with_tls(c.0), c.1) }
+    // Only the add-on's own options.
+    std.test.assert_eq("other", failed(try values_with_options(metrics_addon(.Prometheus), "", [KUBELET_INSECURE_TLS])), "Prometheus has no option \"kubelet-insecure-tls\"")
+    assert failed(try values_with_options(metrics_addon(.MetricsServer), "", ["--set"])) != ""
+}
+
+fn permission_list(id: MetricsAddonId, ns: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in addon_permissions(id, ns) { out.push(p.describe()) }
+    out
+}
+
+test "permissions start with cluster-scoped objects" {
+    let ms = permission_list(.MetricsServer, "kube-system")
+    assert ms[0] == "create clusterroles.rbac.authorization.k8s.io" && ms.contains("create apiservices.apiregistration.k8s.io") && ms.contains("create secrets in namespace kube-system")
+    let prom = permission_list(.Prometheus, "monitoring")
+    assert prom.contains("create daemonsets.apps in namespace monitoring") && !prom.contains("create apiservices.apiregistration.k8s.io")
+}
+
+test "a bad add-on request is refused before helm runs" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    // Never a real helm on the machine's own kubeconfig, should a check be missing.
+    std.sys.Env.Test.set("NAUVI_HELM", "/nonexistent/helm")
+    for bad in [("-x", "a", KUBELET_INSECURE_TLS), ("a", "--all", KUBELET_INSECURE_TLS), ("a", "a", "--post-renderer=x")] {
+        let r = addon_request(.MetricsServer)
+        r.name = bad.0.clone()
+        r.ns = bad.1.clone()
+        r.options = [bad.2.clone()]
+        assert failed(try install_metrics_addon(HelmTarget {}, r)) != ""
+    }
+} } }

@@ -1,0 +1,11 @@
+namespace helm
+
+test "helm tables" { provide { std.sys.Host } {
+    let rows: Vec<HelmReleaseRow> = [HelmReleaseRow { name: "web", ns: "apps", revision: 2, status: "deployed", updated: 0, storage: .Secret, history: [] }]
+    let t = list_table(rows, [HelmChartInfo { ns: "apps", name: "web", revision: 2, chart: "demo", chart_version: "0.1.0", app_version: "1.0" }])
+    let lines = std.text.split(t, "\n")
+    assert lines[0].starts_with("NAME") && lines[0].contains("APP VERSION") && lines[1].starts_with("web") && lines[1].contains("demo-0.1.0")
+    let h = std.text.split(history_table([HelmRevision { revision: 2, status: "deployed", updated: 0 }, HelmRevision { revision: 1, status: "superseded", updated: 0 }]), "\n")
+    assert h[1].starts_with("1 ") && h[2].starts_with("2 ")
+    assert chart_label("demo", "") == "demo" && chart_label("", "1") == "" && chart_label("a", "1") == "a-1"
+} }

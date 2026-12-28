@@ -1,0 +1,42 @@
+namespace helm
+
+fn a_target() -> HelmTarget { HelmTarget { kubeconfig: .Some("/k/config"), context: .Some("kind-x") } }
+
+/// The failure of a call that must not have run helm: a `helm` that leaves a mark says so.
+fn failed<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "passes the context and kubeconfig" {
+    std.test.assert_eq("both", base.join(release_args(["rollback", "web", "2"], "apps", a_target()), " "), "rollback web 2 --namespace apps --kube-context kind-x --kubeconfig /k/config")
+    std.test.assert_eq("none", base.join(release_args(["uninstall", "web"], "apps", HelmTarget {}), " "), "uninstall web --namespace apps")
+}
+
+test "helm errors lose their prefix" {
+    assert failure_text("Error: release: not found\n", .Code { code: 1 }) == "release: not found"
+    assert failure_text("  ", .Code { code: 1 }) == "helm exited with exit status: 1" && failure_text("", .Signal { number: 9 }) == "helm exited with signal: 9 (SIGKILL)"
+}
+
+test "a missing release says where helm looked" {
+    // What helm 3.16 says on uninstall, rollback and upgrade of a missing release.
+    for text in ["uninstall: Release not loaded: qa-cm-rel: release: not found", "Error: uninstall: Release not loaded: qa-cm-rel: release: not found\n", "release: not found", "\"qa-cm-rel\" has no deployed releases"] {
+        std.test.assert_eq(text, release_failure(text, "apps", "qa-cm-rel", .Secret), "release qa-cm-rel was not found in namespace apps (helm looked in its Secrets)")
+    }
+    assert release_failure("release: not found", "apps", "web", .ConfigMap) == "release web was not found in namespace apps (helm looked in its ConfigMaps)"
+}
+
+test "other helm errors only lose the command name" {
+    for c in [
+        ("uninstall: Failed to purge the release: secrets is forbidden", "Failed to purge the release: secrets is forbidden")
+        ("another operation (install/upgrade/rollback) is in progress", "another operation (install/upgrade/rollback) is in progress")
+        // Another release's name is not this one's.
+        ("\"other\" has no deployed releases", "\"other\" has no deployed releases")
+    ] { std.test.assert_eq(c.0, release_failure(c.0, "apps", "web", .Secret), c.1) }
+}
+
+test "bad input is refused before helm runs" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    // Never a real helm on the machine's own kubeconfig, should a check be missing.
+    std.sys.Env.Test.set("NAUVI_HELM", "/nonexistent/helm")
+    let t = HelmTarget {}
+    std.test.assert_eq("name", failed(try helm_rollback(t, "ns", "-x", 1, .Secret)), "\"-x\" is not a valid Helm release name")
+    std.test.assert_eq("revision", failed(try helm_rollback(t, "ns", "web", 0, .Secret)), "revision must be 1 or more")
+    std.test.assert_eq("namespace", failed(try helm_uninstall(t, "--all", "web", .Secret)), "\"--all\" is not a valid namespace")
+} } }

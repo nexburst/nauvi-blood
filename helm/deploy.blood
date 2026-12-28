@@ -1,0 +1,167 @@
+/// Installing a chart and upgrading a release through `helm`, with the user's values on stdin
+/// (`--values -`), optionally as a server-side dry run that renders the manifest without changing the
+/// cluster.
+namespace helm
+
+/// What to install or upgrade, and how.
+@derive(Eq, std.Json)
+pub struct HelmDeployRequest {
+    /// The release name.
+    name: str = ""
+    @std.Json(rename: "namespace")
+    ns: str = ""
+    /// `repo/chart` (or a chart directory or archive).
+    chart: str = ""
+    /// The chart version; empty for the newest.
+    version: str = ""
+    /// The user values as YAML: on an upgrade they replace the release's values (`--reset-values`).
+    /// Empty: the chart defaults.
+    values: str = ""
+    /// Install only: create the namespace if it does not exist.
+    create_namespace: bool = false
+    /// Render and validate against the cluster (`--dry-run=server`) without changing anything.
+    dry_run: bool = false
+    /// Show Secret values in the returned manifest.
+    reveal: bool = false
+    /// Where helm keeps the release (`HELM_DRIVER`): on an upgrade, where it is stored now.
+    storage: HelmStorage = .Secret
+}
+
+/// The release helm installed, upgraded or (dry run) would have.
+@derive(Eq, std.Json)
+pub struct HelmDeployResult {
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    revision: u32
+    /// `deployed`, or `pending-install` / `pending-upgrade` for a dry run.
+    status: str
+    chart: str
+    chart_version: str
+    app_version: str
+    notes: str
+    /// The rendered manifest (without hooks, like a stored release's); Secret values hidden unless
+    /// revealed.
+    manifest: str
+    /// An upgrade's dry run: the release's current manifest, hidden like `manifest`, which `summary`
+    /// compares it with. Empty otherwise.
+    previous_manifest: str
+    secrets_hidden: bool
+    resources: Vec<HelmResource>
+    dry_run: bool
+    /// One line for a notice.
+    summary: str
+}
+
+/// Checks that the values are a YAML mapping (or empty).
+fn check_values(values: str) fails { kube.Error } {
+    if values.trim().is_empty() { return }
+    let n = match move (try read_yaml(values, true)) { .Ok(n) => n, .Err(e) => fail kube.said("The values are not valid YAML: ${e.message()}") }
+    let ok = match n { .Map { keys: _, values: _ } => true, .Leaf { yaml, raw: _, text } => yaml == "null" && !text, _ => false }
+    if !ok { fail kube.said("The values must be a YAML mapping (key: value), not a single value or a list") }
+}
+
+fn check_deploy(r: HelmDeployRequest) fails { kube.Error } {
+    check_release_name(r.name)?
+    check_namespace(r.ns)?
+    check_word("chart", r.chart)?
+    if !r.version.is_empty() { check_word("chart version", r.version)? }
+    check_values(r.values)?
+}
+
+/// `repo`: a chart straight from a repository URL, without adding the repository to the user's helm
+/// configuration (the metrics add-ons).
+fn deploy_args(upgrade: bool, target: HelmTarget, r: HelmDeployRequest, repo: Option<str>) -> Vec<str> {
+    let args: Vec<str> = [if upgrade { "upgrade" } else { "install" }, r.name.clone(), r.chart.clone()]
+    if repo is .Some(url) { args.append_move(["--repo", url.clone()]) }
+    args.append_move(["--namespace", r.ns.clone()])
+    if !r.version.is_empty() { args.append_move(["--version", r.version.clone()]) }
+    if !r.values.trim().is_empty() { args.append_move(["--values", "-"]) }
+    // The edited values are the whole of the user values.
+    if upgrade { args.push("--reset-values") } else if r.create_namespace { args.push("--create-namespace") }
+    if r.dry_run { args.push("--dry-run=server") }
+    args.append_move(["--output", "json"])
+    args.append_move(target.args())
+    args
+}
+
+/// `ConfigMap a, Service b and 2 more`. Kind and name come from the chart: characters that could
+/// reorder or hide the line are dropped.
+fn object_names(objects: Vec<HelmResource>) -> str {
+    let shown: Vec<str> = []
+    for r in objects { if shown.len() < 3 { shown.push(base.single_line("${r.kind} ${r.name}")) } }
+    let text = base.join(shown, ", ")
+    if objects.len() > 3 { text.push(" and ${objects.len() - 3} more") }
+    text
+}
+
+fn object_count(n: u64) -> str { if n == 1 { "1 object" } else { "$n objects" } }
+
+/// A dry run's line: what applying it would do to each object (an install compares with nothing),
+/// and that nothing is applied yet. `hooks`: the chart has hooks, which are not compared.
+fn dry_run_summary(c: ManifestChanges, hooks: bool) -> str {
+    let parts: Vec<str> = []
+    if !c.changed.is_empty() { parts.push("${c.changed.len()} of ${object_count(c.total)} would change (${object_names(c.changed)})") }
+    if c.created.len() == c.total && c.total > 0 && c.changed.is_empty() && c.deleted.is_empty() {
+        parts.push("${object_count(c.total)} would be created")
+    } else if !c.created.is_empty() { parts.push("${object_count(c.created.len())} would be created (${object_names(c.created)})") }
+    if !c.deleted.is_empty() { parts.push("${object_count(c.deleted.len())} would be deleted (${object_names(c.deleted)})") }
+    if parts.is_empty() {
+        parts.push(if c.total == 0 { "the chart renders no objects" } else if c.total == 1 { "the object would not change" } else { "none of the ${c.total} objects would change" })
+    }
+    "Dry run: ${base.join(parts, ", ")}${if hooks { " (hooks are not compared)" } else { "" }}. Nothing has been applied yet"
+}
+
+/// `previous`: an upgrade's dry run, the release's current manifest.
+fn deploy_result(out: str, req: HelmDeployRequest, upgrade: bool, previous: str) -> HelmDeployResult fails { kube.Error } {
+    let r = match move (try read_release(std.bytes.of_str(out))) {
+        .Ok(r) => r
+        .Err(e) => fail kube.said("cannot read the release helm printed: ${e.message()}")
+    }
+    let (manifest, hidden) = if req.reveal { (r.manifest.clone(), false) } else { redact_manifest(r.manifest) }
+    let (previous_manifest, previous_hidden) = if req.reveal { (previous.clone(), false) } else { redact_manifest(previous) }
+    // Compared unhidden, so a changed Secret value counts.
+    let summary = if req.dry_run { dry_run_summary(manifest_changes(previous, r.manifest, req.ns), r.hooks) } else if upgrade {
+        "Upgraded ${req.ns}/${req.name} to revision ${r.version}"
+    } else { "Installed ${req.ns}/${req.name} (revision ${r.version})" }
+    HelmDeployResult {
+        name: r.name.clone(), ns: r.ns.clone(), revision: r.version, status: r.status.clone()
+        chart: r.chart.clone(), chart_version: r.chart_version.clone(), app_version: r.app_version.clone(), notes: r.notes.clone()
+        manifest, previous_manifest, secrets_hidden: hidden || previous_hidden, resources: manifest_resources(r.manifest, req.ns)
+        dry_run: req.dry_run, summary
+    }
+}
+
+/// Helm's error without its `INSTALLATION FAILED: ` / `UPGRADE FAILED: ` prefix, which the caller's
+/// own words replace.
+fn plain_failure(text: str) -> str { without_prefix(text, ["INSTALLATION FAILED: ", "UPGRADE FAILED: "]) }
+
+fn deploy(upgrade: bool, target: HelmTarget, r: HelmDeployRequest, repo: Option<str>) -> HelmDeployResult needs { RunsHelm } fails { kube.Error } {
+    check_deploy(r)?
+    let verb = if r.dry_run { if upgrade { "Dry run of the upgrade" } else { "Dry run of the install" } } else if upgrade { "Upgrade" } else { "Install" }
+    let input: Option<str> = if r.values.trim().is_empty() { .None } else { .Some(r.values.clone()) }
+    let out = match move (try run_helm(deploy_args(upgrade, target, r, repo), input, .Some(r.storage))) {
+        .Ok(out) => out
+        .Err(e) => {
+            let why = plain_failure(e.message())
+            fail kube.said("$verb of ${r.name} failed: ${if upgrade { release_failure(why, r.ns, r.name, r.storage) } else { why }}")
+        }
+    }
+    // What the upgrade's dry run is compared with: the release's current manifest, from the same
+    // storage.
+    let previous = ""
+    if upgrade && r.dry_run {
+        previous = match move (try run_helm(release_args(["get", "manifest", r.name.clone()], r.ns, target), .None, .Some(r.storage))) {
+            .Ok(text) => if text.is_empty() { text } else { "$text\n" }
+            .Err(e) => fail kube.said("$verb of ${r.name} failed: cannot read its current manifest: ${release_failure(e.message(), r.ns, r.name, r.storage)}")
+        }
+    }
+    deploy_result(out, r, upgrade, previous)?
+}
+
+/// `helm install <name> <chart> -n <namespace> [--version] [--values -]`, or its server-side dry run.
+pub fn helm_install(target: HelmTarget, r: HelmDeployRequest) -> HelmDeployResult needs { RunsHelm } fails { kube.Error } { deploy(false, target, r, .None)? }
+
+/// `helm upgrade <name> <chart> -n <namespace> --reset-values [--version] [--values -]`, or its
+/// server-side dry run.
+pub fn helm_upgrade(target: HelmTarget, r: HelmDeployRequest) -> HelmDeployResult needs { RunsHelm } fails { kube.Error } { deploy(true, target, r, .None)? }

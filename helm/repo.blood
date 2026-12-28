@@ -1,0 +1,238 @@
+/// Chart repositories and charts, through `helm repo`, `helm search repo` and `helm show`.
+///
+/// Repositories live in the user's Helm configuration (`HELM_REPOSITORY_CONFIG`, by default under
+/// `HELM_CONFIG_HOME`), shared with the `helm` command line. Nothing here talks to the cluster.
+namespace helm
+
+/// One configured chart repository.
+@derive(Eq, std.Json)
+pub struct HelmRepo { name: str, url: str }
+
+/// The outcome of `helm repo update`: helm reports an unreachable repository but carries on with the
+/// others.
+@derive(Eq, std.Json)
+pub struct HelmRepoUpdate {
+    /// The repositories whose index was downloaded.
+    updated: Vec<str> = []
+    /// One plain sentence per repository that could not be updated.
+    failed: Vec<str> = []
+}
+
+/// One version of a chart in a repository, as `helm search repo` lists it.
+@derive(Eq, std.Json)
+pub struct HelmChartVersion {
+    /// `repo/chart`.
+    name: str = ""
+    version: str = ""
+    app_version: str = ""
+    description: str = ""
+}
+
+/// What `helm show` tells about one chart version.
+@derive(Eq, std.Json)
+pub struct HelmChartDetails {
+    /// `repo/chart`, as asked.
+    chart: str
+    version: str
+    app_version: str
+    description: str
+    /// The chart's home page; empty if it names none.
+    home: str
+    /// `README.md`; empty if the chart has none.
+    readme: str
+    /// The chart's default `values.yaml`.
+    values: str
+}
+
+/// The list helm printed as JSON.
+fn helm_list(out: str, what: str) -> base.Json fails { kube.Error } {
+    let src = std.bytes.of_str(out)
+    let j = match move (try { base.Json.parse(src.clone())? }) { .Ok(j) => j, .Err(e) => fail kube.said("cannot read the output of $what: ${kube.json_fault_of(src.view_of(), e)}") }
+    if j.kind(j.root()) != .List { fail kube.said("cannot read the output of $what: ${ReleaseJson { j, src }.unexpected(1, "a sequence").message()}") }
+    j
+}
+
+fn parse_search(out: str) -> Vec<HelmChartVersion> fails { kube.Error } {
+    let rows: Vec<HelmChartVersion> = []
+    if out.is_empty() { return rows }
+    let j = helm_list(out, "helm search repo")?
+    for x in j.items(j.root()) {
+        rows.push(HelmChartVersion { name: j.text(x, ["name"]), version: j.text(x, ["version"]), app_version: j.text(x, ["app_version"]), description: j.text(x, ["description"]) })
+    }
+    rows
+}
+
+/// Checks a repository name: one helm accepts, safe as an argument.
+fn check_repo_name(name: str) fails { kube.Error } {
+    let ok = !name.is_empty() && name.len() <= 100 && is_alnum(name.byte(0))
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(is_alnum(c) || c == '-' || c == '_' || c == '.') { ok = false }
+    }
+    if !ok { fail kube.said("${debug_text(name)} is not a valid repository name: use letters, digits, '-', '_' and '.'") }
+}
+
+fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+fn check_repo_url(url: str) fails { kube.Error } {
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() <= "https://".len() || has_space(url) {
+        fail kube.said("${debug_text(url)} is not a repository URL: it must start with http:// or https://")
+    }
+}
+
+/// Checks a chart reference (`repo/chart`) or version, safe as an argument.
+fn check_word(what: str, value: str) fails { kube.Error } {
+    if value.is_empty() || value.starts_with("-") || has_space(value) { fail kube.said("${debug_text(value)} is not a valid $what") }
+}
+
+/// The configured repositories, in helm's order.
+pub fn list_repos() -> Vec<HelmRepo> needs { RunsHelm } fails { kube.Error } {
+    let rows: Vec<HelmRepo> = []
+    let out = match move (try run_helm(["repo", "list", "-o", "json"], .None, .None)) {
+        .Ok(out) => out
+        // Older helm fails instead of printing `[]`.
+        .Err(e) => if e.message().contains("no repositories to show") { return rows } else { fail e }
+    }
+    if out.is_empty() { return rows }
+    let j = helm_list(out, "helm repo list")?
+    for x in j.items(j.root()) {
+        for k in ["name", "url"] { if j.get(x, k) == base.NONE { fail kube.said("cannot read the output of helm repo list: missing field `$k`") } }
+        rows.push(HelmRepo { name: j.text(x, ["name"]), url: j.text(x, ["url"]) })
+    }
+    rows
+}
+
+/// `helm repo add <name> <url>`; helm downloads the index to check it.
+pub fn add_repo(name: str, url: str) -> str needs { RunsHelm } fails { kube.Error } {
+    check_repo_name(name)?
+    check_repo_url(url)?
+    match move (try run_helm(["repo", "add", name.clone(), url.clone()], .None, .None)) {
+        .Ok(_) => "Added repository $name ($url)"
+        .Err(e) => fail kube.said("Cannot add repository $name: ${e.message()}")
+    }
+}
+
+/// `helm repo remove <name>`.
+pub fn remove_repo(name: str) -> str needs { RunsHelm } fails { kube.Error } {
+    check_repo_name(name)?
+    match move (try run_helm(["repo", "remove", name.clone()], .None, .None)) {
+        .Ok(_) => "Removed repository $name"
+        .Err(e) => fail kube.said("Cannot remove repository $name: ${e.message()}")
+    }
+}
+
+priv const NO_REPOS: str = "No chart repositories are configured: add one first."
+
+/// `helm repo update [names]` (empty: every repository).
+pub fn update_repos(names: Vec<str>) -> HelmRepoUpdate needs { RunsHelm } fails { kube.Error } {
+    let args: Vec<str> = ["repo", "update"]
+    for n in names {
+        check_repo_name(n)?
+        args.push(n.clone())
+    }
+    match move (try run_helm(args, .None, .None)) {
+        .Ok(out) => parse_update(out)
+        .Err(e) => {
+            let text = e.message()
+            fail kube.said(if text.contains("no repositories found") && !text.contains("matching") { NO_REPOS } else { "Cannot update repositories: $text" })
+        }
+    }
+}
+
+/// The repository name in `...<verb> the "<name>" chart repository`.
+fn quoted_repo(line: str) -> Option<str> {
+    let parts = std.text.splitn(line, "\"", 3)
+    if parts.len() == 3 { .Some(parts[1].clone()) } else { .None }
+}
+
+/// Reads helm's progress text: one success or failure line per repository, a failure followed by its
+/// indented reason.
+fn parse_update(out: str) -> HelmRepoUpdate {
+    let result = HelmRepoUpdate {}
+    // The repository that failed, whose reason is being read.
+    let failed: Option<str> = .None
+    let reason = ""
+    let lines: Vec<str> = []
+    for l in std.text.lines(out) { lines.push(l.clone()) }
+    lines.push("end")
+    for full in lines {
+        if failed is .Some(name) {
+            if !full.is_empty() && full.trim_start().len() < full.len() {
+                if !reason.is_empty() { reason.push(" ") }
+                reason.push(full.trim())
+                continue
+            }
+            result.failed.push(if reason.is_empty() { "Repository $name could not be reached." } else { "Repository $name could not be reached: $reason" })
+            failed = .None
+            reason = ""
+        }
+        let line = full.trim()
+        if line.starts_with("...Successfully got an update") {
+            if quoted_repo(line) is .Some(name) { result.updated.push(name.clone()) }
+        } else if line.starts_with("...Unable to get an update") { failed = .Some((quoted_repo(line) ?? "?").clone()) }
+    }
+    result
+}
+
+/// Searches the repositories' cached indexes (`helm search repo`): charts whose name or description
+/// contains `query` (all when empty), the newest version of each, or every version with
+/// `all_versions`.
+pub fn search_charts(query: str, all_versions: bool) -> Vec<HelmChartVersion> needs { RunsHelm } fails { kube.Error } {
+    let args: Vec<str> = ["search", "repo", "-o", "json"]
+    if all_versions { args.push("--versions") }
+    // `--` so a query that starts with `-` is not taken as a flag.
+    args.push("--")
+    args.push(query.trim().clone())
+    match move (try run_helm(args, .None, .None)) {
+        .Ok(out) => parse_search(out)?
+        .Err(e) => fail if e.message().contains("no repositories configured") { kube.said(NO_REPOS) } else { e }
+    }
+}
+
+/// Every version of a chart, newest first. `chart` is `repo/chart` for one repository, or a bare
+/// chart name to find it in any repository (where a release's chart came from: a release does not
+/// record its repository).
+pub fn chart_versions(chart: str) -> Vec<HelmChartVersion> needs { RunsHelm } fails { kube.Error } {
+    check_word("chart name", chart)?
+    let out: Vec<HelmChartVersion> = []
+    for c in search_charts(after_slash(chart) ?? chart.clone(), true)? { if matches_chart(c.name, chart) { out.push(c.clone()) } }
+    out
+}
+
+/// What is behind the last `/`.
+fn after_slash(s: str) -> Option<str> { match (try s.rfind("/")) { .Ok(at) => .Some(s[at + 1..].clone()), .Err(_) => .None } }
+
+fn matches_chart(listed: str, wanted: str) -> bool { if wanted.contains("/") { listed == wanted } else { after_slash(listed) == .Some(wanted.clone()) } }
+
+/// One `helm show`.
+fn show_chart(what: str, chart: str, version: str) -> str needs { RunsHelm } fails { kube.Error } {
+    let args: Vec<str> = ["show", what.clone(), chart.clone()]
+    if !version.is_empty() {
+        args.push("--version")
+        args.push(version.clone())
+    }
+    match move (try run_helm(args, .None, .None)) { .Ok(out) => out, .Err(e) => fail kube.said("Cannot show chart $chart: ${e.message()}") }
+}
+
+/// The scalar field `key` as it was written, `""` when it is missing.
+fn chart_field(n: YamlNode, key: str) -> str { match n.get(key) { .Some(.Leaf { yaml: _, raw, text: _ }) => raw.clone(), _ => "" } }
+
+/// A chart version's metadata, README and default values (`helm show`). `version` empty means the
+/// newest.
+pub fn chart_details(chart: str, version: str) -> HelmChartDetails needs { RunsHelm } fails { kube.Error } {
+    check_word("chart name", chart)?
+    if !version.is_empty() { check_word("chart version", version)? }
+    // One after another: each `helm show` downloads the chart into the shared repository cache and
+    // renames its temp file over the cached one. Stop at the first failure.
+    let meta = match move (try read_yaml(show_chart("chart", chart, version)?, true)) { .Ok(m) => m, .Err(e) => fail kube.said("cannot read the Chart.yaml of $chart: ${e.message()}") }
+    let values = show_chart("values", chart, version)?
+    if !values.is_empty() { values.push("\n") }
+    let readme = show_chart("readme", chart, version)?
+    HelmChartDetails {
+        chart: chart.clone(), version: chart_field(meta, "version"), app_version: chart_field(meta, "appVersion")
+        description: chart_field(meta, "description"), home: chart_field(meta, "home"), readme, values
+    }
+}

@@ -1,0 +1,72 @@
+namespace helm
+
+fn b64(bytes: [u8]) -> Vec<u8> { std.bytes.of_str(std.enc.base64_str(bytes, .Standard)) }
+
+/// A release JSON the way Helm stores it.
+fn packed_release(json: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_into(std.bytes.of_str(json).view_of(), mut out)
+    b64(out.view_of())
+}
+
+fn decode_error(payload: Vec<u8>) -> str { match (try decode_release(payload.view_of())) { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn computed_json(defaults: str, user: str) -> str {
+    let j = base.Json.parse_text("{\"d\":$defaults,\"u\":$user}") ?? base.Json.empty()
+    let c = computed_values(j, j.get(j.root(), "d"), j.get(j.root(), "u"))
+    c.value(c.root()).encode()
+}
+
+fn yaml_values(json: str) -> str {
+    let j = base.Json.parse_text(json) ?? base.Json.empty()
+    values_yaml(j, j.root())
+}
+
+test "decodes a real release" {
+    let r = decode_release(std.bytes.of_str(RELEASE_FIXTURE).view_of())?
+    assert r.name == "fx" && r.version == 2 && r.ns == "kl-helm-probe" && r.status == "deployed" && r.description == "Upgrade complete"
+    assert r.notes == "fx says bye.\n" && r.chart == "demo-chart" && r.chart_version == "0.1.0" && r.app_version == "1.36"
+    assert r.manifest.contains("kind: Deployment") && !r.hooks
+    std.test.assert_eq("values", values_yaml(r.j, r.config()), "greeting: bye\n")
+}
+
+test "accepts whitespace and uncompressed JSON" {
+    let wrapped = ""
+    for i in 0..RELEASE_FIXTURE.len() {
+        wrapped.push(RELEASE_FIXTURE[i..i + 1])
+        if i % 76 == 75 { wrapped.push("\n") }
+    }
+    assert decode_release(std.bytes.of_str(wrapped).view_of())?.version == 2
+    let r = decode_release(b64(b"{\"name\":\"a\",\"version\":3}").view_of())?
+    assert r.name == "a" && r.version == 3 && r.status == ""
+}
+
+test "rejects garbage with a reason" {
+    std.test.assert_eq("base64", decode_error(b"not base64!".to_vec()), "the release data is not valid base64: Invalid symbol 33, offset 9.")
+    assert decode_error(b64([0x1fu8, 0x8b, 8, 0, 1][..])).starts_with("the release data is not valid gzip: ")
+    for json in ["[1,2]", "{\"name\":3}", "{\"version\":-1}", "{\"info\":[]}", "{\"name\":", "{\"hooks\":{}}"] {
+        std.test.assert_eq(json, decode_error(packed_release(json)).starts_with("the release data is not valid Helm release JSON: "), true)
+    }
+    std.test.assert_eq("cut", decode_error(b64(b"{\"name\":")), "the release data is not valid Helm release JSON: EOF while parsing a value at line 1 column 8")
+}
+
+test "a payload that unpacks to too much is refused" {
+    let big = std.Vec.filled(65 << 20, 32u8)
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_into(big.view_of(), mut out)
+    std.test.assert_eq("big", decode_error(b64(out.view_of())), "the release data is larger than 64 MiB")
+}
+
+test "empty values are empty text" { for t in ["", "{}", "null"] { std.test.assert_eq(t, yaml_values(t), "") } }
+
+test "computed values merge like helm" {
+    for c in [
+        ("{\"a\":1,\"nested\":{\"x\":1,\"y\":2},\"list\":[1,2],\"gone\":true}", "{\"a\":5,\"nested\":{\"y\":3,\"z\":4},\"list\":[9],\"gone\":null}", "{\"a\":5,\"nested\":{\"x\":1,\"y\":3,\"z\":4},\"list\":[9]}")
+        ("null", "null", "{}")
+        ("null", "{\"a\":1}", "{\"a\":1}")
+        ("{\"a\":1.50}", "null", "{\"a\":1.50}")
+        // A new key keeps the nulls inside it; a default of null is replaced.
+        ("{\"n\":null}", "{\"x\":{\"y\":null},\"n\":{\"k\":1},\"z\":null}", "{\"n\":{\"k\":1},\"x\":{\"y\":null}}")
+        ("{\"a\":{\"b\":1}}", "{\"a\":\"t\\\"x\"}", "{\"a\":\"t\\\"x\"}")
+    ] { std.test.assert_eq("${c.0} ${c.1}", computed_json(c.0, c.1), c.2) }
+}

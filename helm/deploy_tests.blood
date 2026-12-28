@@ -1,0 +1,101 @@
+namespace helm
+
+fn a_deploy() -> HelmDeployRequest { HelmDeployRequest { name: "web", ns: "apps", chart: "local/demo" } }
+
+test "builds install and upgrade arguments" {
+    let t = HelmTarget { context: .Some("kind-x") }
+    let full = HelmDeployRequest { version: "0.2.0", values: "a: 1\n", create_namespace: true, dry_run: true, ..a_deploy() }
+    std.test.assert_eq("plain", base.join(deploy_args(false, t, a_deploy(), .None), " "), "install web local/demo --namespace apps --output json --kube-context kind-x")
+    std.test.assert_eq("install", base.join(deploy_args(false, HelmTarget {}, full, .None), " "), "install web local/demo --namespace apps --version 0.2.0 --values - --create-namespace --dry-run=server --output json")
+    std.test.assert_eq("upgrade", base.join(deploy_args(true, HelmTarget {}, full, .None), " "), "upgrade web local/demo --namespace apps --version 0.2.0 --values - --reset-values --dry-run=server --output json")
+    std.test.assert_eq("repo", base.join(deploy_args(false, t, a_deploy(), .Some("https://charts.example.com/x")), " "), "install web local/demo --repo https://charts.example.com/x --namespace apps --output json --kube-context kind-x")
+}
+
+test "values must be a mapping" {
+    for ok in ["", "# nothing\n", "a: 1\nb: [x]\n", "~"] { std.test.assert_eq(ok, failed(try check_values(ok)), "") }
+    assert failed(try check_values("a: [\n")).starts_with("The values are not valid YAML: ")
+    for bad in ["- a\n- b\n", "just text"] { std.test.assert_eq(bad, failed(try check_values(bad)), "The values must be a YAML mapping (key: value), not a single value or a list") }
+    // What the original's YAML library refuses.
+    for bad in ["a: 1\na: 2\n", "a: 99999999999999999999\n", "a: 1\n---\nb: 1\n"] { std.test.assert_eq(bad, failed(try check_values(bad)).starts_with("The values are not valid YAML: "), true) }
+}
+
+fn helm_out(password: str, extra: str) -> str {
+    "{\"name\":\"web\",\"namespace\":\"apps\",\"version\":1,\"info\":{\"status\":\"pending-install\",\"notes\":\"hi\\n\"},\"chart\":{\"metadata\":{\"name\":\"demo\",\"version\":\"0.2.0\",\"appVersion\":\"1.36\"}},$extra\"manifest\":${std.json.encode(secret_doc(password))}}"
+}
+
+fn secret_doc(password: str) -> str { "---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: s\nstringData:\n  password: $password\n" }
+
+test "reads helm's JSON and hides secrets" {
+    let dry = HelmDeployRequest { dry_run: true, ..a_deploy() }
+    let out = helm_out("hunter2", "")
+    let r = deploy_result(out, dry, false, "")?
+    assert r.revision == 1 && r.status == "pending-install" && r.chart_version == "0.2.0" && r.app_version == "1.36" && r.notes == "hi\n"
+    assert r.secrets_hidden && !r.manifest.contains("hunter2") && r.resources.len() == 1 && r.previous_manifest.is_empty()
+    std.test.assert_eq("install", r.summary, "Dry run: 1 object would be created. Nothing has been applied yet")
+    // An upgrade's dry run, compared with the current manifest; the changed Secret value counts though
+    // both sides hide it.
+    let up = deploy_result(out, dry, true, secret_doc("old"))?
+    std.test.assert_eq("upgrade", up.summary, "Dry run: 1 of 1 object would change (Secret s). Nothing has been applied yet")
+    assert up.secrets_hidden && !up.previous_manifest.contains("old")
+    // A chart with hooks: they are not in the manifests compared.
+    let hooked = helm_out("hunter2", "\"hooks\":[{\"name\":\"migrate\",\"kind\":\"Job\",\"manifest\":\"x\"}],")
+    std.test.assert_eq("hooks", deploy_result(hooked, dry, false, "")?.summary, "Dry run: 1 object would be created (hooks are not compared). Nothing has been applied yet")
+    let shown = deploy_result(out, HelmDeployRequest { reveal: true, ..a_deploy() }, true, "")?
+    assert !shown.secrets_hidden && shown.manifest.contains("hunter2") && shown.summary == "Upgraded apps/web to revision 1"
+    assert deploy_result(out, a_deploy(), false, "")?.summary == "Installed apps/web (revision 1)"
+    std.test.assert_eq("garbage", failed(try deploy_result("oops", dry, false, "")), "cannot read the release helm printed: expected value at line 1 column 1")
+}
+
+fn some_objects(list: [(str, str)]) -> Vec<HelmResource> {
+    let out: Vec<HelmResource> = []
+    for o in list { out.push(HelmResource { api_version: "v1", kind: o.0.clone(), ns: "ns", name: o.1.clone() }) }
+    out
+}
+
+test "a dry run's line says what would change" {
+    let end = ". Nothing has been applied yet"
+    let five = some_objects([("ConfigMap", "c1"), ("ConfigMap", "c2"), ("ConfigMap", "c3"), ("ConfigMap", "c4"), ("ConfigMap", "c5")])
+    for c in [
+        (ManifestChanges { changed: some_objects([("ConfigMap", "cfg")]), total: 3 }, "Dry run: 1 of 3 objects would change (ConfigMap cfg)$end")
+        (ManifestChanges { total: 3 }, "Dry run: none of the 3 objects would change$end")
+        (ManifestChanges { total: 1 }, "Dry run: the object would not change$end")
+        (ManifestChanges {}, "Dry run: the chart renders no objects$end")
+        (ManifestChanges { created: some_objects([("A", "a"), ("B", "b")]), total: 2 }, "Dry run: 2 objects would be created$end")
+        (ManifestChanges { changed: five, created: some_objects([("Service", "s")]), deleted: some_objects([("Job", "j")]), total: 6 },
+            "Dry run: 5 of 6 objects would change (ConfigMap c1, ConfigMap c2, ConfigMap c3 and 2 more), 1 object would be created (Service s), 1 object would be deleted (Job j)$end")
+    ] { std.test.assert_eq(c.1, dry_run_summary(c.0, false), c.1) }
+}
+
+test "a dry run's line drops control and bidi characters" {
+    let c = ManifestChanges {
+        created: some_objects([("Config\u{1b}[2JMap", "a\u{202e}gpj.exe\u{202c}"), ("Secret\u{2066}", "b\u{200b}\u{200f}\nc\u{7}")])
+        changed: some_objects([("Service", "s")]), total: 3
+    }
+    std.test.assert_eq("line", dry_run_summary(c, false), "Dry run: 1 of 3 objects would change (Service s), 2 objects would be created (Config[2JMap agpj.exe, Secret b c). Nothing has been applied yet")
+}
+
+test "helm's prefixes are replaced" { assert plain_failure("INSTALLATION FAILED: cannot re-use a name that is still in use") == "cannot re-use a name that is still in use" }
+
+test "a bad deploy is refused before helm runs" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    // Never a real helm on the machine's own kubeconfig, should a check be missing.
+    std.sys.Env.Test.set("NAUVI_HELM", "/nonexistent/helm")
+    let t = HelmTarget {}
+    for r in [
+        HelmDeployRequest { name: "-x", ..a_deploy() }, HelmDeployRequest { ns: "--all", ..a_deploy() }, HelmDeployRequest { chart: "--set", ..a_deploy() }
+        HelmDeployRequest { version: "-1", ..a_deploy() }, HelmDeployRequest { values: "[1, 2]", ..a_deploy() }
+    ] { assert failed(try helm_install(t, r)).contains("valid") || failed(try helm_upgrade(t, r)).starts_with("The values must be") }
+} } }
+
+test "values go to helm's stdin and the storage to its environment" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-deploy")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.path()
+    std.sys.Fs.write("$dir/out.json", std.bytes.of_str(helm_out("x", "")))?
+    std.sys.Env.Test.set("NAUVI_HELM", fake_helm(dir, "echo \"$$HELM_DRIVER $$*\" > $dir/args\ncat > $dir/values\nhead -c 200000 /dev/zero >&2\ncat $dir/out.json")?)
+    let values = "a: ${"y".repeat(200_000)}\n"
+    let r = helm_install(HelmTarget { context: .Some("c") }, HelmDeployRequest { values: values.clone(), storage: .ConfigMap, ..a_deploy() })?
+    assert r.summary == "Installed apps/web (revision 1)" && std.sys.Fs.read_text("$dir/values")? == values
+    std.test.assert_eq("args", std.sys.Fs.read_text("$dir/args")?, "configmap install web local/demo --namespace apps --values - --output json --kube-context c\n")
+    std.sys.Env.Test.set("NAUVI_HELM", fake_helm(dir, "echo 'Error: UPGRADE FAILED: \"web\" has no deployed releases' >&2; exit 1")?)
+    std.test.assert_eq("failed", failed(try helm_upgrade(HelmTarget {}, HelmDeployRequest { values, ..a_deploy() })), "Upgrade of web failed: release web was not found in namespace apps (helm looked in its Secrets)")
+} } }

@@ -1,0 +1,181 @@
+/// The releases stored in the cluster: the list from the storage objects' labels, a revision's
+/// payload only when it is asked for.
+namespace helm
+
+priv const ACCEPT_METADATA: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+
+/// Checks a release name as Helm allows it, so it is safe in a label selector and as a command-line
+/// argument.
+fn check_release_name(name: str) fails { kube.Error } {
+    let ok = !name.is_empty() && name.len() <= 53 && is_alnum(name.byte(0))
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(is_alnum(c) || c == '-' || c == '.') || (c >= 'A' && c <= 'Z') { ok = false }
+    }
+    if !ok { fail kube.said("${debug_text(name)} is not a valid Helm release name") }
+}
+
+fn is_alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// One stored revision, from an object's metadata.
+struct StoredRevision { release: str, ns: str, storage: HelmStorage, rev: HelmRevision }
+
+fn parse_revision(s: str) -> Option<u32> {
+    let n = std.num.parse_u64((s.strip_prefix("+") ?? s).clone()) ?? return .None
+    if n > 0xffff_ffff { .None } else { .Some(n.to_u32()) }
+}
+
+fn stored_from_meta(j: base.Json, meta: u32, storage: HelmStorage) -> Option<StoredRevision> {
+    let labels = j.get(meta, "labels")
+    let release = j.text(labels, ["name"])
+    let version = j.text(labels, ["version"])
+    // `sh.helm.release.v1.<release>.v<revision>`, if the labels are missing.
+    let object = j.text(meta, ["name"])
+    let rest = object.strip_prefix("sh.helm.release.v1.") ?? ""
+    let cut = (try rest.rfind(".v")).ok()
+    if !j.has(j.get(labels, "name")) { release = rest[..cut ?? return .None].clone() }
+    if !j.has(j.get(labels, "version")) { version = rest[(cut ?? return .None) + 2..].clone() }
+    let revision = parse_revision(version) ?? return .None
+    let updated = std.num.parse_i64(j.text(labels, ["modifiedAt"])) ?? base.created_secs(j.text(meta, ["creationTimestamp"]))
+    .Some(StoredRevision { release, ns: j.text(meta, ["namespace"]), storage, rev: HelmRevision { revision, status: j.text(labels, ["status"]), updated } })
+}
+
+/// Groups revisions into releases, newest revision first. A release stored by both drivers (rare) is
+/// shown from the Secrets.
+fn group_releases(move stored: Vec<StoredRevision>) -> Vec<HelmReleaseRow> {
+    stored.sort_by({ (a: StoredRevision, b: StoredRevision) -> std.Ordering =>
+        let order = a.ns.cmp(b.ns)
+        if order == .Equal { order = a.release.cmp(b.release) }
+        if order == .Equal { order = a.storage.cmp(b.storage) }
+        if order == .Equal { order = b.rev.revision.cmp(a.rev.revision) }
+        order
+    })
+    let out: Vec<HelmReleaseRow> = []
+    for s in stored {
+        let last = out.len()
+        if last > 0 && out[last - 1].ns == s.ns && out[last - 1].name == s.release {
+            if out[last - 1].storage == s.storage { out[last - 1].history.push(s.rev.clone()) }
+            continue
+        }
+        out.push(HelmReleaseRow { name: s.release.clone(), ns: s.ns.clone(), revision: s.rev.revision, status: s.rev.status.clone(), updated: s.rev.updated, storage: s.storage, history: [s.rev.clone()] })
+    }
+    out
+}
+
+fn objects_path(ns: Option<str>, plural: str) -> str { match ns { .Some(n) => "/api/v1/namespaces/${kube.quote(n)}/$plural", .None => "/api/v1/$plural" } }
+
+/// The revisions stored in one scope (`None`: all namespaces) matching `selector`, metadata only,
+/// from both drivers. ConfigMaps the user may not list are skipped quietly: few clusters use them.
+fn list_stored(mut c: kube.Client, ns: Option<str>, selector: str) -> Vec<StoredRevision> needs { kube.Online } fails { kube.Error } {
+    let out: Vec<StoredRevision> = []
+    for storage in [HelmStorage.Secret, HelmStorage.ConfigMap] {
+        let path = "${objects_path(ns, if storage == .Secret { "secrets" } else { "configmaps" })}?labelSelector=${kube.quote(selector)}"
+        let j = match move (try c.ask_json(kube.Request { path, headers: [kube.Header { name: "accept", value: ACCEPT_METADATA }] })) {
+            .Ok(j) => j
+            .Err(e) => {
+                if storage == .ConfigMap && e.code() == 403 { continue }
+                fail e
+            }
+        }
+        for x in j.items(j.get(j.root(), "items")) { if stored_from_meta(j, j.get(x, "metadata"), storage) is .Some(s) { out.push(s) } }
+    }
+    out
+}
+
+/// The Helm releases in `namespaces` (empty: all namespaces), from the storage objects' labels only.
+/// A namespace whose Secrets the user may not list becomes a warning, so the others still show.
+pub fn list_helm_releases(mut c: kube.Client, namespaces: Vec<str>) -> HelmReleaseList needs { kube.Online } fails { kube.Error } {
+    let scopes: Vec<Option<str>> = []
+    for n in namespaces { scopes.push(.Some(n.clone())) }
+    if scopes.is_empty() { scopes.push(.None) }
+    let stored: Vec<StoredRevision> = []
+    let warnings: Vec<str> = []
+    for ns in scopes {
+        match move (try list_stored(mut c, ns, "owner=helm")) {
+            .Ok(list) => stored.append_move(list)
+            .Err(e) => {
+                if e.code() != 403 { fail e }
+                warnings.push(match ns {
+                    .Some(n) => "Not allowed to list Secrets in namespace $n, where Helm keeps its releases: its releases are not shown."
+                    .None => "Not allowed to list Secrets across all namespaces, where Helm keeps its releases: pick a namespace."
+                })
+            }
+        }
+    }
+    HelmReleaseList { releases: group_releases(stored), warnings }
+}
+
+/// The raw `release` payload of one revision.
+fn fetch_payload(mut c: kube.Client, key: HelmRevisionKey) -> Vec<u8> needs { kube.Online } fails { kube.Error } {
+    let object = "sh.helm.release.v1.${key.name}.v${key.revision}"
+    let secret = key.storage == .Secret
+    let what = if secret { "Secret" } else { "ConfigMap" }
+    let j = match move (try c.get("${objects_path(.Some(key.ns.clone()), if secret { "secrets" } else { "configmaps" })}/${kube.quote(object)}")) {
+        .Ok(j) => j
+        .Err(e) => fail kube.said(if e.code() == 403 {
+            "Not allowed to read ${what}s in namespace ${key.ns}, where Helm keeps release ${key.name}."
+        } else { "cannot read $what ${key.ns}/$object: ${e.message()}" })
+    }
+    let data = j.at(j.root(), ["data", "release"])
+    if !j.has(data) { fail kube.said("$what ${key.ns}/$object has no release data") }
+    let text = std.bytes.of_str(j.str_of(data))
+    if !secret { return text }
+    std.enc.base64_decode_vec(text.view_of(), .Standard) ?? fail kube.said("cannot read $what ${key.ns}/$object: ${base64_fault(text.view_of())}")
+}
+
+/// The chart of each revision. Failures are reported per release in [[HelmChartInfo]]'s `error`.
+pub fn release_charts(mut c: kube.Client, keys: Vec<HelmRevisionKey>) -> Vec<HelmChartInfo> needs { kube.Online } {
+    let out: Vec<HelmChartInfo> = []
+    for key in keys {
+        let info = HelmChartInfo { ns: key.ns.clone(), name: key.name.clone(), revision: key.revision }
+        let decoded = try {
+            check_release_name(key.name)?
+            decode_release(fetch_payload(mut c, key)?.view_of())?
+        }
+        match move decoded {
+            .Ok(r) => {
+                info.chart = r.chart.clone()
+                info.chart_version = r.chart_version.clone()
+                info.app_version = r.app_version.clone()
+            }
+            .Err(e) => info.error = e.message()
+        }
+        out.push(info)
+    }
+    out
+}
+
+/// One release revision (`None`: the newest), decoded: chart, status, notes, values, manifest
+/// (Secret values hidden unless `reveal`) and the list of revisions.
+pub fn get_helm_release(mut c: kube.Client, ns: str, name: str, revision: Option<u32>, reveal: bool) -> HelmRelease needs { kube.Online } fails { kube.Error } {
+    check_release_name(name)?
+    let stored = match move (try list_stored(mut c, .Some(ns.clone()), "owner=helm,name=$name")) {
+        .Ok(list) => list
+        .Err(e) => fail if e.code() == 403 { kube.said("Not allowed to list Secrets in namespace $ns, where Helm keeps release $name.") } else { e }
+    }
+    let rows = group_releases(stored)
+    if rows.is_empty() { fail kube.said("No Helm release named $name in namespace $ns") }
+    let row = rows[0].clone()
+    let wanted = revision ?? row.revision
+    let status: Option<str> = .None
+    let have: Vec<str> = []
+    for r in row.history {
+        if r.revision == wanted { status = .Some(r.status.clone()) }
+        have.push("${r.revision}")
+    }
+    let label = status ?? fail kube.said("Release $name has no revision $wanted (it has ${base.join(have, ", ")})")
+    let payload = fetch_payload(mut c, HelmRevisionKey { ns: ns.clone(), name: name.clone(), revision: wanted, storage: row.storage })?
+    let r = match move (try decode_release(payload.view_of())) { .Ok(r) => r, .Err(e) => fail kube.said("cannot decode revision $wanted of release $name: ${e.message()}") }
+    let (manifest, secrets_hidden) = if reveal { (r.manifest.clone(), false) } else { redact_manifest(r.manifest) }
+    let computed = computed_values(r.j, r.defaults(), r.config())
+    HelmRelease {
+        name: name.clone(), ns: ns.clone(), revision: wanted
+        // The label follows later changes (an upgrade supersedes it); the payload keeps the status it
+        // was written with.
+        status: if label.is_empty() { r.status.clone() } else { label }
+        storage: row.storage, chart: r.chart.clone(), chart_version: r.chart_version.clone(), app_version: r.app_version.clone()
+        description: r.description.clone(), notes: r.notes.clone(), first_deployed: r.first_deployed.clone(), last_deployed: r.last_deployed.clone()
+        values: values_yaml(r.j, r.config()), computed_values: values_yaml(computed, computed.root())
+        resources: manifest_resources(r.manifest, ns), manifest, secrets_hidden, history: row.history.clone()
+    }
+}

@@ -1,0 +1,235 @@
+/// Decoding one stored release revision: the `release` key of the Secret or ConfigMap holds the
+/// base64 text of a gzipped JSON document (a Secret's own base64 layer is already off here).
+namespace helm
+
+/// Largest decompressed release accepted; real ones are kilobytes to a few megabytes.
+priv const MAX_RELEASE_BYTES: u64 = 64 << 20
+
+/// The parts of Helm's release JSON that nauvi shows.
+struct StoredRelease {
+    name: str
+    ns: str
+    version: u32
+    first_deployed: str
+    last_deployed: str
+    description: str
+    status: str
+    notes: str
+    chart: str
+    chart_version: str
+    app_version: str
+    manifest: str
+    /// Whether the chart has hooks, which are not in `manifest`.
+    hooks: bool
+    j: base.Json
+}
+
+/// The values the user supplied (`--set`, `-f`).
+fn StoredRelease.config(r: StoredRelease) -> u32 { r.j.get(r.j.root(), "config") }
+
+/// The chart's default values.
+fn StoredRelease.defaults(r: StoredRelease) -> u32 { r.j.at(r.j.root(), ["chart", "values"]) }
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+fn is_base64(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/' }
+
+/// Why `text` is not base64.
+fn base64_fault(text: [u8]) -> str {
+    let end = text.len()
+    while end > 0 && text[end - 1] == '=' { end = end - 1 }
+    for i in 0..end { if !is_base64(text[i]) { return "Invalid symbol ${text[i]}, offset $i." } }
+    if end % 4 == 1 { return "Invalid input length: $end" }
+    if text.len() % 4 != 0 || text.len() - end > 2 { return "Invalid padding" }
+    if end == 0 { return "Invalid padding" }
+    let c = text[end - 1]
+    let six = if c >= 'a' { c - 71 } else if c >= 'A' { c - 65 } else if c >= '0' { c + 4 } else if c == '+' { 62 } else { 63 }
+    let bits = ""
+    for i in 0u32..8 { bits.push(if six.to_u32() & (128u32 >> i) != 0 { "1" } else { "0" }) }
+    "Invalid last symbol 0x${std.enc.hex_str([c][..])} ('${text_of_byte(c)}') at offset ${end - 1}, decoded as 0b$bits."
+}
+
+/// Decodes the `release` payload: base64, then gzip (Helm also reads uncompressed JSON, from old
+/// releases), then JSON.
+fn decode_release(payload: [u8]) -> StoredRelease fails { kube.Error } {
+    let text: Vec<u8> = Vec.with_capacity(payload.len())
+    for b in payload { if !is_space(b) { text.push(b) } }
+    let raw = std.enc.base64_decode_vec(text.view_of(), .Standard) ?? fail kube.said("the release data is not valid base64: ${base64_fault(text.view_of())}")
+    if raw.len() < 3 || raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 8 { return stored_release(raw)? }
+    stored_release(gunzip_release(raw.view_of())?)?
+}
+
+fn stored_release(json: Vec<u8>) -> StoredRelease fails { kube.Error } {
+    match move (try read_release(json)) { .Ok(r) => r, .Err(e) => fail kube.said("the release data is not valid Helm release JSON: ${e.message()}") }
+}
+
+fn text_of_byte(c: u8) -> str { std.text.from_utf8_lossy([c][..]) }
+
+fn bad_gzip(why: str) -> kube.Error { kube.said("the release data is not valid gzip: $why") }
+
+/// The first member of `raw`, which starts like gzip; what follows it is ignored.
+fn gunzip_release(raw: [u8]) -> Vec<u8> fails { kube.Error } {
+    let cut = "unexpected end of file"
+    if raw.len() < 10 { fail bad_gzip(cut) }
+    let flags = raw[3]
+    if flags & 0xe0 != 0 { fail bad_gzip("invalid gzip header") }
+    let at: u64 = 10
+    if flags & 4 != 0 {
+        if raw.len() < at + 2 { fail bad_gzip(cut) }
+        at = at + 2 + raw[at].to_u64() + raw[at + 1].to_u64() * 256
+    }
+    // A name, a comment.
+    for bit in [8u8, 16] {
+        if flags & bit == 0 { continue }
+        while at < raw.len() && raw[at] != 0 { at = at + 1 }
+        at = at + 1
+    }
+    if flags & 2 != 0 { at = at + 2 }
+    if at > raw.len() { fail bad_gzip(cut) }
+    let got = try { std.compress.deflate.inflate_consumed(raw[at..], std.compress.deflate.Options { max_out: MAX_RELEASE_BYTES }, 32768)? } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail kube.said("the release data is larger than ${MAX_RELEASE_BYTES >> 20} MiB")
+        std.compress.deflate.Error.Truncated => fail bad_gzip("incomplete deflate stream")
+        _ => fail bad_gzip("corrupt deflate stream")
+    }
+    let end = at + got.consumed
+    if raw.len() < end + 8 { fail bad_gzip(cut) }
+    if little_u32(raw, end) != std.hash.crc32(got.bytes.view_of()) || little_u32(raw, end + 4).to_u64() != got.bytes.len() & 0xffff_ffff {
+        fail bad_gzip("corrupt gzip stream does not have a matching checksum")
+    }
+    got.bytes.clone()
+}
+
+fn little_u32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+/// A release's JSON, and its text to say where something is wrong.
+struct ReleaseJson { j: base.Json, src: Vec<u8> }
+
+/// The byte range of the node `n`: nodes are numbered in the order of the text, field names too.
+fn node_range(src: [u8], n: u32) -> (u64, u64) {
+    let i: u64 = 0
+    let seen: u32 = 0
+    while i < src.len() {
+        let c = src[i]
+        let start = i
+        i = i + 1
+        if is_space(c) || c == ',' || c == ':' || c == ']' || c == '}' { continue }
+        if c == '"' {
+            while i < src.len() && src[i] != '"' { i = i + if src[i] == '\\' { 2 } else { 1 } }
+            i = i + 1
+        } else if c != '[' && c != '{' {
+            while i < src.len() && !is_space(src[i]) && src[i] != ',' && src[i] != ']' && src[i] != '}' { i = i + 1 }
+        }
+        seen = seen + 1
+        if seen == n { return (start, i) }
+    }
+    (0, 0)
+}
+
+/// `n` is not what was expected, as serde words it.
+fn ReleaseJson.unexpected(r: ReleaseJson, n: u32, expected: str) -> kube.Error {
+    let raw = std.text.from_utf8_lossy(r.j.raw(n))
+    let (start, end) = node_range(r.src.view_of(), n)
+    let at = end
+    let kind = "type"
+    let what = match r.j.kind(n) {
+        .Missing | .Null => "null"
+        .Bool => "boolean `$raw`"
+        .Number => if raw.contains(".") || raw.contains("e") || raw.contains("E") { "floating point `$raw`" } else {
+            if expected == "u32" { kind = "value" }
+            "integer `$raw`"
+        }
+        .Text => "string ${debug_text(r.j.str_of(n))}"
+        k => {
+            at = start
+            if k == .List { "sequence" } else { "map" }
+        }
+    }
+    let (line, column) = kube.json_place(r.src.view_of(), at)
+    kube.said("invalid $kind: $what, expected $expected at line $line column $column")
+}
+
+/// The text field `key` of `n`, `""` when it is missing; another type is a failure.
+fn ReleaseJson.text(r: ReleaseJson, n: u32, key: str) -> str fails { kube.Error } {
+    let x = r.j.get(n, key)
+    if x != base.NONE && r.j.kind(x) != .Text { fail r.unexpected(x, "a string") }
+    r.j.str_of(x)
+}
+
+/// The object field `key` of `n`, which serde reads as the struct `name`.
+fn ReleaseJson.object(r: ReleaseJson, n: u32, key: str, name: str) -> u32 fails { kube.Error } {
+    let x = r.j.get(n, key)
+    if x != base.NONE && r.j.kind(x) != .Object { fail r.unexpected(x, "struct $name") }
+    x
+}
+
+/// A release's JSON; a failure says only what is wrong with it.
+fn read_release(json: Vec<u8>) -> StoredRelease fails { kube.Error } {
+    let j = match move (try { base.Json.parse(json.clone())? }) { .Ok(j) => j, .Err(e) => fail kube.said("${kube.json_fault_of(json.view_of(), e)}") }
+    let r = ReleaseJson { j, src: json.clone() }
+    let root = r.j.root()
+    if r.j.kind(root) != .Object { fail r.unexpected(root, "struct StoredRelease") }
+    let version = r.j.get(root, "version")
+    let number = r.j.int(root, ["version"]) ?? if version == base.NONE { 0 } else { -1 }
+    if number < 0 || number > 0xffff_ffff { fail r.unexpected(version, "u32") }
+    let hooks = r.j.get(root, "hooks")
+    if hooks != base.NONE && r.j.kind(hooks) != .List { fail r.unexpected(hooks, "a sequence") }
+    let info = r.object(root, "info", "StoredInfo")?
+    let meta = r.object(r.object(root, "chart", "StoredChart")?, "metadata", "StoredChartMeta")?
+    StoredRelease {
+        name: r.text(root, "name")?, ns: r.text(root, "namespace")?, version: number.to_u32()
+        first_deployed: r.text(info, "first_deployed")?, last_deployed: r.text(info, "last_deployed")?
+        description: r.text(info, "description")?, status: r.text(info, "status")?, notes: r.text(info, "notes")?
+        chart: r.text(meta, "name")?, chart_version: r.text(meta, "version")?, app_version: r.text(meta, "appVersion")?
+        manifest: r.text(root, "manifest")?, hooks: r.j.len(hooks) > 0, j: r.j.clone()
+    }
+}
+
+/// A values object as YAML; empty when there are none.
+fn values_yaml(j: base.Json, n: u32) -> str {
+    if !j.has(n) || (j.kind(n) == .Object && j.len(n) == 0) { "" } else { res.yaml_of(j, n, false) }
+}
+
+/// The values a release was rendered with: the chart defaults with the user's values on top, like
+/// `helm get values --all`. Maps merge key by key; any other user value replaces the default, and a
+/// user `null` removes the key.
+fn computed_values(j: base.Json, defaults: u32, user: u32) -> base.Json {
+    let out = std.bytes.Bytes.new()
+    if !j.has(defaults) && !j.has(user) { out.push_str("{}") } else if !j.has(user) { push_json(mut out, j, defaults) } else { push_merged(mut out, j, defaults, user) }
+    base.Json.parse(out.into_vec()) ?? base.Json.empty()
+}
+
+/// `n` as it was written.
+fn push_json(mut out: std.bytes.Bytes, j: base.Json, n: u32) {
+    let quoted = j.kind(n) == .Text
+    if quoted { out.push_byte('"') }
+    out.push_bytes(j.raw(n))
+    if quoted { out.push_byte('"') }
+}
+
+fn push_merged(mut out: std.bytes.Bytes, j: base.Json, under: u32, over: u32) {
+    // No defaults: an empty object.
+    let empty = !j.has(under)
+    if j.kind(over) != .Object || !(empty || j.kind(under) == .Object) { return push_json(mut out, j, over) }
+    let first = true
+    out.push_byte('{')
+    for x in j.items(under) {
+        let o = j.get(over, j.key(x))
+        if j.kind(o) == .Null { continue }
+        push_key(mut out, j, x, mut first)
+        if o == base.NONE { push_json(mut out, j, x) } else if j.has(x) { push_merged(mut out, j, x, o) } else { push_json(mut out, j, o) }
+    }
+    for o in j.items(over) {
+        if j.kind(o) == .Null || (!empty && j.get(under, j.key(o)) != base.NONE) { continue }
+        push_key(mut out, j, o, mut first)
+        push_json(mut out, j, o)
+    }
+    out.push_byte('}')
+}
+
+/// The key of the field `value` and what goes before it.
+fn push_key(mut out: std.bytes.Bytes, j: base.Json, value: u32, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
+    push_json(mut out, j, value - 1)
+    out.push_byte(':')
+}
