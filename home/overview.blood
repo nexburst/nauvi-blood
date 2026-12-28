@@ -1,0 +1,252 @@
+/// The overview of the cluster: how it is, what needs a look, and what is left of its capacity.
+namespace home
+
+/// A number of the overview; it opens its table.
+struct Tile { label: str, num: str, icon: look.Icon, tone: Option<ui.Color> = .None, alert: bool = false, zero: bool = false, wide: bool = false, tip: str, to: front.Want }
+
+fn tiles(s: State, o: insight.Overview, c: front.Ctx) -> Vec<Tile> {
+    let t = c.theme
+    let out: Vec<Tile> = []
+    if o.namespaces is .Some(n) { out.push(Tile { label: "Namespaces", num: "$n", icon: .Namespace, tip: "Open Namespaces", to: .Go { view: "v1/namespaces" } }) }
+    if o.nodes is .Some(n) {
+        let short = n.ready < n.total
+        out.push(Tile { label: "Nodes ready", num: "${n.ready}/${n.total}", icon: .Node, alert: short, tip: if short { "Open the nodes that are not ready" } else { "Open Nodes" }, to: .GoOnly { view: "v1/nodes", status: if short { bits.NEEDS_ATTENTION } else { "" } } })
+    }
+    if o.pods is .Some(p) {
+        let at = if p.ns is .Some(ns) { " in $ns" } else { "" }
+        out.push(Tile { label: "Pods$at", num: "${p.total}", icon: .Pod, wide: !at.is_empty(), tip: "Pods$at", to: .GoOnly { view: "v1/pods", status: "" } })
+        for k in pod_cards(p) {
+            if k.quiet { continue }
+            let (icon, tone): (look.Icon, ui.Color) = match k.label { "Running" => (.Ok, t.green), "Pending" => (.Pending, t.amber), "Errors" => (.Error, t.red), "Failed" => (.Failed, t.red), _ => (.Check, t.muted) }
+            out.push(Tile { label: k.label.clone(), num: "${k.value}", icon, tone: .Some(tone), alert: k.alert, zero: k.value == 0, tip: k.tip.clone(), to: .GoOnly { view: "v1/pods", status: k.status.clone() } })
+        }
+    }
+    if s.images is .Some(list) && c.settings.image_security_enabled(c.cluster) {
+        let sec = c.settings.image_security
+        let f = fixes_of(list, sec)
+        if f.images > 0 { out.push(Tile { label: "Image fixes", num: "${f.waiting}", icon: .Shield, tone: if f.waiting > 0 && f.alarm != .Neutral { .Some(t.amber) } else { .None }, zero: f.waiting == 0, tip: "${f.headline()}. ${f.detail(sec)} Opens Image security.", to: .Go { view: front.SECURITY } }) }
+    }
+    out
+}
+
+/// The cards of each row: as many columns as fit, and no empty ones when one row holds them all.
+fn tile_rows(spans: Vec<u64>, w: f32) -> (u64, Vec<(u64, u64)>) {
+    let most = std.num.max(1u64, ((w + 8.0) / 116.0).to_u64())
+    let all: u64 = 0
+    for n in spans { all += n }
+    let cols = std.num.max(1u64, std.num.min(all, most))
+    let out: Vec<(u64, u64)> = []
+    let (from, used) = (0u64, 0u64)
+    for i in 0..spans.len() {
+        if used + spans[i] > cols && i > from { out.push((from, i)); from = i; used = 0 }
+        used += spans[i]
+    }
+    if from < spans.len() { out.push((from, spans.len())) }
+    (cols, out)
+}
+
+fn draw_tiles(list: Vec<Tile>, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let (cols, rows) = tile_rows(list.map({ x => if x.wide { 2u64 } else { 1u64 } }), w)
+    let one = (w - 8.0 * (cols - 1).to_f32()) / cols.to_f32()
+    v.col("cards", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        for (a, b) in rows {
+            v.row_ix(a, ui.Box { h: .Hug, gap: 8.0 }) { mut v => for i in a..b { draw_tile(list[i], t, mut v, std.num.min(w, if list[i].wide { one * 2.0 + 8.0 } else { one })) } }
+        }
+    }
+}
+
+fn draw_tile(x: Tile, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let edge = if x.alert { look.mix(t.red, 0.45, t.border) } else { t.border }
+    let st = ui.Style { bg: .Some(if x.alert { look.mix(t.red, 0.07, t.bg_card) } else { t.bg_card }), border_w: 1.0, border: .Some(edge), hover_border: .Some(look.mix(t.accent, 0.45, t.border)), radius: 10.0, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.35 } else { 0.07 }, ..ui.Style.plain() }
+    v.col("card-${x.label}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 60.0 }, gap: 2.0, pad: ui.Insets.xy(13.0, 9.0), style: v.style(st) }) { mut v =>
+        v.on_click(.Want { w: x.to.clone() })
+        v.describe_pane_title("${x.label} ${x.num}")
+        look.tip(mut v, x.tip)
+        line(mut v, "label", x.label, look.SM, look.MEDIUM, if x.alert { t.red } else { t.muted }, w - 26.0)
+        v.row("foot", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("num", x.num, v.style(ui.Style { opacity: if x.zero { look.faded(t, 0.55) } else { 1.0 }, ..inked(22.0, look.SEMIBOLD, if x.alert { t.red } else if x.zero { t.muted } else { t.text }) }))
+            look.icon(mut v, "icon", x.icon, 18.0, if x.zero { t.muted } else { x.tone ?? t.muted })
+        }
+    }
+}
+
+fn draw_overview(s: State, o: insight.Overview, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = c.room.w - 48.0
+    v.scroll("overview", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0, bottom: 28.0 } }) { mut v =>
+        if !o.notes.is_empty() {
+            let frame = v.style(ui.Style { bg: .Some(t.bg_card), border_w: 1.0, border: .Some(t.border), radius: 10.0, ..ui.Style.plain() })
+            v.col("notes", ui.Box { h: .Hug, pad: ui.Insets { left: 15.0, right: 15.0, top: 11.0, bottom: 11.0 }, style: frame }) { mut v => note_list(mut v, t, o.notes) }
+            gap(mut v, "notes-gap", 16.0)
+        }
+        let (title, calm) = headline(if o.pods is .Some(p) { .Some(p.problems_total) } else { .None }, c.label(c.cluster))
+        deck(mut v, c, kicker(c.label(c.cluster), if o.pods is .Some(p) && p.ns is .Some(ns) { [ns.clone()] } else { [] }), title, calm, false, w)
+        draw_tiles(tiles(s, o, c), t, mut v, w)
+        if o.pods is .Some(p) {
+            let quiet = pod_cards(p).filter({ k => k.quiet }).map({ k => "${k.label} ${k.value}" })
+            if !quiet.is_empty() { gap(mut v, "quiet-gap", 6.0); muted(mut v, t, "quiet", base.join(quiet, " · ")) }
+        }
+        gap(mut v, "body-gap", 22.0)
+        if w >= 1000.0 {
+            // 2.2 to 1, the right side at least 300.
+            let right = std.num.max(300.0f32, (w - 24.0) / 3.2)
+            v.row("body", ui.Box { h: .Hug, gap: 24.0 }) { mut v =>
+                v.col("sections", ui.Box { w: .Fixed { pt: w - 24.0 - right }, h: .Hug, gap: 24.0 }) { mut v => sections(s, o, c, mut v, w - 24.0 - right) }
+                v.col("side", ui.Box { w: .Fixed { pt: right }, h: .Hug, gap: 24.0 }) { mut v => side_sections(s, o, c, mut v, right) }
+            }
+        } else { v.col("body", ui.Box { h: .Hug, gap: 24.0 }) { mut v => sections(s, o, c, mut v, w); side_sections(s, o, c, mut v, w) } }
+    }
+}
+
+fn sections(s: State, o: insight.Overview, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    v.col("problem-groups", ui.Box { h: .Hug }) { mut v =>
+        look.section(mut v, t, "head", "Problem groups", if o.pods is .Some(p) && p.groups_total > 0 { "${p.groups_total}" } else { "" })
+        if o.pods is .Some(p) { problem_groups(s, p, c, mut v, w) } else { denied(mut v, t) }
+    }
+    v.col("warning-groups", ui.Box { h: .Hug }) { mut v =>
+        look.section(mut v, t, "head", "Warning groups${if o.events is .Some(e) && e.ns is .Some(ns) { " in $ns" } else { "" }}", "")
+        if o.events is .Some(e) { warning_groups(s, e.items, WARNINGS_SHOWN, c, mut v, w) } else { denied(mut v, t) }
+    }
+}
+
+fn side_sections(s: State, o: insight.Overview, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    if o.capacity is .Some(k) {
+        v.col("capacity", ui.Box { h: .Hug }) { mut v =>
+            look.section(mut v, t, "head", "Capacity", "")
+            look.card(mut v, t, "panel") { mut v => v.col("in", ui.Box { h: .Hug, pad: ui.Insets { left: 14.0, right: 14.0, top: 12.0, bottom: 14.0 } }) { mut v => capacity(s, k, c, mut v, w - 30.0) } }
+        }
+    }
+    v.col("namespaces", ui.Box { h: .Hug }) { mut v =>
+        look.section(mut v, t, "head", "Pods by namespace", "")
+        if o.pods is .Some(p) { pods_by_namespace(p, t, mut v, w) } else { denied(mut v, t) }
+    }
+}
+
+fn capacity(s: State, k: insight.Capacity, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    v.col("bars", ui.Box { h: .Hug, gap: 12.0 }) { mut v => for b in capacity_bars(k) { capacity_bar(b, s.hidden, t, mut v, w) } }
+    if s.hidden {
+        v.row("hidden", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("t", "Metrics hidden for this cluster —", v.style(inked(look.SM, look.REGULAR, t.muted)))
+            link(mut v, "settings", "Settings", "", "", look.SM, look.REGULAR, t.accent, 100.0, .Want { w: .ClusterSettings { id: c.cluster.clone() } })
+        }
+        return
+    }
+    let own = s.used.lookup(c.cluster) ?? []
+    let (samples, source, note) = bits.cluster_chart(c, s.usage, own, c.now_ms.to_u64())
+    if !samples.is_empty() || k.metrics {
+        v.col("usage", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 12.0 } }) { mut v =>
+            muted(mut v, t, "source", source)
+            if !note.is_empty() { muted(mut v, t, "note", note) }
+            // Two points draw no trend.
+            if samples.len() < 3 { muted(mut v, t, "collecting", "Collecting usage, first points in about a minute."); return }
+            v.row("switch", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                act(mut v, t, "cpu", Act { label: "CPU", on: !s.memory }, .Memory { on: false })
+                act(mut v, t, "memory", Act { label: "Memory", on: s.memory }, .Memory { on: true })
+            }
+            let r: bits.Resource = if s.memory { .Memory } else { .Cpu }
+            bits.usage_chart(c, mut v, "chart", if s.memory { "Memory" } else { "CPU" }, r, [bits.ChartLine { name: "used", samples }], bits.cluster_refs(k, r), w, 120.0)
+        }
+    }
+    if k.metrics { return }
+    gap(mut v, "no-usage-gap", 12.0)
+    muted(mut v, t, "no-usage", "No usage: the metrics API (metrics-server) is not available.")
+    gap(mut v, "offer-gap", 12.0)
+    let text = "Install it with helm: a dry run first, nothing changes until you confirm."
+    muted(mut v, t, "offer", text)
+    gap(mut v, "offer-gap2", 6.0)
+    v.row("offer-row", ui.Box { h: .Hug }) { mut v =>
+        look.button(mut v, t, "install", "Install metrics-server…", "", look.ButtonSpec { h: 24.0, disabled: !s.offer_denied.is_empty() }, .Want { w: .InstallMetrics { addon: "metrics-server" } })
+        look.tip(mut v, s.offer_denied)
+    }
+    if !s.offer_denied.is_empty() { gap(mut v, "denied-gap", 6.0); muted(mut v, t, "denied", s.offer_denied) }
+}
+
+fn bar_top(b: Bar, t: look.Theme, mut v: ui.View<Msg>) {
+    let icon: look.Icon = match b.label { "CPU" => .Cpu, "Memory" => .Memory, _ => .Pod }
+    v.row("label", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+        look.icon(mut v, "icon", icon, 15.0, t.muted)
+        v.text("t", b.label, v.style(inked(look.BASE, look.SEMIBOLD, t.text)))
+    }
+    v.text("text", b.text, v.style(inked(look.BASE, look.REGULAR, t.text)))
+}
+
+fn bar_foot(b: Bar, use: str, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    v.text("limits", look.cut(mut v, b.limits, w, ui.Font.sized(look.SM, look.REGULAR)), v.style(inked(look.SM, look.REGULAR, if b.over { t.red } else { t.muted })))
+    if b.over { look.tip(mut v, "The limits add up to more than the nodes can allocate") }
+    if !use.is_empty() { v.text("used", use, v.style(inked(look.SM, look.REGULAR, t.muted))) }
+}
+
+fn capacity_bar(b: Bar, hidden: bool, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let small = ui.Font.sized(look.SM, look.REGULAR)
+    let label_w = 22.0 + v.measure_text(b.label, ui.Font.sized(look.BASE, look.SEMIBOLD))
+    let one = label_w + 16.0 + v.measure_text(b.text, ui.Font.sized(look.BASE, look.REGULAR)) <= w
+    v.col("bar-${b.label}", ui.Box { h: .Hug }) { mut v =>
+        if one { v.row("top", ui.Box { h: .Hug, align: .End, justify: .SpaceBetween }) { mut v => bar_top(b, t, mut v) } } else { v.col("top", ui.Box { h: .Hug, gap: 2.0 }) { mut v => bar_top(b, t, mut v) } }
+        gap(mut v, "g1", 6.0)
+        v.stack("bar", ui.Box { h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            v.describe_range(b.percent.to_f32(), 0.0, 100.0)
+            v.describe_pane_title(b.label)
+            let fill = if b.high() { ui.Style { bg: .Some(t.amber), radius: 4.0, ..ui.Style.plain() } } else { ui.Style { bg: .Some(t.accent), gradient: .Some(ui.Gradient { from: look.mix(t.accent, 0.45, t.bg_hover), to: t.accent, vertical: false }), radius: 4.0, ..ui.Style.plain() } }
+            v.rect("fill", ui.Box { w: .Fixed { pt: w * b.percent.to_f32() / 100.0 }, h: .Fixed { pt: 8.0 }, style: v.style(fill) })
+            if b.limit_at is .Some(at) {
+                let ink = if b.over { t.red } else { t.muted }
+                let wide: f32 = if b.partial { 4.0 } else { 2.0 }
+                v.row("limit-at", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(0.0f32, w * at.to_f32() / 100.0 - wide) } }) { mut v =>
+                    v.stack("limit", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: if b.partial { .None } else { .Some(ink) }, ..ui.Style.plain() }) }) { mut v =>
+                        look.tip(mut v, b.limits)
+                        if b.partial {
+                            // A dashed frame: some containers have no limit, so it is no ceiling.
+                            for y in [0.0f32, 7.0] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, 4.0, 1.0), fill: ink }) }
+                            for x in [0.0f32, 3.0] { for y in [0.0f32, 3.0, 6.0] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, 1.0, 2.0), fill: ink }) } }
+                        }
+                    }
+                }
+            }
+        }
+        let use = if hidden { "" } else { b.usage.clone() }
+        if b.limits.is_empty() && use.is_empty() { return }
+        gap(mut v, "g2", 5.0)
+        let fits = v.measure_text(b.limits, small) + 16.0 + v.measure_text(use, small) <= w
+        if fits { v.row("foot", ui.Box { h: .Hug, justify: .SpaceBetween }) { mut v => bar_foot(b, use, t, mut v, w) } } else { v.col("foot", ui.Box { h: .Hug, gap: 2.0 }) { mut v => bar_foot(b, use, t, mut v, w) } }
+    }
+}
+
+fn pods_by_namespace(p: insight.PodCounts, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let list = p.by_namespace
+    let most: u64 = 1
+    for x in list { most = std.num.max(most, x.count) }
+    let inner = w - 2.0
+    let share = inner * 0.34
+    let name_w = inner - share - 64.0
+    look.card(mut v, t, "panel") { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 29.5 }, align: .Center, style: v.style(ui.Style.plain().with_bg(look.mix(t.bg_hover, 0.45, t.bg_card))) }) { mut v =>
+            v.row("ns", ui.Box { w: .Fixed { pt: name_w }, h: .Hug, pad: ui.Insets { left: 14.0 } }) { mut v => v.text("t", "Namespace", v.style(inked(look.SM, look.MEDIUM, t.muted))) }
+            v.row("n", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, justify: .End, pad: ui.Insets { right: 14.0 } }) { mut v => v.text("t", "Pods", v.style(inked(look.SM, look.MEDIUM, t.muted))) }
+        }
+        look.rule(mut v, "rule", t.border, true)
+        let n = std.num.min(list.len(), NAMESPACES_SHOWN)
+        for i in 0..n {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+                v.row("ns", ui.Box { w: .Fixed { pt: name_w }, h: .Hug, pad: ui.Insets { left: 14.0 } }) { mut v => line(mut v, "t", list[i].ns, look.BASE, look.REGULAR, t.text, name_w - 28.0) }
+                v.row("n", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, justify: .End, pad: ui.Insets { right: 14.0 } }) { mut v => v.text("t", "${list[i].count}", v.style(inked(look.BASE, look.REGULAR, t.text))) }
+                let part = std.num.max(0.04f32, list[i].count.to_f32() / most.to_f32())
+                v.row("share", ui.Box { w: .Fixed { pt: share }, h: .Hug, pad: ui.Insets { left: 4.0, right: 14.0 } }) { mut v => v.rect("bar", ui.Box { w: .Fixed { pt: (share - 18.0) * part }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(look.mix(t.accent, 0.55, t.bg_card)), radius: 3.0, ..ui.Style.plain() }) }) }
+            }
+            if i + 1 < n { look.rule(mut v, "rule$i", t.border, true) }
+        }
+    }
+    if list.len() <= NAMESPACES_SHOWN { return }
+    let (rest, pods) = (list.len() - NAMESPACES_SHOWN, 0u64)
+    for i in NAMESPACES_SHOWN..list.len() { pods += list[i].count }
+    gap(mut v, "more-gap", 6.0)
+    muted(mut v, t, "more", "$rest more namespace${s_of(rest)}, $pods pods")
+}
+
+/// Before the first summary, or while the cluster cannot be reached.
+fn nothing_yet(c: front.Ctx, namespaces: Vec<str>, mut v: ui.View<Msg>) {
+    if c.adrift() { bits.out_of_reach(c, mut v, .Want { w: .RetryNow }, .Want { w: .ClusterSettings { id: c.cluster.clone() } }); return }
+    v.col("overview", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0 } }) { mut v => deck(mut v, c, kicker(c.label(c.cluster), namespaces), "Loading the first summary…", true, true, c.room.w - 48.0) }
+}

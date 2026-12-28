@@ -1,0 +1,38 @@
+/// The overview's card about images with a fix waiting. Not a problem card: never red, never in the headline.
+namespace home
+
+/// What is known of the images outside the namespaces left out.
+@derive(Eq)
+struct Fixes { images: u64 = 0, waiting: u64 = 0, findings: u64 = 0, unscanned: u64 = 0, unknown: u64 = 0, alarm: bits.Alarm = .Neutral }
+
+fn fixes_of(list: Vec<images.ImageVulns>, s: desk.ImageSecuritySettings) -> Fixes {
+    let f = Fixes {}
+    for row in list {
+        if !row.workloads.is_empty() && row.workloads.all({ w => s.excluded_namespaces.contains(w.ns) }) { continue }
+        f.images += 1
+        let v = bits.verdict(row, s)
+        if v.kind == .Unscanned { f.unscanned += 1 }
+        if v.kind != .Findings { continue }
+        f.findings += 1
+        if v.fixable > 0 { f.waiting += 1 }
+        if !row.fixes_known { f.unknown += 1 }
+        if v.alarm == .Critical || v.alarm == .High && f.alarm == .Neutral { f.alarm = v.alarm }
+    }
+    f
+}
+
+/// It counts images, not vulnerabilities.
+fn Fixes.headline(f: Fixes) -> str {
+    if f.waiting > 0 { return "${f.waiting} ${if f.waiting == 1 { "image has a fix" } else { "images have fixes" }} waiting" }
+    if f.unknown > 0 { return "${f.unknown} ${if f.unknown == 1 { "image has" } else { "images have" }} known vulnerabilities" }
+    if f.findings > 0 { return "No fixes waiting" }
+    if f.images > 0 && f.unscanned == f.images { return "Not scanned yet" }
+    "No known vulnerabilities"
+}
+
+fn Fixes.detail(f: Fixes, s: desk.ImageSecuritySettings) -> str {
+    let parts: Vec<str> = ["${f.images} image${s_of(f.images)}"]
+    if f.findings > 0 { parts.push("${f.findings} with ${bits.scope_words(s.min_severity)} vulnerabilities${if s.only_fixable { " that have a fix" } else { "" }}") }
+    if f.unscanned > 0 { parts.push("${f.unscanned} not scanned yet") }
+    "${base.join(parts, ", ")}."
+}

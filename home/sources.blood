@@ -1,0 +1,154 @@
+/// The form that adds a kubeconfig, a file or a folder by its path or a pasted one, and the question before its login commands run.
+namespace home
+
+pub struct SourceForm {
+    paste: bool = false
+    path: ui.TextField = ui.TextField {}
+    name: ui.TextField = ui.TextField {}
+    yaml: code.State = plain_box()
+    busy: bool = false
+    error: str = ""
+    /// The source just added and its login commands nobody answered for yet.
+    source: str = ""
+    ask: Vec<desk.ExecCommand> = []
+}
+
+fn plain_box() -> code.State { code.State { plain: true, ..code.State.of("") } }
+
+fn wrapped(mut v: ui.View<SourceMsg>, key: str, s: str, size: f32, ink: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(inked(size, look.REGULAR, ink))) }
+
+pub enum SourceMsg {
+    Paste { on: bool }
+    Path { change: ui.FieldChange }
+    Name { change: ui.FieldChange }
+    Yaml { m: code.Msg }
+    Add
+    Added { source: str, ask: Vec<desk.ExecCommand> }
+    Failed { error: str }
+    Answer { allow: bool }
+    Answered { error: str }
+}
+
+pub enum SourceJob {
+    Path { path: str }
+    Paste { yaml: str, name: str }
+    Answer { source: str, commands: Vec<str>, allow: bool }
+}
+
+pub fn source_run(move j: SourceJob, d: desk.Desk, say: (move SourceMsg) -> ()) needs { std.sys.Fs, std.sys.Env } {
+    let added = match move j {
+        .Path { path } => try d.add_source(path)
+        .Paste { yaml, name } => try d.paste_source(yaml, name)
+        .Answer { source, commands, allow } => {
+            let error = ""
+            for x in commands { if (try d.answer_exec(source, x, allow)) is .Err(e) { error = e.message() } }
+            say(.Answered { error })
+            return
+        }
+    }
+    match added {
+        // The new one is the last.
+        .Ok(list) => if list.is_empty() { say(.Failed { error: "" }) } else {
+            let source = list[list.len() - 1].path.clone()
+            say(.Added { ask: d.exec_commands(source).filter({ e => e.answer == .Unanswered }), source })
+        }
+        .Err(e) => say(.Failed { error: e.message() })
+    }
+}
+
+fn SourceForm.can_add(f: SourceForm) -> bool { !f.busy && !(if f.paste { f.yaml.text() } else { f.path.value.clone() }).trim().is_empty() }
+
+fn SourceForm.on(mut f: SourceForm, move m: SourceMsg, c: front.Ctx, mut out: front.Out<SourceMsg, SourceJob>) {
+    match move m {
+        .Paste { on } => f.paste = on
+        .Path { change } => { let _ = f.path.apply_change(change) }
+        .Name { change } => { let _ = f.name.apply_change(change) }
+        .Yaml { m } => {
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut f.yaml, move m, c, mut o)
+            out.adopt("yaml", move o, { move m => .Yaml { m: move m } }, { move _j => .Path { path: "" } })
+        }
+        .Add => if f.can_add() {
+            f.busy = true
+            f.error = ""
+            // Of no cluster: it goes on whichever one is shown.
+            out.keep(front.Started { cluster: .Some(""), job: if f.paste { .Paste { yaml: f.yaml.text(), name: f.name.value.clone() } } else { .Path { path: f.path.value.clone() } } })
+        }
+        .Added { source, ask } => {
+            f = SourceForm { source, ask: move ask, ..SourceForm {} }
+            out.want(.Contexts)
+        }
+        .Failed { error } => { f.busy = false; f.error = error }
+        .Answer { allow } => {
+            out.keep(front.Started { cluster: .Some(""), job: .Answer { source: f.source.clone(), commands: f.ask.map({ e => e.command.clone() }), allow } })
+            f.ask = []
+        }
+        .Answered { error } => { f.error = error; out.want(.Contexts) }
+    }
+}
+
+fn radio(mut v: ui.View<SourceMsg>, t: look.Theme, key: str, label: str, on: bool, move msg: SourceMsg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 5.0 } }) { mut v =>
+        v.on_click(move msg)
+        v.describe_radio(on)
+        v.describe_pane_title(label)
+        v.row("mark", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { t.accent } else { t.bg_raised }), border_w: 1.0, border: .Some(if on { t.accent } else { t.border_strong }), radius: 6.5, ..ui.Style.plain() }) }) { mut v =>
+            if on { v.rect("in", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(t.on_accent), radius: 2.5, ..ui.Style.plain() }) }) }
+        }
+        v.text("t", label, v.style(inked(look.BASE, look.REGULAR, t.text)))
+    }
+}
+
+/// A field in which Enter adds.
+fn form_field(mut v: ui.View<SourceMsg>, t: look.Theme, key: str, name: str, hint: str, f: ui.TextField, w: ui.Sizing, send: (move ui.FieldChange) -> SourceMsg) {
+    look.input(mut v, t, key, hint, f, w, 29.0, send)
+    v.describe_pane_title(name)
+    v.on_key(.Enter, ui.Mods {}, .Add)
+}
+
+fn draw_form(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
+    let t = c.theme
+    let inner = w - 26.0
+    v.col("add", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.all(13.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        v.row("choices", ui.Box { h: .Hug, gap: 16.0 }) { mut v =>
+            radio(mut v, t, "path", "File or folder", !f.paste, .Paste { on: false })
+            radio(mut v, t, "paste", "Paste a kubeconfig", f.paste, .Paste { on: true })
+        }
+        if f.paste {
+            v.col("yaml", ui.Box { h: .Fixed { pt: 154.0 }, style: v.style(ui.Style { bg: .Some(t.code_bg), border_w: 1.0, border: .Some(t.border), radius: 7.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                v.scope("ed", { move m => .Yaml { m: move m } }) { mut v => code.draw(f.yaml, c, mut v, "ed", "Kubeconfig YAML", inner - 2.0, 152.0) }
+            }
+            form_field(mut v, t, "name", "Name (optional)", "Name (optional)", f.name, .Fill, { move change => .Name { change } })
+            wrapped(mut v, "hint", "Saved in nauvi's config folder, readable only by you. Removing it from the catalog deletes that copy.", look.SM, t.muted)
+        } else {
+            form_field(mut v, t, "path-field", "Kubeconfig file or folder", "~/.kube/work.yaml or ~/.kube/clusters/", f.path, .Fixed { pt: std.num.min(520.0f32, inner) }, { move change => .Path { change } })
+            wrapped(mut v, "hint", "A folder brings in every kubeconfig file in it, including files added to it later. nauvi only reads them.", look.SM, t.muted)
+        }
+        v.row("buttons", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "add", if f.paste { "Save and add" } else { "Add" }, "", look.ButtonSpec { kind: .Primary, h: 24.0, disabled: !f.can_add() }, .Add) }
+    }
+}
+
+/// Asks before the login commands of an added kubeconfig run: each as it is, and who uses it.
+fn draw_ask(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
+    let t = c.theme
+    let many = f.ask.len() > 1
+    v.col("ask", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(13.0, 11.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title("Allow login command")
+        wrapped(mut v, "who", "${base.single_line(f.source)} logs in by running ${if many { "these commands" } else { "this command" }} on this computer, as you:", look.BASE, t.text)
+        for i in 0..f.ask.len() {
+            let x = f.ask[i].clone()
+            v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.scroll("code", ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v => v.text_box("t", base.multi_line(x.command), .Fixed { pt: w - 42.0 }, .Hug, v.style(inked(look.SM, look.MONO, t.text))) }
+                let files: Vec<str> = []
+                for u in x.contexts { if c.info(u) is .Some(info) { for p in info.local_files { if !files.contains(p) { files.push(p.clone()) } } } }
+                wrapped(mut v, "used", "Used by ${base.join(x.contexts.map({ u => base.single_line(u) }), ", ")}", look.SM, t.muted)
+                if !files.is_empty() { wrapped(mut v, "files", "Also sends local files: ${base.single_line(base.join(files, ", "))}", look.SM, t.text) }
+            }
+        }
+        wrapped(mut v, "note", "Allow ${if many { "them" } else { "it" }} only if you trust where this kubeconfig came from. nauvi remembers your answer for this source.", look.SM, t.muted)
+        v.row("buttons", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            look.button(mut v, t, "yes", "Allow and check", "", look.ButtonSpec { kind: .Primary, h: 24.0 }, .Answer { allow: true })
+            look.button(mut v, t, "no", "Don't run", "", look.ButtonSpec { h: 24.0 }, .Answer { allow: false })
+        }
+    }
+}

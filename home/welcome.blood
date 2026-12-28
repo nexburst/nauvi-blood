@@ -1,0 +1,253 @@
+/// The welcome screen: on a first run, and whenever there is no context at all. What was read, a cluster to pick or a kubeconfig to
+/// add, and the first three things to do. Never a dialog; that it was seen is remembered.
+namespace home
+
+pub struct Welcome {
+    /// It is on screen.
+    on: bool = false
+    /// The cluster that is being opened.
+    opening: str = ""
+    form: SourceForm = SourceForm {}
+}
+
+pub enum HelloMsg { Pick { id: str }, Source { m: SourceMsg } }
+
+/// At most this many clusters; the catalog lists them all.
+const CLUSTERS_SHOWN: u64 = 8
+
+/// What the catalog says when a kubeconfig file is not there.
+const MISSING_FILE: str = "the file does not exist"
+
+/// Why there is no context.
+@derive(Eq, Copy, std.Show)
+enum NoContexts { Reading, Missing, Unreadable, Empty }
+
+fn no_contexts(sources: Vec<contexts.SourceInfo>) -> NoContexts {
+    if sources.is_empty() { return .Reading }
+    if sources.all({ s => s.error == MISSING_FILE }) { return .Missing }
+    if sources.any({ s => !s.error.is_empty() && s.error != MISSING_FILE }) { return .Unreadable }
+    .Empty
+}
+
+/// What the header says then; `""`: leave it.
+fn NoContexts.status(n: NoContexts) -> str { match n { .Missing => "No kubeconfig", .Unreadable => "Kubeconfig error", .Empty => "No contexts", .Reading => "" } }
+
+/// What a source held, and whether that is fine.
+fn found_in(s: contexts.SourceInfo) -> (str, bool) { if s.error.is_empty() { (count_contexts(s.contexts.to_u64()), s.contexts > 0) } else { (s.error.clone(), false) } }
+
+fn count_contexts(n: u64) -> str { "$n context${s_of(n)}" }
+
+/// The first of the keys of a command.
+fn key_of(k: front.Command, mac: bool) -> str { front.hint(k, mac, false).split(" or ")[0].clone() }
+
+/// The three things most first sessions want: title, key, how.
+fn next_steps(mac: bool) -> Vec<(str, str, str)> {
+    [
+        ("Find a pod", key_of(.Palette, mac), "Type part of its name, or a kind like deploy, and press Enter.")
+        ("Read its logs", key_of(.RowLogs, mac), "On a pod in the table: its logs open in the dock below.")
+        ("Open a shell", key_of(.RowShell, mac), "On a running pod: a terminal in its container.")
+    ]
+}
+
+/// The clusters to pick from: the pinned ones first, without the hidden ones and the one shown.
+fn to_pick(all: Vec<contexts.ContextInfo>, s: desk.Settings, shown: str) -> Vec<contexts.ContextInfo> {
+    let visible = all.filter({ x => !s.hidden_contexts.contains(x.name) })
+    let out: Vec<contexts.ContextInfo> = []
+    for id in s.favourites { if visible.find({ x => x.name == id }) is .Some(x) { out.push(x.clone()) } }
+    for x in visible { if !s.favourites.contains(x.name) { out.push(x.clone()) } }
+    let few: Vec<contexts.ContextInfo> = []
+    for i in 0..std.num.min(out.len(), CLUSTERS_SHOWN) { if out[i].name != shown { few.push(out[i].clone()) } }
+    few
+}
+
+fn Welcome.tell(mut w: Welcome, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let here = c.view == front.WELCOME
+    if w.on && !here {
+        w = Welcome {}
+        if !c.settings.welcomed { out.want(.Settings { patch: desk.SettingsPatch { welcomed: .Some(true), ..desk.SettingsPatch {} } }) }
+        return
+    }
+    if !here { return }
+    w.on = true
+    code.tell(mut w.form.yaml, e, c)
+    if !(e is .Contexts | .View | .Cluster) { return }
+    w.opening = ""
+    // Without a kubeconfig there is no cluster to ask: the header says why.
+    if !c.contexts.is_empty() { return }
+    let why = no_contexts(c.sources)
+    if !why.status().is_empty() && c.status.text != why.status() { out.want(.Status { ok: .Some(false), text: why.status() }) }
+    // A file that is not there is said here only; what went wrong with one that is stays in the banner.
+    let error = ""
+    if why == .Unreadable { for s in c.sources { if !s.error.is_empty() && s.error != MISSING_FILE { error = "Cannot use the kubeconfig: ${s.path}: ${s.error}"; break } } }
+    if c.error != error { out.want(.Error { text: error }) }
+}
+
+fn Welcome.on(mut w: Welcome, move m: HelloMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Pick { id } => if w.opening.is_empty() {
+            w.opening = id.clone()
+            out.want(.Cluster { id, view: "" })
+        }
+        .Source { m } => {
+            let o = front.Out.new<SourceMsg, SourceJob>()
+            w.form.on(move m, c, mut o)
+            out.adopt("source", move o, { move m => .Hello { m: .Source { m: move m } } }, { move j => .Source { j: move j } })
+        }
+    }
+}
+
+fn hello_card(mut v: ui.View<Msg>, t: look.Theme, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    look.card(mut v, t, key) { mut v =>
+        v.col("in", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+            if !title.is_empty() { v.text("title", title, v.style(inked(look.LG, look.SEMIBOLD, t.text))); v.describe_heading(); gap(mut v, "title-gap", 8.0) }
+            body(mut v)
+        }
+    }
+}
+
+fn draw_welcome(h: Welcome, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(760.0f32, c.room.w) - 64.0
+    let none = c.contexts.is_empty()
+    let now = c.info(c.cluster)
+    let others = to_pick(c.contexts, c.settings, c.cluster)
+    v.scroll("welcome", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.col("column", ui.Box { w: .Fixed { pt: w + 64.0 }, h: .Hug, gap: 16.0, pad: ui.Insets { left: 32.0, right: 32.0, top: 36.0, bottom: 40.0 } }) { mut v =>
+            v.col("intro", ui.Box { h: .Hug }) { mut v => intro(now, others.len() > 0, c, mut v, w) }
+            hello_card(mut v, t, "looked", "Where nauvi looked") { mut v => looked_at(c, mut v, w - 34.0) }
+            if none { hello_card(mut v, t, "add-card", "Add a kubeconfig") { mut v => add_card(h.form, c, mut v, w - 34.0) } }
+            else if !others.is_empty() { hello_card(mut v, t, "clusters", if now.is_some() { "Pick another cluster" } else { "Your clusters" }) { mut v => clusters(h, others, c, mut v, w - 34.0) } }
+            v.col("next", ui.Box { h: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                v.text("title", "Next steps", v.style(inked(look.LG, look.SEMIBOLD, t.text)))
+                v.describe_heading()
+                gap(mut v, "title-gap", 8.0)
+                let list = next_steps(front.on_mac())
+                if c.w > 900.0 { v.row("steps", ui.Box { h: .Hug, gap: 10.0 }) { mut v => for i in 0..list.len() { step(i, list[i], t, mut v, (w - 20.0) / 3.0) } } } else { v.col("steps", ui.Box { h: .Hug, gap: 10.0 }) { mut v => for i in 0..list.len() { step(i, list[i], t, mut v, w) } } }
+            }
+            v.row("foot", ui.Box { h: .Hug, align: .Center, gap: 16.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                if !none && now.is_none() { look.button(mut v, t, "skip", "Skip to the Overview", "", look.ButtonSpec { h: 24.0 }, .Want { w: .Go { view: "overview" } }) }
+                v.row("docs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    look.icon(mut v, "icon", .External, 14.0, t.accent)
+                    link(mut v, "t", "Getting started in the docs", "", "", look.SM, look.REGULAR, t.accent, 400.0, .Want { w: .Browse { url: "https://nexburst.github.io/nauvi/docs/v${desk.VERSION}/get-started.html#2-open-it-and-pick-a-cluster" } })
+                }
+            }
+        }
+    }
+}
+
+fn intro(now: Option<contexts.ContextInfo>, others: bool, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let reads = "nauvi reads the same kubeconfig as `kubectl`"
+    let it = ", and never changes it. It found ${count_contexts(c.contexts.len())}."
+    let (title, lead): (str, str) = if now is .Some(x) {
+        let name = c.label(x.name)
+        if c.status.ok is .Some(false) {
+            let o = bits.describe_outage(c.status.text, c.error, name, x.server)
+            (o.title, "${o.cause}${if o.hint.is_empty() { "" } else { " ${o.hint}" }}${if others { " Or pick another cluster below." } else { "" }}")
+        } else { (if c.status.ok is .Some(true) { "Connected to $name" } else { "Connecting to $name…" }, "$reads$it") }
+    } else if !c.contexts.is_empty() { ("Pick a cluster to start", "$reads$it") } else {
+        match no_contexts(c.sources) {
+            .Unreadable => ("nauvi could not read your kubeconfig", "Below is what went wrong with each file. Fix it, or add another kubeconfig: nauvi notices changes to the files and shows their clusters at once.")
+            .Empty => ("Your kubeconfig has no contexts", "nauvi read the files below, and none of them names a cluster to connect to. Add a kubeconfig that does, and nauvi shows its clusters at once.")
+            .Reading => ("Looking for your kubeconfig…", "")
+            .Missing => ("No kubeconfig found", "$reads and found none. Add one below, and nauvi shows its clusters at once.")
+        }
+    }
+    v.text("over", "Welcome to nauvi", v.style(inked(look.SM, look.SEMIBOLD, t.accent)))
+    gap(mut v, "g1", 4.0)
+    line(mut v, "title", title, look.XXL, look.SEMIBOLD, t.text, w)
+    v.describe_heading()
+    if !lead.is_empty() { gap(mut v, "g2", 6.0); bits.code_text(mut v, "lead", lead, std.num.min(640.0f32, w), look.MD, t.muted, 21.7, false) }
+    if now.is_some() {
+        gap(mut v, "g3", 14.0)
+        v.row("go", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "overview", "Open the Overview", "", look.ButtonSpec { kind: if c.status.ok is .Some(true) { .Primary } else { .Plain }, h: 28.0 }, .Want { w: .Go { view: "overview" } }) }
+    }
+}
+
+fn source_path(mut v: ui.View<Msg>, t: look.Theme, path: str, w: f32) {
+    v.row("path", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center }) { mut v => look.tip(mut v, path); line(mut v, "t", path, look.SM, look.MONO, t.text, w - 30.0) }
+}
+
+fn looked_at(c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    if c.sources.is_empty() { v.text("reading", "Reading…", v.style(inked(look.BASE, look.REGULAR, t.muted))) }
+    for own in [true, false] {
+        for i in 0..c.sources.len() {
+            let s = c.sources[i].clone()
+            if (s.kind == .Kubeconfig) != own { continue }
+            let (found, ok) = found_in(s)
+            // What was added is fine unless it cannot be read.
+            let fine = if own { ok } else { s.error.is_empty() }
+            let ink = if fine { t.green } else if own && s.error != MISSING_FILE { t.red } else { t.amber }
+            let words = if own { found } else { "$found · added" }
+            let path_w = v.measure_text(s.path, ui.Font.sized(look.SM, look.MONO)).ceil()
+            let narrow = path_w + 230.0 > w
+            v.row_at("file", i, ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+                v.row("mark", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 16.0 }, align: .Center }) { mut v => look.icon(mut v, "icon", if fine { .Check } else { .Warning }, 14.0, ink) }
+                // An error can be long: it wraps under the path.
+                if narrow { v.col("both", ui.Box { h: .Hug, gap: 4.0 }) { mut v => source_path(mut v, t, s.path, w); para(mut v, "found", words, look.BASE, look.REGULAR, t.muted) } } else { source_path(mut v, t, s.path, w); para(mut v, "found", words, look.BASE, look.REGULAR, t.muted) }
+            }
+        }
+    }
+    gap(mut v, "g", 8.0)
+    bits.code_text_link(mut v, "note", "Set `KUBECONFIG` before starting nauvi to read other files, or add them in the", w, look.SM, t.muted, 18.0, false, "cluster catalog.") { mut v =>
+        link(mut v, "catalog", "cluster catalog", "", "", look.SM, look.REGULAR, t.accent, 200.0, .Want { w: .Go { view: front.CATALOG } })
+        v.text("dot", ".", v.style(inked(look.SM, look.REGULAR, t.muted)))
+    }
+}
+
+fn add_card(f: SourceForm, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    bits.code_text(mut v, "intro", "A file or a folder of them, or paste one. nauvi only reads them.", w, look.SM, t.muted, 18.0, false)
+    gap(mut v, "g1", 10.0)
+    v.scope("form", { move m => .Hello { m: .Source { m: move m } } }) { mut v => draw_form(f, c, mut v, w) }
+    gap(mut v, "g2", 12.0)
+    bits.code_text(mut v, "tools", "Or let your cluster's tool write `~/.kube/config`, for example `kind create cluster`, `aws eks update-kubeconfig`, `gcloud container clusters get-credentials` or `az aks get-credentials`.", w, look.SM, t.muted, 18.0, false)
+    added_card(f, c, mut v, w)
+}
+
+/// What came of adding one: the question about its login commands, or the error.
+fn added_card(f: SourceForm, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    if !f.ask.is_empty() { gap(mut v, "ask-gap", 12.0); v.scope("ask-form", { move m => .Hello { m: .Source { m: move m } } }) { mut v => draw_ask(f, c, mut v, w) } }
+    if !f.error.is_empty() { gap(mut v, "error-gap", 12.0); bits.code_text(mut v, "error", f.error, w, look.SM, t.error_text, 18.0, false); v.describe_live_polite() }
+}
+
+fn clusters(h: Welcome, list: Vec<contexts.ContextInfo>, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    // The commands of the kubeconfig just added are asked about here too.
+    if !h.form.ask.is_empty() || !h.form.error.is_empty() { v.col("added", ui.Box { h: .Hug, pad: ui.Insets { bottom: 12.0 } }) { mut v => added_card(h.form, c, mut v, w) } }
+    v.col("list", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        for x in list {
+            let st = ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.accent_soft), border_w: 1.0, border: .Some(t.border), hover_border: .Some(look.mix(t.accent, 0.55, t.bg_card)), radius: 8.0, ..ui.Style.plain() }
+            v.row(x.name, ui.Box { h: .Fixed { pt: 37.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(13.0, 0.0), style: v.style(st) }) { mut v =>
+                if h.opening.is_empty() { v.on_click(.Hello { m: .Pick { id: x.name.clone() } }) }
+                let label = c.label(x.name)
+                v.describe_pane_title("$label ${x.server}")
+                let go = if h.opening == x.name { "Opening…" } else { "Open" }
+                let name_w = v.measure_text(label, ui.Font.sized(look.MD, look.MEDIUM))
+                line(mut v, "name", label, look.MD, look.MEDIUM, t.text, w * 0.6)
+                v.row("server", ui.Box { h: .Hug }) { mut v => look.tip(mut v, x.server); line(mut v, "t", x.server, look.SM, look.MONO, t.muted, w - 130.0 - std.num.min(name_w, w * 0.6)) }
+                v.row("go", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("t", go, v.style(inked(look.SM, look.MEDIUM, t.accent)))
+                    look.icon(mut v, "icon", .ArrowRight, 14.0, t.accent)
+                }
+            }
+        }
+    }
+    if c.contexts.len() > CLUSTERS_SHOWN { gap(mut v, "more-gap", 8.0); link(mut v, "more", "All ${c.contexts.len()} clusters in the catalog", "", "", look.SM, look.REGULAR, t.accent, w, .Want { w: .Go { view: front.CATALOG } }) }
+}
+
+fn step(i: u64, s: (str, str, str), t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    v.col_ix(i, ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v => hello_card(mut v, t, "card", "") { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("n", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.accent_soft), radius: 10.0, ..ui.Style.plain() }) }) { mut v => v.text("t", "${i + 1}", v.style(inked(look.XS, look.SEMIBOLD, t.accent))) }
+            v.row("what", ui.Box { h: .Hug }) { mut v => v.text("t", s.0, v.style(inked(look.MD, look.MEDIUM, t.text))) }
+            v.stack("key", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { bg: .Some(t.border_strong), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+                v.row("cap", ui.Box { w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border_strong), radius: 5.0, ..ui.Style.plain() }) }) { mut v => v.text("t", s.1, v.style(inked(look.SM, look.MONO, t.text))) }
+            }
+        }
+        gap(mut v, "g", 6.0)
+        v.text_box("how", s.2, .Fill, .Hug, v.style(ui.Style { font: ui.Font { line_height: 17.4, ..ui.Font.sized(look.SM, look.REGULAR) }, color: .Some(t.muted), ..ui.Style.plain() }))
+    } }
+}
