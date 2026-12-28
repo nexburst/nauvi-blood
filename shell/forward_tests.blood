@@ -76,7 +76,7 @@ fn serve(fd: std.os.Fd, asked: Asked) -> bool needs { std.sys.Net, std.sys.Clock
             else if path.contains("/services/") { "{\"spec\":{\"ports\":[{\"port\":80,\"targetPort\":8080}]}}" }
             else if path.contains("/endpointslices") {
                 "{\"items\":[{\"ports\":[{\"port\":8080}],\"endpoints\":[{\"targetRef\":{\"kind\":\"Pod\",\"name\":\"a-stuck\"}},{\"targetRef\":{\"kind\":\"Pod\",\"name\":\"b\"}}]}]}"
-            } else { "{\"metadata\":{\"name\":\"$name\",\"uid\":\"$uid\",\"resourceVersion\":\"1\"}}" })
+            } else { "{\"metadata\":{\"name\":\"$name\",\"uid\":\"$uid\",\"resourceVersion\":\"1\"},\"items\":[]}" })
     }
     true
 }

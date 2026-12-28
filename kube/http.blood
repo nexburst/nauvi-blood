@@ -9,6 +9,8 @@ pub struct Request {
     path: str
     headers: Vec<Header> = []
     body: Vec<u8> = []
+    /// What a list's entries and an object are called in an error, see [[shape_fault]].
+    entry: str = "struct DynamicObject"
 }
 
 priv enum Framing { Length { left: u64 }, Chunked { left: u64, started: bool }, Trailer, UntilClose, Done }
@@ -32,7 +34,9 @@ pub fn Answer.reusable(a: Answer) -> bool {
     done && !(a.header("connection") ?? "").eq_ignore_ascii_case("close")
 }
 
-priv const MAX_HEAD: u64 = 256 * 1024
+/// As the original.
+priv const MAX_HEAD: u64 = 417_792
+priv const MAX_HEADERS: u64 = 100
 
 fn protocol(detail: str) -> NetError { NetError.Protocol { detail: detail.clone() } }
 
@@ -112,7 +116,7 @@ priv fn Conn.whole_head(mut c: Conn, deadline: u64)
         }
         // An answer in another protocol fails now, not after a wait for its headers.
         if p.len() >= 7 && !std.text.from_utf8_lossy(p[0..7]).eq("HTTP/1.") { return }
-        if p.len() > MAX_HEAD { fail protocol("the server sent too many headers") }
+        if p.len() > MAX_HEAD { fail protocol("message head is too large") }
         if !c.fill(deadline)? { fail NetError.Closed }
     }
 }
@@ -120,19 +124,18 @@ priv fn Conn.whole_head(mut c: Conn, deadline: u64)
 priv fn Conn.head(mut c: Conn, deadline: u64) -> Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let first = c.line(deadline)?
-    if !first.starts_with("HTTP/1.") || first.len() < 12 { fail protocol("invalid HTTP version parsed") }
-    let status = try { std.num.parse_u16(first[9..12])? } catch { _ => fail protocol("invalid HTTP version parsed") }
+    if !first.starts_with("HTTP/1.1") && !first.starts_with("HTTP/1.0") { fail protocol("invalid HTTP version parsed") }
+    let status = if first.len() < 12 || (first.len() > 12 && first.byte(12) != ' ') { 0 } else { std.num.parse_u16(first[9..12]) ?? 0 }
+    if status < 100 { fail protocol("invalid HTTP status-code parsed") }
     let headers: Vec<Header> = []
-    let size: u64 = 0
     while true {
         let l = c.line(deadline)?
         if l.is_empty() { break }
-        size = size + l.len()
-        if size > MAX_HEAD { fail protocol("the server sent too many headers") }
-        let i = l.find(":") ?? l.len()
-        if i < l.len() {
-            headers.push(Header { name: l[0..i].trim(), value: l[i + 1..].trim() })
-        }
+        if headers.len() == MAX_HEADERS { fail protocol("message head is too large") }
+        let i = l.find(":") ?? 0
+        if !is_header(l, i) { fail protocol("invalid HTTP header parsed") }
+        let name: str = l[0..i].clone()
+        headers.push(Header { name, value: l[i + 1..].trim() })
     }
     let a = Answer { status, headers, framing: .UntilClose }
     if status == 204 || status == 304 || status == 101 {
@@ -140,10 +143,47 @@ priv fn Conn.head(mut c: Conn, deadline: u64) -> Answer
     } else if (a.header("transfer-encoding") ?? "").eq_ignore_ascii_case("chunked") {
         a.framing = .Chunked { left: 0, started: false }
     } else if a.header("content-length") is .Some(n) {
-        let left = try { std.num.parse_u64(n)? } catch { _ => fail protocol("a bad content-length") }
+        // Two lengths that differ: whoever sits in between may have read the other one.
+        for h in a.headers { if h.name.eq_ignore_ascii_case("content-length") { for one in h.value.split(",") { if one.trim() != first_of(n) { fail protocol("invalid content-length parsed") } } } }
+        if first_of(n).starts_with("+") { fail protocol("invalid content-length parsed") }
+        let left = try { std.num.parse_u64(first_of(n))? } catch { _ => fail protocol("invalid content-length parsed") }
         a.framing = if left == 0 { .Done } else { .Length { left } }
     }
     a
+}
+
+/// The first of the lengths in `5, 5`.
+priv fn first_of(lengths: str) -> str { lengths[0..lengths.find(",") ?? lengths.len()].trim() }
+
+/// A header line: its name, up to the colon at `colon`, is letters, digits and a few signs, its value
+/// holds no control characters.
+priv fn is_header(line: str, colon: u64) -> bool {
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if i < colon {
+            let sign = b == '!' || (b >= '#' && b <= '\'') || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+            if !sign && !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return false }
+        } else if (b < ' ' && b != '\t') || b == 127 { return false }
+    }
+    colon > 0
+}
+
+/// The size on a chunk's line, `;` and what follows left out.
+priv fn chunk_size(line: str) -> u64 fails { NetError } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let d = std.enc.hex_nibble(line.byte(i)) ?? break
+        if n >= 1 << 60 { fail protocol("invalid chunk size: overflow") }
+        n = n * 16 + d.to_u64()
+        i = i + 1
+    }
+    if i == 0 { fail protocol("Invalid chunk size line: missing size digit") }
+    let rest: str = line[i..].trim_start()
+    if !rest.is_empty() && !rest.starts_with(";") {
+        fail protocol(if rest.len() == line.len() - i { "Invalid chunk size line: Invalid Size" } else { "Invalid chunk size linear white space" })
+    }
+    n
 }
 
 /// Appends the next piece of the body to `out`, waiting for it. False when the body is over. After
@@ -175,15 +215,14 @@ pub fn Conn.piece(mut c: Conn, mut a: Answer, mut out: std.bytes.Bytes, deadline
             .Chunked { left, started } => {
                 if left == 0 {
                     if started {
-                        let _ = c.line(deadline)?
+                        if !c.line(deadline)?.is_empty() { fail protocol("Invalid chunk body CR") }
                         a.framing = .Chunked { left: 0, started: false }
                     }
                     let l = try { c.line(deadline)? } catch {
                         NetError.Closed => fail protocol("unexpected EOF during chunk size line")
                         e => fail e
                     }
-                    let digits: view str = l[0..l.find(";") ?? l.len()]
-                    let n = try { std.num.parse_u64_radix(digits.trim(), 16)? } catch { _ => fail protocol("a bad chunk size") }
+                    let n = chunk_size(l)?
                     a.framing = if n == 0 { .Trailer } else { .Chunked { left: n, started: true } }
                 } else {
                     if c.pending().is_empty() && !c.fill(deadline)? { fail NetError.Closed }

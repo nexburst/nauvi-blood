@@ -189,13 +189,14 @@ fn Watcher.line(mut w: Watcher, deadline: u64) -> kube.Line needs { kube.Online 
 }
 
 fn Watcher.event(mut w: Watcher, move bytes: Vec<u8>) -> Option<WatchEvent> fails { kube.Error } {
-    let j = try { base.Json.parse(bytes)? } catch { e => fail kube.said("Error deserializing response: $e") }
+    let j = kube.read_json(bytes)?
     let object = j.get(j.root(), "object")
     let kind = j.text(j.root(), ["type"])
     if kind == "ERROR" {
         let code = j.int_or(object, ["code"], 0)
         fail .Api { status: kube.Status { code: std.num.clamp(code, 0, 65535).to_u16(), reason: j.text(object, ["reason"]), message: j.text(object, ["message"]), body: compact_json(j, object) } }
     }
+    if kube.object_fault(j, object, "struct DynamicObject") is .Some(f) { fail kube.unreadable(f) }
     let version = j.text(object, ["metadata", "resourceVersion"])
     if version.is_empty() { fail no_version() }
     w.version = version

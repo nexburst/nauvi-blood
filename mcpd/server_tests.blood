@@ -48,6 +48,32 @@ test "mode: the mode file finds the app's mode of the context" { provide { std.s
     }?
 } }
 
+// This port and the original each have a settings file: read-only in one is read-only.
+test "mode: the settings of both apps count" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    std.test.with_temp_dir("nauvi-mcp") { dir =>
+        put_kubeconfigs(dir)?
+        std.sys.Env.Test.set("HOME", dir)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        let ours = shell.app_settings_path() ?? ""
+        let original = shell.original_settings_path() ?? ""
+        let known = "{\"kubeconfig_sources\":[${std.json.encode("$dir/prod.yaml")}],\"contexts\":{}}"
+        let locked = "{\"contexts\":{\"prod\":{\"mode\":\"readOnly\",\"mode_source\":${std.json.encode(shell.ModeSource.new("$dir/prod.yaml", "prod"))}}}}"
+        for (a, b, want) in [("", "", ""), ("{}", "", "not in nauvi's cluster catalog"), ("", "{}", "not in nauvi's cluster catalog"), (known.clone(), "{}", ""), ("{}", known.clone(), "")
+            (known.clone(), locked.clone(), "read-only"), (locked.clone(), known.clone(), "read-only"), ("", locked.clone(), "read-only")] {
+            for (path, text) in [(ours.clone(), a.clone()), (original.clone(), b.clone())] {
+                std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+                let _ = try std.sys.Fs.remove(path)
+                if !text.is_empty() { std.sys.write_text(path, text)? }
+            }
+            let s = NauviMcp.new(McpOptions { allow_writes: true, kubeconfig: .Some("$dir/prod.yaml"), context: .Some("prod") })
+            let r = try s.check_mode()
+            s.close()
+            let got = match r { .Ok(_) => "", .Err(e) => e.message() }
+            std.test.assert_eq("$a + $b: $got", if want.is_empty() { got.is_empty() } else { got.contains(want) }, true)
+        }
+    }?
+} } }
+
 // The client's own files count too, and the strictest mode wins; an unknown result is ignored only for a
 // per-terminal temp file.
 test "mode: the mode file never relaxes the client's own mode" { provide { std.sys.Host } {

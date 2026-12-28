@@ -184,5 +184,5 @@ test "context mode: the sources of the catalog" { provide { std.sys.Host } { pro
         })
         std.test.assert_eq("asked", asked, "/k1;/h/a,/b;true|;/h/a,/b;true|/h/.kube/config;/h/a,/b;true|")
     }?
-    if std.os.macos() { std.test.assert_eq("path", app_settings_path() ?? "", "/h/Library/Application Support/com.nauvi.app/settings.json") }
+    if std.os.macos() { std.test.assert_eq("path", app_settings_path() ?? "", "/h/Library/Application Support/com.nauvi.blood/settings.json") }
 } } }

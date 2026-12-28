@@ -1,0 +1,43 @@
+namespace kube
+
+fn st_fault(body: str, shape: Shape, entry: str) -> str {
+    let j = try { read_json(std.bytes.of_str(body))? } catch { e => return e.message() }
+    match shape_fault(j, shape, entry) { .Some(f) => "$f", .None => "" }
+}
+
+test "shape: which paths hold a list and which an object" {
+    for p in ["/api/v1/pods", "/api/v1/namespaces?limit=1", "/api/v1/namespaces/a/pods?x=/y", "/apis/apps/v1/deployments", "/apis/apps/v1/namespaces/a/deployments"] {
+        std.test.assert_msg(shape_of(p) == .Many, p)
+    }
+    for p in ["/api/v1/nodes/n", "/api/v1/namespaces/a", "/api/v1/namespaces/a/pods/p", "/apis/apps/v1/namespaces/a/deployments/d"] { std.test.assert_msg(shape_of(p) == .One, p) }
+    for p in ["/version", "/api", "/apis", "/api/v1", "/apis/apps/v1", "/api/v1/namespaces/a/pods/p/log", "/apis/apps/v1/namespaces/a/deployments/d/scale", "/api/v1/namespaces/a/services/s/proxy/api/v1/query"] {
+        std.test.assert_msg(shape_of(p) == .Any, p)
+    }
+}
+
+test "shape: an answer that is no list is an error in the original's words" {
+    let object = "struct DynamicObject"
+    let cases: [(str, str); 12] = [
+        ("{\"message\":\"login required\",\"code\":\"SSO_EXPIRED\"}", "missing field `items` at line 1 column 49"), ("null", "invalid type: null, expected struct ObjectList at line 1 column 4")
+        ("[]", "invalid type: sequence, expected struct ObjectList at line 1 column 0"), ("{\n \"a\": 1\n}\n", "missing field `items` at line 3 column 1")
+        ("{\"items\": {}}", "invalid type: map, expected a sequence at line 1 column 10"), ("{\"items\": null}", ""), ("{\"items\": [{}]}", "")
+        ("{\"items\": [null]}", "invalid type: null, expected struct DynamicObject at line 1 column 15")
+        ("{\"items\": [{\"metadata\": {\"name\": 7}}]}", "invalid type: integer `7`, expected a string at line 1 column 34")
+        ("{\"items\": [{\"metadata\": {\"labels\": {\"x\": 1.5}}}]}", "invalid type: floating point `1.5`, expected a string at line 1 column 44")
+        ("{\"items\": [{\"metadata\": {\"creationTimestamp\": \"2024-01-02T03:04:05Z\", \"labels\": null}}]}", "")
+        ("{\"items\": [], \"metadata\": {\"continue\": 5}}", "invalid type: integer `5`, expected a string at line 1 column 40")
+    ]
+    for (body, want) in cases { std.test.assert_eq_str(body, st_fault(body, .Many, object), want) }
+    std.test.assert_eq_str("typed null metadata", st_fault("{\"items\": [{\"metadata\": null}]}", .Many, "Pod"), "")
+    std.test.assert_eq_str("an object", st_fault("[]", .One, object), "invalid type: sequence, expected struct DynamicObject at line 1 column 0")
+    std.test.assert_eq_str("anything", st_fault("null", .Any, object), "")
+}
+
+test "shape: escapes the original refuses" {
+    let cases: [(str, str); 7] = [
+        ("\"\\ud800b\"", "unexpected end of hex escape at line 1 column 8"), ("\"\\ud800\\n\"", "unexpected end of hex escape at line 1 column 9")
+        ("\"\\udc00\"", "lone leading surrogate in hex escape at line 1 column 7"), ("\"\\ud800\\u0041\"", "lone leading surrogate in hex escape at line 1 column 13")
+        ("\"\\q\"", "invalid escape at line 1 column 3"), ("\"\\u00zz\"", "invalid escape at line 1 column 7"), ("\"\\ud83d\\ude00 \\u00e9 \\/\"", "")
+    ]
+    for (body, want) in cases { std.test.assert_eq_str(body, st_fault(body, .Any, ""), if want.is_empty() { "" } else { "Error deserializing response: $want" }) }
+}

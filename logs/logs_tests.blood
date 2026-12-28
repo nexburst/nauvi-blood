@@ -94,7 +94,7 @@ test "logs: what is wrong with bytes that are not UTF-8" {
         (b"\xe2\x82a", "invalid utf-8 sequence of 2 bytes from index 0"), (b"\xc0\x80", "invalid utf-8 sequence of 1 bytes from index 0")
         (b"\xf0\x9f\x98a", "invalid utf-8 sequence of 3 bytes from index 0"), (b"a\xc3\xa9", "")
     ]
-    for (bytes, want) in cases { std.test.assert_eq_str(want, utf8_fault(bytes), want) }
+    for (bytes, want) in cases { std.test.assert_eq_str(want, kube.utf8_fault(bytes), want) }
 }
 
 /// The log `body` as it is streamed, by a pod whose status names (or not) the id in it.

@@ -2,6 +2,7 @@
 namespace nauvi
 
 pub const VERSION: str = "0.5.0"
+priv const BUILT_WITH: str = "Blood 0.0.25"
 
 /// What the commands need of the host.
 bundle Here = { shell.Terminal }
@@ -17,6 +18,11 @@ fn run() -> u8 needs { Here } {
         if text is .Err(_) { lossy = true }
         argv.push((move text).ok() ?? std.text.from_utf8_lossy(b.view_of()))
         i = i + 1
+    }
+    // The one thing the original does not have: which of the two programs is this?
+    if argv.len() == 1 && argv[0] == "--build" {
+        print_text("nauvi $VERSION, the port to Blood ($BUILT_WITH)\n")
+        return 0
     }
     match move (try parse_args(argv, lossy)) {
         .Ok(m) => run_command(m)

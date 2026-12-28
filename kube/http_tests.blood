@@ -172,3 +172,18 @@ test "lines: a cut stream is an error a watch goes on after" { provide { std.sys
     std.test.assert_eq("refused", refused, "not allowed!")
     assert !stream_over(.Net { error: service_error(.Connect, .Closed) })
 } } }
+
+test "http: a chunk's size, a header line and a length, as strict as the original" {
+    let sizes: [(str, str); 9] = [
+        ("1f", "31"), ("00A;x=y", "10"), ("5 ;x", "5"), ("", "Invalid chunk size line: missing size digit"), ("-3", "Invalid chunk size line: missing size digit"), ("0x3", "Invalid chunk size line: Invalid Size")
+        ("3 x", "Invalid chunk size linear white space"), ("fffffffffffffffff", "invalid chunk size: overflow"), ("ffffffffffffffff", "18446744073709551615")
+    ]
+    for (line, want) in sizes {
+        let got = match try chunk_size(line) { .Ok(n) => "$n", .Err(.Protocol { detail }) => detail.clone(), .Err(_) => "?" }
+        std.test.assert_eq_str(line, got, want)
+    }
+    for (line, want) in [("a: b", true), ("a:", true), ("a-B_9!: \tx", true), ("a b: c", false), (" folded: c", false), ("a/b: c", false), ("a: b\x01", false), (": c", false), ("none", false)] {
+        std.test.assert_eq(line, is_header(line, line.find(":") ?? 0), want)
+    }
+    std.test.assert_eq_str("lengths", first_of("67, 67"), "67")
+}

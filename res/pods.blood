@@ -48,21 +48,21 @@ pub fn node_info(j: base.Json, n: u32) -> NodeInfo needs { std.sys.Clock } {
 
 /// The pods of one namespace or (`""`) all.
 pub fn get_pods(mut c: kube.Client, ns: str) -> Vec<PodInfo> needs { kube.Online } fails { kube.Error } {
-    let j = c.get(pod_ref().path(ns, ""))?
+    let j = c.get_typed(pod_ref().path(ns, ""), "Pod")?
     let out: Vec<PodInfo> = []
     for n in arr(j, j.root(), ["items"]) { out.push(pod_info(j, n)) }
     out
 }
 
 pub fn get_namespaces(mut c: kube.Client) -> Vec<NamespaceInfo> needs { kube.Online } fails { kube.Error } {
-    let j = c.get("/api/v1/namespaces")?
+    let j = c.get_typed("/api/v1/namespaces", "Namespace")?
     let out: Vec<NamespaceInfo> = []
     for n in arr(j, j.root(), ["items"]) { out.push(namespace_info(j, n)) }
     out
 }
 
 pub fn get_nodes(mut c: kube.Client) -> Vec<NodeInfo> needs { kube.Online } fails { kube.Error } {
-    let j = c.get("/api/v1/nodes")?
+    let j = c.get_typed("/api/v1/nodes", "Node")?
     let out: Vec<NodeInfo> = []
     for n in arr(j, j.root(), ["items"]) { out.push(node_info(j, n)) }
     out

@@ -70,13 +70,23 @@ pub fn NauviMcp.run(s: NauviMcp, name: str, arguments: str) -> str needs { kube.
 /// person to type the context name, so protected refuses too.
 fn NauviMcp.check_mode(s: NauviMcp) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
     let context = s.context_name() ?? return
-    let settings = s.opts.app_settings.clone() ?? shell.app_settings_path() ?? return
-    match shell.mode_for_mcp(settings, s.opts.kubeconfig, s.opts.mode_file, context, { files => contexts.catalog_entries(files) }) {
-        .Known { mode: .Normal } => ()
-        .Known { mode: .ReadOnly } => fail kube.said("${shell.read_only_reason(context)}; nauvi mcp follows the app's setting")
-        .Known { mode: .Protected } => fail kube.said("$context is protected: changes need the context name typed in the app, so nauvi mcp does not change it")
-        .Unknown { why } => fail kube.said("$why; nauvi mcp does not change it. Add the kubeconfig in the app's catalog first")
+    // Two apps may have settings here, this port's and the original's: the stricter one counts, and one
+    // that does not know the context says nothing when the other does.
+    let files: Vec<str> = if s.opts.app_settings is .Some(p) { [p.clone()] } else { [] }
+    if files.is_empty() { for p in [shell.app_settings_path(), shell.original_settings_path()] {
+        if p is .Some(at) { if std.sys.Fs.exists(at) ?? true { files.push(at.clone()) } }
+    } }
+    let known = false
+    let unknown = ""
+    for settings in files {
+        match shell.mode_for_mcp(settings, s.opts.kubeconfig, s.opts.mode_file, context, { files => contexts.catalog_entries(files) }) {
+            .Known { mode: .Normal } => known = true
+            .Known { mode: .ReadOnly } => fail kube.said("${shell.read_only_reason(context)}; nauvi mcp follows the app's setting")
+            .Known { mode: .Protected } => fail kube.said("$context is protected: changes need the context name typed in the app, so nauvi mcp does not change it")
+            .Unknown { why } => unknown = why.clone()
+        }
     }
+    if !known && !unknown.is_empty() { fail kube.said("$unknown; nauvi mcp does not change it. Add the kubeconfig in the app's catalog first") }
 }
 
 /// The context the server talks to: `--context`, else the kubeconfig's current one (`None`: none, for

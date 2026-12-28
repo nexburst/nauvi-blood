@@ -2,10 +2,13 @@
 # blood 0.0.25 from the project root, with a macOS SDK its linker accepts: ld 1230 cannot read
 # the 27.x SDK stubs.
 cd "$(dirname "$0")/.." || exit 1
-if [ -z "$SDKROOT" ]; then
-  for v in 26 26.5 15.2; do
-    s=/Library/Developer/CommandLineTools/SDKs/MacOSX$v.sdk
+blood=${BLOOD:-$HOME/.blood/bin/blood}
+have=$("$blood" --version 2>/dev/null) || { echo "scripts/blood: no Blood at $blood; get 0.0.25 from https://blood-lang.org, or set BLOOD" >&2; exit 1; }
+case $have in "blood 0.0.25 "*) ;; *) echo "scripts/blood: this project needs Blood 0.0.25 and $blood is \"$have\"" >&2; exit 1 ;; esac
+if [ -z "$SDKROOT" ] && [ "$(uname)" = Darwin ]; then
+  for s in /Library/Developer/CommandLineTools/SDKs/MacOSX{26,15}*.sdk "$(xcode-select -p 2>/dev/null)"/Platforms/MacOSX.platform/Developer/SDKs/MacOSX{26,15}*.sdk; do
     [ -d "$s" ] && export SDKROOT=$s && break
   done
+  [ -n "$SDKROOT" ] || { echo "scripts/blood: no macOS 15 or 26 SDK found (Blood's linker cannot read the 27 one): install the Command Line Tools for Xcode 26, or set SDKROOT" >&2; exit 1; }
 fi
-exec "${BLOOD:-$HOME/.blood/bin/blood}" "$@"
+exec "$blood" "$@"

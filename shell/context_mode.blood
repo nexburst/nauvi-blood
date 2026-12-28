@@ -60,14 +60,20 @@ pub fn apply_to_access(mode: ContextMode, context: str, access: Vec<res.ActionAc
     out
 }
 
-/// The app's settings file, as the desktop app keeps it, for `nauvi mcp`.
-pub fn app_settings_path() -> Option<str> needs { std.sys.Env } {
+/// The app's settings file. Never the original's, which may be installed beside it.
+pub fn app_settings_path() -> Option<str> needs { std.sys.Env } { settings_path_of("com.nauvi.blood") }
+
+/// The original app's settings file, which `nauvi mcp` obeys too: a cluster marked read-only there
+/// stays read-only. Only read.
+pub fn original_settings_path() -> Option<str> needs { std.sys.Env } { settings_path_of("com.nauvi.app") }
+
+priv fn settings_path_of(app: str) -> Option<str> needs { std.sys.Env } {
     let home = env_or_empty("HOME")
     let dir = if std.os.macos() { if home.is_empty() { "" } else { "$home/Library/Application Support" } }
         else if std.os.windows() { env_or_empty("APPDATA") }
         else if !env_or_empty("XDG_CONFIG_HOME").is_empty() { env_or_empty("XDG_CONFIG_HOME") }
         else if home.is_empty() { "" } else { "$home/.config" }
-    if dir.is_empty() { .None } else { .Some(std.path.join(std.path.join(dir, "com.nauvi.app"), "settings.json")) }
+    if dir.is_empty() { .None } else { .Some(std.path.join(std.path.join(dir, app), "settings.json")) }
 }
 
 fn env_or_empty(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }

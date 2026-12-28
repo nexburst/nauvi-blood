@@ -158,7 +158,7 @@ priv fn log_of(mut c: kube.Client, path: str) -> str needs { kube.Online } fails
     let reply = c.ask(kube.Request { path: path.clone() })?
     match try std.bytes.to_str(reply.body.view_of()) {
         .Ok(t) => t.clone()
-        .Err(_) => fail kube.said("UTF-8 Error: ${logs.utf8_fault(reply.body.view_of())}")
+        .Err(_) => fail kube.said("UTF-8 Error: ${kube.utf8_fault(reply.body.view_of())}")
     }
 }
 

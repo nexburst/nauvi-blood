@@ -26,8 +26,9 @@ target/nauvi-desktop --kubeconfig PATH                      # the app
 ```
 
 `nauvi --help` lists every command; they are the original's, with the same arguments. Without `--kubeconfig` both read `KUBECONFIG` and then
-`~/.kube/config`, as the original does. The app keeps its settings in the original's folder: give it `--config-dir DIR` to try it beside
-an installed nauvi.
+`~/.kube/config`, as the original does. The app has a settings folder of its own (`~/Library/Application Support/com.nauvi.blood`),
+so an installed nauvi keeps its settings; `--config-dir DIR` takes another. `nauvi mcp` changes no cluster that either app marks read-only.
+Both programs call themselves `nauvi 0.5.0`; `nauvi --build` tells them apart, only this one knows it.
 
 To see it next to the original, on a cluster of its own (needs docker and kubectl, takes a minute):
 
@@ -46,17 +47,18 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 
 | Part | How it was compared | Result |
 |---|---|---|
-| Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 677 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
+| Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 745 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
 | MCP server | `scripts/mcp.sh`: raw protocol lines, every tool, 30 calls at once, write tools under each mode | 609 comparisons and a burst of 30 calls, no difference |
-| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,075 pass |
+| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,080 pass |
 | Desktop app | every one of the original's 145 backend commands has its place here ([PARITY.md](PARITY.md)); its views next to the original's | [docs/compare](docs/compare/README.md) |
 
 [PARITY.md](PARITY.md) says where every module went and **lists what still differs**. The most visible: the app is a native window instead of a
 web view, it does not install updates by itself, clicked `nauvi://` links do not reach it, and only macOS has the app. The command line also builds for Linux on ARM
 (`scripts/linux.sh`), where a dozen commands gave the same output as on the Mac.
 
-[BUGS.md](BUGS.md) lists the 32 bugs of the original that turned up on the way. They are fixed here. Two of them show Kubernetes Secrets in
-clear (1 and 27), so they are worth a look if you use the original.
+[BUGS.md](BUGS.md) lists the 33 bugs of the original that turned up on the way. They are fixed here. 12 were seen in the original as it runs, the
+other 21 were read in its source. Two of the 12 show Kubernetes Secrets in clear (1 and 27), so they are worth a look if you use the
+original. `scripts/bugs.py .100x/kind.kubeconfig` shows six in both programs, in half a minute.
 
 ## Which one is faster?
 
@@ -97,7 +99,7 @@ work that a native window does not have.
 ```sh
 scripts/blood test                 # everything; scripts/blood test PACKAGE for one
 scripts/blood check PACKAGE
-scripts/parity.sh 'get pods'       # against the original, on the cluster of scripts/setup.sh; without an argument, all 677 cases
+scripts/parity.sh 'get pods'       # against the original, on the cluster of scripts/setup.sh; without an argument, all 745 cases
 scripts/mcp.sh                     # the MCP server against the original
 scripts/shots.sh .100x/kind.kubeconfig OUT                  # pictures of the app at four sizes
 target/nauvi-desktop --kubeconfig KIND --config-dir SCRATCH --play play/sheet.txt    # drives the app without a window and takes pictures
@@ -108,5 +110,6 @@ target/nauvi-desktop --kubeconfig KIND --config-dir SCRATCH --play play/sheet.tx
 ## Licences
 
 MIT, as the original: [LICENSE](LICENSE), copyright the nauvi contributors. `vendor/` holds parts of Blood's own packages (`tls` with client
-certificates added, `vt`, and `pty`, whose few lines of C open a terminal) under [its MIT licence](vendor/BLOOD-LICENSE) and
+certificates added, `vt`, and `pty`, with the only code here that is not Blood: 1,006 lines of C
+from that package, which start and end the programs of a terminal) under [its MIT licence](vendor/BLOOD-LICENSE) and
 [notices](vendor/BLOOD-THIRD-PARTY-NOTICES.md). The font is IBM Plex Mono, under the [SIL Open Font License](fonts/OFL.txt).

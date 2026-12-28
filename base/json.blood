@@ -120,11 +120,32 @@ fn parse_string(s: [u8], at: u64, mut nodes: Vec<JsonNode>) -> u64 fails { JsonE
         }
         if c == 92 {
             escaped = true
-            i = i + 1
+            i = escape_end(s, i + 1)? - 1
         } else if c < 32 { bad<()>(i, "a control character in a string")? }
         i = i + 1
     }
     bad(at, "a string that does not end")?
+}
+
+/// Where the escape whose letter is at `at` ends. Half a surrogate pair is refused, like any letter
+/// that is no escape; `at` of the error is where the original's JSON library gives up.
+fn escape_end(s: [u8], at: u64) -> u64 fails { JsonError } {
+    if at >= s.len() { return at + 1 }
+    let c = s[at]
+    if c == 34 || c == 92 || c == 47 || c == 98 || c == 102 || c == 110 || c == 114 || c == 116 { return at + 1 }
+    if c != 117 { bad<()>(at + 1, "invalid escape")? }
+    if at + 5 > s.len() { bad<()>(s.len(), "a string that does not end")? }
+    let code = hex4(s, at + 1) ?? bad<u32>(at + 5, "invalid escape")?
+    if code < 0xd800 || code > 0xdfff { return at + 5 }
+    if code >= 0xdc00 { bad<()>(at + 5, "lone leading surrogate in hex escape")? }
+    for i in 0..2u64 {
+        if at + 5 + i >= s.len() { bad<()>(s.len(), "a string that does not end")? }
+        if s[at + 5 + i] != (if i == 0 { 92 } else { 117 }) { bad<()>(at + 6 + i, "unexpected end of hex escape")? }
+    }
+    if at + 11 > s.len() { bad<()>(s.len(), "a string that does not end")? }
+    let low = hex4(s, at + 7) ?? bad<u32>(at + 11, "invalid escape")?
+    if low < 0xdc00 || low > 0xdfff { bad<()>(at + 11, "lone leading surrogate in hex escape")? }
+    at + 11
 }
 
 fn parse_group(s: [u8], at: u64, mut nodes: Vec<JsonNode>, depth: u32) -> u64 fails { JsonError } {
@@ -246,6 +267,12 @@ pub fn Json.find(j: Json, n: u32, key: str, want: str) -> u32 {
     }
     NONE
 }
+
+/// Where a node is in the text, a string without its quotes.
+pub fn Json.span(j: Json, n: u32) -> (u64, u64) { (j.nodes[n.to_u64()].start.to_u64(), j.nodes[n.to_u64()].end.to_u64()) }
+
+/// The whole text.
+pub fn Json.source(j: Json) -> [u8] from { j } { j.src.view_of() }
 
 /// The bytes of a node as they were written; a string without its quotes, escapes and all.
 pub fn Json.raw(j: Json, n: u32) -> [u8] from { j } {

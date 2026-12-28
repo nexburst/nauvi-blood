@@ -97,33 +97,13 @@ pub fn get_pod_logs(mut c: kube.Client, ns: str, name: str, o: LogOptions) -> st
     let reply = try { c.ask(kube.Request { path: log_path(ns, name, o, false) })? } catch { e => fail log_error(e, o.previous) }
     let text = match try std.bytes.to_str(reply.body.view_of()) {
         .Ok(t) => t.clone()
-        .Err(_) => fail kube.said("UTF-8 Error: ${utf8_fault(reply.body.view_of())}")
+        .Err(_) => fail kube.said("UTF-8 Error: ${kube.utf8_fault(reply.body.view_of())}")
     }
     let lines = text.lines_views()
     if lines.len() == 1 {
         if gone_line(lines[0], o.previous, { id => id_in_status(mut c, ns, name, o.container, id) }) is .Some(gone) { fail kube.said(gone) }
     }
     text
-}
-
-/// What is wrong with bytes that are not UTF-8, in the words of Rust's `Utf8Error`.
-fn utf8_fault(b: [u8]) -> str {
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        // How long the character is, and what its second byte may be.
-        let (n, low, high): (u64, u8, u8) = if c < 0x80 { (1, 0, 0) } else if c >= 0xc2 && c <= 0xdf { (2, 0x80, 0xbf) }
-            else if c == 0xe0 { (3, 0xa0, 0xbf) } else if c == 0xed { (3, 0x80, 0x9f) } else if c >= 0xe1 && c <= 0xef { (3, 0x80, 0xbf) }
-            else if c == 0xf0 { (4, 0x90, 0xbf) } else if c == 0xf4 { (4, 0x80, 0x8f) } else if c >= 0xf1 && c <= 0xf3 { (4, 0x80, 0xbf) }
-            else { return "invalid utf-8 sequence of 1 bytes from index $i" }
-        for k in 1..n {
-            if i + k >= b.len() { return "incomplete utf-8 byte sequence from index $i" }
-            let x = b[i + k]
-            if (k == 1 && (x < low || x > high)) || x < 0x80 || x > 0xbf { return "invalid utf-8 sequence of $k bytes from index $i" }
-        }
-        i = i + n
-    }
-    ""
 }
 
 /// How often a followed log looks at `stopped` while nothing comes.

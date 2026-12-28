@@ -324,6 +324,13 @@ What still differs from the original on purpose or because Blood 0.0.25 cannot d
 - `Conn.open` tries the addresses of a name in order; it has no quick fall back from IPv6 to IPv4.
 - An interactive session sees a new window size within 250 ms, and ending it drops output that had not arrived.
 - 100 port-forwards to a server without multiplexing take 191 MB; the original takes at most 41 MB.
+- An answer that is not a list, an object or JSON is refused in the original's words, but only what every object has is checked: `metadata`, its texts, labels, annotations and the year of its times. A `spec` or `status` of the wrong shape reads as empty where the original refuses the whole list of pods, nodes or namespaces.
+- An error answer without a `code` keeps its HTTP status, and one that is a list is shown as it came: ` (429)` and `[]` where the original says ` (0)` (bug 33 in `BUGS.md`).
+- A server that cannot be reached and that the system gives up on before the 30 seconds are over: the error does not end with "(timed out after 30 s)".
+- A client key that is not a key fails with Blood's words, not with "failed to parse private key as RSA, ECDSA, or EdDSA".
+- `nauvi --build` says that this is the port; the original does not know it.
+- The only code that is not Blood is `vendor/pty/pty.c`, 1,006 lines of C of Blood's own package `pty`: `fork` and `exec` for the terminals of the app.
+- MCP: a last line without a newline is answered; the original drops it.
 - MCP: a number too big for a float in an unknown field gets an answer; a first message that is not `initialize` is shown as it came on stderr.
 - Removing a context from a kubeconfig keeps the owner of the file; a flattened kubeconfig lists its fields in another order.
 
@@ -332,7 +339,7 @@ The desktop app, everywhere:
 - It is a native window drawn by Blood, not a web view. Text is set by the system, so letter spacing, button widths and a few line breaks differ by a point or two.
 - The position of the window is not remembered (its size is), and the app quits when its last window closes.
 - A clicked `nauvi://` link does not reach it: Blood's windows do not get the system's "open this address" event. `nauvi-desktop nauvi://...` and `nauvi show` work.
-- It uses the same settings file and the same socket for a second launch as the original: do not run both at once.
+- It has a settings folder, a socket, a log and a cache of its own (`com.nauvi.blood`), so it does not see what was set in the original. `nauvi mcp` reads both settings files, the original's only to obey a read-only or protected mode set there.
 - "Update" opens the release page; it does not install by itself.
 - News from the cluster shows up to 1 second late, and a job that another window started is told after 2 seconds.
 - Scrollbars lie over the content; selects are drawn, not the system's; number fields have no arrows; text areas have no resize handle; the Menu key does nothing (Shift+F10 does).

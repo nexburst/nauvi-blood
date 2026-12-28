@@ -62,11 +62,31 @@ pub fn Client.ask(mut c: Client, r: Request) -> Reply needs { Online } fails { E
     reply
 }
 
-/// Sends `r` and parses the answer.
+/// Sends `r` and parses the answer. The answer to a GET of a list or an object has that shape, or
+/// this fails.
 pub fn Client.ask_json(mut c: Client, r: Request) -> base.Json needs { Online } fails { Error } {
     let reply = c.ask(r)?
     let body = reply.body.into_vec()
-    try { base.Json.parse(body.clone())? } catch { e => fail said("Error deserializing response: ${json_fault_of(body.view_of(), e)}") }
+    let j = read_json(body)?
+    if r.method == "GET" {
+        let entry = r.entry
+        for h in r.headers { if h.value.contains("PartialObjectMeta") { entry = "struct PartialObjectMeta" } }
+        if shape_fault(j, shape_of(r.path), entry) is .Some(f) { fail unreadable(f) }
+    }
+    j
+}
+
+pub fn unreadable(f: JsonFault) -> Error { said("Error deserializing response: $f") }
+
+/// Parses an answer, or a line of a watch.
+pub fn read_json(move body: Vec<u8>) -> base.Json fails { Error } {
+    if !std.bytes.is_valid_utf8(body.view_of()) { fail said("UTF-8 Error: ${utf8_fault(body.view_of())}") }
+    try { base.Json.parse(body.clone())? } catch { e => fail unreadable(json_fault_of(body.view_of(), e)) }
+}
+
+/// Reads a typed list: `entry` names the type in an error.
+pub fn Client.get_typed(mut c: Client, path: str, entry: str) -> base.Json needs { Online } fails { Error } {
+    c.ask_json(Request { path: path.clone(), headers: [Header { name: "accept", value: "application/json" }], entry: entry.clone() })?
 }
 
 pub fn Client.get(mut c: Client, path: str) -> base.Json needs { Online } fails { Error } {

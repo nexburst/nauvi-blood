@@ -4,7 +4,8 @@
     scripts/race.py KUBECONFIG [COMMAND...]        default: problems
 
 Both answers are compared byte for byte (ages may differ by the second between the two). The time is the median of 15 runs,
-taken in turns: in a terminal the bars run while it measures. Both run the command 16 times, so race one that only reads. Needs target/rust/nauvi (scripts/setup.sh) and target/nauvi (scripts/app.sh)."""
+taken in turns: in a terminal the bars run while it measures. Both run the command 16 times, so commands that
+change something, or never end, are refused. Needs target/rust/nauvi (scripts/setup.sh) and target/nauvi (scripts/app.sh)."""
 import os, random, re, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -13,8 +14,14 @@ ROUNDS = 15
 MOST = 40
 
 
+# Commands that change something, wait for keys or go on for ever.
+NOT_RACED = {"scale", "restart", "trigger", "suspend", "resume", "cordon", "uncordon", "drain", "evict", "delete", "apply", "exec", "attach", "debug", "node-shell", "port-forward", "watch", "mcp", "show", "-f", "--follow"}
+
+
 def main(kubeconfig, *command):
     command = command or ("problems",)
+    if no := [w for w in command if w in NOT_RACED]:
+        sys.exit(f"{no[0]} is not raced: both programs run the command {ROUNDS + 1} times, so it has to be one that only reads and ends")
     for _, path, _ in WHO:
         if not os.path.exists(path):
             sys.exit(f"{path} is missing: run scripts/setup.sh and scripts/app.sh")

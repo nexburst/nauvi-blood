@@ -48,7 +48,7 @@ test "connect: checks the login first, and names what failed" { provide { std.sy
     scope {
         let server = fork { play(listener, [
             .Accept, .Head, ok_json("{\"gitVersion\":\"v1.36.1\"}"), .Head, ok_json("{\"gitVersion\":\"v1.36.1\"}"), .Hang
-            .Accept, .Head, answer_json(401, "{\"message\":\"Unauthorized\",\"code\":401}"), .Hang
+            .Accept, .Head, answer_json(401, "{}"), .Hang // no code in the body: the original loses the 401
         ]) }
         let logins = Logins.new()
         let o = ConnectOptions { kubeconfig: .Some(file.clone()) }

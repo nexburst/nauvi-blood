@@ -1,5 +1,5 @@
 """The runner behind parity.sh."""
-import base64, difflib, fcntl, http.server, json, os, pty, re, secrets, select, shlex, shutil, signal
+import base64, calendar, difflib, fcntl, http.server, json, os, pty, re, secrets, select, shlex, shutil, signal
 import struct, subprocess, sys, tempfile, termios, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -68,6 +68,19 @@ def status(code, reason, message):
     return code, {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": message, "reason": reason, "code": code}
 
 
+def odd(items='[{"metadata": {"name": "a", "creationTimestamp": "2026-01-02T03:04:05Z"}}]'):
+    return '{"kind": "List", "metadata": {}, "items": %s}' % items
+
+
+# What a proxy or a broken server may say in place of a list: `@kc=odd-NAME`.
+ODD = {"gateway": '{"message":"login required","code":"SSO_EXPIRED"}', "lines": '{\n  "a": 1\n}\n', "null": "null", "text": '"x"', "array": "[]", "items-map": odd("{}"), "items-null": odd("null"), "items-text": odd('"x"'),
+       "items-twice": '{"items": [], "metadata": {}, "items": []}', "entry-null": odd("[null]"), "entry-text": odd('["x"]'), "entry-bare": odd("[{}]"), "utf8": odd('[{"metadata": {"name": "a\udcff"}}]'),
+       "surrogate": odd('[{"metadata": {"name": "a\\ud800b"}}]'), "name-map": odd('[{"metadata": {"name": {"a": 1}}}]'), "name-number": odd('[{"metadata": {"name": 7}}]'), "name-null": odd('[{"metadata": {"name": null}}]'),
+       "meta-null": odd('[{"metadata": null}]'), "meta-text": odd('[{"metadata": "x"}]'), "time-word": odd('[{"metadata": {"name": "a", "creationTimestamp": "yesterday"}}]'),
+       "time-number": odd('[{"metadata": {"name": "a", "creationTimestamp": 5}}]'), "labels-list": odd('[{"metadata": {"name": "a", "labels": []}}]'), "label-number": odd('[{"metadata": {"name": "a", "labels": {"x": 1}}}]'),
+       "good": odd()}
+
+
 class Fake(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -85,6 +98,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
             code, body = status(401, "Unauthorized", "Unauthorized")
         elif mode == "blank":
             code, body = 502, ""
+        elif mode.startswith("odd-") and re.fullmatch(r"(api/v1|apis/[^/]+/[^/]+)/(namespaces/[^/]+/)?[a-z]+", path):
+            body = ODD[mode[4:]]
         elif path == "apis/broken.io/v1":
             code, body = 503, "service unavailable\n"
         elif mode == "broken" and "watch=" in self.path:
@@ -111,7 +126,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             body = listed("NamespaceList", [{"metadata": {"name": n, "creationTimestamp": "2026-01-02T03:04:05Z"}, "status": {"phase": "Active"}} for n in ("lab", "shop")])
         if body is None:
             code, body = 404, "404 page not found\n"
-        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+        data = (body if isinstance(body, str) else json.dumps(body)).encode("utf-8", "surrogateescape")
         self.send_response(code)
         self.send_header("content-type", "application/json" if not isinstance(body, str) else "text/plain")
         self.send_header("content-length", str(len(data)))
@@ -164,7 +179,7 @@ def kubeconfigs():
     write("plugin-junk", user=plugin("echo hello"))
     write("plugin-slow", user=plugin("sleep 30"))
     write("plugin-asks", user=plugin("echo", interactiveMode="Always"))
-    for mode in ("html", "garbage", "err500", "unauth", "blank", "trivy", "bare", "broken"):
+    for mode in ("html", "garbage", "err500", "unauth", "blank", "trivy", "bare", "broken", *(f"odd-{n}" for n in ODD)):
         write(mode, cluster={"server": f"http://127.0.0.1:{server.server_port}/{mode}"}, user={})
     for name, text in {"empty": "", "garbage-file": "a: [b\n: c", "list-file": "- a\n- b\n", "binary-file": "\x00\x01"}.items():
         open(f"{TMP}/{name}", "w").write(text)
@@ -211,6 +226,11 @@ def setup():
         for what, cond in waits:
             must(kubectl("wait", "-n", ns, what, f"--for=condition={cond}", "--timeout=60s"))
 
+    # Left by a run that was killed: only this script's, only when nobody can still be using them.
+    old = [n["metadata"]["name"] for n in json.loads(must(kubectl("get", "namespaces", "-o", "json")))["items"] if re.fullmatch(r"parity-[ors]-[0-9a-f]{4}", n["metadata"]["name"])
+           and time.time() - calendar.timegm(time.strptime(n["metadata"]["creationTimestamp"], "%Y-%m-%dT%H:%M:%SZ")) > 3600]
+    if old:
+        kubectl("delete", "namespace", "--wait=false", "--ignore-not-found", *old)
     with ThreadPoolExecutor(3) as pool:
         list(pool.map(namespace, NS.values()))
     token = must(kubectl("create", "token", "limited", "-n", NS["read"], "--duration=1h")).strip()
@@ -477,7 +497,7 @@ try:
     code = main()
 finally:
     kubectl("uncordon", NODE)
-    if "KEEP" not in os.environ:
+    if not os.environ.get("KEEP"):
         kubectl("delete", "namespace", "--wait=false", "--ignore-not-found", *NS.values())
         shutil.rmtree(TMP, ignore_errors=True)
 sys.exit(code)

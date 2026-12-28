@@ -127,10 +127,11 @@ def copy(app, name, folder):
 
 def once(program, server, tmp):
     home = tempfile.mkdtemp(dir=tmp)
-    config = f"{home}/Library/Application Support/com.nauvi.app"
-    os.makedirs(config)
-    json.dump({"version": 1, "theme": "dark", "check_updates": False, "welcomed": True, "tips_left": 0,
-               "contexts": {"bench": {"view": "v1/pods"}}}, open(f"{config}/settings.json", "w"))
+    for app in ("com.nauvi.app", "com.nauvi.blood"):
+        config = f"{home}/Library/Application Support/{app}"
+        os.makedirs(config)
+        json.dump({"version": 1, "theme": "dark", "check_updates": False, "welcomed": True, "tips_left": 0,
+                   "contexts": {"bench": {"view": "v1/pods"}}}, open(f"{config}/settings.json", "w"))
     env = {"HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": f"{home}/", "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8",
            "KUBECONFIG": server.kubeconfig(f"{home}/config")}
     server.seen[0] = server.seen[1] = 0

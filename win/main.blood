@@ -12,7 +12,16 @@ pub fn main() -> u8 {
         // Never in a played test: it reads the user's own rc files.
         if !args.contains("--play") { provide { SetEnv } { import_shell_env() } }
         let dir = value(args, "--config-dir") ?? (provide { std.sys.Env.Snapshot } { std.path.parent(shell.app_settings_path() ?? "") ?? "" })
-        let script = value(args, "--play").map({ move f => std.sys.Fs.read_text(f) ?? "" })
+        // Before anything opens: a mistyped name must not pass as a green run, nor open a window.
+        let script: Option<str> = .None
+        if args.contains("--play") {
+            let file = value(args, "--play") ?? ""
+            script = try std.sys.Fs.read_text(file)
+            if script.is_none() {
+                std.sys.Stdio.eprintln("cannot read the script of --play: ${std.json.encode(file)}")
+                return 2
+            }
+        }
         let d = desk.Desk.open(dir, value(args, "--kubeconfig"))
         defer {
             d.write_log()

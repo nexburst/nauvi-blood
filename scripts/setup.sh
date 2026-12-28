@@ -23,6 +23,7 @@ fi
 
 if ! command -v kind >/dev/null; then
     curl -fsSL -o target/tools/kind "https://github.com/kubernetes-sigs/kind/releases/download/$kindv/kind-darwin-arm64"
+    echo "0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f  target/tools/kind" | shasum -a 256 -c - || { rm target/tools/kind; exit 1; }
     chmod +x target/tools/kind
 fi
 if ! kind get clusters 2>/dev/null | grep -qx "$name"; then
