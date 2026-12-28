@@ -22,7 +22,7 @@ pub fn ProxyTrust.extra_roots(t: ProxyTrust) -> u64 { t.extra.len() }
 /// The system's trust store and the certificates of the PEM file at `path` (at least one).
 pub fn ProxyTrust.from_ca_file(path: str) -> ProxyTrust needs { std.sys.Fs } fails { Error } {
     if !path.starts_with("/") { fail said("Give the full path of the proxy's CA file, not $path.") }
-    let meta = try { std.sys.Fs.stat(path)? } catch { e => fail said("Cannot read the proxy's CA file $path: ${io_text(e)}.") }
+    let meta = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } catch { e => fail said("Cannot read the proxy's CA file $path: ${io_text(e)}.") }
     if meta.kind != .File { fail said("The proxy's CA file $path is not a file.") }
     if meta.len > MAX_CA_FILE { fail said("The proxy's CA file $path is too big for a certificate file.") }
     let pem = try { std.sys.Fs.read(path)? } catch { e => fail said("Cannot read the proxy's CA file $path: ${io_text(e)}.") }
@@ -94,3 +94,17 @@ fn ProxyTrust.store(t: ProxyTrust) -> tls.TrustStore needs { std.sys.TlsRoots } 
     for der in t.extra { let _ = try store.insert_der(der.view_of()) }
     store
 }
+
+test "a CA file and a plugin are found through a link" { provide { std.sys.Host } {
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "nauvi-link-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write("$dir/real", std.bytes.of_str("not a certificate"))?
+    std.sys.Fs.symlink("$dir/real", "$dir/ca")?
+    match move (try ProxyTrust.from_ca_file("$dir/ca")) {
+        .Err(e) => assert e.message().contains("no PEM certificate")
+        .Ok(_) => assert false
+    }
+    std.sys.Fs.symlink("/bin/sh", "$dir/plug")?
+    assert plugin_program(ExecConfig { env: [ExecEnv { name: "PATH", value: dir.clone() }] }, "plug") == "$dir/plug"
+} }
