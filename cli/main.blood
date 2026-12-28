@@ -1,18 +1,177 @@
+/// The `nauvi` binary.
 namespace nauvi
 
-pub fn main() -> u8 needs { kube.Online, std.sys.Stdio } {
-    try {
-        let kc = try { kube.Kubeconfig.read(std.sys.Env.arg(0) ?? "")? } catch { e => fail kube.Error.Config { error: e } }
-        let client = try { kube.Client.new(kc.target(.None)?)? } catch { e => fail kube.Error.Config { error: e } }
-        defer client.close()
-        let j = client.get("/api/v1/namespaces/demo/pods")?
-        let l = j.get(j.root(), "items")
-        for p in j.items(l) { std.sys.Stdio.eprintln("${j.text(p, ["metadata", "name"])} ${base.age_of(j.text(p, ["metadata", "creationTimestamp"]))}") }
-        0
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("error: $e")
+pub const VERSION: str = "0.5.0"
+
+/// What the commands need of the host.
+bundle Here = { shell.Terminal }
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run() } }
+
+fn run() -> u8 needs { Here } {
+    let argv: Vec<str> = []
+    let lossy = false
+    let i: u64 = 0
+    while std.sys.Env.arg_bytes(i) is .Some(b) {
+        let text = try b.to_str()
+        if text is .Err(_) { lossy = true }
+        argv.push((move text).ok() ?? std.text.from_utf8_lossy(b.view_of()))
+        i = i + 1
+    }
+    match move (try parse_args(argv, lossy)) {
+        .Ok(m) => run_command(m)
+        .Err(.Asked { text }) => {
+            print_text(shown_on(1, text))
+            0
+        }
+        .Err(.Usage { text }) => {
+            print_error(shown_on(2, text))
+            2
+        }
+    }
+}
+
+priv fn print_text(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }
+priv fn print_error(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of()) }
+
+/// Runs a command; its exit code.
+priv fn run_command(m: Matches) -> u8 needs { Here } {
+    match move (try command(m)) {
+        .Ok(code) => code
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
             1
         }
     }
+}
+
+priv fn command(m: Matches) -> u8 needs { Here } fails { kube.Error } {
+    if m.cmd == "completions" {
+        print_text(completions(m.text("shell")))
+        return 0
+    }
+    if m.cmd == "tags" {
+        // The registry only: no cluster connection.
+        let report = tags.available_tags(m.text("image"), m.text("image-id"))?
+        print_text(if m.has("json") { "${std.json.encode_pretty(report)}\n" } else { tags.report_text(report) })
+        return 0
+    }
+    let logins = kube.Logins.new()
+    // Exec credential plugins may prompt only when we have a terminal.
+    let how = kube.ConnectOptions { kubeconfig: m.get("kubeconfig"), context: m.get("context"), interactive: std.sys.Stdio.is_tty(0) }
+    let r = match move (try kube.connect(how, logins)) {
+        .Err(e) => Result.Err<u8, kube.Error>(e)
+        .Ok(client) => {
+            let c: kube.Client = client
+            let done = try on_cluster(m, mut c)
+            c.close()
+            done
+        }
+    }
+    logins.release()
+    r?
+}
+
+/// The commands that talk to the cluster.
+priv fn on_cluster(m: Matches, mut c: kube.Client) -> u8 needs { Here } fails { kube.Error } {
+    let ns = m.get("namespace")
+    let target = m.text("target")
+    match m.cmd {
+        "pods" => list_pods(mut c, ns.clone() ?? "")?
+        "namespaces" => list_namespaces(mut c)?
+        "nodes" => list_nodes(mut c)?
+        "get" => {
+            let (kind, name) = res.split_target(m.text("kind"), m.get("name"))?
+            let output: res.OutputFormat = match m.text("output") { "wide" => .Wide, "yaml" => .Yaml, "json" => .Json, "name" => .Name, _ => .Table }
+            res.print_get(mut c, kind, name, res.GetOptions { ns, output, selector: m.text("selector"), field_selector: m.text("field-selector"), reveal: m.has("reveal") })?
+        }
+        "describe" => match res.split_target(target, m.get("name"))? {
+            (kind, .Some(name)) => res.print_describe(mut c, kind, name, ns)?
+            (_, .None) => fail kube.said("describe needs <kind>/<name> or <kind> <name>")
+        }
+        "watch" => watch_and_print(mut c, m.text("resource"), ns.clone() ?? "")?
+        "vulns" => {
+            let severity = m.get("severity").map { move s => images.Severity.parse(s) }
+            let text = images.cli_vulns(mut c, images.VulnsArgs { ns, severity, fixable: m.has("fixable") }, m.get("image"), m.text("output") == "json")?
+            print_text(text.out)
+            if !text.failure.is_empty() { fail kube.said(text.failure) }
+        }
+        "scale" => {
+            let n = read_int(m.text("replicas"), true) ?? (false, 0)
+            res.cli_action(mut c, target, ns, .Scale, .Some(if n.0 { (0 - n.1.to_i64()).to_i32() } else { n.1.to_i32() }))?
+        }
+        "restart" => res.cli_action(mut c, target, ns, .Restart, .None)?
+        "trigger" => res.cli_action(mut c, target, ns, .Trigger, .None)?
+        "suspend" => res.cli_action(mut c, target, ns, .Suspend, .None)?
+        "resume" => res.cli_action(mut c, target, ns, .Resume, .None)?
+        "cordon" => res.cli_action(mut c, "node/${m.text("node")}", .None, .Cordon, .None)?
+        "uncordon" => res.cli_action(mut c, "node/${m.text("node")}", .None, .Uncordon, .None)?
+        "drain" => {
+            let secs = m.number("timeout")
+            res.cli_drain(mut c, m.text("node"), res.DrainOptions { timeout_ms: if secs > std.u64.MAX / 1000 { std.u64.MAX } else { secs * 1000 }, pod_selector: m.text("pod-selector") })?
+        }
+        "evict" => res.cli_evict(mut c, m.text("pod"), ns)?
+        "delete" => res.cli_delete(mut c, target, ns, m.has("force"))?
+        "apply" => res.cli_apply(mut c, m.text("file"), ns, m.has("dry-run"))?
+        "yaml" => {
+            // A bare name is a pod, as before generic kinds were supported.
+            let (kind, name) = match res.split_target(target, .None)? {
+                (kind, .Some(name)) => (kind.clone(), name.clone())
+                (name, .None) => ("pod", name.clone())
+            }
+            res.print_yaml(mut c, kind, name, ns, m.has("reveal"))?
+        }
+        "port-forward" => shell.cli_port_forward(mut c, ns.clone() ?? "", target, m.all("ports"))?
+        "exec" => return exec_in_pod(mut c, ns.clone() ?? "default", m.text("name"), m.text("container"), m.all("command"))?
+        "attach" => shell.cli_attach(mut c, ns.clone() ?? "default", m.text("pod"), m.text("container"))?
+        "debug" => shell.cli_debug(mut c, ns.clone() ?? "default", m.text("pod"), m.text("container"), m.text("image"))?
+        "node-shell" => shell.cli_node_shell(mut c, m.text("node"), m.text("namespace"), m.text("image"))?
+        "helm list" => print_helm(helm.print_helm_list(mut c, ns)?)
+        "helm get" => {
+            let section: helm.HelmSection = match m.text("section") { "values" => .Values, "manifest" => .Manifest, "notes" => .Notes, "history" => .History, _ => .All }
+            let revision: Option<u32> = if m.has("revision") { .Some(m.number("revision").to_u32()) } else { .None }
+            print_helm(helm.print_helm_get(mut c, m.text("release"), helm.HelmGetOptions {
+                ns: ns.clone() ?? c.target.ns.clone(), revision, section, all_values: m.has("all"), reveal: m.has("reveal")
+            })?)
+        }
+        _ => fail kube.said("not wired: ${m.cmd}")
+    }
+    0
+}
+
+/// A number that is not below zero.
+fn Matches.number(m: Matches, id: str) -> u64 { (read_int(m.text(id), false) ?? (false, 0)).1 }
+
+priv fn print_helm(t: helm.HelmText) needs { std.sys.Stdio } {
+    for l in t.before { std.sys.Stdio.eprintln(l) }
+    print_text(t.out)
+    for l in t.after { std.sys.Stdio.eprintln(l) }
+}
+
+/// `text` as `fd` takes it: with its colours or without.
+priv fn shown_on(fd: i32, text: str) -> str needs { std.sys.Stdio, std.sys.Env } { if colours_on(fd) { text.clone() } else { without_colours(text) } }
+
+/// Whether `fd` gets colours, by the rules of the original's `anstream`.
+priv fn colours_on(fd: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let clicolor = std.sys.Env.var("CLICOLOR")
+    if std.sys.Env.var_non_empty("NO_COLOR").is_some() { return false }
+    if std.sys.Env.var_non_empty("CLICOLOR_FORCE").is_some() { return true }
+    if clicolor is .Some(c) { if c == "0" { return false } }
+    let term = std.sys.Env.var("TERM") ?? "dumb"
+    std.sys.Stdio.is_tty(fd) && (term != "dumb" || clicolor.is_some() || std.sys.Env.var("CI").is_some())
+}
+
+/// `text` without escape sequences and other control characters.
+priv fn without_colours(text: str) -> str {
+    let out = ""
+    let (escaped, in_csi) = (false, false)
+    for c in text.chars() {
+        if in_csi {
+            if c >= 0x40 && c <= 0x7e { in_csi = false }
+        } else if escaped {
+            escaped = false
+            in_csi = c == '['
+        } else if c == 0x1b { escaped = true } else if c >= 32 && c != 127 || c >= 9 && c <= 13 { out.push_scalar(c) }
+    }
+    out
 }

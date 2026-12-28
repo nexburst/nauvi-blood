@@ -1,0 +1,74 @@
+/// Table and text output of the commands that no package prints itself.
+namespace nauvi
+
+priv fn list_pods(mut c: kube.Client, ns: str) needs { Here } fails { kube.Error } { print_text(pods_table(res.get_pods(mut c, ns)?)) }
+priv fn list_namespaces(mut c: kube.Client) needs { Here } fails { kube.Error } { print_text(namespaces_table(res.get_namespaces(mut c)?)) }
+priv fn list_nodes(mut c: kube.Client) needs { Here } fails { kube.Error } { print_text(nodes_table(res.get_nodes(mut c)?)) }
+
+priv fn pods_table(pods: [res.PodInfo]) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "NAMESPACE", "PHASE", "NODE", "AGE"]]
+    for p in pods { rows.push([p.name.clone(), p.ns.clone(), p.phase.clone(), p.node.clone(), p.age.clone()]) }
+    res.align_columns(rows)
+}
+
+priv fn namespaces_table(namespaces: [res.NamespaceInfo]) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "STATUS", "AGE"]]
+    for n in namespaces { rows.push([n.name.clone(), n.status.clone(), n.age.clone()]) }
+    res.align_columns(rows)
+}
+
+priv fn nodes_table(nodes: [res.NodeInfo]) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "READY", "VERSION", "AGE"]]
+    for n in nodes { rows.push([n.name.clone(), n.ready.clone(), n.version.clone(), n.age.clone()]) }
+    res.align_columns(rows)
+}
+
+/// `nauvi exec`: prints the output of a command in a pod. Its exit code is ours, like `kubectl
+/// exec`.
+priv fn exec_in_pod(mut c: kube.Client, ns: str, pod: str, container: str, argv: [str]) -> u8 needs { Here } fails { kube.Error } {
+    let r = shell.exec_command(mut c, ns, pod, container, argv)?
+    print_text(r.stdout)
+    print_error(r.stderr)
+    if r.success { return 0 }
+    // Our `error:` line starts a line of its own, also when the output did not end one (on a
+    // terminal both streams share the screen).
+    if !ends_line(r.stderr) || std.sys.Stdio.is_tty(1) && !ends_line(r.stdout) { print_error("\n") }
+    if !r.error.is_empty() { fail kube.said(r.error) }
+    std.sys.Stdio.eprintln("error: command terminated with exit code ${r.exit_code}")
+    if r.exit_code > 0 && r.exit_code < 256 { r.exit_code.to_u8() } else { 1 }
+}
+
+/// Whether printing `s` leaves the cursor at the start of a line.
+priv fn ends_line(s: str) -> bool { s.is_empty() || s.ends_with("\n") }
+
+/// `nauvi watch`: the changes of any resource type until interrupted.
+priv fn watch_and_print(mut c: kube.Client, resource: str, ns: str) needs { Here } fails { kube.Error } {
+    let kind = match res.resolve_kind(res.discover(mut c)?, resource) { .Some(k) => k, .None => fail kube.said("unknown resource type: $resource") }
+    let prober = kube.Prober.for_server(c.twin(), "")
+    let r = try res.watch_resource(c, prober, kind, ns, { (o: res.Output<res.ResourceRow>) -> () => print_text(watch_text(o)) })
+    prober.release()
+    if r is .Err(e) { fail kube.Error.Net { error: e.clone() } }
+}
+
+/// One step of a watch, with values as Rust's `{:?}` shows them.
+priv fn watch_text(o: res.Output<res.ResourceRow>) -> str {
+    match o {
+        .State { state } => "state: ${match state {
+            .Connecting => "Connecting"
+            .Live => "Live"
+            .Reconnecting { error } => "Reconnecting { error: ${kube.debug_text(error)} }"
+            .Forbidden { error } => "Forbidden { error: ${kube.debug_text(error)} }"
+            .Polling { interval_secs } => "Polling { interval_secs: $interval_secs }"
+        }}\n"
+        .Batch { batch } => {
+            let out = "${if batch.snapshot { "snapshot" } else { "batch" }}: ${batch.applied.len()} applied, ${batch.deleted.len()} deleted\n"
+            for r in batch.applied {
+                let cells: Vec<str> = []
+                for x in r.cells { cells.push(kube.debug_text(x)) }
+                out.push("  + ResourceRow { key: ${kube.debug_text(r.key)}, name: ${kube.debug_text(r.name)}, namespace: ${kube.debug_text(r.ns)}, created: ${r.created}, cells: [${std.text.join(cells, ", ")}], status: ${kube.debug_text(r.status)}, problem: ${kube.debug_text(r.problem)} }\n")
+            }
+            for key in batch.deleted { out.push("  - $key\n") }
+            out
+        }
+    }
+}

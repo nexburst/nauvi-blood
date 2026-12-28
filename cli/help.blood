@@ -1,0 +1,94 @@
+/// The help texts, laid out as clap 4 does. `-h` gives one line per argument, `--help` more.
+namespace nauvi
+
+/// clap's width without a terminal's; it only decides when descriptions move to their own line.
+priv const WIDTH: u64 = 100
+priv const HEADER_END: str = ":\u{1b}[0m\n"
+priv const HEADER: str = "\u{1b}[1m\u{1b}[4m"
+
+priv fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+
+/// Whether `--help` says more than `-h`.
+fn Level.has_long_help(l: Level) -> bool {
+    !l.cmd.more.is_empty() || std.Vec.any(l.cmd.args, { a => a.explains_choices() })
+}
+
+fn Arg.explains_choices(a: Arg) -> bool { std.Vec.any(a.choices, { c => !c.1.is_empty() }) }
+
+priv fn help_text(l: Level, want_long: bool) -> str {
+    let both = l.has_long_help()
+    let long = want_long && both
+    let out = "${l.cmd.about}\n\n"
+    if long && !l.cmd.more.is_empty() { out.push("${l.cmd.more}\n\n") }
+    out.push("$USAGE ${usage_line(l, [])}\n")
+    if !l.cmd.subs.is_empty() {
+        out.push("\n${HEADER}Commands$HEADER_END")
+        let widest: u64 = 2
+        for s in l.cmd.subs { widest = std.num.max(widest, s.name.len()) }
+        for s in l.cmd.subs { out.push("  ${bold(s.name)}${spaces(widest + 2 - s.name.len())}${s.about}\n") }
+    }
+    let places = l.places()
+    if !places.is_empty() { out.push("\n${HEADER}Arguments$HEADER_END${help_args(places, long)}\n") }
+    let flags: Vec<((u64, str), Arg)> = []
+    let (own, inherited) = (0u64, 0u64)
+    for i in 0..l.cmd.args.len() {
+        let a = l.cmd.args[i].clone()
+        if a.positional { continue }
+        let order: u64 = if a.id == "help" || a.id == "version" { 999 } else if a.global { inherited } else { own }
+        if a.global { inherited = inherited + 1 } else { own = own + 1 }
+        if a.hidden { continue }
+        if a.id == "help" && both { a.help = if long { "Print help (see a summary with '-h')" } else { "Print help (see more with '--help')" } }
+        // `-a` comes before `-A`, and flags without a letter go by their name.
+        let key = if a.short == 0 { a.id.clone() } else { "${std.text.from_scalar(std.text.ascii_lower(a.short).to_u32())}${if std.text.is_ascii_lower(a.short) { "0" } else { "1" }}" }
+        flags.push(((order, key), a))
+    }
+    flags.sort_by({ (a: ((u64, str), Arg), b: ((u64, str), Arg)) -> std.Ordering => if a.0.0 != b.0.0 { a.0.0.cmp(b.0.0) } else { a.0.1.cmp(b.0.1) } })
+    let sorted: Vec<Arg> = []
+    for f in flags { sorted.push(f.1.clone()) }
+    if !sorted.is_empty() { out.push("\n${HEADER}Options$HEADER_END${help_args(sorted, long)}\n") }
+    out
+}
+
+/// What follows the description: the default and the values allowed.
+fn Arg.notes(a: Arg, long: bool) -> str {
+    let notes: Vec<str> = []
+    if !a.default.is_empty() { notes.push("[default: ${a.default}]") }
+    if !a.choices.is_empty() && !(long && a.explains_choices()) {
+        let names: Vec<str> = []
+        for c in a.choices { names.push(c.0.clone()) }
+        notes.push("[possible values: ${std.text.join(names, ", ")}]")
+    }
+    std.text.join(notes, if long { "\n" } else { " " })
+}
+
+/// How wide the left column of `a` is.
+fn Arg.width(a: Arg) -> u64 { a.shown().len() + if a.positional { 0 } else { 4 } }
+
+priv fn help_args(args: Vec<Arg>, long: bool) -> str {
+    let widest: u64 = 2
+    for a in args { widest = std.num.max(widest, a.width()) }
+    let taken = widest + 4
+    let own_line = long
+    // More than two fifths of the width is taken, and a description does not fit in the rest.
+    for a in args { if taken * 5 > WIDTH * 2 && taken <= WIDTH && base.chars_len(a.help) + base.chars_len(a.notes(long)) > WIDTH - taken { own_line = true } }
+    let blocks: Vec<str> = []
+    for a in args {
+        let left = if a.positional { a.place(a.required) } else { "${if a.short != 0 { "${bold("-${std.text.from_scalar(a.short.to_u32())}")}, " } else { "    " }}${a.styled()}" }
+        let (help, notes) = (a.help.clone(), a.notes(long))
+        if !long {
+            if !notes.is_empty() { help = if help.is_empty() { notes } else { "$help $notes" } }
+            blocks.push("  $left${if own_line { "\n${spaces(10)}" } else { spaces(taken - 2 - a.width()) }}$help")
+            continue
+        }
+        if a.explains_choices() {
+            if !help.is_empty() { help.push("\n\n${spaces(10)}") }
+            help.push("Possible values:")
+            let widest_choice: u64 = 0
+            for c in a.choices { widest_choice = std.num.max(widest_choice, c.0.len()) }
+            for c in a.choices { help.push("\n${spaces(10)}- ${bold(c.0)}: ${spaces(widest_choice - c.0.len())}${c.1}") }
+        }
+        if !notes.is_empty() { help.push("${if help.is_empty() { "" } else { "\n${spaces(10)}\n${spaces(10)}" }}${notes.replace("\n", "\n${spaces(10)}")}") }
+        blocks.push("  $left\n${spaces(10)}$help")
+    }
+    std.text.join(blocks, if long { "\n\n" } else { "\n" })
+}

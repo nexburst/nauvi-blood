@@ -1,0 +1,338 @@
+/// Reads the command line with the rules of clap 4 (the original's parser): the same values, the
+/// same errors, word for word.
+namespace nauvi
+
+/// One flag or value given at a level of the command line.
+struct Hit { id: str, values: Vec<str> = [] }
+
+/// What the command line asks for.
+struct Matches {
+    /// The command, `helm get` for a nested one.
+    cmd: str
+    hits: Vec<Hit>
+    args: Vec<Arg>
+}
+
+/// Why parsing ended without a command to run: text to print, and where.
+enum Stop {
+    /// Help or the version, on stdout with exit code 0.
+    Asked { text: str }
+    /// On stderr with exit code 2.
+    Usage { text: str }
+}
+
+/// The value of `id`, else its default, else nothing.
+fn Matches.get(m: Matches, id: str) -> Option<str> {
+    for h in m.hits { if h.id == id { return h.values.get_cloned(0) } }
+    for a in m.args { if a.id == id && !a.default.is_empty() { return .Some(a.default.clone()) } }
+    .None
+}
+
+/// The value of an argument that is required or has a default.
+fn Matches.text(m: Matches, id: str) -> str { m.get(id) ?? "" }
+
+fn Matches.all(m: Matches, id: str) -> Vec<str> {
+    for h in m.hits { if h.id == id { return h.values.clone() } }
+    []
+}
+
+fn Matches.has(m: Matches, id: str) -> bool {
+    for h in m.hits { if h.id == id { return true } }
+    false
+}
+
+/// The id of the group of a command's own arguments, which clap's derive adds.
+priv const GROUP: str = "@"
+
+/// A command with everything clap adds to it.
+struct Level {
+    cmd: Cmd
+    /// `nauvi helm get`.
+    path: str
+    /// Whether this is the program itself, which has `--version`.
+    top: bool
+    /// How many of `cmd.args` are its own.
+    own: u64
+}
+
+/// The parsing state of one level.
+struct Scan {
+    hits: Vec<Hit> = []
+    /// The argument whose values are being collected.
+    pending: Option<Hit> = .None
+    /// Whether an argument was not UTF-8 (it was read with U+FFFD in place of the bad bytes).
+    lossy: bool = false
+}
+
+priv fn parse_args(argv: [str], lossy: bool) -> Matches fails { Stop } {
+    let top = root()
+    parse_level(level_of(top, "", []), argv, 0, lossy)?
+}
+
+/// `cmd` below `parent` (`""` for the program), with the global flags and `--help`.
+priv fn level_of(cmd: Cmd, parent: str, inherited: Vec<Arg>) -> Level {
+    let c = cmd.clone()
+    let own = c.args.len()
+    for a in inherited { c.args.push(a.clone()) }
+    c.args.push(Arg { short: 'h', ..flag("help", "Print help") })
+    if parent.is_empty() { c.args.push(Arg { short: 'V', ..flag("version", "Print version") }) }
+    if !c.subs.is_empty() { c.subs.push(Cmd { name: "help", about: "Print this message or the help of the given subcommand(s)" }) }
+    Level { path: if parent.is_empty() { c.name.clone() } else { "$parent ${c.name}" }, cmd: c, top: parent.is_empty(), own }
+}
+
+fn Level.arg(l: Level, id: str) -> Option<Arg> {
+    for a in l.cmd.args { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+fn Level.short(l: Level, c: u32) -> Option<Arg> {
+    for a in l.cmd.args { if a.short != 0 && a.short.to_u32() == c { return .Some(a.clone()) } }
+    .None
+}
+
+fn Level.long(l: Level, name: str) -> Option<Arg> {
+    for a in l.cmd.args { if !a.positional && a.id == name { return .Some(a.clone()) } }
+    .None
+}
+
+/// The positionals in order.
+fn Level.places(l: Level) -> Vec<Arg> { l.cmd.args.filter { a => a.positional } }
+
+fn Level.sub(l: Level, name: str) -> Option<Cmd> {
+    for s in l.cmd.subs { if s.name == name || !s.alias.is_empty() && s.alias == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// The names of the subcommands, aliases too.
+fn Level.sub_names(l: Level) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in l.cmd.subs {
+        out.push(s.name.clone())
+        if !s.alias.is_empty() { out.push(s.alias.clone()) }
+    }
+    out
+}
+
+priv fn parse_level(l: Level, argv: [str], start: u64, lossy: bool) -> Matches fails { Stop } {
+    let s = Scan { lossy }
+    let places = l.places()
+    let (at, place) = (start, 0u64)
+    // The option that waits for its value.
+    let waiting: Option<Arg> = .None
+    // Values of a positional that takes many are being read, so no subcommand can follow.
+    let (in_many, trailing) = (false, false)
+    while at < argv.len() {
+        let word = argv[at].clone()
+        at = at + 1
+        if !trailing {
+            if waiting.is_none() && !in_many {
+                if l.sub(word) is .Some(c) {
+                    if c.name == "help" { fail help_command(l, argv[at..argv.len()]) }
+                    let below = parse_level(level_of(c, l.path, l.cmd.args.filter { a => a.global }), argv, at, lossy)?
+                    s.settle(l)?
+                    for h in s.hits { if (l.arg(h.id) ?? flag("", "")).global && !below.has(h.id) { below.hits.push(h.clone()) } }
+                    if !l.top { below.cmd = "${l.cmd.name} ${below.cmd}" }
+                    return below
+                }
+            }
+            if word == "--" {
+                trailing = true
+                continue
+            }
+            if word.starts_with("--") {
+                waiting = s.long_flag(l, word, argv[at..argv.len()])?
+                in_many = false
+                continue
+            }
+            if word.starts_with("-") && word.len() > 1 {
+                waiting = s.short_flags(l, word)?
+                in_many = false
+                continue
+            }
+            if waiting is .Some(a) {
+                s.pending = .Some(Hit { id: a.id.clone(), values: [word.clone()] })
+                waiting = .None
+                in_many = false
+                continue
+            }
+        } else if places.len() > 0 && places[places.len() - 1].last { place = places.len() - 1 }
+        if place >= places.len() {
+            let _ = try s.settle(l)
+            fail stray_word(l, word, trailing)
+        }
+        let a = places[place].clone()
+        if a.last && !trailing {
+            let _ = try s.settle(l)
+            fail unknown_flag(l, word, "", "", false, usage_of(l, []))
+        }
+        let same = match s.pending { .Some(p) => p.id == a.id && a.many, .None => false }
+        if !same {
+            s.settle(l)?
+            s.pending = .Some(Hit { id: a.id.clone() })
+        }
+        if s.pending is .Some(p) {
+            let more = p.clone()
+            more.values.push(word.clone())
+            s.pending = .Some(more)
+        }
+        if a.many { in_many = true } else { place = place + 1 }
+        waiting = .None
+    }
+    s.settle(l)?
+    check_level(l, s.hits)?
+    Matches { cmd: l.cmd.name.clone(), hits: s.hits.clone(), args: l.cmd.args.clone() }
+}
+
+/// Takes in the argument whose values were being collected.
+fn Scan.settle(mut s: Scan, l: Level) fails { Stop } {
+    let p = match s.pending { .Some(p) => p.clone(), .None => return }
+    s.pending = .None
+    if l.arg(p.id) is .Some(a) { s.take(l, a, p.values)? }
+}
+
+/// Records one use of `a` with `values`.
+fn Scan.take(mut s: Scan, l: Level, a: Arg, values: Vec<str>) fails { Stop } {
+    s.settle(l)?
+    if a.takes != .Flag && values.is_empty() { fail bad_value(a, "") }
+    let given: Vec<str> = []
+    for v in values { if a.commas { for part in v.split(",") { given.push(part.clone()) } } else { given.push(v.clone()) } }
+    let at: Option<u64> = .None
+    for i in 0..s.hits.len() { if s.hits[i].id == a.id { at = .Some(i) } }
+    if at.is_some() && !a.many { fail usage_error("the argument '${yellow(a.shown())}' cannot be used multiple times", [], usage_of(l, [])) }
+    let i = at ?? s.hits.len()
+    if at.is_none() {
+        s.hits.push(Hit { id: a.id.clone() })
+        if l.is_own(a.id) && !std.Vec.any(s.hits, { h => h.id == GROUP }) { s.hits.push(Hit { id: GROUP }) }
+    }
+    for v in given {
+        if s.lossy && a.takes != .Path && v.contains("\u{FFFD}") { fail usage_error("invalid UTF-8 was detected in one or more arguments", [], usage_of(l, [])) }
+        if value_problem(a, v) is .Some(e) { fail e.clone() }
+        s.hits[i].values.push(v.clone())
+    }
+}
+
+fn Level.is_own(l: Level, id: str) -> bool {
+    for i in 0..l.own { if l.cmd.args[i].id == id { return true } }
+    false
+}
+
+/// `--name` or `--name=value`. The option that now waits for its value, if any.
+fn Scan.long_flag(mut s: Scan, l: Level, word: str, rest: [str]) -> Option<Arg> fails { Stop } {
+    let eq = word.find("=") ?? word.len()
+    let name = word[2..eq].clone()
+    let value: Option<str> = if eq < word.len() { .Some(word[eq + 1..word.len()].clone()) } else { .None }
+    let a = match l.long(name) {
+        .Some(a) => a.clone()
+        .None => {
+            let _ = try s.settle(l)
+            fail unknown_long(l, s.hits, name, rest)
+        }
+    }
+    if a.takes != .Flag {
+        if value is .Some(v) {
+            s.take(l, a, [v.clone()])?
+            return .None
+        }
+        s.settle(l)?
+        s.pending = .Some(Hit { id: a.id.clone() })
+        return .Some(a)
+    }
+    if value is .Some(v) {
+        let used: Vec<str> = []
+        for h in s.hits {
+            let known = l.arg(h.id)
+            if known is .Some(k) { if k.hidden || k.required { continue } }
+            used.push(h.id.clone())
+        }
+        used.push(a.id.clone())
+        let _ = try s.settle(l)
+        fail usage_error("unexpected value '${yellow(v)}' for '${bold(a.shown())}' found; no more were expected", [], usage_of(l, used))
+    }
+    s.plain_flag(l, a, true)?
+    .None
+}
+
+/// A flag without a value; help and the version end here.
+fn Scan.plain_flag(mut s: Scan, l: Level, a: Arg, long: bool) fails { Stop } {
+    s.settle(l)?
+    if a.id == "help" { fail Stop.Asked { text: help_text(l, long) } }
+    if a.id == "version" { fail Stop.Asked { text: "nauvi $VERSION\n" } }
+    s.take(l, a, ["true"])?
+}
+
+/// `-Af`, `-nvalue`, `-n=value`. The option that now waits for its value, if any.
+fn Scan.short_flags(mut s: Scan, l: Level, word: str) -> Option<Arg> fails { Stop } {
+    let at: u64 = 1
+    while at < word.len() {
+        let c = std.text.decode_char(word, at)
+        let next = at + std.text.scalar_len(word.byte(at))
+        let a = match l.short(c.c) {
+            .Some(a) => a.clone()
+            .None => {
+                let _ = try s.settle(l)
+                fail unknown_flag(l, "-${word[at..next]}", "", "", !l.places().is_empty(), usage_of(l, []))
+            }
+        }
+        at = next
+        if a.takes == .Flag {
+            s.plain_flag(l, a, false)?
+            continue
+        }
+        if at == word.len() {
+            s.settle(l)?
+            s.pending = .Some(Hit { id: a.id.clone() })
+            return .Some(a)
+        }
+        let value = if word.byte(at) == '=' { word[at + 1..word.len()].clone() } else { word[at..word.len()].clone() }
+        s.take(l, a, [value])?
+        return .None
+    }
+    .None
+}
+
+/// What is wrong with a level once all of it is read: nothing asked for, flags that exclude each
+/// other, missing arguments.
+priv fn check_level(l: Level, hits: Vec<Hit>) fails { Stop } {
+    if !l.cmd.subs.is_empty() {
+        if hits.is_empty() { fail Stop.Usage { text: help_text(l, false) } }
+        fail usage_error("'${yellow(l.path)}' requires a subcommand but one was not provided${value_list("subcommands", l.sub_names())}", [], usage_of(l, []))
+    }
+    let given: Vec<Arg> = []
+    for h in hits { if l.arg(h.id) is .Some(a) { given.push(a.clone()) } }
+    for i in 0..given.len() {
+        for k in 0..given.len() {
+            let (a, b) = (given[i].clone(), given[k].clone())
+            if a.conflicts != b.id && b.conflicts != a.id { continue }
+            let used: Vec<str> = []
+            for g in given { if g.id != b.id && !g.hidden { used.push(g.id.clone()) } }
+            fail usage_error("the argument '${yellow(a.shown())}' cannot be used with '${yellow(b.shown())}'", [], usage_of(l, used))
+        }
+    }
+    let used: Vec<str> = []
+    for g in given { if !g.hidden { used.push(g.id.clone()) } }
+    let missing: Vec<Arg> = []
+    for a in l.cmd.args { if a.required && !std.Vec.any(given, { g => g.id == a.id }) { missing.push(a.clone()) } }
+    if missing.is_empty() { return }
+    for m in missing { used.push(m.id.clone()) }
+    let text = "the following required arguments were not provided:"
+    for place in [false, true] { for m in missing { if m.positional == place { text.push("\n  ${green(m.shown())}") } } }
+    fail usage_error(text, [], usage_of(l, used))
+}
+
+/// `help [COMMAND]...`: the help of that command.
+priv fn help_command(l: Level, names: [str]) -> Stop {
+    let at = l.clone()
+    for n in names {
+        let sub = at.sub(n)
+        if sub is .Some(c) {
+            at = if c.name == "help" { help_level(at.path) } else { level_of(c, at.path, at.cmd.args.filter { a => a.global }) }
+        } else { return usage_error("unrecognized subcommand '${yellow(n)}'", [], usage_of(at, [])) }
+    }
+    .Asked { text: help_text(at, true) }
+}
+
+/// The `help` command itself.
+priv fn help_level(parent: str) -> Level {
+    let args: Vec<Arg> = [Arg { many: true, ..pos("[COMMAND]", "Print help for the subcommand(s)") }]
+    Level { cmd: Cmd { name: "help", about: "Print this message or the help of the given subcommand(s)", args }, path: "$parent help", top: false, own: 0 }
+}
