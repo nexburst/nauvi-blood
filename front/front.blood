@@ -95,6 +95,8 @@ pub struct Ctx {
     unsaved: std.Set<str> = std.Set.new()
     /// What parts asked to remember ([[Want.Remember]]).
     memory: std.Map<str, str> = std.Map.new()
+    /// The computer's time zone; ask [[Ctx.offset]].
+    zone: Zone = Zone {}
 }
 
 /// Something changed around a part. The state it is about is in `Ctx` already.
@@ -174,7 +176,8 @@ pub enum Want {
     /// The error banner; `""` clears it.
     Error { text: str }
     Status { ok: Option<bool>, text: str }
-    /// The view shows by itself that the cluster cannot be reached: the banner steps aside.
+    /// The view has nothing to show, so while the cluster cannot be reached it says that itself ([[Ctx.adrift]]) and the banner
+    /// steps aside. A part may say it at any time: it only counts while there is trouble.
     OutOfReach { on: bool }
     /// Try to connect to the cluster shown now, not after the wait.
     RetryNow
@@ -210,7 +213,23 @@ pub enum Want {
     Unsaved { part: str, on: bool }
     /// Keep a small text for the next start, under a key of the part's own; `""` forgets it.
     Remember { key: str, value: str }
+    /// One step in the history of the window, back or forward.
+    Back { back: bool }
+    /// From the dock: how many tabs each cluster has, without the terminals of this computer.
+    Tabs { list: Vec<(str, u64)> }
+    /// From the overview: its problem pods changed; `fresh` for the first ones of a feed. It keeps the watch log.
+    Seen { seen: Seen, fresh: bool }
+    /// From the overview: it no longer watches.
+    Unseen
+    /// Open or close the notifications; both make them read.
+    Bell { on: bool }
+    ClearNotes
+    /// An entry of the Help menu.
+    Help { item: HelpItem }
 }
+
+@derive(Eq, Copy)
+pub enum HelpItem { Documentation, ReportBug, LogFolder, About }
 
 /// Where a job works, and what the user typed to allow it on a protected cluster.
 pub struct At { place: desk.Place, confirm: str = "" }

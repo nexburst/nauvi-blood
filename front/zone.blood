@@ -1,0 +1,47 @@
+/// The computer's time zone. Drawing cannot ask the system, so the app reads it once, with its switches to summer time.
+namespace front
+
+/// From when (Unix seconds) the clock on the wall is how many seconds ahead of UTC, oldest first.
+pub struct Zone { steps: Vec<(i64, i64)> = [] }
+
+const ZONE_BACK: i64 = 12 * 366 * 86_400
+const ZONE_PROBE: i64 = 30 * 86_400
+
+/// The last twelve years and the next one.
+pub fn Zone.read() -> Zone needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let at = now - ZONE_BACK
+    let out = Zone { steps: [(at, zone_ask(at))] }
+    while at < now + 366 * 86_400 {
+        let next = at + ZONE_PROBE
+        let (was, is) = (zone_ask(at), zone_ask(next))
+        if was != is {
+            let (lo, hi) = (at, next)
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2
+                if zone_ask(mid) == was { lo = mid } else { hi = mid }
+            }
+            out.steps.push((hi, is))
+        }
+        at = next
+    }
+    out
+}
+
+fn zone_ask(secs: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: secs * 1_000_000_000 }) ?? 0 }
+
+/// Seconds ahead of UTC at a time.
+pub fn Zone.offset(z: Zone, secs: i64) -> i64 {
+    let out: i64 = 0
+    for i in 0..z.steps.len() { if i == 0 || z.steps[i].0 <= secs { out = z.steps[i].1 } }
+    out
+}
+
+/// The same in the zone the settings ask for; `ms` since 1970.
+pub fn Ctx.offset(c: Ctx, ms: i64) -> i64 { if c.settings.time_zone == .Utc { 0 } else { c.zone.offset(ms / 1000) } }
+
+test "the zone in force at a time" {
+    let z = Zone { steps: [(0, 3600), (100, 7200), (200, 3600)] }
+    assert z.offset(-5) == 3600 && z.offset(99) == 3600 && z.offset(100) == 7200 && z.offset(500) == 3600
+    assert Zone {}.offset(5) == 0
+}

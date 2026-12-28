@@ -68,6 +68,9 @@ pub fn Ctx.trouble_title(c: Ctx) -> Option<str> {
     if c.status.ok is .Some(false) && !c.status.text.starts_with("Not allowed") { .Some(c.status.text.clone()) } else { Option<str>.None }
 }
 
+/// The view shows that the cluster is out of reach, in place of the banner.
+pub fn Ctx.adrift(c: Ctx) -> bool { c.out_of_reach && c.trouble_title().is_some() }
+
 /// The two sides of the first `by`.
 fn split2(s: str, by: str) -> Option<(str, str)> {
     let i = (try s.find(by)).ok()?

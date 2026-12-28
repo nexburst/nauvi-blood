@@ -61,7 +61,7 @@ fn stage(w: Win, mut v: ui.View<Msg>) {
     if !(panel && w.c.wide) {
         v.col("sheet", ui.Box { h: .Fill, w: .Fill }) { mut v =>
             if has_toolbar(w.c.view) { part(mut v) { mut v => toolbar_sheet(w.parts, w.c, mut v) } }
-            if !w.c.out_of_reach { trouble(w, mut v) }
+            if !w.c.adrift() { trouble(w, mut v) }
             if w.notice is .Some(n) { notice(t, n, mut v) }
             part(mut v) { mut v =>
                 banner_act(w.parts, w.c, mut v)
@@ -73,7 +73,7 @@ fn stage(w: Win, mut v: ui.View<Msg>) {
                 banner_fwd(w.parts, w.c, mut v)
             }
             // What is on screen may be out of date while the connection is down: it steps back.
-            let stale = w.c.status.ok is .Some(false) && !w.c.out_of_reach && w.c.view != front.WELCOME
+            let stale = w.c.status.ok is .Some(false) && !w.c.adrift() && w.c.view != front.WELCOME
             v.col("view", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if stale { 0.55 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
                 part(mut v) { mut v => view(w, mut v) }
             }

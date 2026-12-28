@@ -12,7 +12,7 @@ pub fn main() -> u8 {
         let script = value(args, "--play").map({ move f => std.sys.Fs.read_text(f) ?? "" })
         let d = desk.Desk.open(dir, value(args, "--kubeconfig"))
         defer d.close()
-        let app = App {}
+        let app = App { zone: front.Zone.read() }
         app.open(d, value(args, "--context") ?? "")
         for w in d.settings().windows { app.open(d, w) }
         run_app(move app, d, script)

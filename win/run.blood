@@ -20,6 +20,7 @@ pub struct App {
     wins: Vec<Win> = []
     /// The number of the next window; 0 is the main one.
     next: u64 = 0
+    zone: front.Zone = front.Zone {}
 }
 
 /// What a job said, and which one; `None`: it is over.
@@ -37,6 +38,7 @@ fn App.open(mut a: App, d: desk.Desk, first: str) {
     let id = a.next
     a.next = id + 1
     let w = Win.new(id, d, first)
+    w.c.zone = a.zone.clone()
     w.out.jobs.push(front.Started { job: .Contexts { start: true }, cluster: .Some("") })
     a.wins.push(move w)
 }
