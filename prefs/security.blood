@@ -48,10 +48,18 @@ fn day_text(secs: i64) -> str {
 /// "until 3 Mar 2027", "expired on 1 Jan 2026"; `""` for never.
 fn expiry_text(expires: i64, now: i64) -> str { if expires == 0 { "" } else if expires <= now { "expired on ${day_text(expires)}" } else { "until ${day_text(expires)}" } }
 
+/// `nginx` for `nginx:1.27`, as it was written.
+fn repo_name(image: str) -> str {
+    let name = image.split("@")[0]
+    let slash = name.rfind("/") ?? 0
+    let colon = name.rfind(":") ?? 0
+    if colon > slash { name[..colon].clone() } else { name.clone() }
+}
+
 /// What an ignore covers.
 fn scope_text(r: images.IgnoreRule) -> str {
     match r.scope {
-        .Image => "every ${images.repository_of(r.image)} image"
+        .Image => "every ${repo_name(r.image)} image"
         .Workload => "${r.kind} ${r.name} in ${r.ns}"
         .Namespace => "namespace ${r.ns}"
         _ => "everywhere"

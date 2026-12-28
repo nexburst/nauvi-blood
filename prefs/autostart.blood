@@ -68,10 +68,13 @@ fn set_autostart(on: bool) needs { kube.Online } fails { kube.Error } {
         if !ok { fail kube.said("the registry refused it") }
         return
     }
-    let path = entry_path()?
-    let program = if on { this_program()? } else { "" }
+    put_entry(entry_path()?, if on { this_program()? } else { "" })?
+}
+
+/// Writes the entry that starts `program`; `""` takes it away.
+fn put_entry(path: str, program: str) needs { std.sys.Fs } fails { kube.Error } {
     try {
-        if on {
+        if !program.is_empty() {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
             std.sys.Fs.write_atomic(path, std.bytes.of_str(if std.os.macos() { launch_agent(program) } else { desktop_entry(program) }).view_of())?
         } else if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
