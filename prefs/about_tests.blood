@@ -15,6 +15,14 @@ test "the banner offers a newer version until it is closed" {
     for (found, dismissed, want) in cases { assert Updates { found: found.clone(), dismissed: dismissed.clone() }.offered() == want }
 }
 
+test "the banner's text goes on as many lines as it needs" {
+    let w: Vec<f32> = [150.0, 90.0, 180.0]
+    assert lines_of(w, 5.0, 430.0) == [0, 0, 0]
+    assert lines_of(w, 5.0, 429.0) == [0, 0, 1]
+    assert lines_of(w, 5.0, 200.0) == [0, 1, 2]
+    assert lines_of(w, 5.0, 50.0) == [0, 1, 2]
+}
+
 test "the next check is in 12 hours, up to one earlier or later" {
     let hour = 3_600_000i64
     assert CHECK_EVERY_MS == 12 * hour

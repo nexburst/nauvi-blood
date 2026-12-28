@@ -243,7 +243,7 @@ pub fn help(mut s: State, item: front.HelpItem, c: front.Ctx, mut out: front.Out
 
 pub fn banner(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     if s.tips { draw_tips(c, mut v) }
-    update_banner(s.up, c.theme, mut v)
+    update_banner(s.up, c, mut v)
 }
 
 pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

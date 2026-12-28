@@ -87,22 +87,58 @@ fn State.tick_updates(mut s: State, c: front.Ctx, wake: bool, mut out: front.Out
     if if first || wake { due_on_wake(s.up.last, c.now_ms, CHECK_EVERY_MS) } else { c.now_ms >= s.up.next } { s.check_updates(c, true, false, mut out) } else if first { s.up.next = c.now_ms + CHECK_EVERY_MS }
 }
 
-fn update_banner(u: Updates, t: look.Theme, mut v: ui.View<Msg>) {
+/// Which line each piece of a text goes on, `gap` apart in `room` points.
+fn lines_of(widths: Vec<f32>, gap: f32, room: f32) -> Vec<u64> {
+    let (line, x): (u64, f32) = (0, 0.0)
+    let out: Vec<u64> = []
+    for w in widths {
+        if x > 0.0 && x + gap + w > room { line = line + 1; x = w } else { x = if x > 0.0 { x + gap + w } else { w } }
+        out.push(line)
+    }
+    out
+}
+
+const HOW: str = "nauvi does not update itself yet: install the new version over this one."
+
+fn update_banner(u: Updates, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
     let version = u.offered()
     let said = if !version.is_empty() { "" } else if u.announce && !u.checking { if !u.error.is_empty() { u.error.clone() } else if u.found is .Some(k) { k.summary() } else { "" } } else { "" }
     if version.is_empty() && said.is_empty() { return }
     let bad = version.is_empty() && !u.error.is_empty()
     let ink = if bad { t.error_text } else { t.text }
+    let (head, page) = ("nauvi $version is available —", release_page(version))
+    let font = ui.Font.sized(look.BASE, look.REGULAR)
+    let widths: Vec<f32> = [v.measure_text(head, font), v.measure_text("Release notes", font) + 5.0 + v.measure_text("·", font), v.measure_text("Download from the release page", font)]
+    let inner = c.room.w - 58.0
+    let on = lines_of(widths, 5.0, inner - 27.0)
+    // The note stays beside the text while it has 240 points there.
+    let beside = on[2] == 0 && inner - widths[0] - widths[1] - widths[2] - 49.0 >= 240.0
     v.col("update", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0 } }) { mut v =>
-        v.row("card", ui.Box { h: .Hug, align: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else { t.border }), radius: 6.0, pad: ui.Insets.xy(13.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
+        v.row("card", ui.Box { h: .Hug, align: if version.is_empty() || beside { .Center } else { .End }, gap: 5.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else { t.border }), radius: 6.0, pad: ui.Insets.xy(13.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
             if version.is_empty() { say(mut v, "text", base.multi_line(said), look.BASE, ink) } else {
-                v.text("text", "nauvi $version is available —", v.style(look.ink(look.BASE, look.REGULAR, ink)))
-                v.describe_live_polite()
-                link(mut v, t, "notes", "Release notes", look.BASE, false, .Want { w: .Browse { url: release_page(version) } })
-                v.text("dot", "·", v.style(look.ink(look.BASE, look.REGULAR, ink)))
-                link(mut v, t, "page", "Download from the release page", look.BASE, false, .Want { w: .Browse { url: release_page(version) } })
-                room(mut v, "g", 7.0)
-                say(mut v, "how", "nauvi does not update itself yet: install the new version over this one.", look.SM, t.muted)
+                v.col("said", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                    for k in 0..on[2] + 1 {
+                        v.row_ix(k, ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            if k == 0 {
+                                v.text("text", head, v.style(look.ink(look.BASE, look.REGULAR, ink)))
+                                v.describe_live_polite()
+                            }
+                            if k == on[1] {
+                                link(mut v, t, "notes", "Release notes", look.BASE, false, .Want { w: .Browse { url: page.clone() } })
+                                v.text("dot", "·", v.style(look.ink(look.BASE, look.REGULAR, ink)))
+                            }
+                            if k == on[2] {
+                                link(mut v, t, "page", "Download from the release page", look.BASE, false, .Want { w: .Browse { url: page.clone() } })
+                                if beside {
+                                    room(mut v, "g", 7.0)
+                                    say(mut v, "how", HOW, look.SM, t.muted)
+                                }
+                            }
+                        }
+                    }
+                    if !beside { say(mut v, "how", HOW, look.SM, t.muted) }
+                }
             }
             v.row("x", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
                 v.on_click(.DismissUpdate)
