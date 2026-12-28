@@ -317,6 +317,8 @@ pub enum Want {
     Press { command: Command }
     /// Ask the cluster for its namespaces again.
     NamespacesAgain
+    /// Ask it for its kinds again: a new one was created.
+    KindsAgain
     /// Say where these nodes lie, now and whenever it changes ([[Event.Laid]]); none ends it. For a view that scrolls to its own parts.
     Watch { part: str, ids: Vec<ui.Id> }
     /// From the table: what is wrong with the object in the panel, as its row says it ([[Ctx.verdict]]); `""`: nothing.

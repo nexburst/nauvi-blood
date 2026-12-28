@@ -351,6 +351,7 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .DockOpen { on } => w.c.dock_open = on
         .Press { command } => w.key(d, command, 0)
         .NamespacesAgain => w.only("namespaces", .Namespaces)
+        .KindsAgain => w.only("kinds", .Kinds)
         .Watch { part, ids } => {
             w.watched.retain({ (x: (str, Vec<ui.Id>)) -> bool => x.0 != part })
             if !ids.is_empty() { w.watched.push((part, ids)) }

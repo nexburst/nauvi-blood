@@ -20,8 +20,10 @@ pub struct Note {
 
 const NOTES_MAX: u64 = 200
 
-/// Adds a notification at the front. The same one again raises its count, and is nothing new to read: `false`.
+/// Adds a notification at the front. The same one again raises its count, and is nothing new to read: `false`. A line that was noted with
+/// its object a moment ago is in the list already.
 pub fn add_note(mut list: Vec<Note>, move n: Note) -> bool {
+    if !list.is_empty() && list[0].at == n.at && list[0].target.is_some() && n.target.is_none() && list[0].text == n.text && list[0].level == n.level { return false }
     if !list.is_empty() && list[0].level == n.level && list[0].text == n.text && list[0].cluster == n.cluster && list[0].target == n.target {
         list[0].at = n.at
         list[0].count = list[0].count + 1
