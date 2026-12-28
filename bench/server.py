@@ -6,9 +6,10 @@ to a client that takes it, as the real one does.
     Server({"/api/v1/pods": bytes}, burst=N)    starts it in its own process; .url, .stop()
 
 Lists of pods come in pages (`limit`, `continue`). A watch of pods gets N changes at once, one more
-pod named `zz-last`, and then stays open.
+pod named `zz-last`, and then stays open; with `hold` it gets them when .go() is called. Other watches
+stay open and say nothing. .seen says when (time.time()) the pods were asked for and sent.
 """
-import gzip, json, multiprocessing, os, socket, sys, threading, urllib.parse, urllib.request
+import gzip, json, multiprocessing, os, socket, sys, threading, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 API = f"{HERE}/data/api.json"
@@ -67,11 +68,11 @@ def both(body):
     return plain, answer("200 OK", gzip.compress(body, 1), True) if len(body) > 128 * 1024 else plain
 
 
-def serve(listener, bodies, burst):
+def serve(listener, bodies, burst, go, seen):
     listed = bodies.get("/api/v1/pods")
     page = pages(listed) if listed else None
     if page:  # made before anyone is measured
-        at, count = 0, len(json.loads(listed)["items"])
+        count = len(json.loads(listed)["items"])
         page(0, 0)
         for at in range(0, count, 500):
             page(at, 500)
@@ -95,14 +96,22 @@ def serve(listener, bodies, burst):
             path, _, query = head.split(b" ", 2)[1].decode().partition("?")
             query = dict(urllib.parse.parse_qsl(query))
             pair = ready.get(path)
-            if path == "/api/v1/pods" and page:
-                if "watch" in query:
-                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" + told)
-                    c.recv(1)  # until the client leaves
-                    return c.close()
+            pods = path == "/api/v1/pods" and page
+            if "watch" in query and pair:
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+                if pods:
+                    if go:
+                        go.wait()
+                    c.sendall(told)
+                c.recv(1)  # until the client leaves
+                return c.close()
+            if pods:
+                seen[0] = seen[0] or time.time()
                 pair = page(int(query.get("continue", 0)), int(query.get("limit", 0)))
             try:
                 c.sendall(missing if pair is None else pair[b"gzip" in head.lower()])
+                if pods and not seen[1] and int(query.get("limit", 0)) + int(query.get("continue", 0)) >= count:
+                    seen[1] = time.time()
             except OSError:
                 return c.close()
 
@@ -111,11 +120,13 @@ def serve(listener, bodies, burst):
 
 
 class Server:
-    def __init__(self, extra, burst=0):
+    def __init__(self, extra, burst=0, hold=False):
         listener = socket.create_server(("127.0.0.1", 0), backlog=256)
         self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         bodies = {**json.load(open(API)), **extra}
-        self.process = multiprocessing.get_context("fork").Process(target=serve, args=(listener, bodies, burst), daemon=True)
+        fork = multiprocessing.get_context("fork")
+        self.go_event, self.seen = fork.Event() if hold else None, fork.Array("d", 2)
+        self.process = fork.Process(target=serve, args=(listener, bodies, burst, self.go_event, self.seen), daemon=True)
         self.process.start()
         listener.close()
         urllib.request.urlopen(f"{self.url}/version").read()  # it answers once everything is made
@@ -129,6 +140,9 @@ users: [{{name: bench, user: {{}}}}]
 contexts: [{{name: bench, context: {{cluster: bench, user: bench, namespace: default}}}}]
 ''')
         return path
+
+    def go(self):
+        self.go_event.set()
 
     def stop(self):
         self.process.kill()
