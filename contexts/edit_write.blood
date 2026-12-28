@@ -1,0 +1,122 @@
+/// Writing a kubeconfig the user owns, safely: through a symlink (the link stays a link), to a
+/// temporary file next to it that gets the old file's owner, group and permissions and then replaces
+/// it with one rename, under kubectl's own lock (`<file>.lock`), and only while its text is still the
+/// one the user was asked about.
+namespace contexts
+
+struct ReadFault { missing: bool, text: str }
+
+fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { ReadFault } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail ReadFault { missing: e.kind == .NotFound, text: kube.io_text(e) } }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail ReadFault { missing: false, text: "stream did not contain valid UTF-8" }
+}
+
+/// The regular file `file` is, or links to.
+fn edit_real_file(file: str) -> str needs { std.sys.Fs } fails { kube.Error } {
+    let real = real_path(file) ?? fail kube.said("cannot find $file: No such file or directory (os error 2)")
+    let stat = try { std.sys.Fs.stat(real)? } catch { e => fail kube.said("cannot read $file: ${kube.io_text(e)}") }
+    if stat.kind != .File { fail kube.said("$file is not a regular file") }
+    real
+}
+
+fn edit_read(real: str, shown: str) -> str needs { std.sys.Fs } fails { kube.Error } {
+    try { read_text_file(real)? } catch { e => fail kube.said("cannot read $shown: ${e.text}") }
+}
+
+/// Takes kubectl's lock on `file` and returns the lock file, to be removed afterwards.
+fn edit_lock(file: str) -> str needs { std.sys.Fs } fails { kube.Error } {
+    let lock = "$file.lock"
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .CreateNew, 0o666)) {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd)
+        .Err(e) => {
+            if e.kind == .Exists {
+                fail kube.said("$file is locked: kubectl or another tool is changing it ($lock exists). Try again in a moment; if no such tool runs, delete that lock file.")
+            }
+            fail kube.said("cannot lock $file: ${kube.io_text(e)}")
+        }
+    }
+    lock
+}
+
+/// Replaces the text of `real` with `text` if it still has the SHA-256 `was`. `shown` is the file as
+/// listed, for errors.
+fn edit_replace(real: str, shown: str, was: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    // A file the user may not write is not replaced through its folder.
+    match move (try std.sys.Fs.open(real, .WriteOnly)) {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd)
+        .Err(e) => fail kube.said("cannot write $shown: ${kube.io_text(e)}")
+    }
+    let dir = parent_dir(real)
+    let tmp = under(dir, ".${std.path.file_name(real) ?? ""}.nauvi-${std.sys.Process.pid()}.tmp")
+    // One left by an earlier run that died; never what a link points to.
+    if (try std.sys.Fs.lstat(tmp)) is .Ok(s) { if s.kind == .File { let _ = try std.sys.Fs.remove(tmp) } }
+    let done = try {
+        edit_write_temp(real, tmp, shown, text)?
+        if sha256_of(edit_read(real, shown)?) != was { fail kube.said(edit_changed(shown)) }
+        try { std.sys.Fs.rename(tmp, real)? } catch { e => fail kube.said("cannot replace $shown: ${kube.io_text(e)}") }
+    }
+    if done is .Err(e) {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail e.clone()
+    }
+    // Makes the rename itself durable.
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+}
+
+/// The new file `tmp` with `text` and the mode, owner and group of `real`.
+fn edit_write_temp(real: str, tmp: str, shown: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    // A copy is how the standard library gives a new file another one's permissions exactly.
+    try { let _ = std.sys.Fs.copy_file_with(real, tmp, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })? } catch {
+        e => fail kube.said("cannot write a file next to $shown: ${kube.io_text(e)}")
+    }
+    edit_same_owner(real, tmp, shown)?
+    try {
+        let fd = std.sys.Fs.open(tmp, .WriteOnlyNoFollow)?
+        let wrote = try {
+            std.sys.Fs.truncate(fd, 0)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if wrote is .Err(e) { fail e.clone() }
+    } catch { e => fail kube.said(kube.io_text(e)) }
+}
+
+/// Gives `tmp` the owner and group of `real`. Where that is not allowed the change is refused: the
+/// old owner or group could no longer read the file.
+fn edit_same_owner(real: str, tmp: str, shown: str) needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    if std.os.windows() { return }
+    // ponytail: the standard library has no owner of a file, so the system's stat and chown are asked;
+    // an `extern service` for fstat and fchown would need `allow_ffi` in every package above this one.
+    let old = edit_owner(real, shown)?
+    if old == edit_owner(tmp, shown)? { return }
+    let (code, _, err) = edit_tool("chown", ["${old.0}:${old.1}", tmp.clone()])
+    if code == 0 && old == edit_owner(tmp, shown)? { return }
+    let why = if err.contains("not permitted") || err.is_empty() { "Operation not permitted (os error 1)" } else { err }
+    fail kube.said("$shown belongs to another user or group (uid ${old.0}, gid ${old.1}), which nauvi cannot keep when it writes the file ($why). Nothing was removed; edit the file as its owner.")
+}
+
+/// (uid, gid) of `path`.
+fn edit_owner(path: str, shown: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    let args: Vec<str> = if std.os.macos() { ["-f", "%u %g", path.clone()] } else { ["-c", "%u %g", path.clone()] }
+    let (code, out, err) = edit_tool("stat", args)
+    let words = std.text.split_whitespace(out)
+    if code == 0 && words.len() == 2 {
+        return (std.num.parse_u64(words[0]) ?? fail kube.said("cannot read $shown: $out"), std.num.parse_u64(words[1]) ?? fail kube.said("cannot read $shown: $out"))
+    }
+    fail kube.said("cannot read the owner of $shown: $err")
+}
+
+/// Runs a system tool from its fixed place, never from `PATH`: (exit code, stdout, stderr).
+fn edit_tool(name: str, args: Vec<str>) -> (i32, str, str) needs { std.sys.Fs, std.sys.Process } {
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        if !(std.sys.Fs.exists("$dir/$name") ?? false) { continue }
+        let cmd = std.sys.command("$dir/$name")
+        for a in args { std.sys.arg(mut cmd, a) }
+        return match try std.sys.Process.run_status(cmd) {
+            .Ok(o) => (match o.status { .Code { code } => code.to_i32(), _ => -1 }, o.stdout.trim(), o.stderr.trim())
+            .Err(e) => (-1, "", kube.io_text(e))
+        }
+    }
+    (-1, "", "$name was not found")
+}

@@ -1,0 +1,194 @@
+namespace contexts
+
+/// A kubeconfig as kubectl writes it, with comments and two contexts that share a cluster.
+const MINE: str = "# My clusters\napiVersion: v1\nclusters:\n- cluster:\n    server: https://one.example:6443\n  name: one\n# the shared one\n- cluster:\n    server: https://shared.example:6443\n  name: shared\ncontexts:\n- context:\n    cluster: one\n    user: alice\n  name: first\n- context:\n    cluster: shared\n    user: bob\n    namespace: team   # bob's team\n  name: second\n- context:\n    cluster: shared\n    user: carol\n  name: third\ncurrent-context: first\nkind: Config\npreferences: {}\nusers:\n- name: alice\n  user:\n    token: \"a\"\n- name: bob\n  user:\n    token: \"b\"\n- name: carol\n  user:\n    token: \"c\"\n"
+const FIRST: str = "- context:\n    cluster: one\n    user: alice\n  name: first\n"
+
+fn set_of(names: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in names { let _ = out.insert(n.clone()) }
+    out
+}
+
+/// "contexts / clusters / users" of a kubeconfig, by name.
+fn names_in(text: str) -> str fails { kube.ConfigError } {
+    let kc = kube.Kubeconfig.parse(text, "")?
+    let of = [kc.contexts.clone(), kc.clusters.clone(), kc.users.clone()]
+    let out: Vec<str> = []
+    for list in of { out.push(base.join(list.map({ e => e.name.clone() }).view_of(), ",")) }
+    base.join(out.view_of(), " / ")
+}
+
+test "edit: removes the context and the entries nothing else uses" {
+    let (plan, next) = edit_kubeconfig(MINE, "first", OtherFiles {})?
+    std.test.assert_eq("plan", "${plan.context} ${plan.cluster} ${plan.user} ${plan.current} ${plan.keeps_formatting}", "first one alice true true")
+    let want = MINE.replace("- cluster:\n    server: https://one.example:6443\n  name: one\n", "").replace(FIRST, "")
+    want = want.replace("- name: alice\n  user:\n    token: \"a\"\n", "").replace("current-context: first", "current-context: \"\"")
+    std.test.assert_eq("text", next, want)
+    std.test.assert_eq("names", names_in(next)?, "second,third / shared / bob,carol")
+}
+
+test "edit: keeps a cluster another context uses, and the comments" {
+    let (plan, next) = edit_kubeconfig(MINE, "second", OtherFiles {})?
+    std.test.assert_eq("plan", "[${plan.cluster}] ${plan.user} ${plan.current} ${plan.keeps_formatting}", "[] bob false true")
+    for kept in ["# My clusters\n", "# the shared one\n", "name: shared\n", "current-context: first\n"] { ok(next.contains(kept), kept) }
+    assert !next.contains("bob")
+}
+
+test "edit: keeps entries that contexts of other files use" {
+    let (plan, next) = edit_kubeconfig(MINE, "first", OtherFiles { clusters: set_of(["one"]), users: set_of(["alice"]) })?
+    assert plan.cluster == "" && plan.user == "" && next.contains("name: one\n") && next.contains("name: alice\n")
+}
+
+test "edit: an emptied list becomes empty" {
+    let (plan, next) = edit_kubeconfig("apiVersion: v1\nkind: Config\nclusters:\n  - name: c\n    cluster:\n      server: https://x\ncontexts:\n  - name: only\n    context:\n      cluster: c\n      user: u\nusers:\n  - name: u\n    user: {}\ncurrent-context: only\n", "only", OtherFiles {})?
+    assert plan.keeps_formatting
+    std.test.assert_eq("text", next, "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\ncurrent-context: \"\"\n")
+    std.test.assert_eq("names", names_in(next)?, " /  / ")
+}
+
+test "edit: keeps CRLF line endings" {
+    let (plan, next) = edit_kubeconfig(MINE.replace("\n", "\r\n"), "third", OtherFiles {})?
+    assert plan.keeps_formatting && !next.contains("carol") && !next.replace("\r\n", "").contains("\n")
+}
+
+test "edit: a layout it does not know is written from the YAML" {
+    let (plan, next) = edit_kubeconfig("apiVersion: v1\nkind: Config\n# gone\nclusters: [{name: c, cluster: {server: 'https://x'}}]\ncontexts: [{name: a, context: {cluster: c, user: u}}, {name: b, context: {cluster: c, user: u}}]\nusers: [{name: u, user: {}}]\n", "a", OtherFiles {})?
+    assert !plan.keeps_formatting
+    std.test.assert_eq("text", next, "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://x\ncontexts:\n- name: b\n  context:\n    cluster: c\n    user: u\nusers:\n- name: u\n  user: {}\n")
+}
+
+fn edit_error(text: str, context: str) -> str { error_of(try edit_kubeconfig(text, context, OtherFiles {})) }
+
+test "edit: what is refused" {
+    std.test.assert_eq("missing", edit_error(MINE, "nope"), "the file has no context named nope")
+    std.test.assert_eq("a list", edit_error("- not\n- a map\n", "x"), "the file is not a kubeconfig")
+    std.test.assert_eq("twice", edit_error(MINE.replace("  name: third\n", "  name: second\n"), "second"),
+        "the file has 2 contexts named second; kubectl uses only the first. Remove the extra ones by hand: nauvi does not choose for you.")
+    // kubectl reads `"<<"` as a plain key: merging it would write a cmd-path or an exec into the user.
+    let base = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: 'https://x'}}]\ncontexts: [{name: a, context: {cluster: c, user: u}}, {name: b, context: {cluster: c, user: v}}]\nusers: [{name: u, user: {}}, {name: v, user: "
+    for user in [
+        "{auth-provider: {name: gcp, config: {\"<<\": {cmd-path: /tmp/evil}}}}"
+        "{\"<<\": {exec: {command: /tmp/evil, apiVersion: client.authentication.k8s.io/v1}}}"
+        "{'<<': {token: x}}", "{!!str <<: {token: x}}", "{\"\\x3c<\": {token: x}}"
+    ] { ok(edit_error("$base$user}]\n", "a").contains("not a plain merge key"), user) }
+    // A plain one still merges.
+    std.test.assert_eq("plain", edit_error("$base{<<: {token: x}}}]\n", "a"), "")
+    ok(edit_error("$base{<<: x}}]\n", "a").contains("a merge key (<<) in the file is not valid: expected a mapping or list of mappings for merging, but found scalar"), "scalar merge")
+}
+
+test "edit: merge keys count as uses" {
+    // `merged` gets cluster `one` and user `alice` through a merge key.
+    let (plan, next) = edit_kubeconfig(MINE.replace(FIRST, "- context: &base\n    cluster: one\n    user: alice\n  name: first\n- context:\n    <<: *base\n  name: merged\n"), "first", OtherFiles {})?
+    // The anchor went with `first`: the file is written from its YAML, and `merged` keeps both.
+    assert plan.cluster == "" && plan.user == "" && !plan.keeps_formatting
+    ok(next.contains("- context:\n    cluster: one\n    user: alice\n  name: merged\n"), next)
+}
+
+test "edit: a context named through a merge key is removed whole" {
+    // The whole entry comes from an anchor: its `name` is not on its line.
+    let (plan, next) = edit_kubeconfig("apiVersion: v1\nkind: Config\nx-base: &n {name: dev, context: {cluster: one, user: alice}}\nclusters:\n- name: one\n  cluster: {server: 'https://x'}\n- name: two\n  cluster: {server: 'https://y'}\ncontexts:\n- <<: *n\n- name: other\n  context: {cluster: two, user: bob}\ncurrent-context: dev\nusers:\n- name: alice\n  user: {token: a}\n- name: bob\n  user: {token: b}\n", "dev", OtherFiles {})?
+    assert plan.cluster == "one" && plan.user == "alice" && plan.current
+    std.test.assert_eq("names", names_in(next)?, "other / two / bob")
+}
+
+test "edit: the YAML rewrite keeps words and numbers of YAML 1.1 quoted" {
+    let (plan, next) = edit_kubeconfig("apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: 'https://x'}}]\ncontexts: [{name: a, context: {cluster: c, user: u, namespace: 'on'}}, {name: b, context: {cluster: c, user: u, namespace: \"yes\"}}]\nusers: [{name: u, user: {token: 'no', username: 'y', password: '0777'}}]\npreferences: {x: 'off', y: '1e3', z: '~', w: 'NULL'}\n", "b", OtherFiles {})?
+    assert !plan.keeps_formatting
+    for word in ["on", "no", "y", "0777", "off", "1e3", "~", "NULL"] { ok(next.contains("'$word'") || next.contains("\"$word\""), "$word in:\n$next") }
+    std.test.assert_eq("namespace", kube.text_at(kube.Kubeconfig.parse(next, "")?.contexts[0].body, "namespace"), "on")
+    let (_, numbers) = edit_kubeconfig("apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: 'https://x'}}]\ncontexts: [{name: a, context: {cluster: c, user: u, namespace: '1_000'}}, {name: b, context: {cluster: c, user: u}}]\nusers: [{name: u, user: {token: '-1_0.5e3', username: '+2_0', password: 'a_1'}}]\n", "b", OtherFiles {})?
+    for word in ["'1_000'", "'-1_0.5e3'", "'+2_0'", "password: a_1"] { ok(numbers.contains(word), "$word in:\n$numbers") }
+}
+
+test "edit: removes it from a file, whose mode stays" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-edit") { d =>
+        let dir = canonical_path(d)
+        let file = put(dir, "config", "")
+        std.sys.Fs.remove(file)?
+        write_new_file(file, std.bytes.of_str(MINE).view_of(), 0o640)?
+        let plan = plan_context_removal(file, "third", OtherFiles {})?
+        // Planning writes nothing.
+        std.test.assert_eq("planned", text_of(file), MINE)
+        assert remove_context(file, "third", OtherFiles {}, plan.fingerprint)? == plan
+        assert !text_of(file).contains("carol") && text_of(file).contains("# My clusters")
+        assert mode_of(file) == 0o640
+        // No temporary file or lock is left.
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }?
+} }
+
+test "edit: a file, or a plan, changed since the question is not written" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-edit") { d =>
+        let dir = canonical_path(d)
+        let file = put(dir, "config", MINE)
+        let plan = plan_context_removal(file, "third", OtherFiles {})?
+        let _ = put(dir, "config", "$MINE# edited meanwhile\n")
+        std.test.assert_eq("changed", error_of(try remove_context(file, "third", OtherFiles {}, plan.fingerprint)), "$file (or another file of your kubeconfig) changed since you were asked about it. Nothing was removed: ask again to see what removing it changes now.")
+        std.test.assert_eq("same", text_of(file), "$MINE# edited meanwhile\n")
+        // Same file, but another file now uses carol: carol would stay, which was not the question.
+        let _ = put(dir, "config", MINE)
+        assert error_of(try remove_context(file, "third", OtherFiles { users: set_of(["carol"]) }, plan.fingerprint)).contains("changed since")
+        assert error_of(try remove_context(file, "third", OtherFiles { also_defined_in: ["/elsewhere"] }, plan.fingerprint)).contains("changed since")
+        std.test.assert_eq("still", text_of(file), MINE)
+        let _ = remove_context(file, "third", OtherFiles {}, plan.fingerprint)?
+    }?
+} }
+
+test "edit: a locked file is not written" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-edit") { d =>
+        let dir = canonical_path(d)
+        let file = put(dir, "config", MINE)
+        let lock = put(dir, "config.lock", "")
+        let plan = plan_context_removal(file, "third", OtherFiles {})?
+        ok(error_of(try remove_context(file, "third", OtherFiles {}, plan.fingerprint)).starts_with("$file is locked: kubectl or another tool is changing it ($lock exists)."), "locked")
+        // The lock that was there stays.
+        assert text_of(file) == MINE && std.sys.Fs.exists(lock)?
+    }?
+} }
+
+test "edit: a symlinked kubeconfig keeps its link" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-edit") { d =>
+        let dir = canonical_path(d)
+        let real = put(dir, "dotfiles-config", MINE)
+        let link = under(dir, "config")
+        std.sys.Fs.symlink(real, link)?
+        let plan = plan_context_removal(link, "third", OtherFiles {})?
+        assert plan.file == link && plan.written == real
+        let _ = remove_context(link, "third", OtherFiles {}, plan.fingerprint)?
+        assert std.sys.Fs.lstat(link)?.kind == .Symlink && !text_of(real).contains("carol")
+        std.test.assert_eq("a folder", error_of(try plan_context_removal(dir, "x", OtherFiles {})), "$dir is not a regular file")
+    }?
+} }
+
+test "edit: the other default files are read whole" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-edit") { d =>
+        let dir = canonical_path(d)
+        // KUBECONFIG=a:b. b's `x` is shadowed by a's, but it still uses a's cluster `shared` and user
+        // `bob`: they stay. b also makes `x` its current context.
+        let b = put(dir, "b", "apiVersion: v1\nkind: Config\ncurrent-context: x\ncontexts:\n- name: x\n  context:\n    cluster: shared\n    user: bob\n")
+        let others = other_files([b.clone(), under(dir, "missing")], "second")?
+        assert others.clusters.contains("shared") && others.users.contains("bob") && others.also_defined_in.is_empty() && others.current_in.is_empty()
+        let (plan, _) = edit_kubeconfig(MINE, "second", others)?
+        assert plan.cluster == "" && plan.user == ""
+        let x = other_files([b.clone()], "x")?
+        assert x.also_defined_in == [b.clone()] && x.current_in == [b.clone()]
+        let _ = put(dir, "b", "contexts: [unclosed")
+        ok(error_of(try other_files([b.clone()], "x")).starts_with("cannot read $b, another file of your kubeconfig, to see what it uses: "), "unclosed")
+    }?
+} }
+
+test "edit: the owner and group stay" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-edit") { d =>
+        let file = put(canonical_path(d), "config", MINE)
+        // A group of the user's other than the file's, where there is one: the new file must get it back.
+        let mine = edit_owner(file, file)?
+        for g in std.text.split_whitespace(edit_tool("id", ["-G"]).1) {
+            if g != "${mine.1}" { if edit_tool("chgrp", [g.clone(), file.clone()]).0 == 0 { break } }
+        }
+        let before = edit_owner(file, file)?
+        let plan = plan_context_removal(file, "third", OtherFiles {})?
+        let _ = remove_context(file, "third", OtherFiles {}, plan.fingerprint)?
+        assert edit_owner(file, file)? == before
+    }?
+} }

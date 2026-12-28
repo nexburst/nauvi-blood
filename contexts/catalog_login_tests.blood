@@ -1,0 +1,86 @@
+namespace contexts
+
+fn exec_of(command: str, args: Vec<str>) -> std.json.Value { json_value("{\"exec\":{\"command\":${std.json.encode(command)},\"args\":${std.json.encode(args)}}}") }
+
+test "login: exec plugins may ask by default" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("kubelogin", ["get-token"]), ("kubelogin", ["get-token", "--login", "devicecode"]), ("kubectl", ["oidc-login", "get-token"])
+        ("tsh", ["kube", "credentials"]), ("doctl", ["kubernetes", "cluster"])
+        // Wrappers and scripts: what they run is not known.
+        ("/bin/sh", ["-c", "echo kubelogin"]), ("env", ["gke-gcloud-auth-plugin"]), ("/home/me/bin/token.sh", [])
+        // aws with a profile, which may be an SSO one.
+        ("aws", ["eks", "get-token", "--profile", "sso"]), ("aws", ["eks", "get-token", "--profile=sso"])
+    ]
+    for c in cases { ok(plugin_login(exec_of(c.0, c.1)), login_command(exec_of(c.0, c.1))) }
+    assert plugin_login(json_value("{\"exec\":{\"command\":\"aws\",\"args\":[\"eks\",\"get-token\"],\"env\":[{\"name\":\"AWS_PROFILE\",\"value\":\"sso\"}]}}"))
+    assert plugin_login(json_value("{\"auth-provider\":{\"name\":\"gcp\",\"config\":{}}}")) && plugin_login(json_value("{\"auth-provider\":{\"name\":\"azure\"}}"))
+}
+
+test "login: known quiet plugins and never-interactive ones do not" {
+    assert !plugin_login(json_value("{}")) && !plugin_login(json_value("{\"auth-provider\":{\"name\":\"oidc\",\"config\":{}}}"))
+    let cases: Vec<(str, Vec<str>)> = [
+        ("aws", ["eks", "get-token", "--cluster-name", "c"]), ("aws-iam-authenticator", ["token", "-i", "c"]), ("gke-gcloud-auth-plugin", [])
+        ("C:\\Program Files\\gcloud\\gke-gcloud-auth-plugin.exe", []), ("kubelogin", ["get-token", "--login", "spn"])
+        ("kubelogin", ["get-token", "--login", "msi"]), ("kubelogin", ["get-token", "--login", "workloadidentity"])
+        ("kubelogin", ["get-token", "--login", "azurecli"]), ("kubelogin", ["get-token", "-l", "msi"]), ("kubelogin", ["get-token", "--login=azurecli"])
+    ]
+    for c in cases { ok(!plugin_login(exec_of(c.0, c.1)), login_command(exec_of(c.0, c.1))) }
+    // The kubeconfig says it never asks.
+    assert !plugin_login(json_value("{\"exec\":{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo token\"],\"interactiveMode\":\"Never\"}}"))
+}
+
+/// The local files of a user with these fields, whose kubeconfig is `team/team.yaml` next to
+/// `team/crt.pem`, `team/key.pem` and `elsewhere/token`.
+fn local_files_of(dir: str, user: str) -> str needs { std.sys.Fs } fails { kube.ConfigError } {
+    let _ = put(dir, "team/crt.pem", "CRT")
+    let _ = put(dir, "team/key.pem", "KEY")
+    let _ = put(dir, "elsewhere/token", "TOKEN")
+    let file = put(dir, "team/team.yaml", "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {server: \"https://x.example\"}\nusers:\n- name: u\n  user: $user\ncontexts:\n- name: one\n  context: {cluster: c, user: u}\n")
+    base.join(context_local_files(kube.Kubeconfig.read(file)?, "one", file).view_of(), "|")
+}
+
+test "login: local files outside the kubeconfig's folder are listed in order" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        std.test.assert_eq("inside", local_files_of(dir, "{client-certificate: crt.pem, client-key: ./key.pem}")?, "")
+        std.test.assert_eq("outside", local_files_of(dir, "{tokenFile: ../elsewhere/token, client-certificate: crt.pem, client-key: ../gone/key.pem}")?,
+            "$dir/team/../elsewhere/token|$dir/team/../gone/key.pem")
+        std.test.assert_eq("inline", local_files_of(dir, "{token: abc}")?, "")
+        assert context_local_files(kube.Kubeconfig.parse("apiVersion: v1\nkind: Config\n", "")?, "missing", "/x/kc").is_empty()
+        // A link out of the folder is outside.
+        std.sys.Fs.symlink("$dir/elsewhere/token", "$dir/team/token")?
+        std.test.assert_eq("link", local_files_of(dir, "{tokenFile: token}")?, "$dir/team/token")
+    }?
+} }
+
+const FLAT: str = "apiVersion: v1\nkind: Config\ncurrent-context: other\nclusters:\n- name: c1\n  cluster: {server: \"https://one.example\", certificate-authority: ca.pem}\n- name: c2\n  cluster: {server: \"https://two.example\"}\nusers:\n- name: u1\n  user:\n    client-certificate: certs/crt.pem\n    client-key: certs/key.pem\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: ./bin/get-token\n      args: [--profile, a]\n      env:\n      - {name: PATH, value: /usr/bin}\n- name: u2\n  user: {token: secret-two}\ncontexts:\n- name: one\n  context: {cluster: c1, user: u1, namespace: orig}\n- name: other\n  context: {cluster: c2, user: u2}\n"
+
+test "login: the login command of a context" {
+    let kc = kube.Kubeconfig.parse(FLAT, "")?
+    std.test.assert_eq("one", context_login_command(kc, "one"), "env PATH=/usr/bin ./bin/get-token --profile a")
+    assert context_login_command(kc, "other") == "" && context_login_command(kc, "missing") == ""
+}
+
+test "login: a flat kubeconfig has only the context, its cluster and its user" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        for (f, t) in [("ca.pem", "CA"), ("certs/crt.pem", "CRT"), ("certs/key.pem", "KEY")] { let _ = put(dir, f, t) }
+        let file = put(dir, "team.yaml", FLAT)
+        let kc = kube.Kubeconfig.read(file)?
+        let yaml = shell.kubeconfig_yaml(flatten_context(kc, "one", file)?)
+        // It reads back as the same context, on its own.
+        let back = kube.Kubeconfig.parse(yaml, "")?
+        assert back.current_context == "one" && back.contexts.len() == 1 && back.clusters.len() == 1 && back.users.len() == 1
+        assert kube.text_at(back.contexts[0].body, "namespace") == "orig"
+        let cluster = back.clusters[0].body.clone()
+        let user = back.users[0].body.clone()
+        std.test.assert_eq("server", kube.text_at(cluster, "server"), "https://one.example")
+        // File references stay paths (absolute), never their contents.
+        std.test.assert_eq("ca", kube.text_at(cluster, "certificate-authority"), "$dir/ca.pem")
+        std.test.assert_eq("crt", kube.text_at(user, "client-certificate"), "$dir/certs/crt.pem")
+        std.test.assert_eq("key", kube.text_at(user, "client-key"), "$dir/certs/key.pem")
+        ok(!yaml.contains("CRT") && !yaml.contains("KEY") && !yaml.contains("-data") && !yaml.contains("secret-two"), yaml)
+        std.test.assert_eq("exec", login_command(user), "env PATH=/usr/bin $dir/./bin/get-token --profile a")
+        std.test.assert_eq("missing", error_of(try flatten_context(kc, "nope", file)), "context \"nope\" is not in $file")
+    }?
+} }

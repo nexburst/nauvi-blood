@@ -1,0 +1,361 @@
+/// Removing a context from the kubeconfig file it comes from: the one place nauvi changes a
+/// kubeconfig the user owns.
+///
+/// [[plan_context_removal]] says what would go (the context, and its cluster and user entries when
+/// no other context uses them) and writes nothing; [[remove_context]] does it, only while the plan is
+/// still the one the user was asked about. The entries' lines are taken out of the text, so comments
+/// and formatting stay; the result is checked against the same change of the parsed YAML, which is
+/// written instead when they differ.
+namespace contexts
+
+/// What removing a context changes in its file.
+@derive(Eq, std.Json)
+pub struct ContextRemoval {
+    /// The file the context comes from, as it is listed.
+    file: str = ""
+    /// The file written: `file`, or what it links to.
+    written: str = ""
+    /// The context's name in the file.
+    context: str
+    /// Its cluster entry, removed too because nothing else uses it; `""` when kept.
+    cluster: str
+    /// Its user entry, likewise.
+    user: str
+    /// It is the file's `current-context`, which is cleared.
+    current: bool
+    /// Other files of the default kubeconfig that define a context of the same name.
+    also_defined_in: Vec<str>
+    /// Other files of the default kubeconfig whose `current-context` names it.
+    current_in: Vec<str>
+    /// The rest of the file stays as it is, comments included.
+    keeps_formatting: bool
+    /// The SHA-256 of the file's text and of everything above.
+    fingerprint: str = ""
+}
+
+/// What the other files of the default kubeconfig say about a context.
+pub struct OtherFiles {
+    /// Cluster and user names their contexts use: those entries are kept.
+    clusters: Set<str> = Set.new()
+    users: Set<str> = Set.new()
+    also_defined_in: Vec<str> = []
+    current_in: Vec<str> = []
+}
+
+/// Reads `files` (the default kubeconfig's other files; missing ones are skipped) for what they say
+/// about `context`. One that cannot be read is an error: what it uses is not known.
+pub fn other_files(files: Vec<str>, context: str) -> OtherFiles needs { std.sys.Fs } fails { kube.Error } {
+    let out = OtherFiles {}
+    for file in files {
+        let failed = "cannot read $file, another file of your kubeconfig, to see what it uses"
+        let text = match try read_text_file(file) {
+            .Ok(t) => t.clone()
+            .Err(e) => {
+                if e.missing { continue }
+                fail kube.said("$failed: ${e.text}")
+            }
+        }
+        let doc = try { helm.read_yaml(text, true)? } catch { e => fail kube.said("$failed: ${e.message()}") }
+        for c in edit_contexts(doc) {
+            let _ = out.clusters.insert(c.1.clone())
+            let _ = out.users.insert(c.2.clone())
+            if c.0 == context && !out.also_defined_in.contains(file) { out.also_defined_in.push(file.clone()) }
+        }
+        if edit_text_of(doc, CURRENT) == .Some(context.clone()) { out.current_in.push(file.clone()) }
+    }
+    out
+}
+
+/// What removing `context` from `file` would change. Writes nothing.
+pub fn plan_context_removal(file: str, context: str, others: OtherFiles) -> ContextRemoval needs { std.sys.Fs } fails { kube.Error } {
+    let written = edit_real_file(file)?
+    let text = edit_read(written, file)?
+    edit_planned(file, written, text, context, others)?.0
+}
+
+/// Removes `context` from `file` if what it changes is still what `fingerprint` (of the plan the
+/// user was asked about) names; else nothing is written.
+pub fn remove_context(file: str, context: str, others: OtherFiles, fingerprint: str) -> ContextRemoval
+    needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    let written = edit_real_file(file)?
+    let lock = edit_lock(file)?
+    let done = try {
+        let text = edit_read(written, file)?
+        let (plan, next) = edit_planned(file, written, text, context, others)?
+        if plan.fingerprint != fingerprint { fail kube.said(edit_changed(file)) }
+        edit_replace(written, file, sha256_of(text), next)?
+        plan
+    }
+    let _ = try std.sys.Fs.remove(lock)
+    match done { .Ok(plan) => plan.clone(), .Err(e) => fail e.clone() }
+}
+
+/// The plan, with its fingerprint, and the file's new text.
+fn edit_planned(file: str, written: str, text: str, context: str, others: OtherFiles) -> (ContextRemoval, str) fails { kube.Error } {
+    let (plan, next) = try { edit_kubeconfig(text, context, others)? } catch { e => fail kube.said("cannot remove $context from $file: ${e.message()}") }
+    let out = plan.clone()
+    out.file = file.clone()
+    out.written = written.clone()
+    out.fingerprint = edit_fingerprint(out, text)
+    (out, next.clone())
+}
+
+/// The SHA-256 of `text`, in hex.
+fn sha256_of(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+/// What the user is asked about as one hash: the file's text and every field of the plan, each with
+/// its length, so no two plans read alike.
+fn edit_fingerprint(p: ContextRemoval, text: str) -> str {
+    let parts: Vec<str> = [
+        sha256_of(text), p.file.clone(), p.written.clone(), p.context.clone(), p.cluster.clone(), p.user.clone(),
+        "${p.current}", "${p.keeps_formatting}", "${p.also_defined_in.len()}",
+    ]
+    for f in p.also_defined_in { parts.push(f.clone()) }
+    parts.push("${p.current_in.len()}")
+    for f in p.current_in { parts.push(f.clone()) }
+    let all = ""
+    for x in parts { all.push("${x.len()}:$x") }
+    sha256_of(all)
+}
+
+fn edit_changed(file: str) -> str {
+    "$file (or another file of your kubeconfig) changed since you were asked about it. Nothing was removed: ask again to see what removing it changes now."
+}
+
+priv const CURRENT: str = "current-context"
+
+/// `text` parsed, with merge keys (`<<:`) applied. A `<<` that is quoted, tagged or escaped is a
+/// plain key to kubectl but not to a YAML 1.2 reader, so a file with one is refused.
+fn edit_merged(text: str) -> helm.YamlNode fails { kube.Error } {
+    let doc = helm.read_yaml(text, true)?
+    if merge_keys(doc) != plain_merge_keys(text) {
+        fail kube.said("the file has a `<<` key that is not a plain merge key (quoted, tagged or escaped), which kubectl and nauvi would read differently. Nothing was changed: edit the file by hand.")
+    }
+    try { apply_merge(doc)? } catch { e => fail kube.said("a merge key (<<) in the file is not valid: ${e.message()}") }
+}
+
+/// How many mapping keys read as `<<`, aliases expanded.
+fn merge_keys(n: helm.YamlNode) -> u64 {
+    let out: u64 = 0
+    match n {
+        .Leaf { .. } => ()
+        .List { items } => for x in items { out = out + merge_keys(x) }
+        .Map { keys, values } => {
+            for k in keys { out = out + merge_keys(k) + if k.text() == .Some("<<") { 1 } else { 0 } }
+            for v in values { out = out + merge_keys(v) }
+        }
+    }
+    out
+}
+
+/// How many plain `<<:` keys the text spells: only blanks between it and the start of a line, a `-`,
+/// `{` or `,` before it, then optional blanks and `:`.
+fn plain_merge_keys(text: str) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) == '<' && text.byte(i + 1) == '<' {
+            let before = i
+            while before > 0 && (text.byte(before - 1) == ' ' || text.byte(before - 1) == '\t') { before = before - 1 }
+            let after = i + 2
+            while after < text.len() && (text.byte(after) == ' ' || text.byte(after) == '\t') { after = after + 1 }
+            let b: u8 = if before == 0 { '\n' } else { text.byte(before - 1) }
+            if (b == '\n' || b == '\r' || b == '-' || b == '{' || b == ',') && after < text.len() && text.byte(after) == ':' { out = out + 1 }
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// `n` with every `<<` replaced by the fields it brings that are not there yet, in serde_yaml's order
+/// (the last field takes the place of the `<<`).
+fn apply_merge(n: helm.YamlNode) -> helm.YamlNode fails { kube.Error } {
+    match n {
+        .Leaf { .. } => n.clone()
+        .List { items } => {
+            let out: Vec<helm.YamlNode> = []
+            for x in items { out.push(apply_merge(x)?) }
+            .List { items: out }
+        }
+        .Map { keys, values } => {
+            let ks = keys.clone()
+            let vs = values.clone()
+            if ks.find_index({ k => k.text() == .Some("<<") }) is .Some(at) {
+                let _ = ks.swap_remove(at) ?? helm.null_leaf()
+                let brought = vs.swap_remove(at) ?? helm.null_leaf()
+                match brought {
+                    .Map { .. } => merge_fields(mut ks, mut vs, brought)
+                    .List { items } => for x in items {
+                        match x {
+                            .Map { .. } => merge_fields(mut ks, mut vs, x)
+                            .List { .. } => fail kube.said("expected a mapping for merging, but found sequence")
+                            .Leaf { .. } => fail kube.said("expected a mapping for merging, but found scalar")
+                        }
+                    }
+                    .Leaf { .. } => fail kube.said("expected a mapping or list of mappings for merging, but found scalar")
+                }
+            }
+            let out: Vec<helm.YamlNode> = []
+            for v in vs { out.push(apply_merge(v)?) }
+            .Map { keys: ks, values: out }
+        }
+    }
+}
+
+fn merge_fields(mut keys: Vec<helm.YamlNode>, mut values: Vec<helm.YamlNode>, from: helm.YamlNode) {
+    if from is .Map { keys: ks, values: vs } {
+        for i in 0..ks.len() {
+            let mine = helm.yaml_block(ks[i], true)
+            if !keys.any({ k => helm.yaml_block(k, true) == mine }) {
+                keys.push(ks[i].clone())
+                values.push(vs[i].clone())
+            }
+        }
+    }
+}
+
+/// The text under `key`, when it is text.
+fn edit_text_of(n: helm.YamlNode, key: str) -> Option<str> { n.get(key)?.text() }
+
+/// The items of the list under `key`.
+fn edit_items(n: helm.YamlNode, key: str) -> Vec<helm.YamlNode> {
+    match n.get(key) { .Some(.List { items }) => items.clone(), _ => [] }
+}
+
+/// (name, cluster, user) of each context, merge keys applied.
+fn edit_contexts(doc: helm.YamlNode) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for e in edit_items(apply_merge(doc) ?? doc, "contexts") {
+        let name = edit_text_of(e, "name") ?? continue
+        let body = e.get("context") ?? helm.null_leaf()
+        out.push((name, edit_text_of(body, "cluster") ?? "", edit_text_of(body, "user") ?? ""))
+    }
+    out
+}
+
+/// Whether list `key` has an entry named `name`.
+fn edit_has(doc: helm.YamlNode, key: str, name: str) -> bool {
+    !name.is_empty() && edit_items(doc, key).any({ e => edit_text_of(e, "name") == .Some(name.clone()) })
+}
+
+/// The plan (without its file names and fingerprint) and the file's new text.
+fn edit_kubeconfig(text: str, context: str, others: OtherFiles) -> (ContextRemoval, str) fails { kube.Error } {
+    let doc = try { edit_merged(text)? } catch { e => fail kube.said("the file is not valid YAML: ${e.message()}") }
+    let contexts = edit_contexts(doc)
+    let named: u64 = 0
+    let found = ("", "")
+    let rest: Vec<(str, str)> = []
+    for c in contexts {
+        if c.0 == context {
+            if named == 0 { found = (c.1.clone(), c.2.clone()) }
+            named = named + 1
+        } else { rest.push((c.1.clone(), c.2.clone())) }
+    }
+    if named > 1 {
+        fail kube.said("the file has $named contexts named $context; kubectl uses only the first. Remove the extra ones by hand: nauvi does not choose for you.")
+    }
+    if !doc.is_map() { fail kube.said("the file is not a kubeconfig") }
+    if named == 0 { fail kube.said("the file has no context named $context") }
+    // Removed too only if this file defines it and nothing else uses it.
+    let cluster = if edit_has(doc, "clusters", found.0) && !rest.any({ r => r.0 == found.0 }) && !others.clusters.contains(found.0) { found.0.clone() } else { "" }
+    let user = if edit_has(doc, "users", found.1) && !rest.any({ r => r.1 == found.1 }) && !others.users.contains(found.1) { found.1.clone() } else { "" }
+    let current = edit_text_of(doc, CURRENT) == .Some(context.clone())
+
+    let removals: Vec<(str, str)> = [("contexts", context.clone())]
+    if !cluster.is_empty() { removals.push(("clusters", cluster.clone())) }
+    if !user.is_empty() { removals.push(("users", user.clone())) }
+    let want = edit_without(doc, removals, current)
+    let want_text = helm.yaml_block(want, true)
+
+    let next = ""
+    let keeps = false
+    if remove_entries(text, removals, current) is .Some(t) {
+        if (try edit_merged(t)) is .Ok(d) { if helm.yaml_block(d, true) == want_text {
+            next = t.clone()
+            keeps = true
+        } }
+    }
+    if !keeps { next = edit_to_yaml(want)? }
+    // Whichever way it was written: the new text must read back as planned.
+    let after = try { edit_merged(next)? } catch { e => fail kube.said("cannot write the kubeconfig: ${e.message()}") }
+    if helm.yaml_block(after, true) != want_text || edit_contexts(after).any({ c => c.0 == context }) || edit_has(after, "clusters", cluster) || edit_has(after, "users", user) {
+        fail kube.said("cannot remove it: the file would not read back as planned. Nothing was changed.")
+    }
+    (ContextRemoval {
+        context: context.clone(), cluster, user, current, also_defined_in: others.also_defined_in.clone(),
+        current_in: others.current_in.clone(), keeps_formatting: keeps,
+    }, next)
+}
+
+/// `doc` without the entries `removals` names and with an empty `current-context` if `clear`.
+fn edit_without(doc: helm.YamlNode, removals: Vec<(str, str)>, clear: bool) -> helm.YamlNode {
+    match doc {
+        .Map { keys, values } => {
+            let out = values.clone()
+            for i in 0..keys.len() {
+                let key = keys[i].text() ?? continue
+                if clear && key == CURRENT { out[i] = helm.text_leaf("") }
+                for r in removals {
+                    if r.0 == key { if values[i] is .List { items } {
+                        let left = items.clone()
+                        left.retain({ e => edit_text_of(e, "name") != .Some(r.1.clone()) })
+                        out[i] = .List { items: left }
+                    } }
+                }
+            }
+            .Map { keys: keys.clone(), values: out }
+        }
+        _ => doc.clone()
+    }
+}
+
+/// `doc` as YAML text that YAML 1.1 (kubectl) and 1.2 readers both read as `doc`: strings only a 1.1
+/// reader takes for something else are quoted.
+fn edit_to_yaml(doc: helm.YamlNode) -> str fails { kube.Error } {
+    let out = helm.yaml_block(edit_quoted(doc), false)
+    let back = try helm.read_yaml(out, true)
+    if back is .Ok(b) { if helm.yaml_block(b, true) == helm.yaml_block(doc, true) { return out } }
+    fail kube.said("cannot write the kubeconfig: its YAML does not read back the same")
+}
+
+fn edit_quoted(n: helm.YamlNode) -> helm.YamlNode {
+    match n {
+        .Leaf { raw, text, .. } => if text && (yaml_1_1_bool(raw) || underscore_number(raw)) {
+            // Not marked as text: a key is then written as it is here.
+            .Leaf { yaml: "'$raw'", raw: raw.clone(), text: false }
+        } else { n.clone() }
+        .List { items } => .List { items: items.map({ x => edit_quoted(x) }) }
+        .Map { keys, values } => .Map { keys: keys.map({ x => edit_quoted(x) }), values: values.map({ x => edit_quoted(x) }) }
+    }
+}
+
+/// The strings YAML 1.1 reads as booleans.
+fn yaml_1_1_bool(s: str) -> bool {
+    match s {
+        "y" | "Y" | "yes" | "Yes" | "YES" | "n" | "N" | "no" | "No" | "NO" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+            | "on" | "On" | "ON" | "off" | "Off" | "OFF" => true
+        _ => false
+    }
+}
+
+/// A number YAML 1.1 reads with its underscores (`1_000`, `-1_0.5e3`), which 1.2 reads as text.
+fn underscore_number(s: str) -> bool {
+    if !s.contains("_") { return false }
+    let i: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if i >= s.len() || !std.text.is_ascii_digit(s.byte(i)) { return false }
+    let dot = false
+    while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '_' || (s.byte(i) == '.' && !dot)) {
+        if s.byte(i) == '.' { dot = true }
+        i = i + 1
+    }
+    if i == s.len() { return true }
+    if s.byte(i) != 'e' && s.byte(i) != 'E' { return false }
+    i = i + 1
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i = i + 1 }
+    if i == s.len() { return false }
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}

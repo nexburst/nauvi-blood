@@ -1,0 +1,241 @@
+/// The cluster catalog: every context of the default kubeconfig (`KUBECONFIG`, else
+/// `~/.kube/config`) and of the kubeconfig files and folders the user added, with a unique id each.
+///
+/// The default files are merged the way kubectl merges them, and their contexts keep their names as
+/// ids. Each added file stands on its own: its contexts connect with that file only. A context whose
+/// name is taken gets the id `name (file name)`, or `name (full path)`.
+namespace contexts
+
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum SourceKind {
+    /// A file of the default kubeconfig.
+    Kubeconfig
+    /// A kubeconfig file the user added.
+    File
+    /// A folder the user added: every kubeconfig file in it.
+    Folder
+    /// A kubeconfig pasted into the app, saved in its config directory.
+    Pasted
+}
+
+/// One source of contexts.
+@derive(Eq, std.Json)
+pub struct SourceInfo {
+    path: str
+    kind: SourceKind
+    /// Contexts it brought in, those of earlier sources included.
+    contexts: u32 = 0
+    /// Kubeconfig files read.
+    files: u32 = 0
+    /// Why it could not be read, `""` when it was.
+    error: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct ContextInfo {
+    /// The context's id: its name, or `name (file)` when an earlier source has one of that name.
+    name: str
+    /// The context's name in its kubeconfig file.
+    context: str
+    current: bool
+    /// The namespace the context sets.
+    @std.Json(rename: "namespace")
+    ns: Option<str>
+    cluster: str
+    user: str
+    server: str
+    /// The file that defines it.
+    file: str
+    /// The added source it came from, `""` for the default kubeconfig.
+    source: str
+    /// The command logging in runs, `""` for none.
+    login_command: str
+    /// Logging in runs a plugin or an auth provider.
+    login_plugin: bool
+    /// Logging in runs a plugin that may ask the user ([[plugin_login]]).
+    plugin_login: bool
+    /// The token and certificate files outside an added file's folder that logging in sends.
+    local_files: Vec<str>
+}
+
+/// What to connect to for a context id: its name in its kubeconfig and the file to read (`None`: the
+/// default kubeconfig).
+@derive(Eq)
+pub struct ContextTarget { id: str, context: str, kubeconfig: Option<str> }
+
+/// What the catalog is built from.
+pub struct CatalogInput {
+    /// The default kubeconfig files, merged in order.
+    default_paths: Vec<str> = []
+    /// The added files and folders, in order.
+    extra: Vec<str> = []
+    /// Where pasted kubeconfigs are saved.
+    pasted_dir: Option<str> = .None
+}
+
+/// The default kubeconfig of this process plus `extra`.
+pub fn CatalogInput.here(extra: Vec<str>, pasted_dir: Option<str>) -> CatalogInput needs { std.sys.Env } {
+    CatalogInput { default_paths: kube.default_paths(), extra: extra.clone(), pasted_dir: pasted_dir.clone() }
+}
+
+pub struct Catalog {
+    contexts: Vec<ContextInfo> = []
+    sources: Vec<SourceInfo> = []
+    /// The default kubeconfig's current context, `""` for none.
+    current_context: str = ""
+}
+
+pub fn Catalog.find(c: Catalog, id: str) -> Option<ContextInfo> { c.contexts.find({ x => x.name == id }) }
+
+/// The target of context `id` (`""`: the default kubeconfig's current one).
+pub fn Catalog.resolve(c: Catalog, id: str) -> ContextTarget fails { kube.Error } {
+    if id.is_empty() {
+        if c.current_context.is_empty() { fail kube.said("the kubeconfig has no current context") }
+        return ContextTarget { id: c.current_context.clone(), context: c.current_context.clone(), kubeconfig: .None }
+    }
+    let ctx = c.find(id) ?? fail kube.said("context `$id` is not in the kubeconfig or in any added kubeconfig file")
+    ContextTarget { id: ctx.name, context: ctx.context, kubeconfig: if ctx.source.is_empty() { .None } else { .Some(ctx.file) } }
+}
+
+/// What building the catalog has seen: the ids taken, and the files read (a file added twice does
+/// not show its contexts twice).
+priv struct CatalogSeen { ids: Set<str>, files: Set<str> }
+
+/// Builds the catalog. What cannot be read is reported in its source's `error`.
+pub fn load_catalog(input: CatalogInput) -> Catalog needs { std.sys.Fs } {
+    let catalog = Catalog {}
+    let seen = CatalogSeen { ids: Set.new(), files: Set.new() }
+    add_default_files(mut catalog, mut seen, input.default_paths)
+    for source in input.extra { catalog.sources.push(add_source(mut catalog, mut seen, source, input.pasted_dir)) }
+    catalog
+}
+
+fn add_source(mut catalog: Catalog, mut seen: CatalogSeen, source: str, pasted_dir: Option<str>) -> SourceInfo needs { std.sys.Fs } {
+    let info = SourceInfo { path: source.clone(), kind: .File }
+    let files: Vec<str> = [source.clone()]
+    if is_dir(source) {
+        info.kind = .Folder
+        files = try { folder_files(source)? } catch {
+            e => {
+                info.error = "cannot read the folder: ${kube.io_text(e)}"
+                []
+            }
+        }
+    } else if pasted_dir is .Some(dir) { if parent_dir(source) == trimmed_dir(dir) { info.kind = .Pasted } }
+    for file in files {
+        if !seen.files.insert(canonical_path(file)) { continue }
+        let kc = match try kube.Kubeconfig.read(file) {
+            .Ok(kc) => kc.clone()
+            .Err(e) => {
+                // A folder may hold other files: what is no kubeconfig is skipped.
+                if info.kind != .Folder { info.error = kube.kubeconfig_error_text(e, .None) }
+                continue
+            }
+        }
+        if info.kind == .Folder && kc.contexts.is_empty() { continue }
+        info.files = info.files + 1
+        for named in kc.contexts {
+            info.contexts = info.contexts + 1
+            let id = unique_id(mut seen.ids, named.name, file)
+            catalog.contexts.push(context_info(kc, named.name, id, file, source))
+        }
+    }
+    info
+}
+
+/// The default kubeconfig's contexts: the files merged (the first wins), each context with the first
+/// file that defines it.
+fn add_default_files(mut catalog: Catalog, mut seen: CatalogSeen, paths: Vec<str>) needs { std.sys.Fs } {
+    let merged = kube.Kubeconfig { current_context: "", contexts: [], clusters: [], users: [] }
+    let owner: Vec<(str, str)> = []
+    for path in paths {
+        let _ = seen.files.insert(canonical_path(path))
+        let info = SourceInfo { path: path.clone(), kind: .Kubeconfig }
+        if (try std.sys.Fs.stat(path)) is .Err(_) {
+            info.error = "the file does not exist"
+            catalog.sources.push(info)
+            continue
+        }
+        try {
+            let kc = kube.Kubeconfig.read(path)?
+            info.files = 1
+            info.contexts = kc.contexts.len().to_u32()
+            for c in kc.contexts { if !owner.any({ o => o.0 == c.name }) { owner.push((c.name.clone(), path.clone())) } }
+            let both = merged.clone()
+            both.merge(kc)?
+            merged = both
+        } catch { e => info.error = kube.kubeconfig_error_text(e, .None) }
+        catalog.sources.push(info)
+    }
+    catalog.current_context = merged.current_context.clone()
+    for o in owner {
+        let _ = seen.ids.insert(o.0.clone())
+        let info = context_info(merged, o.0, o.0, o.1, "")
+        info.current = o.0 == catalog.current_context
+        catalog.contexts.push(info)
+    }
+}
+
+/// The entry named `name`, with its body when it has one.
+fn named_entry(list: Vec<kube.Entry>, name: str) -> Option<kube.Entry> {
+    let e = list.find({ x => x.name == name })?
+    if e.body.is_null() { .None } else { .Some(e) }
+}
+
+/// The user entry `context` of `kc` logs in as.
+fn user_of(kc: kube.Kubeconfig, context: str) -> Option<kube.Entry> {
+    let ctx = named_entry(kc.contexts, context)?
+    named_entry(kc.users, field_text(ctx.body, "user")?)
+}
+
+fn context_info(kc: kube.Kubeconfig, name: str, id: str, file: str, source: str) -> ContextInfo needs { std.sys.Fs } {
+    let ctx = named_entry(kc.contexts, name)
+    let body: std.json.Value = match ctx { .Some(c) => c.body.clone(), .None => .Null }
+    let cluster = kube.text_at(body, "cluster")
+    let user = kube.text_at(body, "user")
+    let info = ContextInfo {
+        name: id.clone(), context: name.clone(), current: false, ns: field_text(body, "namespace"), cluster, user,
+        server: match named_entry(kc.clusters, cluster) { .Some(c) => kube.text_at(c.body, "server"), .None => "" },
+        file: file.clone(), source: source.clone(), login_command: "", login_plugin: false, plugin_login: false, local_files: [],
+    }
+    if named_entry(kc.users, info.user) is .Some(auth) {
+        info.login_command = login_command(auth.body)
+        info.login_plugin = auth.body.get_view("exec").is_some() || auth.body.get_view("auth-provider").is_some()
+        info.plugin_login = plugin_login(auth.body)
+        if !source.is_empty() { info.local_files = local_files_outside(auth, parent_dir(file)) }
+    }
+    info
+}
+
+/// A unique id for context `name` of `file`: the name if it is free, else `name (file name)`, else
+/// `name (full path)`, else numbered.
+pub fn unique_id(mut used: Set<str>, name: str, file: str) -> str {
+    let candidates: Vec<str> = [name.clone()]
+    let file_name = std.path.file_name(file) ?? ""
+    if !file_name.is_empty() { candidates.push("$name ($file_name)") }
+    candidates.push("$name ($file)")
+    for c in candidates { if used.insert(c.clone()) { return c.clone() } }
+    let n: u64 = 2
+    while !used.insert("$name ($file) #$n") { n = n + 1 }
+    "$name ($file) #$n"
+}
+
+/// The contexts of the default kubeconfig, and which one is current.
+pub fn list_contexts() -> Vec<ContextInfo> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let catalog = load_catalog(CatalogInput.here([], .None))
+    if catalog.contexts.is_empty() {
+        // No kubeconfig at all is an error.
+        let _ = try { kube.Kubeconfig.read_default()? } catch {
+            e => fail kube.said(kube.kubeconfig_read_message(e, std.sys.Env.var("KUBECONFIG"), std.sys.Env.var("HOME")))
+        }
+    }
+    catalog.contexts
+}
+
+/// The contexts of the app's catalog built from `files`, for [[shell.mode_for_cli]] and
+/// [[shell.mode_for_mcp]].
+pub fn catalog_entries(files: shell.CatalogFiles) -> Vec<shell.CatalogEntry> needs { std.sys.Fs } {
+    let c = load_catalog(CatalogInput { default_paths: files.default_paths.clone(), extra: files.extra.clone(), pasted_dir: .Some(files.pasted_dir.clone()) })
+    c.contexts.map({ x => shell.CatalogEntry { context: x.context.clone(), file: x.file.clone() } })
+}
