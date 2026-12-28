@@ -49,7 +49,7 @@ pub fn button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: st
     let p = paint(t, spec.kind)
     if spec.wide && spec.kind is .Plain { p.ink = t.text }
     // Faded as one thing, not its text over its fill.
-    if spec.disabled { p = Paint { bg: if p.bg is .Some(b) { .Some(mix(b, 0.45, t.bg_raised)) } else { .None }, border: if p.bg is .Some(_) { mix(p.border, 0.45, t.bg_raised) } else { ui.Color { a: p.border.a * 0.45, ..p.border } }, ink: if p.bg is .Some(_) { mix(p.ink, 0.45, t.bg_raised) } else { ui.Color { a: 0.45, ..p.ink } }, ..p } }
+    if spec.disabled { p = Paint { bg: if p.bg is .Some(b) { .Some(mix(b, 0.45, t.bg_raised)) } else { .None }, border: if p.border.a == 0.0 { p.border } else { mix(p.border, 0.45, t.bg_raised) }, ink: mix(p.ink, 0.45, t.bg_raised), ..p } }
     let filled = spec.kind is .Primary | .DangerFill
     let st = ui.Style {
         bg: p.bg

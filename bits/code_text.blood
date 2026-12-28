@@ -68,11 +68,16 @@ fn wrap_pieces(list: Vec<Piece>, widths: Vec<f32>, gap: f32, w: f32) -> Vec<(u64
 /// `message` with its marked names as code, wrapped at `w` points, lines `line_h` high.
 pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool) { code_text_link(mut v, key, message, w, size, color, line_h, centre, "", { _v => () }) }
 
+/// The same with the names as large as the text.
+pub fn code_text_even<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32) { code_lines(mut v, key, message, w, size, size, color, line_h, false, "", { _v => () }) }
+
 /// The same with a link right after the text, which `link` draws ([[inline_link]]); `label` is its text, `""`: there is none.
-pub fn code_text_link<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool, label: str, link: (mut ui.View<Msg>) -> ()) {
+pub fn code_text_link<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool, label: str, link: (mut ui.View<Msg>) -> ()) { code_lines(mut v, key, message, w, size, size * 0.92, color, line_h, centre, label, link) }
+
+fn code_lines<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, code_size: f32, color: ui.Color, line_h: f32, centre: bool, label: str, link: (mut ui.View<Msg>) -> ()) {
     let list = pieces(code_spans(message))
     let plain = ui.Font.sized(size, look.REGULAR)
-    let code = ui.Font.sized(size * 0.92, look.MONO)
+    let code = ui.Font.sized(code_size, look.MONO)
     let widths: Vec<f32> = []
     for p in list { widths.push(v.measure_text(p.text, if p.code { code } else { plain })) }
     let gap = v.measure_text("a b", plain) - v.measure_text("ab", plain)
