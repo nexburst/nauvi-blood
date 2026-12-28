@@ -1,0 +1,210 @@
+/// Port-forwarding Pods, Services and workloads to localhost: a local listener that, for each
+/// connection, picks a backend pod that is ready right now and forwards to it. A Service or workload
+/// forward follows its pods: when the pod serving it goes away, the next connection goes to another
+/// one. Nothing connects to the pod's port before a local client does (#374).
+namespace shell
+
+/// Live state of a forward.
+@derive(Eq, std.Json, std.Show)
+pub struct ForwardStatus {
+    /// The pod the last connection went to (at first the one it would go to).
+    pod: str = ""
+    /// Connections open right now.
+    connections: u32 = 0
+    /// Connections served since the start.
+    total_connections: u64 = 0
+    /// What went wrong last, in plain words; empty once a later connection got an answer.
+    last_error: str = ""
+}
+
+/// A started forward, to look at. [[ForwardServer.run]] serves it.
+pub struct PortForward {
+    target: ForwardTarget
+    remote: RemotePort
+    /// The remote port number (the Service port, or the pod port).
+    remote_port: u16
+    local_port: u16
+    priv status: Shared<Mutex<ForwardStatus>>
+}
+
+/// Another handle of the same forward.
+pub fn PortForward.share(f: PortForward) -> PortForward {
+    PortForward { target: f.target.clone(), remote: f.remote.clone(), remote_port: f.remote_port, local_port: f.local_port, status: Shared.share(f.status) }
+}
+
+pub fn PortForward.release(move f: PortForward) {
+    let PortForward { status, .. } = f
+    Shared.release_mutex(status)
+}
+
+/// `http://127.0.0.1:<port>`.
+pub fn PortForward.url(f: PortForward) -> str { "http://127.0.0.1:${f.local_port}" }
+
+pub fn PortForward.status(f: PortForward) -> ForwardStatus { Shared.with_mutex(f.status) { s => s.clone() } }
+
+/// The serving side of a forward: [[ForwardServer.run]] or [[ForwardServer.close]] it.
+pub struct ForwardServer { priv state: Forwarding, priv resolver: Resolver }
+
+/// Resolves the target, checks that RBAC allows port-forwarding and binds the local port. Fails with
+/// a plain message when the target or port does not exist, no pod is ready, port-forwarding is not
+/// allowed, or the local port is taken. Connections wait until the server runs.
+pub fn start_forward(mut c: kube.Client, target: ForwardTarget, remote: RemotePort, local: LocalPort) -> (PortForward, ForwardServer)
+    needs { kube.Online } fails { kube.Error } {
+    start_forward_with(mut c, target, remote, local, Multiplex.from_env(), 10_000)?
+}
+
+/// [[start_forward]] with the given way of reaching the pods, and how long one upgrade may take.
+fn start_forward_with(mut c: kube.Client, target: ForwardTarget, remote: RemotePort, local: LocalPort, mode: Multiplex, limit_ms: u64)
+    -> (PortForward, ForwardServer) needs { kube.Online } fails { kube.Error } {
+    let resolver = try { Resolver.new(mut c, target, remote)? } catch { e => fail kube.said(res.describe_error(e)) }
+    let (ns, what) = (target.r#namespace.clone(), target.words())
+    let backends = try { resolver.backends(mut c, ns)? } catch { e => fail with_context(what, e) }
+    if backends.is_empty() { fail kube.said("no ready pod backs $what") }
+    let remote_port = resolver.remote_number() ?? backends[0].port
+    let listener = bind_local(local, remote_port)?
+    let bound = try {
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        let how = std.sys.Interest.of(.Readable).with(.Edge)
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, how)?
+        (port, poll)
+    }
+    let (local_port, poll) = match move bound {
+        .Ok(b) => b
+        .Err(e) => {
+            std.sys.Net.close_quiet(listener)
+            fail kube.said(kube.io_text(e))
+        }
+    }
+    // Fail now instead of on the first connection, without connecting to the pod. A check that
+    // cannot be made counts as allowed.
+    if !res.can_i(mut c, "create", "", "pods", "portforward", .Some(ns.clone())) {
+        std.sys.Net.close_quiet(listener)
+        let _ = try std.sys.Poll.close(mut poll)
+        fail kube.said("not allowed to port-forward to pods in namespace $ns (needs create pods/portforward)")
+    }
+    let status = Shared.new_mutex(ForwardStatus { pod: backends[0].pod.clone() })
+    let state = Forwarding {
+        poll, listener, ringing: true, client: c.twin(), idle: [], jobs: [], ns, what, cache: Backends {}, listings: [], locals: [], links: [], tunnels: []
+        openings: [], per_connection: mode == .Off, plain: mode == .PlainSpdy, warm: Warm {}, next_id: 0, status: Shared.share(status), limit_ms
+    }
+    (PortForward { target: target.clone(), remote: remote.clone(), remote_port, local_port, status }, ForwardServer { state, resolver })
+}
+
+/// Binds `127.0.0.1` on the requested port, or a random one.
+fn bind_local(local: LocalPort, remote: u16) -> std.os.Fd needs { std.sys.Net } fails { kube.Error } {
+    let port = local.preferred(remote) ?? 0
+    let e = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1024 })) { .Ok(fd) => return fd, .Err(e) => e }
+    // Only the automatic choice falls back to a random port.
+    if local == .Auto && port != 0 { return bind_local(.Random, remote)? }
+    fail kube.said(if port == 0 { kube.io_text(e) } else { bind_error(port, e) })
+}
+
+priv fn bind_error(port: u16, e: std.sys.IoError) -> str {
+    match e.kind {
+        // EADDRINUSE on macOS, Linux and Windows.
+        .Exists | .Other { code: 48 } | .Other { code: 98 } | .Other { code: 10048 } => "local port $port is already in use: pick another one, or leave it empty for a free one"
+        .Denied | .NotPermitted => "not allowed to listen on local port $port: ports below 1024 need extra privileges"
+        _ => "cannot listen on local port $port: ${kube.io_text(e)}"
+    }
+}
+
+/// Closes the listener of a forward that is not run.
+pub fn ForwardServer.close(move s: ForwardServer) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    let ForwardServer { state, .. } = s
+    state.close()
+}
+
+/// Serves until the task's scope is cancelled, then closes the listener and every connection.
+pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.Tasks } {
+    let ForwardServer { state: f, resolver } = s
+    let waker = match move (try f.poll.waker(std.sys.Token { raw: WAKER_TOKEN })) {
+        .Ok(w) => w
+        .Err(_) => {
+            f.close()
+            return
+        }
+    }
+    let news = std.sync.Channel.unbounded<Done>()
+    let work = std.sync.Channel.unbounded<Work>()
+    let (path, ns, limit_ms) = (resolver.list_path(f.ns), f.ns.clone(), f.limit_ms)
+    f.jobs.push(.Watch)
+    provide { std.sys.Env.Snapshot } { scope {
+        let token = std.tasks.scope_token()
+        let tasks: Vec<Running> = []
+        let count: u64 = 0
+        let events: Vec<std.sys.PollEvent> = []
+        while !std.tasks.scope_cancelled() {
+            while news.try_recv() is .Ok(d) {
+                let Done { task, client, found } = d
+                if move client is .Some(c) { f.give_back(c) }
+                f.done(found)
+                if tasks.find_index({ t => t.task == task }) is .Some(i) { match move (try tasks.swap_remove(i)) { .Ok(t) => t.join(), .Err(_) => () } }
+            }
+            if !f.accept() { break }
+            let more = f.pass()
+            while f.jobs.try_pop() is .Some(job) {
+                count = count + 1
+                match move work.send(Work { task: count, client: f.lend(), job }) {
+                    .Ok(_) => ()
+                    .Err(.Closed { item }) | .Err(.Full { item }) => item.close()
+                }
+                tasks.push(Running { task: count, job: fork {
+                    match move work.try_recv() {
+                        .Ok(w) => {
+                            let Work { task, client: c, job } = w
+                            if job is .Watch { watch_backends(mut c, path, { change => tell(news, waker, Done { task: 0, client: .None, found: .Seen { change } }) }) }
+                            let found = job.run(mut c, resolver, ns, limit_ms)
+                            tell(news, waker, Done { task, client: .Some(c), found })
+                        }
+                        .Err(_) => ()
+                    }
+                } })
+            }
+            let at = f.next_at()
+            let now = std.sys.Clock.now()
+            let left: Option<u64> = if more { .Some(0) } else if at == 0 { .None } else { .Some(if at > now { at - now } else { 0 }) }
+            if (try std.sys.Poll.wait(mut f.poll, mut events, left)) is .Err(_) { break }
+            for e in events { f.event(e) }
+        }
+        token.cancel()
+        for t in move tasks { t.join() }
+    } }
+    work.close_drain({ move w => w.close() })
+    news.close_drain({ move d => d.close() })
+    waker.release()
+    f.close()
+}
+
+priv linear struct Running { task: u64, job: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn Running.join(move r: Running) needs { std.tasks.Tasks } {
+    let Running { job, .. } = r
+    job.join_ok()
+}
+
+/// A job, and the client to do it with.
+priv struct Work { task: u64, client: kube.Client, job: Job }
+
+priv fn Work.close(move w: Work) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Work { client, .. } = w
+    client.close()
+}
+
+priv fn tell(news: std.sync.Channel<Done>, wake: std.sys.Waker, move d: Done) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    match move news.send(d) {
+        .Ok(_) => wake.wake()
+        .Err(.Closed { item }) | .Err(.Full { item }) => item.close()
+    }
+}
+
+priv fn Done.close(move d: Done) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Done { client, found, .. } = d
+    if move client is .Some(c) { c.close() }
+    match move found {
+        .Session { opened, .. } => match move opened { .Ready { socket, .. } => socket.close(), .TimedOut | .Refused => () }
+        .Tunnel { socket, .. } => match move socket { .Ok(s) => s.close(), .Err(_) => () }
+        .List { .. } | .Warmed | .Seen { .. } => ()
+    }
+}

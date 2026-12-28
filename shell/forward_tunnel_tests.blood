@@ -1,0 +1,63 @@
+namespace shell
+
+/// Runs a tunnel for port 8080 until it is over; what came in.
+fn tunnel_events(mut c: kube.Client, act: (mut Tunnel) -> ()) -> str needs { kube.Online } {
+    let out: Vec<Inbound> = []
+    match move (try open_tunnel(mut c, "n", "p", 8080)) {
+        .Err(e) => return e.message()
+        .Ok(socket) => {
+            let t = Tunnel.new(socket, 7, 8080)
+            act(mut t)
+            while !t.over {
+                t.receive(mut out)
+                if !t.readable && !t.over { let _ = try t.socket.wait(kube.deadline_in(5000)) }
+                t.wake()
+            }
+            let Tunnel { socket, .. } = t
+            socket.close()
+        }
+    }
+    let shown: Vec<str> = []
+    for m in out { shown.push(match m { .Data { conn, bytes } => "Data $conn ${std.text.from_utf8_lossy(bytes.view_of())}", _ => plain_words("$m") }) }
+    std.text.join(shown, "; ")
+}
+
+@timeout(ms: 30000)
+test "port-forward tunnel: data goes both ways, the error comes through, it pings and closes" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let got = ""
+    let seen = session_with(V4, { fd, mut rx =>
+        for c in [0u8, 1] { send_frame(fd, [c], [0x90, 0x1f]) }
+        let said = sent_by(fd, mut rx, 3)
+        send_frame(fd, [0], b"pong")
+        send_frame(fd, [1], b"an error")
+        said
+    }) { mut c =>
+        got = tunnel_events(mut c) { mut t =>
+            let _ = try {
+                t.send(b"ping", false)?
+                t.ping_at = 1
+                t.tick()?
+                t.send([], true)?
+                // After its end nothing more is sent.
+                t.send(b"late", false)?
+                let _ = t.socket.flush()?
+            }
+        }
+    }?
+    std.test.assert_eq("came", got, "Data 7 pong; Error { conn: 7, text: Some { value: an error } }; Over { conn: 7 }; Error { conn: 7, text: None }")
+    assert seen.starts_with("GET /api/v1/namespaces/n/pods/p/portforward?&ports=8080 HTTP/1.1")
+    std.test.assert_eq("sent $seen", (seen.contains("\n2 0070696e67;9 "), seen.ends_with(";8 ;")), (true, true))
+} }
+
+@timeout(ms: 30000)
+test "port-forward tunnel: a wrong first frame ends it" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for (channel, port) in [(0u8, 0x91u8), (2, 0x90)] {
+        let got = ""
+        let _ = session_with(V4, { fd, mut _ =>
+            send_frame(fd, [channel], [port, 0x1f])
+            send_frame(fd, [channel], b"data")
+            ""
+        }) { mut c => got = tunnel_events(mut c, { mut _ => () }) }?
+        std.test.assert_eq("events", got, "Over { conn: 7 }; Error { conn: 7, text: None }")
+    }
+} }

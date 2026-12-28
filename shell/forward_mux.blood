@@ -1,0 +1,69 @@
+/// How a forward reaches its pods: one SPDY session per pod with a stream pair per local connection
+/// (#399), or one upgrade per connection.
+///
+/// A session is opened on the first local connection to a pod, as kubectl does: first a WebSocket
+/// upgrade with the subprotocol `SPDY/3.1+portforward.k8s.io` (Kubernetes 1.31+), then a plain
+/// `Upgrade: SPDY/3.1`. When neither works but a `v4.channel.k8s.io` upgrade does, the forward uses
+/// one of those per connection from then on. An upgrade that hangs fails its connection with a plain
+/// error and leaves no session behind, so the next connection upgrades again (#422).
+namespace shell
+
+/// How a forward reaches its pods: an internal switch, for tests and for a cluster where
+/// multiplexing misbehaves.
+@derive(Eq, Copy, std.Show)
+pub enum Multiplex {
+    /// A session per pod, WebSocket-tunnelled SPDY first.
+    Auto
+    /// A session per pod, plain SPDY first.
+    PlainSpdy
+    /// One upgrade per connection.
+    Off
+}
+
+/// From `NAUVI_PORT_FORWARD_MULTIPLEX`: `0`, `false` or `off` turn it off, `spdy` tries plain SPDY
+/// first.
+fn Multiplex.from_env() -> Multiplex needs { std.sys.Env } {
+    match std.text.ascii_lower_str(env_or_empty("NAUVI_PORT_FORWARD_MULTIPLEX").trim()) {
+        "0" | "false" | "off" => .Off
+        "spdy" => .PlainSpdy
+        _ => .Auto
+    }
+}
+
+/// The WebSocket subprotocol of tunnelled SPDY port-forwarding.
+priv const WS_PROTOCOL: str = "SPDY/3.1+portforward.k8s.io"
+priv const SPDY_PROTOCOL: str = "portforward.k8s.io"
+
+/// What came of trying to open a session.
+enum Opened {
+    /// `plain`: without a WebSocket around SPDY.
+    Ready { socket: kube.Socket, plain: bool }
+    /// An upgrade hung. The other kind would most likely hang too, so it was not tried.
+    TimedOut
+    /// Multiplexing does not work here.
+    Refused
+}
+
+/// Opens the connection of a session to `pod`, each upgrade within `limit_ms`.
+fn open_session(mut c: kube.Client, ns: str, pod: str, plain_first: bool, limit_ms: u64) -> Opened needs { kube.Online } {
+    let path = "${pod_path(ns, pod)}/portforward"
+    for plain in [plain_first, !plain_first] {
+        c.give_up_at = kube.deadline_in(limit_ms)
+        let opened = if plain { try upgrade_plain(mut c, path) } else { try { Option.Some(c.open_socket(path, [WS_PROTOCOL])?) } }
+        match move opened {
+            .Ok(.Some(socket)) => return .Ready { socket, plain }
+            .Ok(.None) => ()
+            .Err(_) => if std.sys.Clock.now() >= c.give_up_at { return .TimedOut }
+        }
+    }
+    .Refused
+}
+
+priv fn upgrade_plain(mut c: kube.Client, path: str) -> Option<kube.Socket> needs { kube.Online } fails { kube.Error } {
+    let r = kube.Request { method: "POST", path: path.clone(), headers: [
+        kube.Header { name: "connection", value: "Upgrade" }
+        kube.Header { name: "upgrade", value: "SPDY/3.1" }
+        kube.Header { name: "x-stream-protocol-version", value: SPDY_PROTOCOL.clone() }
+    ] }
+    try { c.open_stream(r, "x-stream-protocol-version", SPDY_PROTOCOL)? } catch { e => fail kube.Error.Net { error: e } }
+}

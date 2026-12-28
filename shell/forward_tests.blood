@@ -1,0 +1,276 @@
+/// Whole forwards to a small API server. What it does with a port-forward depends on the pod's name.
+namespace shell
+
+/// The upgrades asked for so far, as `<pod> <protocol>`.
+struct Asked { log: Shared<Mutex<Vec<str>>> }
+
+fn Asked.share(a: Asked) -> Asked { Asked { log: Shared.share(a.log) } }
+
+fn Asked.release(move a: Asked) {
+    let Asked { log } = a
+    Shared.release_mutex(log)
+}
+
+fn Asked.text(a: Asked) -> str { Shared.with_mutex(a.log) { l => std.text.join(l, ", ") } }
+
+fn Asked.count(a: Asked, what: str) -> u64 { Shared.with_mutex(a.log) { l => l.count({ x => x == what }) } }
+
+priv linear struct Serving { task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Serves until a client sends `STOP`.
+fn fake_api(listener: std.os.Fd, asked: Asked) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let fds = std.sync.Channel.unbounded<std.os.Fd>()
+    let tasks: Vec<Serving> = []
+    scope {
+        while asked.count("stop") == 0 {
+            match move (try std.sys.Net.accept(listener)) {
+                .Err(_) => break
+                .Ok(fd) => {
+                    match move fds.send(fd) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Net.close_quiet(item) }
+                    tasks.push(Serving { task: fork {
+                        if move fds.try_recv() is .Ok(fd) {
+                            if !serve(fd, asked) { Shared.with_mutex(asked.log) { mut l => l.push("stop") } }
+                            std.sys.Net.close_quiet(fd)
+                        }
+                    } })
+                }
+            }
+        }
+        for t in move tasks {
+            let Serving { task } = t
+            task.join_ok()
+        }
+    }
+    fds.close_drain({ move fd => std.sys.Net.close_quiet(fd) })
+}
+
+fn nth(text: str, sep: str, at: u64) -> str {
+    let parts = std.text.split(text, sep)
+    if at < parts.len() { parts[at].clone() } else { "" }
+}
+
+/// Answers the requests of one connection; false for `STOP`.
+fn serve(fd: std.os.Fd, asked: Asked) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    while true {
+        let head = read_request(fd, mut rx)
+        if head.is_empty() { return true }
+        if head.starts_with("STOP") { return false }
+        let path = nth(head, " ", 1)
+        let name = nth(nth(path, "?", 0), "/", 6)
+        if path.contains("/portforward") {
+            port_forward(fd, mut rx, head, name, asked)
+            return true
+        }
+        if path.contains("watch=true") {
+            if path.contains("reborn") {
+                while asked.count("reborn SPDY/3.1+portforward.k8s.io") == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+                let event = "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"resourceVersion\":\"2\"}}}\n"
+                send_text(fd, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n${std.enc.hex_str([event.len().to_u8()])}\r\n$event\r\n")
+            }
+            let _ = at_least(fd, mut rx, 1)
+            return true
+        }
+        let uid = if asked.count("reborn SPDY/3.1+portforward.k8s.io") == 0 { "u1" } else { "u2" }
+        answer(fd, 200, if path.contains("selfsubjectaccessreviews") { "{\"status\":{\"allowed\":true}}" }
+            else if path.contains("/services/") { "{\"spec\":{\"ports\":[{\"port\":80,\"targetPort\":8080}]}}" }
+            else if path.contains("/endpointslices") {
+                "{\"items\":[{\"ports\":[{\"port\":8080}],\"endpoints\":[{\"targetRef\":{\"kind\":\"Pod\",\"name\":\"a-stuck\"}},{\"targetRef\":{\"kind\":\"Pod\",\"name\":\"b\"}}]}]}"
+            } else { "{\"metadata\":{\"name\":\"$name\",\"uid\":\"$uid\",\"resourceVersion\":\"1\"}}" })
+    }
+    true
+}
+
+fn port_forward(fd: std.os.Fd, mut rx: std.bytes.Bytes, head: str, pod: str, asked: Asked) needs { std.sys.Net } {
+    let protocol = ""
+    for l in std.text.lines(head) {
+        for h in ["sec-websocket-protocol: ", "x-stream-protocol-version: "] { if l.starts_with(h) { protocol = l[h.len()..l.len()].clone() } }
+    }
+    let first = Shared.with_mutex(asked.log) { mut l =>
+        l.push("$pod $protocol")
+        l.count({ x => x.starts_with("$pod ") }) == 1
+    }
+    if pod == "a-stuck" || pod == "late" && first {
+        let _ = at_least(fd, mut rx, 1 << 20)
+        return
+    }
+    if protocol == "v4.channel.k8s.io" {
+        upgrade(fd, head, protocol)
+        for c in [0u8, 1] { send_frame(fd, [c], [0x90, 0x1f]) }
+        while read_frame(fd, mut rx) is .Some(f) { if f.0 == 2 { send_frame(fd, [], f.1.view_of()) } else { return } }
+        return
+    }
+    let plain = protocol == "portforward.k8s.io"
+    if pod == "v4" || pod == "plain" && !plain { return answer(fd, 400, "no") }
+    if plain { send_text(fd, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: SPDY/3.1\r\nx-stream-protocol-version: $protocol\r\n\r\n") } else { upgrade(fd, head, protocol) }
+    let spdy = std.bytes.Bytes.new()
+    while true {
+        if plain {
+            if rx.is_empty() && !at_least(fd, mut rx, 1) { return }
+            spdy.push_bytes(rx.view_of())
+            rx.clear()
+        } else {
+            match read_frame(fd, mut rx) {
+                .Some((2, bytes)) => spdy.push_bytes(bytes.view_of())
+                _ => return
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        while (try frame_of(spdy.view_of())) is .Ok(.Some(f)) {
+            // The data streams.
+            if spdy.byte(0) == 0x80 && spdy.byte(3) == 1 && be32(spdy.view_range(8, 12)) % 4 == 3 {
+                let id = be32(spdy.view_range(8, 12))
+                reply_to(mut out, id - 2)
+                reply_to(mut out, id)
+                if pod == "refuse" {
+                    put_data(mut out, id - 2, b"connection refused", true)
+                    put_data(mut out, id, [], true)
+                }
+            }
+            if f.0 is .Data { stream, fin, data } && stream % 4 == 3 && pod != "refuse" {
+                put_data(mut out, stream, data.view_of(), fin)
+                if fin { put_data(mut out, stream - 2, [], true) }
+            }
+            spdy.consume(f.1)
+        }
+        if plain { let _ = try std.sys.Net.send(fd, out.view_of()) } else if !out.is_empty() { send_frame(fd, [], out.view_of()) }
+    }
+}
+
+/// What a client of the forward gets back for `text`.
+fn echo(port: u16, text: str) -> str needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Err(_) => "no connection"
+        .Ok(fd) => {
+            send_text(fd, text)
+            let _ = try std.sys.Net.shutdown_write(fd)
+            let rx = std.bytes.Bytes.new()
+            while (std.sys.Net.recv(fd, mut rx) ?? 0) > 0 { }
+            std.sys.Net.close_quiet(fd)
+            std.text.from_utf8_lossy(rx.view_of())
+        }
+    }
+}
+
+/// Forwards to `target` and lets `use_it` play with the local port.
+@inline
+fn forwarding(target: str, mode: Multiplex, use_it: (PortForward, Asked) -> ()) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, api) = listen_here()?
+    let asked = Asked { log: Shared.new_mutex([]) }
+    let problem = ""
+    provide { std.sys.Env.Snapshot } { scope {
+        let server = fork { fake_api(listener, asked) }
+        let c = local_client(api)
+        match move (try { start_forward_with(mut c, ForwardTarget.parse(target, "ns")?, .Number { port: if target.starts_with("svc/") { 80 } else { 8080 } }, .Random, mode, 700)? }) {
+            .Err(e) => problem = e.message()
+            .Ok((f, serving)) => {
+                let way = std.sync.Channel.unbounded<ForwardServer>()
+                match move way.send(serving) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => item.close() }
+                scope {
+                    let stop = std.tasks.scope_token()
+                    let run = fork { if move way.try_recv() is .Ok(s) { s.run() } }
+                    use_it(f, asked)
+                    stop.cancel()
+                    run.join_ok()
+                }
+                way.close_drain({ move s => s.close() })
+                f.release()
+            }
+        }
+        c.close()
+        let _ = echo(api, "STOP\r\n\r\n")
+        // Wakes the accept.
+        if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(api), .None)) is .Ok(fd) { std.sys.Net.close_quiet(fd) }
+        server.join_ok()
+    } }
+    asked.release()
+    std.sys.Net.close_quiet(listener)
+    problem
+}
+
+const WS: str = "SPDY/3.1+portforward.k8s.io"
+const PLAIN: str = "portforward.k8s.io"
+const V4: str = "v4.channel.k8s.io"
+
+@timeout(ms: 30000)
+test "port-forward: connections share one session per pod, by what the server speaks" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for (pod, mode, want) in [
+        ("ok", Multiplex.Auto, "ok $WS"), ("ok", .PlainSpdy, "ok $PLAIN"), ("plain", .Auto, "plain $WS, plain $PLAIN")
+        // Neither works: an upgrade per connection from then on.
+        ("v4", .Auto, "v4 $WS, v4 $PLAIN, v4 $V4, v4 $V4"), ("ok", .Off, "ok $V4, ok $V4")
+    ] {
+        let label = "$pod $mode"
+        let (first, second, upgrades, status) = ("", "", "", ForwardStatus {})
+        let problem = forwarding(pod, mode) { f, asked =>
+            first = echo(f.local_port, "one")
+            second = echo(f.local_port, "two")
+            std.sys.Clock.sleep(std.time.millis(400))
+            upgrades = asked.text()
+            status = f.status()
+        }?
+        std.test.assert_eq("$label problem", problem, "")
+        // A v4 upgrade cannot carry the end of one side only: what comes after it may be lost.
+        if !want.contains(V4) {
+            std.test.assert_eq("$label first", first, "one")
+            std.test.assert_eq("$label second", second, "two")
+        }
+        std.test.assert_eq("$label upgrades", upgrades, want)
+        std.test.assert_eq("$label status $status", status, ForwardStatus { pod: pod.clone(), connections: 0, total_connections: 2, last_error: "" })
+    }
+} }
+
+@timeout(ms: 30000)
+test "port-forward: the pod's error message, and a new session after it" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (upgrades, status) = ("", ForwardStatus {})
+    let _ = forwarding("refuse", .Auto) { f, asked =>
+        for _ in 0..2u64 {
+            let _ = echo(f.local_port, "x")
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        upgrades = asked.text()
+        status = f.status()
+    }?
+    std.test.assert_eq("error", status.last_error, "pod refuse port 8080: connection refused")
+    std.test.assert_eq("upgrades", upgrades, "refuse $WS, refuse $WS")
+} }
+
+@timeout(ms: 30000)
+test "port-forward: an upgrade that hangs" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for (mode, protocol) in [(Multiplex.Auto, WS), (.Off, V4)] {
+        let (first, error, second, upgrades) = ("", "", "", "")
+        let _ = forwarding("late", mode) { f, asked =>
+            first = echo(f.local_port, "x")
+            error = f.status().last_error
+            second = echo(f.local_port, "y")
+            upgrades = asked.text()
+        }?
+        std.test.assert_eq("first", first, "")
+        std.test.assert_eq("error", error, "pod late: the port-forward upgrade got no answer within 0 s")
+        // The next connection upgrades again.
+        if mode == .Auto { std.test.assert_eq("second", second, "y") }
+        std.test.assert_eq("upgrades", upgrades, "late $protocol, late $protocol")
+    }
+    // A Service has another pod, which then stays the current one.
+    let (first, second, pod, upgrades) = ("", "", "", "")
+    let problem = forwarding("svc/web", .Auto) { f, asked =>
+        first = echo(f.local_port, "x")
+        second = echo(f.local_port, "y")
+        pod = f.status().pod
+        upgrades = asked.text()
+    }?
+    std.test.assert_eq("answers", "$problem $first $second $pod", " x y b")
+    std.test.assert_eq("tried", upgrades, "a-stuck $WS, b $WS")
+} }
+
+@timeout(ms: 30000)
+test "port-forward: a pod that came back under its name gets a session of its own" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (all, upgrades) = ("", "")
+    let _ = forwarding("reborn", .Auto) { f, asked =>
+        all = echo(f.local_port, "1")
+        std.sys.Clock.sleep(std.time.millis(300))
+        all = "$all${echo(f.local_port, "2")}${echo(f.local_port, "3")}"
+        upgrades = asked.text()
+    }?
+    std.test.assert_eq("answers", all, "123")
+    std.test.assert_eq("upgrades", upgrades, "reborn $WS, reborn $WS")
+} }

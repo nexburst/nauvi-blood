@@ -1,0 +1,42 @@
+/// One API-server connection kept ready for the next tunnel (#374). A tunnel is an HTTP upgrade, and
+/// a kept-alive connection saves it the TCP and TLS handshakes. So while a forward is in use, a cheap
+/// `GET /version` after each tunnel, and now and then, leaves such a connection behind. This reaches
+/// the API server only: the kubelet dials the pod's port as soon as an upgrade completes, so no
+/// tunnel is ever opened ahead of time.
+namespace shell
+
+/// How often the idle connection is used, well within the API server's idle timeout.
+priv const REFRESH_NS: u64 = 30_000_000_000
+
+struct Warm {
+    /// The last local connection; 0 for none yet.
+    priv used_at: u64 = 0
+    priv asked_at: u64 = 0
+    /// A connection was used since the last request.
+    priv wanted: bool = false
+    priv busy: bool = false
+}
+
+/// A tunnel just took (or opened) a connection: another one is wanted.
+fn Warm.used(mut w: Warm, now: u64) {
+    w.used_at = now
+    w.wanted = true
+}
+
+/// Whether to send a request now. Then tell [[Warm.done]] when it is over.
+fn Warm.due(mut w: Warm, now: u64) -> bool {
+    if w.busy || !w.in_use(now) || (!w.wanted && now < w.asked_at + REFRESH_NS) { return false }
+    w.wanted = false
+    w.busy = true
+    true
+}
+
+fn Warm.done(mut w: Warm, now: u64) {
+    w.busy = false
+    w.asked_at = now
+}
+
+priv fn Warm.in_use(w: Warm, now: u64) -> bool { w.used_at != 0 && now < w.used_at + IN_USE_MS * 1_000_000 }
+
+/// When to ask [[Warm.due]] again; 0 for not by itself.
+fn Warm.next_at(w: Warm, now: u64) -> u64 { if w.busy || !w.in_use(now) { 0 } else { w.asked_at + REFRESH_NS } }

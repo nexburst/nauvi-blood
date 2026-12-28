@@ -1,0 +1,120 @@
+/// What to forward, as typed on the command line or sent by the UI: targets (`svc/api`), remote
+/// ports (`80`, `http`) and port specs (`8080:80`, `:80`, `80`).
+namespace shell
+
+/// The kind of object a forward points at.
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum ForwardKind { Pod, Service, Deployment, StatefulSet, ReplicaSet, DaemonSet }
+
+/// The kubectl short name (`svc`).
+pub fn ForwardKind.short(k: ForwardKind) -> str {
+    match k { .Pod => "pod", .Service => "svc", .Deployment => "deploy", .StatefulSet => "sts", .ReplicaSet => "rs", .DaemonSet => "ds" }
+}
+
+/// The word in messages (`service`).
+fn ForwardKind.word(k: ForwardKind) -> str {
+    match k {
+        .Pod => "pod", .Service => "service", .Deployment => "deployment", .StatefulSet => "statefulset", .ReplicaSet => "replicaset", .DaemonSet => "daemonset"
+    }
+}
+
+/// kubectl's names: singular, plural and short, any case.
+pub fn ForwardKind.parse(s: str) -> ForwardKind fails { kube.Error } {
+    let name = std.text.ascii_lower_str(s)
+    match name {
+        "pod" | "pods" | "po" => .Pod
+        "service" | "services" | "svc" => .Service
+        "deployment" | "deployments" | "deploy" => .Deployment
+        "statefulset" | "statefulsets" | "sts" => .StatefulSet
+        "replicaset" | "replicasets" | "rs" => .ReplicaSet
+        "daemonset" | "daemonsets" | "ds" => .DaemonSet
+        _ => fail kube.said("cannot port-forward to a '$name' (use pod, svc, deploy, sts, rs or ds)")
+    }
+}
+
+/// The object a forward points at.
+@derive(Eq, std.Json)
+pub struct ForwardTarget { kind: ForwardKind, r#namespace: str, name: str }
+
+/// `web-1` (a pod), `svc/api`, `deploy/web`, …
+pub fn ForwardTarget.parse(s: str, ns: str) -> ForwardTarget fails { kube.Error } {
+    let slash = (try s.find("/")).ok()
+    let kind = match slash { .None => ForwardKind.Pod, .Some(i) => ForwardKind.parse(s[0..i])? }
+    let name = match slash { .None => s.clone(), .Some(i) => s[i + 1..s.len()].clone() }
+    if name.is_empty() || name.contains("/") { fail kube.said("expected <name> or <kind>/<name>, got '$s'") }
+    ForwardTarget { kind, r#namespace: ns.clone(), name }
+}
+
+/// `svc/demo/api`.
+impl std.Show for ForwardTarget {
+    fn show(t: Self, mut s: str) { s.push("${t.kind.short()}/${t.r#namespace}/${t.name}") }
+}
+
+/// `service demo/api`, for messages.
+fn ForwardTarget.words(t: ForwardTarget) -> str { "${t.kind.word()} ${t.r#namespace}/${t.name}" }
+
+/// The port on the remote side: a number, or a name (a Service port's, or a container port's for
+/// pods and workloads).
+@derive(Eq)
+pub enum RemotePort { Number { port: u16 }, Name { name: str } }
+
+pub fn RemotePort.parse(s: str) -> RemotePort fails { kube.Error } {
+    let s = s.trim()
+    if s.is_empty() { fail kube.said("missing remote port") }
+    if all_digits(s) {
+        let n = std.text.parse_u64(s) ?? 0
+        if n == 0 || n > 65535 { fail kube.said("remote port $s is not between 1 and 65535") }
+        return .Number { port: n.to_u16() }
+    }
+    let (letters, others) = (0u32, 0u32)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { letters = letters + 1 } else if (b < 48 || b > 57) && b != 45 { others = others + 1 }
+    }
+    // IANA_SVC_NAME, what Kubernetes allows as a port name.
+    if s.len() > 15 || letters == 0 || others > 0 || s.starts_with("-") || s.ends_with("-") || s.contains("--") {
+        fail kube.said("'$s' is neither a port number nor a valid port name")
+    }
+    .Name { name: s.clone() }
+}
+
+impl std.Show for RemotePort {
+    fn show(p: Self, mut s: str) { match p { .Number { port } => s.push("$port"), .Name { name } => s.push(name) } }
+}
+
+/// Which local port to listen on.
+@derive(Eq, Copy, std.Show)
+pub enum LocalPort {
+    /// The remote port when it is free and at least 1024, else a random one.
+    Auto
+    Random
+    /// This one, or an error.
+    Exactly { port: u16 }
+}
+
+/// `None`: automatic, 0: random.
+pub fn LocalPort.from_option(port: Option<u16>) -> LocalPort {
+    match port { .None => .Auto, .Some(0) => .Random, .Some(n) => .Exactly { port: n } }
+}
+
+/// The port to try first for remote port `remote`.
+fn LocalPort.preferred(l: LocalPort, remote: u16) -> Option<u16> {
+    match l { .Auto => if remote >= 1024 { .Some(remote) } else { .None }, .Random => .None, .Exactly { port } => .Some(port) }
+}
+
+/// One `[local:]remote` argument, as kubectl takes it.
+pub struct PortSpec { local: LocalPort, remote: RemotePort }
+
+pub fn PortSpec.parse(s: str) -> PortSpec fails { kube.Error } {
+    let colon = s.find(":") ?? return PortSpec { local: .Auto, remote: RemotePort.parse(s)? }
+    let local = s[0..colon]
+    let port: LocalPort = if local.is_empty() { .Random } else {
+        // As Rust reads a number: a `+` is allowed, a space is not.
+        let digits = if local.starts_with("+") { local[1..local.len()].clone() } else { local.clone() }
+        let n = if !all_digits(digits) { 65536u64 } else { std.text.parse_u64(digits) ?? 65536 }
+        if n > 65535 { fail kube.said("local port '$local' is not a number between 0 and 65535") }
+        LocalPort.from_option(.Some(n.to_u16()))
+    }
+    PortSpec { local: port, remote: RemotePort.parse(s[colon + 1..s.len()])? }
+}

@@ -1,0 +1,645 @@
+/// The loop of a running forward. One task moves the bytes of every local connection; what has to
+/// wait for the API server (listing backends, opening a session or a tunnel, keeping a connection
+/// warm) is a [[Job]] another task runs, so a pod whose upgrade hangs holds up nobody else.
+namespace shell
+
+/// How many ready backends one connection tries before giving up.
+priv const TRIES_PER_CONNECTION: u64 = 3
+/// How long to wait for the remote error message after a connection closes.
+priv const ERROR_GRACE_MS: u64 = 300
+/// How long a new stream waits for the kubelet's SYN_REPLY.
+priv const REPLY_TIMEOUT_MS: u64 = 10_000
+/// How much waits for a slow local client, or for a slow API server, before we stop reading.
+priv const DOWN_LIMIT: u64 = 1 << 20
+priv const UP_LIMIT: u64 = 256 << 10
+
+/// How far a local connection is.
+@derive(Eq, Copy)
+priv enum Stage {
+    /// Waits for the list of backends asked for at `generation`.
+    Finding { generation: u64 }
+    /// Wants a stream to its backend; waits while the pod's session is opened for another one.
+    Opening
+    /// Its upgrade is on the way.
+    Upgrading
+    /// Waits for the kubelet to accept its stream.
+    Replying { until: u64 }
+    Open
+    /// Closed; the remote error message may still come.
+    Ending { until: u64 }
+    Gone
+}
+
+/// One local connection.
+priv struct Local {
+    id: u64
+    fd: std.os.Fd
+    stage: Stage
+    /// What it may connect to, best first, and which one it is at.
+    backends: Vec<Backend>
+    at: u64
+    /// The session its stream is on; 0 for none, or a tunnel of its own.
+    link: u64
+    /// That session was opened for it.
+    fresh: bool
+    /// A session failed it already.
+    again: bool
+    /// Multiplexing did not work for it: one upgrade per connection from now on, if that does.
+    fallback: bool
+    readable: bool
+    writable: bool
+    /// The client ended its side.
+    eof: bool
+    /// We told the client that the pod's side is over.
+    shut: bool
+    /// For the client, and whether more can come.
+    down: std.bytes.Bytes
+    over: bool
+    error: Option<str>
+    error_known: bool
+    received: u64
+    /// How it ended.
+    fault: Option<std.sys.IoError>
+}
+
+/// One session.
+priv struct Link {
+    id: u64
+    pod: str
+    uid: str
+    socket: kube.Socket
+    spdy: Session
+    readable: bool
+    heard_at: u64
+    /// Takes no new connections: one through it got an error.
+    forgotten: bool
+}
+
+/// Work for another task.
+enum Job {
+    List { generation: u64 }
+    Upgrade { conn: u64, pod: str, uid: str, plain: bool }
+    Dial { conn: u64, pod: str, port: u16 }
+    Warm
+    /// [[watch_backends]], until the forward stops.
+    Watch
+}
+
+enum Found {
+    List { generation: u64, list: Result<Vec<Backend>, str> }
+    Session { conn: u64, pod: str, uid: str, opened: Opened }
+    Tunnel { conn: u64, port: u16, socket: Result<kube.Socket, str> }
+    Warmed
+    Seen { change: Change }
+}
+
+/// What a task has to tell. The client goes back for the next job.
+struct Done { task: u64, client: Option<kube.Client>, found: Found }
+
+struct Forwarding {
+    poll: std.sys.Poller
+    listener: std.os.Fd
+    /// Someone may be waiting to be accepted.
+    ringing: bool
+    client: kube.Client
+    /// Clients not at work, the last one with the freshest connection.
+    idle: Vec<kube.Client>
+    jobs: Vec<Job>
+    ns: str
+    /// What is forwarded, in words.
+    what: str
+    cache: Backends
+    /// The generations of the listings under way.
+    listings: Vec<u64>
+    locals: Vec<Local>
+    links: Vec<Link>
+    tunnels: Vec<Tunnel>
+    /// The pods (and UIDs) a session is being opened to.
+    openings: Vec<(str, str)>
+    per_connection: bool
+    plain: bool
+    warm: Warm
+    next_id: u64
+    status: Shared<Mutex<ForwardStatus>>
+    limit_ms: u64
+}
+
+/// The token of the listener, of the waker, and the bit that tells a tunnel from its connection.
+const LISTENER_TOKEN: u64 = 1
+const WAKER_TOKEN: u64 = 2
+priv const FIRST_ID: u64 = 16
+priv const TUNNEL_BIT: u64 = 1 << 62
+
+/// Runs in a task of its own.
+fn Job.run(j: Job, mut c: kube.Client, resolver: Resolver, ns: str, limit_ms: u64) -> Found needs { kube.Online } {
+    let found: Found = match j {
+        .List { generation } => .List { generation, list: match try resolver.backends(mut c, ns) { .Ok(l) => .Ok(l), .Err(e) => .Err(res.describe_error(e)) } }
+        .Upgrade { conn, pod, uid, plain } => .Session { conn, pod: pod.clone(), uid: uid.clone(), opened: open_session(mut c, ns, pod, plain, limit_ms) }
+        .Dial { conn, pod, port } => {
+            c.give_up_at = kube.deadline_in(limit_ms)
+            .Tunnel { conn, port, socket: match move (try open_tunnel(mut c, ns, pod, port)) {
+                .Ok(s) => .Ok(s)
+                .Err(e) => .Err(if std.sys.Clock.now() >= c.give_up_at { timed_out(limit_ms) } else { res.describe_error(e) })
+            } }
+        }
+        .Warm => {
+            c.give_up_at = kube.deadline_in(limit_ms)
+            let _ = try c.ask(kube.Request { path: "/version" })
+            .Warmed
+        }
+        .Watch => .Seen { change: .Failed }
+    }
+    c.give_up_at = 0
+    found
+}
+
+fn timed_out(limit_ms: u64) -> str { "the port-forward upgrade got no answer within ${limit_ms / 1000} s" }
+
+fn Forwarding.set_error(f: Forwarding, text: str) { Shared.with_mutex(f.status) { mut s => s.last_error = text.clone() } }
+
+priv fn Forwarding.local(f: Forwarding, id: u64) -> Option<u64> { f.locals.find_index({ l => l.id == id && l.stage != .Gone }) }
+
+/// Takes what a task found.
+fn Forwarding.done(mut f: Forwarding, move found: Found) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    match move found {
+        .Seen { change } => f.cache.saw(change)
+        .Warmed => f.warm.done(now)
+        .List { generation, list } => {
+            f.listings.retain({ g => g != generation })
+            if list is .Ok(backends) { f.cache.keep(generation, backends, now) }
+            for i in 0..f.locals.len() {
+                if f.locals[i].stage is .Finding { generation: g } && g == generation {
+                    match list {
+                        .Ok(backends) => f.picked(i, backends)
+                        .Err(e) => {
+                            f.set_error("cannot find a pod for ${f.what}: $e")
+                            f.locals[i].stage = .Gone
+                        }
+                    }
+                }
+            }
+        }
+        .Session { conn, pod, uid, opened } => {
+            f.openings.retain({ o => o.0 != pod || o.1 != uid })
+            let i = f.local(conn)
+            match move opened {
+                .Ready { socket, plain } => {
+                    f.plain = plain
+                    let id = f.take_id()
+                    let ok = try socket.register(mut f.poll, id)
+                    f.links.push(Link { id, pod, uid, socket, spdy: Session.new(), readable: true, heard_at: now, forgotten: ok is .Err(_) })
+                    if i is .Some(i) { f.open_stream(i, f.links.len() - 1, true) }
+                }
+                .TimedOut => if i is .Some(i) { f.attempt_failed(i, timed_out(f.limit_ms)) }
+                .Refused => if i is .Some(i) {
+                    f.locals[i].fallback = true
+                    f.locals[i].stage = .Opening
+                }
+            }
+        }
+        .Tunnel { conn, port, socket } => {
+            // The tunnel took the idle connection (or opened one).
+            f.warm.used(now)
+            let i = f.local(conn)
+            match move socket {
+                .Err(e) => if i is .Some(i) { f.attempt_failed(i, e) }
+                .Ok(socket) => {
+                    let _ = try socket.register(mut f.poll, conn | TUNNEL_BIT)
+                    f.tunnels.push(Tunnel.new(socket, conn, port))
+                    if i is .Some(i) {
+                        if f.locals[i].fallback { f.per_connection = true }
+                        f.connected(i)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Forwarding.take_id(mut f: Forwarding) -> u64 {
+    f.next_id = f.next_id + 1
+    FIRST_ID + f.next_id
+}
+
+/// Accepts who is waiting; false when the listener is broken.
+fn Forwarding.accept(mut f: Forwarding) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while f.ringing {
+        match move (try std.sys.Net.accept_nonblocking(f.listener)) {
+            .Err(e) => if e.kind == .WouldBlock { f.ringing = false } else { return false }
+            .Ok(fd) => {
+                let id = f.take_id()
+                let how = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+                let ok = try std.sys.Poll.register_fd(mut f.poll, fd.borrow(), std.sys.Token { raw: id }, how)
+                f.locals.push(Local {
+                    id, fd, stage: if ok is .Ok(_) { .Opening } else { .Gone }, backends: [], at: 0, link: 0, fresh: false, again: false, fallback: false
+                    readable: true, writable: true, eof: false, shut: false, down: std.bytes.Bytes.new(), over: false, error: .None, error_known: false
+                    received: 0, fault: .None
+                })
+                if ok is .Ok(_) { f.find(f.locals.len() - 1) }
+            }
+        }
+    }
+    true
+}
+
+/// Looks up the backends for a new connection.
+priv fn Forwarding.find(mut f: Forwarding, i: u64) needs { std.sys.Clock } {
+    let generation = f.cache.generation
+    let known = f.cache.get(std.sys.Clock.now())
+    if !(known is .Fresh { .. }) && !f.listings.contains(generation) {
+        f.listings.push(generation)
+        f.jobs.push(.List { generation })
+    }
+    match known {
+        .Fresh { list } | .Stale { list } => f.picked(i, list)
+        .Unknown => f.locals[i].stage = .Finding { generation }
+    }
+}
+
+priv fn Forwarding.picked(mut f: Forwarding, i: u64, backends: Vec<Backend>) {
+    if backends.is_empty() {
+        f.set_error("no ready pod backs ${f.what}")
+        f.locals[i].stage = .Gone
+        return
+    }
+    let list = backends.clone()
+    // The current pod if it is still there.
+    let pod = Shared.with_mutex(f.status) { s => s.pod.clone() }
+    if list.find_index({ b => b.pod == pod }) is .Some(at) {
+        let first = list[0].clone()
+        list[0] = list[at].clone()
+        list[at] = first
+    }
+    f.locals[i].backends = list
+    f.locals[i].stage = .Opening
+}
+
+/// Gets connection `i`, which is at [[Stage.Opening]], a stream to its backend, or starts what it takes.
+priv fn Forwarding.open(mut f: Forwarding, i: u64) needs { std.sys.Clock } {
+    let (conn, b) = (f.locals[i].id, f.locals[i].backends[f.locals[i].at].clone())
+    if f.per_connection || f.locals[i].fallback {
+        f.locals[i].stage = .Upgrading
+        f.jobs.push(.Dial { conn, pod: b.pod, port: b.port })
+        return
+    }
+    if f.links.find_index({ l => l.pod == b.pod && l.uid == b.uid && !l.forgotten && !l.spdy.closed }) is .Some(k) {
+        f.open_stream(i, k, false)
+        return
+    }
+    if f.openings.any({ o => o.0 == b.pod && o.1 == b.uid }) { return }
+    f.openings.push((b.pod.clone(), b.uid.clone()))
+    f.locals[i].stage = .Upgrading
+    f.jobs.push(.Upgrade { conn, pod: b.pod, uid: b.uid, plain: f.plain })
+}
+
+priv fn Forwarding.open_stream(mut f: Forwarding, i: u64, k: u64, fresh: bool) needs { std.sys.Clock } {
+    let port = f.locals[i].backends[f.locals[i].at].port
+    f.locals[i].link = f.links[k].id
+    f.locals[i].fresh = fresh
+    f.locals[i].over = false
+    f.locals[i].error = .None
+    f.locals[i].error_known = false
+    f.locals[i].stage = .Replying { until: kube.deadline_in(REPLY_TIMEOUT_MS) }
+    if !f.links[k].spdy.open(f.locals[i].id, port) { f.stream_failed(i) }
+}
+
+/// The session took no stream: one more try on a new session when it was a used one.
+priv fn Forwarding.stream_failed(mut f: Forwarding, i: u64) needs { std.sys.Clock } {
+    if f.link_of(i) is .Some(k) {
+        f.links[k].spdy.drop(f.locals[i].id)
+        f.links[k].forgotten = true
+    }
+    f.locals[i].link = 0
+    f.locals[i].stage = .Opening
+    if f.locals[i].fresh || f.locals[i].again { f.locals[i].fallback = true }
+    f.locals[i].again = true
+}
+
+/// No connection to this backend: on to the next one.
+priv fn Forwarding.attempt_failed(mut f: Forwarding, i: u64, why: str) {
+    f.set_error("pod ${f.locals[i].backends[f.locals[i].at].pod}: $why")
+    f.cache.forget()
+    f.locals[i].at = f.locals[i].at + 1
+    f.locals[i].again = false
+    f.locals[i].fallback = false
+    f.locals[i].stage = if f.locals[i].at < std.num.min(TRIES_PER_CONNECTION, f.locals[i].backends.len()) { .Opening } else { .Gone }
+}
+
+priv fn Forwarding.connected(mut f: Forwarding, i: u64) {
+    f.locals[i].stage = .Open
+    let pod = f.locals[i].backends[f.locals[i].at].pod.clone()
+    Shared.with_mutex(f.status) { mut s =>
+        s.pod = pod.clone()
+        s.connections = s.connections + 1
+        s.total_connections = s.total_connections + 1
+    }
+}
+
+priv fn Forwarding.link_of(f: Forwarding, i: u64) -> Option<u64> {
+    let id = f.locals[i].link
+    f.links.find_index({ l => l.id == id })
+}
+
+priv fn Forwarding.tunnel_of(f: Forwarding, i: u64) -> Option<u64> {
+    let id = f.locals[i].id
+    f.tunnels.find_index({ t => t.conn == id })
+}
+
+/// Marks what the poller reported.
+fn Forwarding.event(mut f: Forwarding, e: std.sys.PollEvent) needs { std.sys.Clock } {
+    let token = e.token.raw
+    let readable = e.readable || e.hangup || e.error
+    if token == LISTENER_TOKEN {
+        f.ringing = true
+        return
+    }
+    for i in 0..f.locals.len() {
+        if f.locals[i].id == token {
+            if readable { f.locals[i].readable = true }
+            if e.writable || e.hangup || e.error { f.locals[i].writable = true }
+        }
+    }
+    if !readable { return }
+    for i in 0..f.links.len() {
+        if f.links[i].id == token {
+            f.links[i].readable = true
+            f.links[i].heard_at = std.sys.Clock.now()
+        }
+    }
+    for i in 0..f.tunnels.len() { if (f.tunnels[i].conn | TUNNEL_BIT) == token { f.tunnels[i].wake() } }
+}
+
+/// Moves everything that can move. True when there is more to do without waiting.
+fn Forwarding.pass(mut f: Forwarding) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    let more = false
+    for k in 0..f.links.len() { if f.links[k].readable { if f.receive(k) { more = true } } }
+    for k in 0..f.tunnels.len() {
+        let conn = f.tunnels[k].conn
+        let i = f.local(conn)
+        let got: Vec<Inbound> = []
+        while f.tunnels[k].readable {
+            if i is .Some(i) { if f.locals[i].down.len() > DOWN_LIMIT {
+                more = more || f.locals[i].writable
+                break
+            } }
+            f.tunnels[k].receive(mut got)
+            f.arrived(mut got)
+        }
+    }
+    for i in 0..f.locals.len() {
+        match f.locals[i].stage {
+            .Opening => f.open(i)
+            .Replying { until } => if f.locals[i].over || now >= until { f.stream_failed(i) }
+            .Open => if f.relay(i) { more = true }
+            _ => ()
+        }
+        if f.locals[i].stage is .Ending { until } { if f.locals[i].error_known || now >= until { f.finish(i) } }
+        if f.locals[i].stage == .Opening { more = more || !f.waits_for_opening(i) }
+    }
+    f.flush(now)
+    f.sweep()
+    if f.warm.due(now) { f.jobs.push(.Warm) }
+    more
+}
+
+priv fn Forwarding.waits_for_opening(f: Forwarding, i: u64) -> bool {
+    let b = f.locals[i].backends[f.locals[i].at]
+    !f.locals[i].fallback && !f.per_connection && f.openings.any({ o => o.0 == b.pod && o.1 == b.uid })
+}
+
+/// Reads session `k` until nothing is there or a client is too far behind. True when it stopped for
+/// a client that takes more now.
+priv fn Forwarding.receive(mut f: Forwarding, k: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let got: Vec<Inbound> = []
+    let id = f.links[k].id
+    while f.links[k].readable {
+        for l in f.locals { if l.link == id && l.down.len() > DOWN_LIMIT { return l.writable } }
+        let read = try {
+            match f.links[k].socket.take()? {
+                .None => f.links[k].readable = false
+                .Some(.Binary { bytes }) => f.links[k].spdy.feed(bytes, mut got)?
+                .Some(.Text { .. }) => ()
+                .Some(.Closed { .. }) => fail kube.NetError.Closed
+            }
+        }
+        if read is .Err(_) {
+            f.links[k].readable = false
+            f.links[k].spdy.end(mut got)
+        }
+        f.arrived(mut got)
+    }
+    false
+}
+
+/// Hands on what came in.
+priv fn Forwarding.arrived(mut f: Forwarding, mut got: Vec<Inbound>) {
+    for m in got {
+        let conn = match m { .Reply { conn } | .Data { conn, .. } | .Over { conn } | .Error { conn, .. } => conn }
+        if f.local(conn) is .Some(i) {
+            if m is .Reply { .. } | .Data { .. } { if f.locals[i].stage is .Replying { .. } { f.connected(i) } }
+            match m {
+                .Reply { .. } => ()
+                .Data { bytes, .. } => f.locals[i].down.push_bytes(bytes)
+                .Over { .. } => f.locals[i].over = true
+                .Error { text, .. } => if !f.locals[i].error_known {
+                    f.locals[i].error = text.clone()
+                    f.locals[i].error_known = true
+                }
+            }
+        }
+    }
+    got.clear()
+}
+
+/// Moves the bytes of connection `i`, both ways. True when it stopped before the end of what is there.
+priv fn Forwarding.relay(mut f: Forwarding, i: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let sent: u64 = 0
+    while f.locals[i].writable && sent < f.locals[i].down.len() {
+        match try std.sys.Net.send_vectored2(f.locals[i].fd, f.locals[i].down.view_range(sent, f.locals[i].down.len()), []) {
+            .Ok(n) => sent = sent + n
+            .Err(e) => if e.kind == .WouldBlock { f.locals[i].writable = false } else {
+                f.locals[i].received = f.locals[i].received + sent
+                f.ending(i, .Some(e))
+                return false
+            }
+        }
+    }
+    f.locals[i].down.consume(sent)
+    f.locals[i].received = f.locals[i].received + sent
+    if f.locals[i].over && f.locals[i].down.is_empty() && !f.locals[i].shut {
+        let _ = try std.sys.Net.shutdown_write(f.locals[i].fd)
+        f.locals[i].shut = true
+    }
+    let buf = std.bytes.Bytes.new()
+    while f.locals[i].readable && !f.locals[i].eof {
+        if !f.locals[i].over && f.waiting_up(i) >= UP_LIMIT { return false }
+        buf.clear()
+        match try std.sys.Net.recv_upto(f.locals[i].fd, mut buf, 32768) {
+            .Ok(0) => {
+                f.locals[i].eof = true
+                f.pass_up(i, [], true)
+            }
+            .Ok(_) => if f.locals[i].over {
+                f.ending(i, .Some(std.sys.IoError { kind: .BrokenPipe, path: "" }))
+                return false
+            } else { f.pass_up(i, buf.view_of(), false) }
+            .Err(e) => if e.kind == .WouldBlock { f.locals[i].readable = false } else {
+                f.ending(i, .Some(e.clone()))
+                return false
+            }
+        }
+    }
+    if f.locals[i].eof && f.locals[i].shut { f.ending(i, .None) }
+    false
+}
+
+/// Bytes on their way to the API server on `i`'s connection.
+priv fn Forwarding.waiting_up(f: Forwarding, i: u64) -> u64 {
+    if f.link_of(i) is .Some(k) { return f.links[k].spdy.tx.len() + f.links[k].socket.queued() }
+    if f.tunnel_of(i) is .Some(k) { f.tunnels[k].socket.queued() } else { 0 }
+}
+
+priv fn Forwarding.pass_up(mut f: Forwarding, i: u64, bytes: [u8], fin: bool) needs { std.sys.Random } {
+    let conn = f.locals[i].id
+    if f.link_of(i) is .Some(k) { f.links[k].spdy.send(conn, bytes, fin) }
+    if f.tunnel_of(i) is .Some(k) { if (try f.tunnels[k].send(bytes, fin)) is .Err(_) { f.tunnels[k].broken = true } }
+}
+
+/// The local side is done: the pod learns it, and its error message gets a moment to come.
+priv fn Forwarding.ending(mut f: Forwarding, i: u64, fault: Option<std.sys.IoError>) needs { std.sys.Clock, std.sys.Random } {
+    f.locals[i].fault = fault.clone()
+    if !f.locals[i].eof && !f.locals[i].over { f.pass_up(i, [], true) }
+    f.locals[i].stage = .Ending { until: kube.deadline_in(ERROR_GRACE_MS) }
+}
+
+priv fn Forwarding.finish(mut f: Forwarding, i: u64) needs { std.sys.Net, std.sys.Clock } {
+    let b = f.locals[i].backends[f.locals[i].at].clone()
+    match outcome(f.locals[i].error, f.locals[i].fault, f.locals[i].received) {
+        .Error { text } => {
+            f.set_error("pod ${b.pod} port ${b.port}: $text")
+            f.cache.forget()
+            // The session may be what is broken (a pod gone, #399).
+            for k in 0..f.links.len() { if f.links[k].pod == b.pod && f.links[k].uid == b.uid { f.links[k].forgotten = true } }
+        }
+        .Answered => f.set_error("")
+        .Nothing | .Closed => ()
+    }
+    Shared.with_mutex(f.status) { mut s => s.connections = s.connections - 1 }
+    f.locals[i].stage = .Gone
+}
+
+/// Sends what is queued, and pings.
+priv fn Forwarding.flush(mut f: Forwarding, now: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let got: Vec<Inbound> = []
+    for i in 0..f.locals.len() { if f.locals[i].stage == .Gone { if f.link_of(i) is .Some(k) { f.links[k].spdy.drop(f.locals[i].id) } } }
+    for k in 0..f.links.len() {
+        f.links[k].spdy.tick(IN_USE_MS)
+        let sent = try { while f.links[k].socket.flush()? && !f.links[k].spdy.tx.is_empty() {
+            let n = std.num.min(f.links[k].spdy.tx.len(), 65536)
+            f.links[k].socket.queue([], f.links[k].spdy.tx.view_range(0, n))?
+            f.links[k].spdy.tx.consume(n)
+        } }
+        if sent is .Err(_) || now >= f.links[k].heard_at + kube.READ_TIMEOUT_MS * 1_000_000 { f.links[k].spdy.end(mut got) }
+    }
+    for k in 0..f.tunnels.len() {
+        let sent = try {
+            f.tunnels[k].tick()?
+            let _ = f.tunnels[k].socket.flush()?
+        }
+        if sent is .Err(_) || f.tunnels[k].broken || now >= f.tunnels[k].heard_at + kube.READ_TIMEOUT_MS * 1_000_000 { f.tunnels[k].end(mut got) }
+    }
+    f.arrived(mut got)
+}
+
+/// Closes what is over.
+priv fn Forwarding.sweep(mut f: Forwarding) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while f.locals.find_index({ l => l.stage == .Gone }) is .Some(i) {
+        if f.tunnel_of(i) is .Some(k) { if (try f.tunnels.swap_remove(k)) is .Ok(t) { t.close(mut f.poll) } }
+        if (try f.locals.swap_remove(i)) is .Ok(l) { l.close(mut f.poll) }
+    }
+    while f.links.find_index({ l => (l.forgotten || l.spdy.closed) && l.spdy.is_empty() }) is .Some(k) {
+        if (try f.links.swap_remove(k)) is .Ok(l) { l.close(mut f.poll) }
+    }
+}
+
+priv fn Local.close(move l: Local, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Local { fd, .. } = l
+    let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+    std.sys.Net.close_quiet(fd)
+}
+
+/// Says goodbye, as far as that goes without waiting.
+priv fn Link.close(move l: Link, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let Link { socket, .. } = l
+    let _ = try {
+        socket.end(0)?
+        let _ = socket.flush()?
+    }
+    socket.deregister(mut poll)
+    socket.close()
+}
+
+/// When to look again even if nothing happens.
+fn Forwarding.next_at(f: Forwarding) -> u64 needs { std.sys.Clock } {
+    let at = f.warm.next_at(std.sys.Clock.now())
+    for l in f.locals { match l.stage { .Replying { until } | .Ending { until } => at = sooner(at, until), _ => () } }
+    for l in f.links { at = sooner(sooner(at, l.spdy.next_at(IN_USE_MS)), l.heard_at + kube.READ_TIMEOUT_MS * 1_000_000) }
+    for t in f.tunnels { at = sooner(sooner(at, t.ping_at), t.heard_at + kube.READ_TIMEOUT_MS * 1_000_000) }
+    at
+}
+
+/// 0 is never.
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+/// A client for a job.
+fn Forwarding.lend(mut f: Forwarding) -> kube.Client { match move f.idle.try_pop() { .Some(c) => c, .None => f.client.twin() } }
+
+fn Forwarding.give_back(mut f: Forwarding, move c: kube.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    if f.idle.len() < 2 { f.idle.push(c) } else { c.close() }
+}
+
+fn Forwarding.close(move f: Forwarding) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    let Forwarding { poll, listener, client, idle, locals, links, tunnels, status, .. } = f
+    for t in move tunnels { t.close(mut poll) }
+    for l in move locals { l.close(mut poll) }
+    for l in move links { l.close(mut poll) }
+    for c in move idle { c.close() }
+    client.close()
+    std.sys.Net.close_quiet(listener)
+    let _ = try std.sys.Poll.close(mut poll)
+    Shared.release_mutex(status)
+}
+
+/// How one forwarded connection ended.
+@derive(Eq, std.Show)
+enum Outcome {
+    /// Something went wrong that the forward's status should show.
+    Error { text: str }
+    /// The pod answered: an earlier error is over.
+    Answered
+    /// Closed before anything came back.
+    Nothing
+    /// A side closed the connection abruptly (#293): normal for a client.
+    Closed
+}
+
+fn outcome(message: Option<str>, fault: Option<std.sys.IoError>, received: u64) -> Outcome {
+    if message is .Some(text) { return .Error { text: text.clone() } }
+    match fault {
+        .None => if received > 0 { .Answered } else { .Nothing }
+        .Some(e) => if is_connection_closed(e.kind) { .Closed } else { .Error { text: kube.io_text(e) } }
+    }
+}
+
+/// A connection reset, aborted or written to after it closed: how browsers and HTTP clients often
+/// end keep-alive connections. It ends that one connection, not the forward (#293).
+priv fn is_connection_closed(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .BrokenPipe => true
+        // ECONNABORTED and ECONNRESET on macOS, Linux and Windows.
+        .Other { code } => [53i32, 54, 103, 104, 10053, 10054].any({ c => c == code })
+        _ => false
+    }
+}

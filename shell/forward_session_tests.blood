@@ -1,0 +1,178 @@
+/// A session without a connection: the test is the kubelet.
+namespace shell
+
+fn be32(b: [u8]) -> u32 { (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32() }
+
+/// The next frame in `s.tx`: whether it is a control frame, its kind (or flags), its stream (or id)
+/// and its body.
+fn sent(mut s: Session) -> (bool, u32, u32, Vec<u8>) {
+    if s.tx.len() < 8 { return (false, 99, 0, []) }
+    let v = s.tx.view_of()
+    let n = (v[5].to_u64() << 16) | (v[6].to_u64() << 8) | v[7].to_u64()
+    let body = std.slice.to_vec(v[8..8 + n])
+    let control = v[0] & 0x80 != 0
+    let out = (control, if control { v[3].to_u32() } else { v[4].to_u32() }, if control { be32(body.view_of()) } else { be32(v[0..4]) }, body)
+    s.tx.consume(8 + n)
+    out
+}
+
+/// The kubelet's side of opening a connection: SYN_STREAM error, FIN on it, SYN_STREAM data, then a
+/// reply to both. The ids of the two streams.
+fn accepted(mut s: Session, conn: u64) -> (u32, u32) needs { std.sys.Clock, std.test.Asserts } {
+    let (c, kind, err_id, _) = sent(mut s)
+    assert c && kind == SYN_STREAM.to_u32()
+    let (c, fin, id, body) = sent(mut s)
+    assert !c && fin == 1 && id == err_id && body.is_empty()
+    let (c, kind, data_id, _) = sent(mut s)
+    assert c && kind == SYN_STREAM.to_u32()
+    std.test.assert_eq("reply", fed(mut s, { mut b =>
+        reply_to(mut b, err_id)
+        reply_to(mut b, data_id)
+    }), "Reply { conn: $conn }")
+    (err_id, data_id)
+}
+
+fn reply_to(mut b: std.bytes.Bytes, id: u32) { put_control(mut b, SYN_REPLY, 0, [(id >> 24).to_u8(), (id >> 16 & 255).to_u8(), (id >> 8 & 255).to_u8(), (id & 255).to_u8()]) }
+
+fn plain_words(shown: str) -> str { std.text.replace(std.text.replace(shown, "Inbound.", ""), "Option.", "") }
+
+/// What the session makes of what the kubelet sends.
+fn fed(mut s: Session, put: (mut std.bytes.Bytes) -> ()) -> str needs { std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    put(mut bytes)
+    let got: Vec<Inbound> = []
+    let fault = try s.feed(bytes.view_of(), mut got)
+    let out: Vec<str> = []
+    for m in got { out.push(match m { .Data { conn, bytes } => "Data $conn ${std.text.from_utf8_lossy(bytes.view_of())}", _ => plain_words("$m") }) }
+    if fault is .Err(e) { out.push("$e") }
+    std.text.join(out, "; ")
+}
+
+test "port-forward session: streams carry data both ways and the error" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(20, 8080)
+    let (err_id, data_id) = accepted(mut s, 20)
+    std.test.assert_eq("ids", (err_id, data_id), (1u32, 3u32))
+    std.test.assert_eq("down", fed(mut s, { mut b => put_data(mut b, data_id, std.bytes.of_str("hello").view_of(), false) }), "Data 20 hello")
+    s.send(20, std.bytes.of_str("ping?").view_of(), false)
+    let (c, fin, id, body) = sent(mut s)
+    assert !c && fin == 0 && id == data_id && std.text.from_utf8_lossy(body.view_of()) == "ping?"
+    let error = fed(mut s, { mut b => put_data(mut b, err_id, std.bytes.of_str("connection refused").view_of(), true) })
+    std.test.assert_eq("error", error, "Error { conn: 20, text: Some { value: connection refused } }")
+    // The local side's end is a FIN on the data stream, sent once.
+    s.send(20, [], true)
+    s.send(20, std.bytes.of_str("late").view_of(), false)
+    let (c, fin, id, body) = sent(mut s)
+    assert !c && fin == 1 && id == data_id && body.is_empty()
+    std.test.assert_eq("over", fed(mut s, { mut b => put_data(mut b, data_id, [], true) }), "Over { conn: 20 }")
+    assert s.tx.is_empty() && s.is_empty()
+} }
+
+test "port-forward session: the error text is capped" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(1, 80)
+    let (err_id, _) = accepted(mut s, 1)
+    let got: Vec<Inbound> = []
+    let bytes = std.bytes.Bytes.new()
+    let kb: Vec<u8> = []
+    for _ in 0..1024u64 { kb.push(120) }
+    for _ in 0..10u64 { put_data(mut bytes, err_id, kb.view_of(), false) }
+    put_data(mut bytes, err_id, [], true)
+    // In two pieces that cut a frame.
+    s.feed(bytes.view_range(0, 5000), mut got)?
+    assert got.is_empty()
+    s.feed(bytes.view_range(5000, bytes.len()), mut got)?
+    match got[0] { .Error { text: .Some(t), .. } => std.test.assert_eq("length", t.len(), MAX_ERROR_TEXT), _ => assert false }
+} }
+
+test "port-forward session: connections get their own streams and request ids" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(10, 80)
+    std.test.assert_eq("first", accepted(mut s, 10), (1u32, 3u32))
+    assert s.open(11, 80)
+    std.test.assert_eq("second", accepted(mut s, 11), (5u32, 7u32))
+    std.test.assert_eq("apart", fed(mut s, { mut b =>
+        put_data(mut b, 7, std.bytes.of_str("to b").view_of(), false)
+        put_data(mut b, 3, std.bytes.of_str("to a").view_of(), false)
+        put_data(mut b, 99, std.bytes.of_str("to nobody").view_of(), true)
+    }), "Data 11 to b; Data 10 to a")
+} }
+
+test "port-forward session: dropping a connection resets its open streams" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(1, 80)
+    let (err_id, data_id) = accepted(mut s, 1)
+    s.drop(1)
+    for want in [data_id, err_id] {
+        let (c, kind, id, body) = sent(mut s)
+        assert c && kind == RST_STREAM.to_u32() && id == want && body[7] == 5
+    }
+    assert s.tx.is_empty()
+    // The server ended first: only the data stream, which we never ended, is reset.
+    assert s.open(2, 80)
+    let (err_id, data_id) = accepted(mut s, 2)
+    let _ = fed(mut s, { mut b =>
+        put_data(mut b, data_id, std.bytes.of_str("x").view_of(), true)
+        put_data(mut b, err_id, [], true)
+    })
+    let (_, kind, id, _) = sent(mut s)
+    assert kind == RST_STREAM.to_u32() && id == data_id && s.tx.is_empty() && s.is_empty()
+} }
+
+test "port-forward session: a reset before the reply ends the stream" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(1, 80)
+    std.test.assert_eq("over", fed(mut s, { mut b => put_reset(mut b, 3) }), "Over { conn: 1 }")
+} }
+
+test "port-forward session: after GOAWAY open connections go on and no new ones open" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(1, 80)
+    let (_, data_id) = accepted(mut s, 1)
+    std.test.assert_eq("goaway", fed(mut s, { mut b => put_control(mut b, GOAWAY, 0, [0, 0, 0, 0, 0, 0, 0, 0]) }), "")
+    assert s.closed && !s.open(2, 80)
+    std.test.assert_eq("still", fed(mut s, { mut b => put_data(mut b, data_id, std.bytes.of_str("still").view_of(), false) }), "Data 1 still")
+} }
+
+test "port-forward session: the end of the connection ends every stream" { provide { std.sys.Host } {
+    let s = Session.new()
+    assert s.open(1, 80)
+    assert s.open(2, 80)
+    let got: Vec<Inbound> = []
+    s.end(mut got)
+    std.test.assert_eq("events", plain_words("$got"), "[Over { conn: 1 }, Error { conn: 1, text: None }, Over { conn: 2 }, Error { conn: 2, text: None }]")
+    assert s.is_empty() && !s.open(3, 80)
+    std.test.assert_eq("not SPDY", fed(mut s, { mut b => b.push_bytes(std.bytes.of_str("HTTP/1.1 400 Bad Request").view_of()) }), "SPDY: frame too long")
+} }
+
+test "port-forward session: it pings and echoes the server's pings" { provide { std.sys.Host } {
+    let s = Session.new()
+    s.tick(IN_USE_MS)
+    assert s.tx.is_empty()
+    for want in [1u32, 3] {
+        s.ping_at = 1
+        s.tick(IN_USE_MS)
+        let (c, kind, id, _) = sent(mut s)
+        assert c && kind == PING.to_u32() && id == want
+    }
+    let _ = fed(mut s, { mut b =>
+        put_ping(mut b, 1)
+        put_ping(mut b, 2)
+    })
+    let (_, kind, id, _) = sent(mut s)
+    assert kind == PING.to_u32() && id == 2 && s.tx.is_empty()
+} }
+
+test "port-forward session: without streams it closes after a while" { provide { std.sys.Host } {
+    let s = Session.new()
+    s.tick(IN_USE_MS)
+    assert !s.closed
+    assert s.open(1, 80)
+    s.tick(0)
+    assert !s.closed
+    s.drop(1)
+    s.tick(IN_USE_MS)
+    assert !s.closed
+    s.tick(0)
+    assert s.closed
+} }

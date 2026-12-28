@@ -1,0 +1,182 @@
+/// One SPDY session to a pod with a pair of streams per local connection (#399), as kubectl does.
+/// This is its bookkeeping: what came in goes to [[Session.feed]], what goes out is in `tx`, and
+/// [[forward_loop]] moves the bytes. There is no flow control: when a local client reads slower than
+/// its pod sends, the whole session waits for it, as with kubectl.
+namespace shell
+
+/// How often an open connection pings the API server, well within the client's read timeout (#304).
+pub const PING_EVERY_MS: u64 = 60_000
+/// How long a session without streams stays open, and how long after its last local connection a
+/// forward keeps a connection to the API server warm.
+const IN_USE_MS: u64 = 300_000
+/// The most of an error stream's text kept: the kubelet's messages are a few hundred bytes.
+const MAX_ERROR_TEXT: u64 = 4096
+/// Stream ids are 31 bits: a session that used them up takes no new ones.
+priv const LAST_STREAM_ID: u32 = 0x7fff0000
+
+/// The two streams of local connection `conn`.
+priv struct Pair {
+    conn: u64
+    err_id: u32
+    data_id: u32
+    /// We ended the data stream.
+    sent_fin: bool
+    /// The server ended it.
+    data_done: bool
+    err_done: bool
+    error: std.bytes.Bytes
+}
+
+/// What came in for local connection `conn`.
+@derive(Eq, std.Show)
+enum Inbound {
+    /// The kubelet accepted the stream; that is when it dials the pod's port.
+    Reply { conn: u64 }
+    Data { conn: u64, bytes: Vec<u8> }
+    /// The pod's side is over.
+    Over { conn: u64 }
+    /// No (more) error text comes.
+    Error { conn: u64, text: Option<str> }
+}
+
+struct Session {
+    /// Bytes for the server.
+    tx: std.bytes.Bytes
+    priv rx: std.bytes.Bytes
+    priv pairs: Vec<Pair>
+    priv next_stream: u32
+    priv next_request: u64
+    priv next_ping: u32
+    priv ping_at: u64
+    /// Since when it has no streams.
+    priv idle_since: u64
+    /// It takes no new streams: the connection ended, or the server said GOAWAY.
+    closed: bool
+}
+
+fn Session.new() -> Session needs { std.sys.Clock } {
+    Session {
+        tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), pairs: [], next_stream: 1, next_request: 0, next_ping: 1
+        ping_at: kube.deadline_in(PING_EVERY_MS), idle_since: std.sys.Clock.now(), closed: false
+    }
+}
+
+fn Session.is_empty(s: Session) -> bool { s.pairs.is_empty() }
+
+/// Opens the streams for `conn` to `port`; false when the session takes none.
+fn Session.open(mut s: Session, conn: u64, port: u16) -> bool {
+    if s.closed || s.next_stream > LAST_STREAM_ID {
+        s.closed = true
+        return false
+    }
+    let err_id = s.next_stream
+    let data_id = err_id + 2
+    // As client-go: the error stream first, closed for writing at once, then the data stream.
+    let request = s.next_request
+    put_syn_stream(mut s.tx, err_id == 1, err_id, [("streamtype", "error"), ("port", "$port"), ("requestid", "$request")])
+    put_data(mut s.tx, err_id, [], true)
+    put_syn_stream(mut s.tx, false, data_id, [("streamtype", "data"), ("port", "$port"), ("requestid", "$request")])
+    s.next_stream = s.next_stream + 4
+    s.next_request = s.next_request + 1
+    s.pairs.push(Pair { conn, err_id, data_id, sent_fin: false, data_done: false, err_done: false, error: std.bytes.Bytes.new() })
+    true
+}
+
+priv fn Session.at(s: Session, conn: u64) -> Option<u64> { s.pairs.find_index({ p => p.conn == conn }) }
+
+/// Sends bytes of the local client, or (`fin`) its end.
+fn Session.send(mut s: Session, conn: u64, bytes: [u8], fin: bool) {
+    if s.at(conn) is .Some(i) { if !s.pairs[i].sent_fin {
+        put_data(mut s.tx, s.pairs[i].data_id, bytes, fin)
+        s.pairs[i].sent_fin = fin
+    } }
+}
+
+/// Forgets the streams of `conn` and resets what is still open.
+fn Session.drop(mut s: Session, conn: u64) needs { std.sys.Clock } {
+    if s.at(conn) is .Some(i) {
+        let p = s.pairs.swap_remove(i) ?? return
+        if !s.closed {
+            if !(p.sent_fin && p.data_done) { put_reset(mut s.tx, p.data_id) }
+            if !p.err_done { put_reset(mut s.tx, p.err_id) }
+        }
+        if s.pairs.is_empty() { s.idle_since = std.sys.Clock.now() }
+    }
+}
+
+/// Handles every whole frame of what was received. Fails when the server does not speak SPDY.
+fn Session.feed(mut s: Session, bytes: [u8], mut out: Vec<Inbound>) needs { std.sys.Clock } fails { kube.NetError } {
+    s.rx.push_bytes(bytes)
+    let at: u64 = 0
+    while frame_of(s.rx.view_range(at, s.rx.len()))? is .Some(got) {
+        at = at + got.1
+        match got.0 {
+            .Data { stream, fin, data } => s.data(stream, fin, data, mut out)
+            .Reply { stream, fin } => {
+                if s.pairs.find({ p => p.data_id == stream }) is .Some(p) { out.push(.Reply { conn: p.conn }) }
+                if fin { s.over(stream, mut out) }
+            }
+            .Reset { stream, .. } => s.over(stream, mut out)
+            // The server's pings have even ids: echo them. Ours are answered: that read was the point.
+            .Ping { id } => if id % 2 == 0 { put_ping(mut s.tx, id) }
+            .GoAway => s.closed = true
+            .Other => ()
+        }
+    }
+    s.rx.consume(at)
+}
+
+priv fn Session.data(mut s: Session, stream: u32, fin: bool, data: Vec<u8>, mut out: Vec<Inbound>) needs { std.sys.Clock } {
+    for i in 0..s.pairs.len() {
+        if s.pairs[i].data_id == stream && !s.pairs[i].data_done && !data.is_empty() { out.push(.Data { conn: s.pairs[i].conn, bytes: data.clone() }) }
+        if s.pairs[i].err_id == stream {
+            let room = MAX_ERROR_TEXT - s.pairs[i].error.len()
+            s.pairs[i].error.push_bytes(data.view_of()[0..std.num.min(room, data.len())])
+        }
+    }
+    if fin { s.over(stream, mut out) }
+}
+
+/// The server ended or reset `stream`.
+priv fn Session.over(mut s: Session, stream: u32, mut out: Vec<Inbound>) needs { std.sys.Clock } {
+    let i = s.pairs.find_index({ p => p.data_id == stream || p.err_id == stream }) ?? return
+    let conn = s.pairs[i].conn
+    if s.pairs[i].data_id == stream {
+        if s.pairs[i].data_done { return }
+        s.pairs[i].data_done = true
+        out.push(.Over { conn })
+    } else {
+        if s.pairs[i].err_done { return }
+        s.pairs[i].err_done = true
+        let text = std.text.from_utf8_lossy(s.pairs[i].error.view_of())
+        out.push(.Error { conn, text: if text.is_empty() { .None } else { .Some(text) } })
+    }
+    if s.pairs[i].data_done && s.pairs[i].err_done { s.drop(conn) }
+}
+
+/// The connection is over: every stream ends.
+fn Session.end(mut s: Session, mut out: Vec<Inbound>) needs { std.sys.Clock } {
+    s.closed = true
+    while !s.pairs.is_empty() {
+        let (data_id, err_id) = (s.pairs[0].data_id, s.pairs[0].err_id)
+        s.over(data_id, mut out)
+        s.over(err_id, mut out)
+    }
+}
+
+/// Pings when it is time, and closes a session that had no streams for `idle_ms`.
+fn Session.tick(mut s: Session, idle_ms: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= s.ping_at {
+        put_ping(mut s.tx, s.next_ping)
+        s.next_ping = s.next_ping + 2
+        s.ping_at = kube.deadline_in(PING_EVERY_MS)
+    }
+    if s.pairs.is_empty() && now >= s.idle_since + idle_ms * 1_000_000 { s.closed = true }
+}
+
+/// When [[Session.tick]] has something to do.
+fn Session.next_at(s: Session, idle_ms: u64) -> u64 {
+    let idle = if s.pairs.is_empty() { s.idle_since + idle_ms * 1_000_000 } else { s.ping_at }
+    std.num.min(s.ping_at, idle)
+}

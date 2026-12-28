@@ -1,0 +1,96 @@
+/// The ready backends of a forward, remembered between connections (#374). Listing them is one more
+/// round trip before a new connection can start, so a forward watches them: while the watch runs, a
+/// remembered list holds until the next change. While it does not (it failed, or is not synced yet),
+/// a young list is used as it is, and one not much older is used while a new one is fetched.
+namespace shell
+
+/// Without a watch, a list this young is used without asking again.
+priv const FRESH_NS: u64 = 3_000_000_000
+/// Without a watch, a list this young is used while a new one is fetched.
+priv const STALE_NS: u64 = 30_000_000_000
+
+struct Backends {
+    priv last: Option<Vec<Backend>> = .None
+    priv at: u64 = 0
+    /// Counts changes, so a list that started before one is not kept.
+    generation: u64 = 0
+    /// The watch is synced and running: `last` is current.
+    priv watched: bool = false
+}
+
+/// What the watch saw.
+@derive(Eq, Copy, std.Show)
+enum Change {
+    /// The first list is complete: from here on, changes are seen.
+    Synced
+    Changed
+    Failed
+}
+
+@derive(Eq, std.Show)
+enum Known { Fresh { list: Vec<Backend> }, Stale { list: Vec<Backend> }, Unknown }
+
+fn Backends.get(b: Backends, now: u64) -> Known {
+    match b.last {
+        .Some(list) if b.watched || now < b.at + FRESH_NS => .Fresh { list: list.clone() }
+        .Some(list) if now < b.at + STALE_NS => .Stale { list: list.clone() }
+        _ => .Unknown
+    }
+}
+
+/// Remembers a list asked for at `generation`, unless it is empty or something changed meanwhile.
+fn Backends.keep(mut b: Backends, generation: u64, list: Vec<Backend>, now: u64) {
+    if b.generation == generation && !list.is_empty() {
+        b.last = .Some(list.clone())
+        b.at = now
+    }
+}
+
+/// Forgets the list: something changed, or a connection to one of its backends failed.
+fn Backends.forget(mut b: Backends) {
+    b.generation = b.generation + 1
+    b.last = .None
+}
+
+fn Backends.saw(mut b: Backends, change: Change) {
+    match change {
+        .Synced => {
+            b.forget()
+            b.watched = true
+        }
+        .Changed => b.forget()
+        .Failed => b.watched = false
+    }
+}
+
+/// Watches the list at `path` until the task is cancelled, and tells `report`.
+fn watch_backends(mut c: kube.Client, path: str, report: (Change) -> ()) needs { kube.Online } {
+    let backoff = kube.RetryBackoff.new()
+    while true {
+        let started = std.sys.Clock.now()
+        let end = try {
+            let list = c.get("$path&limit=1")?
+            let version = list.text(list.root(), ["metadata", "resourceVersion"])
+            report(.Synced)
+            while true {
+                let lines = c.open_lines(kube.Request { path: "$path&watch=true&timeoutSeconds=290&allowWatchBookmarks=true&resourceVersion=${kube.quote(version)}" })?
+                let read = try {
+                    while c.next_line(mut lines, 0)? is .Text { bytes } {
+                        if bytes.is_empty() { continue }
+                        let j = try { base.Json.parse(bytes.clone())? } catch { e => fail kube.said("$e") }
+                        let kind = j.text(j.root(), ["type"])
+                        if kind == "ERROR" { fail kube.said("the watch ended") }
+                        version = j.text(j.root(), ["object", "metadata", "resourceVersion"])
+                        if kind != "BOOKMARK" { report(.Changed) }
+                    }
+                }
+                lines.close()
+                if read is .Err(e) { if !kube.stream_over(e) { fail e } }
+            }
+        }
+        if std.tasks.scope_cancelled() { return }
+        report(.Failed)
+        let _ = end
+        if (try kube.nap(backoff.next((std.sys.Clock.now() - started) / 1_000_000))) is .Err(_) { return }
+    }
+}

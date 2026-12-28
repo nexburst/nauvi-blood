@@ -1,0 +1,119 @@
+/// The part of SPDY/3.1 a port-forward session needs (#399). kubectl keeps one SPDY connection to the
+/// kubelet per forward and opens a pair of streams on it per local connection, `streamType: error`
+/// and `streamType: data` with the same `port` and `requestID`. The kubelet dials the pod's port only
+/// when both have arrived.
+///
+/// The kubelet's side is moby/spdystream. It has no flow control and does not know WINDOW_UPDATE, so
+/// none is ever sent. Go's zlib reader takes a header block without a preset dictionary, so ours are
+/// stored deflate blocks; the server's carry nothing of use and are never unpacked.
+namespace shell
+
+priv const SPDY_VERSION: u16 = 3
+const SYN_STREAM: u16 = 1
+const SYN_REPLY: u16 = 2
+const RST_STREAM: u16 = 3
+const PING: u16 = 6
+const GOAWAY: u16 = 7
+priv const HEADERS: u16 = 8
+const FLAG_FIN: u8 = 1
+/// RST_STREAM status: CANCEL.
+const RST_CANCEL: u32 = 5
+/// The largest frame accepted; the kubelet writes at most 32 KiB at a time.
+const MAX_SPDY_FRAME: u64 = 1 << 20
+
+/// A frame from the server, with only what a port-forward uses.
+@derive(Eq, std.Show)
+enum Frame {
+    Data { stream: u32, fin: bool, data: Vec<u8> }
+    /// SYN_REPLY or HEADERS: the stream was accepted (`fin`: and closed).
+    Reply { stream: u32, fin: bool }
+    Reset { stream: u32, status: u32 }
+    Ping { id: u32 }
+    GoAway
+    /// SETTINGS, WINDOW_UPDATE, a SYN_STREAM from the server, …: ignored.
+    Other
+}
+
+priv fn word(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn bad_frame(what: str) -> kube.NetError { kube.NetError.Protocol { detail: "SPDY: $what" } }
+
+/// The frame at the start of `rx` and its length; `None` until it is whole.
+fn frame_of(rx: [u8]) -> Option<(Frame, u64)> fails { kube.NetError } {
+    if rx.len() < 8 { return .None }
+    let head = word(rx, 0)
+    let len = (word(rx, 4) & 0xffffff).to_u64()
+    if len > MAX_SPDY_FRAME { fail bad_frame("frame too long") }
+    if rx.len() < 8 + len { return .None }
+    let fin = rx[4] & FLAG_FIN != 0
+    if head & 0x80000000 == 0 { return .Some((.Data { stream: head, fin, data: std.slice.to_vec(rx[8..8 + len]) }, 8 + len)) }
+    if (head >> 16) & 0x7fff != SPDY_VERSION.to_u32() { fail bad_frame("not SPDY/3") }
+    let kind = (head & 0xffff).to_u16()
+    let need: u64 = match kind { SYN_REPLY | HEADERS | PING => 4, RST_STREAM => 8, _ => 0 }
+    if len < need { fail bad_frame("control frame too short") }
+    let frame: Frame = match kind {
+        SYN_REPLY | HEADERS => .Reply { stream: word(rx, 8) & 0x7fffffff, fin }
+        RST_STREAM => .Reset { stream: word(rx, 8) & 0x7fffffff, status: word(rx, 12) }
+        PING => .Ping { id: word(rx, 8) }
+        GOAWAY => .GoAway
+        _ => .Other
+    }
+    .Some((frame, 8 + len))
+}
+
+fn put_control(mut out: std.bytes.Bytes, kind: u16, flags: u8, body: [u8]) {
+    out.push_u16_be(0x8000 | SPDY_VERSION)
+    out.push_u16_be(kind)
+    out.push_u32_be((flags.to_u32() << 24) | body.len().to_u32())
+    out.push_bytes(body)
+}
+
+/// A DATA frame. `data` must be shorter than 16 MiB.
+fn put_data(mut out: std.bytes.Bytes, stream: u32, data: [u8], fin: bool) {
+    out.push_u32_be(stream & 0x7fffffff)
+    out.push_u32_be((if fin { FLAG_FIN.to_u32() << 24 } else { 0u32 }) | data.len().to_u32())
+    out.push_bytes(data)
+}
+
+fn put_reset(mut out: std.bytes.Bytes, stream: u32) {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(stream & 0x7fffffff)
+    body.push_u32_be(RST_CANCEL)
+    put_control(mut out, RST_STREAM, 0, body.view_of())
+}
+
+fn put_ping(mut out: std.bytes.Bytes, id: u32) {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(id)
+    put_control(mut out, PING, 0, body.view_of())
+}
+
+/// A SYN_STREAM with `headers` (names in lowercase). The header blocks of a connection are one zlib
+/// stream across its frames; `first` starts it.
+fn put_syn_stream(mut out: std.bytes.Bytes, first: bool, stream: u32, headers: [(str, str)]) {
+    let block = std.bytes.Bytes.new()
+    block.push_u32_be(headers.len().to_u32())
+    for h in headers {
+        for text in [h.0.clone(), h.1.clone()] {
+            block.push_u32_be(text.len().to_u32())
+            block.push_str(text)
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(stream & 0x7fffffff)
+    // Associated-to stream, priority and slot: none.
+    body.push_u32_be(0)
+    body.push_u16_be(0)
+    // zlib header: deflate, 32 KiB window, no dictionary.
+    if first { body.push_bytes([0x78, 0x01]) }
+    // One stored block (at most 65535 bytes; header blocks are tiny), then an empty one, as Go's sync
+    // flush ends each block with: without it Go's reader fails on the next frame's header block.
+    body.push_byte(0)
+    body.push_u16_le(block.len().to_u16())
+    body.push_u16_le(block.len().to_u16() ^ 0xffff)
+    body.push_bytes(block.view_of())
+    body.push_bytes([0, 0, 0, 0xff, 0xff])
+    put_control(mut out, SYN_STREAM, 0, body.view_of())
+}

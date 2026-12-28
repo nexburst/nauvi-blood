@@ -1,0 +1,92 @@
+/// One forwarded connection on an upgrade of its own, the `v4.channel.k8s.io` protocol for a single
+/// port. Every binary message starts with its channel, 0 for the port's data and 1 for its error
+/// text; the first message on each channel is the port number.
+namespace shell
+
+struct Tunnel {
+    socket: kube.Socket
+    /// The local connection it is for.
+    conn: u64
+    priv port: u16
+    /// Whether each channel sent its port number yet.
+    priv started: [bool; 2]
+    /// The local side ended.
+    priv closing: bool
+    /// Nothing more comes.
+    over: bool
+    /// Sending failed.
+    broken: bool
+    readable: bool
+    heard_at: u64
+    ping_at: u64
+}
+
+fn Tunnel.new(move socket: kube.Socket, conn: u64, port: u16) -> Tunnel needs { std.sys.Clock } {
+    Tunnel { socket, conn, port, started: [false, false], closing: false, over: false, broken: false, readable: true, heard_at: std.sys.Clock.now(), ping_at: kube.deadline_in(PING_EVERY_MS) }
+}
+
+/// Opens an upgrade for `port` of a pod.
+fn open_tunnel(mut c: kube.Client, ns: str, pod: str, port: u16) -> kube.Socket needs { kube.Online } fails { kube.Error } {
+    c.open_socket("${pod_path(ns, pod)}/portforward?&ports=$port", ["v4.channel.k8s.io"])?
+}
+
+/// The poller found it readable.
+fn Tunnel.wake(mut t: Tunnel) needs { std.sys.Clock } {
+    t.readable = !t.over
+    t.heard_at = std.sys.Clock.now()
+}
+
+/// Takes one message if one is there. The end of the connection, or a server that does not
+/// speak the protocol, ends the tunnel.
+fn Tunnel.receive(mut t: Tunnel, mut out: Vec<Inbound>) needs { std.sys.Net, std.sys.Random } {
+    match try t.socket.take() {
+        .Ok(.None) => t.readable = false
+        .Ok(.Some(.Text { .. })) => ()
+        .Ok(.Some(.Binary { bytes })) => if !bytes.is_empty() && !t.message(bytes, mut out) { t.end(mut out) }
+        .Ok(.Some(.Closed { .. })) | .Err(_) => t.end(mut out)
+    }
+}
+
+/// False for a message against the protocol.
+priv fn Tunnel.message(mut t: Tunnel, bytes: [u8], mut out: Vec<Inbound>) -> bool {
+    let channel = bytes[0].to_u64()
+    let body = bytes[1..]
+    if channel > 1 { return false }
+    if !t.started[channel] {
+        t.started[channel] = true
+        return body.len() == 2 && (body[0].to_u16() | (body[1].to_u16() << 8)) == t.port
+    }
+    out.push(if channel == 0 { .Data { conn: t.conn, bytes: std.slice.to_vec(body) } } else { .Error { conn: t.conn, text: .Some(std.text.from_utf8_lossy(body)) } })
+    true
+}
+
+fn Tunnel.end(mut t: Tunnel, mut out: Vec<Inbound>) {
+    if t.over { return }
+    t.over = true
+    t.readable = false
+    out.push(.Over { conn: t.conn })
+    out.push(.Error { conn: t.conn, text: .None })
+}
+
+/// Sends bytes of the local client, or (`fin`) its end: one port per connection, so its end is the
+/// connection's.
+fn Tunnel.send(mut t: Tunnel, bytes: [u8], fin: bool) needs { std.sys.Random } fails { kube.NetError } {
+    if t.over || t.closing { return }
+    if fin {
+        t.closing = true
+        t.socket.end(0)?
+    } else { t.socket.queue([0], bytes)? }
+}
+
+/// Pings when it is time.
+fn Tunnel.tick(mut t: Tunnel) needs { std.sys.Clock, std.sys.Random } fails { kube.NetError } {
+    if t.over || std.sys.Clock.now() < t.ping_at { return }
+    t.ping_at = kube.deadline_in(PING_EVERY_MS)
+    if !t.closing { t.socket.ping()? }
+}
+
+fn Tunnel.close(move t: Tunnel, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Tunnel { socket, .. } = t
+    socket.deregister(mut poll)
+    socket.close()
+}

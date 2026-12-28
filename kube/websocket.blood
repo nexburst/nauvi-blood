@@ -16,6 +16,8 @@ pub struct Socket {
     priv over: bool
     /// We sent a close frame.
     priv ended: bool
+    /// Not a WebSocket: bytes as they are, see [[Client.open_stream]].
+    priv plain: bool = false
 }
 
 pub enum Message {
@@ -82,11 +84,32 @@ pub fn Client.open_socket(mut c: Client, path: str, protocols: [str]) -> Socket 
     Socket { conn, protocol, out: std.bytes.Bytes.new(), sent: 0, part: std.bytes.Bytes.new(), part_op: 0, over: false, ended: false }
 }
 
+/// Sends the upgrade `r`, for another protocol than WebSocket, and hands over its bytes as a
+/// [[Socket]]: what is queued goes out as it is, and what comes in is one binary message after the
+/// other. `None` when the server did not switch, or `header` of its answer is not `protocol`.
+pub fn Client.open_stream(mut c: Client, r: Request, header: str, protocol: str) -> Option<Socket> needs { Online } fails { NetError } {
+    let (conn, answer) = c.start(r)?
+    if answer.status != 101 || (answer.header(header) ?? "") != protocol {
+        conn.close()
+        return .None
+    }
+    .Some(Socket {
+        conn, protocol: protocol.clone(), out: std.bytes.Bytes.new(), sent: 0, part: std.bytes.Bytes.new(), part_op: 0, over: false, ended: false, plain: true
+    })
+}
+
 /// Queues one masked frame.
 priv fn Socket.frame(mut s: Socket, op: u8, a: [u8], b: [u8]) needs { std.sys.Random } fails { NetError } {
     if s.sent == s.out.len() {
         s.out.clear()
         s.sent = 0
+    }
+    if s.plain {
+        if op == 2 {
+            s.out.push_bytes(a)
+            s.out.push_bytes(b)
+        }
+        return
     }
     let n = a.len() + b.len()
     s.out.push_byte(0x80 | op)
@@ -152,6 +175,7 @@ pub fn Socket.take(mut s: Socket) -> Option<Message> needs { std.sys.Net, std.sy
         if s.over { break }
         match try s.conn.receive() {
             .Ok(.Some(true)) => ()
+            .Ok(.Some(false)) if s.plain => s.over = true
             .Ok(.Some(false)) => fail socket_error(NetError.Closed)
             .Ok(.None) => return .None
             .Err(e) => fail socket_error(e)
@@ -164,6 +188,11 @@ pub fn Socket.take(mut s: Socket) -> Option<Message> needs { std.sys.Net, std.sy
 priv fn Socket.unwrap(mut s: Socket) -> Option<Message> needs { std.sys.Random } fails { NetError } {
     while true {
         let p = s.conn.pending()
+        if s.plain && !p.is_empty() {
+            let bytes = std.slice.to_vec(p)
+            s.conn.consume(bytes.len())
+            return .Some(.Binary { bytes })
+        }
         if p.len() < 2 { return .None }
         let last = p[0] & 0x80 != 0
         let op = p[0] & 0x0f
@@ -240,6 +269,12 @@ pub fn Socket.wait(mut s: Socket, deadline: u64) -> bool needs { std.sys.Poll, s
 
 /// See [[Conn.watch]].
 pub fn Socket.watch(mut s: Socket, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { NetError } { s.conn.watch(fd, token)? }
+
+/// See [[Conn.register]].
+pub fn Socket.register(s: Socket, mut poll: std.sys.Poller, token: u64) needs { std.sys.Poll } fails { NetError } { s.conn.register(mut poll, token)? }
+
+/// See [[Conn.deregister]].
+pub fn Socket.deregister(s: Socket, mut poll: std.sys.Poller) needs { std.sys.Poll } { s.conn.deregister(mut poll) }
 
 /// See [[Conn.readable]].
 pub fn Socket.readable(s: Socket, token: u64) -> bool { s.conn.readable(token) }

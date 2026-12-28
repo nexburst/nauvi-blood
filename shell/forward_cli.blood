@@ -1,0 +1,52 @@
+/// `nauvi port-forward`.
+namespace shell
+
+/// Forwards ports of a pod, Service or workload to localhost until Ctrl-C. Prints which pod serves
+/// each forward when it changes, and errors as they happen. `ns` `""`: the context's namespace.
+pub fn cli_port_forward(mut c: kube.Client, ns: str, target: str, ports: [str]) needs { Terminal } fails { kube.Error } {
+    let to = ForwardTarget.parse(target, if ns.is_empty() { c.target.ns } else { ns })?
+    let specs: Vec<PortSpec> = []
+    for p in ports { specs.push(PortSpec.parse(p)?) }
+    let forwards: Vec<PortForward> = []
+    let servers = std.sync.Channel.unbounded<ForwardServer>()
+    let started = try { for spec in specs {
+        let (f, server) = start_forward(mut c, to, spec.remote, spec.local)?
+        out_line("Forwarding from 127.0.0.1:${f.local_port} -> ${to.kind.short()}/${to.name}:${f.remote}")
+        forwards.push(f)
+        match move servers.send(server) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => item.close() }
+    } }
+    if started is .Ok(_) { serve_until_interrupt(forwards, servers) }
+    servers.close_drain({ move s => s.close() })
+    for f in move forwards { f.release() }
+    started?
+    out_line("Port-forward stopped.")
+}
+
+priv fn serve_until_interrupt(forwards: [PortForward], servers: std.sync.Channel<ForwardServer>) needs { Terminal } {
+    out_line("Ctrl-C to stop.")
+    let last: Vec<ForwardStatus> = []
+    for f in forwards {
+        last.push(f.status())
+        out_line("  127.0.0.1:${f.local_port} served by pod ${f.status().pod}")
+    }
+    let signals = match move (try std.sys.Signals.open([.Int])) { .Ok(w) => w, .Err(_) => return }
+    provide { std.sys.Env.Snapshot } { scope {
+        let token = std.tasks.scope_token()
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in forwards { tasks.push(fork { match move servers.try_recv() { .Ok(s) => s.run(), .Err(_) => () } }) }
+        while (std.sys.Signals.wait(signals, .Some(500_000_000)) ?? .None).is_none() {
+            for i in 0..forwards.len() {
+                let now = forwards[i].status()
+                let at = "  127.0.0.1:${forwards[i].local_port}"
+                if now.pod != last[i].pod { out_line("$at now served by pod ${now.pod}") }
+                if now.last_error != last[i].last_error && !now.last_error.is_empty() { std.sys.Stdio.eprintln("$at: ${now.last_error}") }
+                last[i] = now
+            }
+        }
+        token.cancel()
+        for t in move tasks { t.join_ok() }
+    } }
+    let _ = try std.sys.Signals.close(move signals)
+}
+
+priv fn out_line(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) }

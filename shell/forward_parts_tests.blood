@@ -1,0 +1,246 @@
+namespace shell
+
+test "port-forward: targets" {
+    let t = ForwardTarget.parse("web-1", "demo")?
+    std.test.assert_eq("a name is a pod", "$t", "pod/demo/web-1")
+    for (s, want) in [
+        ("svc/api", "svc"), ("service/a", "svc"), ("pod/a", "pod"), ("po/a", "pod"), ("deploy/a", "deploy"), ("Deployment/a", "deploy")
+        ("sts/a", "sts"), ("rs/a", "rs"), ("ds/a", "ds")
+    ] { std.test.assert_eq(s, ForwardTarget.parse(s, "ns")?.kind.short(), want) }
+    for (s, want) in [
+        ("svc/", "expected <name> or <kind>/<name>, got 'svc/'"), ("svc/a/b", "expected <name> or <kind>/<name>, got 'svc/a/b'")
+        ("ConfigMap/a", "cannot port-forward to a 'configmap' (use pod, svc, deploy, sts, rs or ds)")
+    ] { std.test.assert_eq(s, said_of(try ForwardTarget.parse(s, "ns")), want) }
+    std.test.assert_eq("json", std.json.encode(ForwardTarget.parse("sts/db", "ns")?), "{\"kind\":\"statefulSet\",\"namespace\":\"ns\",\"name\":\"db\"}")
+}
+
+test "port-forward: remote ports" {
+    std.test.assert_eq("number", RemotePort.parse(" 80 ")?, .Number { port: 80 })
+    for name in ["http", "http-alt2"] { std.test.assert_eq(name, RemotePort.parse(name)?, .Name { name: name.clone() }) }
+    for (bad, want) in [
+        ("", "missing remote port"), ("0", "remote port 0 is not between 1 and 65535"), ("65536", "remote port 65536 is not between 1 and 65535")
+        ("99999999999999999999", "remote port 99999999999999999999 is not between 1 and 65535")
+    ] { std.test.assert_eq(bad, said_of(try RemotePort.parse(bad)), want) }
+    for bad in ["HTTP", "-x", "x-", "a--b", "1234567890abcdef", "a_b", "1-2"] {
+        std.test.assert_eq(bad, said_of(try RemotePort.parse(bad)), "'$bad' is neither a port number nor a valid port name")
+    }
+}
+
+test "port-forward: port specs" {
+    for (s, local) in [("8080:80", LocalPort.Exactly { port: 8080 }), ("80", LocalPort.Auto), (":80", LocalPort.Random), ("0:80", LocalPort.Random)] {
+        let p = PortSpec.parse(s)?
+        std.test.assert_eq(s, p.local, local)
+        std.test.assert_eq(s, p.remote, .Number { port: 80 })
+    }
+    std.test.assert_eq("by name", PortSpec.parse("9000:http")?.remote, .Name { name: "http" })
+    for (bad, want) in [
+        ("x:80", "local port 'x' is not a number between 0 and 65535"), ("70000:80", "local port '70000' is not a number between 0 and 65535")
+        ("8080:", "missing remote port")
+    ] { std.test.assert_eq(bad, said_of(try PortSpec.parse(bad)), want) }
+}
+
+test "port-forward: the preferred local port" {
+    for (local, remote, want) in [
+        (LocalPort.Auto, 8080u16, Option.Some(8080u16)), (LocalPort.Auto, 80u16, Option.None<u16>), (LocalPort.Random, 8080u16, Option.None<u16>)
+        (LocalPort.Exactly { port: 80 }, 8080u16, Option.Some(80u16))
+    ] { std.test.assert_eq("$local $remote", local.preferred(remote), want) }
+    std.test.assert_eq("none", LocalPort.from_option(.None), .Auto)
+    std.test.assert_eq("zero", LocalPort.from_option(.Some(0)), .Random)
+}
+
+fn test_ports() -> Vec<ServicePort> {
+    service_ports_of(json_of(r#"{"spec":{"ports":[{"name":"http","port":80,"targetPort":"web"},{"name":"metrics","port":9090,"targetPort":9091},{"name":"dns","port":53,"protocol":"UDP"},{"port":81}]}}"#))
+}
+
+test "port-forward: a service port by number or name" {
+    let ports = test_ports()
+    std.test.assert_eq("number", find_service_port(ports, .Number { port: 80 })?.name, "http")
+    std.test.assert_eq("name", find_service_port(ports, .Name { name: "metrics" })?.port, 9090)
+    std.test.assert_eq("missing", said_of(try find_service_port(ports, .Number { port: 82 })), "has no port 82 (ports: 80/http -> web, 9090/metrics -> 9091, 53/dns -> 53, 81 -> 81)")
+    std.test.assert_eq("no ports", said_of(try find_service_port([], .Name { name: "x" })), "has no port x (ports: none)")
+    std.test.assert_eq("UDP", said_of(try find_service_port(ports, .Number { port: 53 })), "port 53 is UDP: port-forward only supports TCP")
+}
+
+fn shown(backends: [Backend]) -> str {
+    let out: Vec<str> = []
+    for b in backends { out.push("${b.pod}:${b.port}:${b.uid}") }
+    std.text.join(out, " ")
+}
+
+const ENDPOINT_A: str = r#"{"targetRef":{"kind":"Pod","name":"a","uid":"uid-a"}}"#
+
+test "port-forward: a named target port resolves from the slice" {
+    let slices = json_of("""
+        {"items":[{"ports":[{"name":"http","port":8080},{"name":"metrics","port":9091}],"endpoints":[
+        {"conditions":{"ready":true},"targetRef":{"kind":"Pod","name":"b","uid":"uid-b"}},$ENDPOINT_A,
+        {"conditions":{"ready":false},"targetRef":{"kind":"Pod","name":"gone"}},{"targetRef":{"kind":"Node","name":"n"}},{}]},
+        {"ports":[{"name":"http","port":8081}],"endpoints":[{"conditions":{},"targetRef":{"kind":"Pod","name":"c","uid":"uid-c"}},$ENDPOINT_A]}]}
+        """)
+    // Pods whose named port has another number are in a slice of their own.
+    std.test.assert_eq("backends", shown(slice_backends(slices, test_ports()[0])), "a:8080:uid-a b:8080:uid-b c:8081:uid-c")
+}
+
+test "port-forward: numeric target ports and an unnamed service port" {
+    let port = ServicePort { name: "", port: 80, target: "8080", named: false, protocol: "" }
+    std.test.assert_eq("same", shown(slice_backends(json_of("{\"items\":[{\"ports\":[{\"port\":8080}],\"endpoints\":[$ENDPOINT_A]}]}"), port)), "a:8080:uid-a")
+    // No ports in the slice: a numeric targetPort is used, a named one cannot be resolved.
+    let bare = json_of("{\"items\":[{\"endpoints\":[$ENDPOINT_A]}]}")
+    std.test.assert_eq("numeric", shown(slice_backends(bare, port)), "a:8080:uid-a")
+    std.test.assert_eq("none", shown(slice_backends(bare, test_ports()[3])), "a:81:uid-a")
+    std.test.assert_eq("named", shown(slice_backends(bare, test_ports()[0])), "")
+}
+
+test "port-forward: container ports and readiness" {
+    let pod = json_of(r#"{"spec":{"containers":[{"ports":[{"containerPort":8080,"name":"web"}]},{"ports":[{"containerPort":9000,"name":"admin"},{"containerPort":1}]}]},
+        "status":{"conditions":[{"type":"Ready","status":"True"}]}}"#)
+    std.test.assert_eq("name", container_port(pod, pod.root(), .Name { name: "admin" }), .Some(9000))
+    std.test.assert_eq("no name", container_port(pod, pod.root(), .Name { name: "nope" }), .None)
+    std.test.assert_eq("number", container_port(pod, pod.root(), .Number { port: 1234 }), .Some(1234))
+    std.test.assert_eq("listed", std.text.join(container_ports(pod), " "), "8080/web 9000/admin 1")
+    assert pod_is_ready(pod, pod.root())
+    for other in [
+        r#"{"metadata":{"deletionTimestamp":"1970-01-01T00:00:00Z"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}"#
+        r#"{"status":{"conditions":[{"type":"Ready","status":"False"}]}}"#, "{}"
+    ] {
+        let j = json_of(other)
+        assert !pod_is_ready(j, j.root())
+    }
+}
+
+test "port-forward: a label selector as text" {
+    let j = json_of(r#"{"matchLabels":{"b":"2","a":"1"},"matchExpressions":[{"key":"k","operator":"In","values":["x","y"]},{"key":"l","operator":"NotIn","values":["z"]},{"key":"m","operator":"Exists"},{"key":"n","operator":"DoesNotExist"},{"key":"o","operator":"?"}]}"#)
+    std.test.assert_eq("text", selector_text(j, j.root()), "a=1,b=2,k in (x,y),l notin (z),m,!n")
+    std.test.assert_eq("empty", selector_text(j, base.NONE), "")
+}
+
+fn frame_bytes(put: (mut std.bytes.Bytes) -> ()) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put(mut out)
+    out
+}
+
+fn parsed(b: std.bytes.Bytes) -> str { match try frame_of(b.view_of()) { .Ok(.Some(f)) => "${f.0} ${f.1}", .Ok(.None) => "more", .Err(e) => "$e" } }
+
+test "port-forward: SPDY frames" {
+    let f = frame_bytes({ mut b => put_data(mut b, 7, std.bytes.of_str("hello").view_of(), true) })
+    std.test.assert_eq("head", std.slice.to_vec(f.view_range(0, 8)), [0u8, 0, 0, 7, 1, 0, 0, 5])
+    std.test.assert_eq("data", frame_of(f.view_of())?, .Some((Frame.Data { stream: 7, fin: true, data: std.slice.to_vec(std.bytes.of_str("hello").view_of()) }, 13u64)))
+    std.test.assert_eq("in part", frame_of(f.view_range(0, 12))?, .None)
+    std.test.assert_eq("ping", frame_of(frame_bytes({ mut b => put_ping(mut b, 3) }).view_of())?, .Some((Frame.Ping { id: 3 }, 12u64)))
+    std.test.assert_eq("reset", frame_of(frame_bytes({ mut b => put_reset(mut b, 5) }).view_of())?, .Some((Frame.Reset { stream: 5, status: RST_CANCEL }, 16u64)))
+    // A SYN_REPLY with FIN and a (compressed, unread) header block.
+    let reply = frame_bytes({ mut b => put_control(mut b, SYN_REPLY, FLAG_FIN, [0, 0, 0, 9, 0x78, 0xbb, 1, 2]) })
+    std.test.assert_eq("reply", frame_of(reply.view_of())?, .Some((Frame.Reply { stream: 9, fin: true }, 16u64)))
+    // WINDOW_UPDATE and SETTINGS are ignored.
+    for kind in [9u16, 4] { std.test.assert_eq("other", frame_of(frame_bytes({ mut b => put_control(mut b, kind, 0, [0, 0, 0, 0]) }).view_of())?, .Some((Frame.Other, 12u64))) }
+    std.test.assert_eq("short", parsed(frame_bytes({ mut b => put_control(mut b, RST_STREAM, 0, [0, 0]) })), "SPDY: control frame too short")
+    std.test.assert_eq("too long", parsed(frame_bytes({ mut b => b.push_bytes([0, 0, 0, 1, 0, 0x10, 0, 1]) })), "SPDY: frame too long")
+    std.test.assert_eq("the longest", parsed(frame_bytes({ mut b => b.push_bytes([0, 0, 0, 1, 0, 0x10, 0, 0]) })), "more")
+    std.test.assert_eq("HTTP", parsed(frame_bytes({ mut b => b.push_bytes([0x80, 2, 0, 1, 0, 0, 0, 0]) })), "SPDY: not SPDY/3")
+}
+
+/// The header blocks of consecutive SYN_STREAMs form one valid zlib stream, as the kubelet's reader
+/// keeps one across frames.
+test "port-forward: header blocks are one zlib stream" {
+    let first = frame_bytes({ mut b => put_syn_stream(mut b, true, 1, [("streamtype", "error"), ("port", "80")]) })
+    let second = frame_bytes({ mut b => put_syn_stream(mut b, false, 3, [("streamtype", "data")]) })
+    std.test.assert_eq("head", std.slice.to_vec(first.view_range(0, 4)), [0x80u8, 3, 0, 1])
+    std.test.assert_eq("stream", std.slice.to_vec(first.view_range(8, 12)), [0u8, 0, 0, 1])
+    let zlib = std.bytes.Bytes.new()
+    zlib.push_bytes(first.view_range(18, first.len()))
+    zlib.push_bytes(second.view_range(18, second.len()))
+    std.test.assert_eq("check bits", ((zlib.byte(0).to_u32() << 8) | zlib.byte(1).to_u32()) % 31, 0)
+    // The raw deflate part, ended by a last empty block.
+    zlib.push_bytes([1, 0, 0, 0xff, 0xff])
+    let want = std.bytes.Bytes.new()
+    want.push_u32_be(2)
+    for s in ["streamtype", "error", "port", "80"] {
+        want.push_u32_be(s.len().to_u32())
+        want.push_str(s)
+    }
+    want.push_u32_be(1)
+    for s in ["streamtype", "data"] {
+        want.push_u32_be(s.len().to_u32())
+        want.push_str(s)
+    }
+    std.test.assert_eq("inflated", std.compress.deflate.inflate_raw(zlib.view_range(2, zlib.len()), 1000)?, std.slice.to_vec(want.view_of()))
+}
+
+test "port-forward: a list of backends is kept until something changes" {
+    let list: Vec<Backend> = [Backend { pod: "a", port: 80, uid: "1" }]
+    let s: u64 = 1_000_000_000
+    let b = Backends {}
+    std.test.assert_eq("at first", b.get(s), .Unknown)
+    b.keep(0, list, s)
+    std.test.assert_eq("young", b.get(3 * s), .Fresh { list: list.clone() })
+    std.test.assert_eq("older", b.get(5 * s), .Stale { list: list.clone() })
+    std.test.assert_eq("old", b.get(32 * s), .Unknown)
+    // A list asked for before a change is not kept, and neither is an empty one.
+    b.saw(.Synced)
+    b.keep(0, list, s)
+    b.keep(b.generation, [], s)
+    std.test.assert_eq("outdated", b.get(s), .Unknown)
+    b.keep(b.generation, list, s)
+    std.test.assert_eq("watched", b.get(1000 * s), .Fresh { list: list.clone() })
+    b.saw(.Failed)
+    std.test.assert_eq("not watched", b.get(5 * s), .Stale { list: list.clone() })
+    b.saw(.Changed)
+    std.test.assert_eq("changed", b.get(s), .Unknown)
+}
+
+test "port-forward: a connection is kept warm while the forward is in use" {
+    let s: u64 = 1_000_000_000
+    let w = Warm {}
+    assert !w.due(1000 * s)
+    std.test.assert_eq("unused", w.next_at(1000 * s), 0)
+    w.used(1000 * s)
+    assert w.due(1000 * s)
+    // One request at a time; a use meanwhile asks for another one.
+    w.used(1001 * s)
+    assert !w.due(1001 * s)
+    w.done(1001 * s)
+    assert w.due(1001 * s)
+    w.done(1002 * s)
+    assert !w.due(1031 * s)
+    std.test.assert_eq("refresh", w.next_at(1031 * s), 1032 * s)
+    assert w.due(1032 * s)
+    w.done(1032 * s)
+    // Not in use any more.
+    assert !w.due(1301 * s)
+    std.test.assert_eq("stopped", w.next_at(1301 * s), 0)
+}
+
+fn io_fault(kind: std.sys.IoKind) -> Option<std.sys.IoError> { .Some(std.sys.IoError { kind, path: "" }) }
+
+test "port-forward: how a connection ended" {
+    for kind in [std.sys.IoKind.BrokenPipe, .Other { code: 54 }, .Other { code: 104 }, .Other { code: 53 }, .Other { code: 10054 }, .Other { code: 10053 }] {
+        std.test.assert_eq("closed", outcome(.None, io_fault(kind), 0), .Closed)
+    }
+    std.test.assert_eq("another error", outcome(.None, io_fault(.Denied), 5), .Error { text: "Permission denied (os error 13)" })
+    std.test.assert_eq("answered", outcome(.None, .None, 20), .Answered)
+    std.test.assert_eq("nothing", outcome(.None, .None, 0), .Nothing)
+    // The pod's own error message always counts.
+    std.test.assert_eq("message", outcome(.Some("refused"), io_fault(.BrokenPipe), 0), .Error { text: "refused" })
+}
+
+test "port-forward: the local port" { provide { std.sys.Host } {
+    let (taken, port) = listen_here()?
+    std.test.assert_eq("taken", bound(.Exactly { port }, 80), "local port $port is already in use: pick another one, or leave it empty for a free one")
+    // The automatic choice falls back to a free port instead.
+    let other = bound(.Auto, port)
+    assert other != "$port" && (std.text.parse_u64(other) ?? 0) > 0
+    std.sys.Net.close_quiet(taken)
+    std.test.assert_eq("free", bound(.Auto, port), "$port")
+} }
+
+/// The port it listens on, or why not.
+fn bound(local: LocalPort, remote: u16) -> str needs { std.sys.Net } {
+    match move (try bind_local(local, remote)) {
+        .Ok(fd) => {
+            let port = std.sys.Net.local_port(fd) ?? 0
+            std.sys.Net.close_quiet(fd)
+            "$port"
+        }
+        .Err(e) => e.message()
+    }
+}

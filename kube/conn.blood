@@ -393,6 +393,28 @@ pub fn Conn.unwatch(mut c: Conn, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
     let _ = try std.sys.Poll.deregister_fd(mut c.poll, fd)
 }
 
+/// Has `poll` say when the connection changes, under `token`: for a loop with a poller of its own,
+/// which uses only the calls that do not wait. Edge-triggered: read and send until nothing moves.
+pub fn Conn.register(c: Conn, mut poll: std.sys.Poller, token: u64) needs { std.sys.Poll } fails { NetError } {
+    let how = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    try {
+        match c.link {
+            .Plain { fd } => std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: token }, how)?
+            .Secure { stream } => std.sys.Poll.register_fd(mut poll, stream.borrow_fd(), std.sys.Token { raw: token }, how)?
+            .Gone => ()
+        }
+    } catch { e => fail NetError.Protocol { detail: io_text(e) } }
+}
+
+/// Undoes [[Conn.register]], before the connection is closed.
+pub fn Conn.deregister(c: Conn, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    match c.link {
+        .Plain { fd } => { let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow()) }
+        .Secure { stream } => { let _ = try std.sys.Poll.deregister_fd(mut poll, stream.borrow_fd()) }
+        .Gone => ()
+    }
+}
+
 /// Lets another thread end a [[Conn.wait]]. Release it.
 pub fn Conn.waker(mut c: Conn) -> std.sys.Waker fails { NetError } {
     try { c.poll.waker(std.sys.Token { raw: 0 })? } catch { e => fail NetError.Protocol { detail: io_text(e) } }

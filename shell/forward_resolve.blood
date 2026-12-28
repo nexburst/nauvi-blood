@@ -1,0 +1,250 @@
+/// Which pod and port a forward connects to right now. A pod target always uses that pod. A Service
+/// maps its port to the `targetPort` and takes a ready endpoint of its EndpointSlices; a workload
+/// takes a ready pod by its selector.
+namespace shell
+
+/// A pod port to connect a local connection to.
+@derive(Eq, std.Show)
+pub struct Backend {
+    pod: str
+    port: u16
+    /// The pod's UID: a pod recreated with the same name is another pod (#399).
+    uid: str
+}
+
+/// One port of a Service.
+@derive(Eq)
+pub struct ServicePort {
+    /// `""` for none.
+    name: str
+    port: i64
+    /// The `targetPort`: a number, a container port's name, or `""` for none.
+    target: str
+    /// The `targetPort` is a name.
+    named: bool
+    /// `""` for the default, TCP.
+    protocol: str
+}
+
+/// How to find the backends of a forward.
+enum Resolver {
+    Pod { name: str, port: u16 }
+    Service { name: str, port: ServicePort }
+    Workload { selector: str, remote: RemotePort }
+}
+
+priv fn port_of(n: i64) -> Option<u16> { if n >= 0 && n <= 65535 { .Some(n.to_u16()) } else { .None } }
+
+/// The ports of the Service `j`.
+fn service_ports_of(j: base.Json) -> Vec<ServicePort> {
+    let out: Vec<ServicePort> = []
+    for p in j.items(j.at(j.root(), ["spec", "ports"])) {
+        let target = j.get(p, "targetPort")
+        let named = j.kind(target) == .Text
+        out.push(ServicePort {
+            name: j.text(p, ["name"]), port: j.int_or(p, ["port"], 0), named, protocol: j.text(p, ["protocol"])
+            target: if named { j.str_of(target) } else if j.int(p, ["targetPort"]) is .Some(n) { "$n" } else { "" }
+        })
+    }
+    out
+}
+
+fn Resolver.new(mut c: kube.Client, target: ForwardTarget, remote: RemotePort) -> Resolver needs { kube.Online } fails { kube.Error } {
+    let (ns, name) = (target.r#namespace.clone(), target.name.clone())
+    match target.kind {
+        .Pod => {
+            let pod = get_opt(mut c, pod_path(ns, name))? ?? fail kube.said("pod $ns/$name not found")
+            let port = container_port(pod, pod.root(), remote) ?? fail kube.said("pod $ns/$name has no port named '$remote' (ports: ${list_or_none(container_ports(pod))})")
+            .Pod { name, port }
+        }
+        .Service => {
+            let svc = get_service(mut c, ns, name)?
+            if svc.text(svc.root(), ["spec", "type"]) == "ExternalName" { fail kube.said("service $ns/$name is an ExternalName service: no pod backs it") }
+            let port = try { find_service_port(service_ports_of(svc), remote)? } catch { e => fail with_context("service $ns/$name", e) }
+            .Service { name, port }
+        }
+        _ => {
+            let (kind, plural) = match target.kind {
+                .Deployment => ("Deployment", "deployments"), .StatefulSet => ("StatefulSet", "statefulsets"), .ReplicaSet => ("ReplicaSet", "replicasets")
+                _ => ("DaemonSet", "daemonsets")
+            }
+            let path = "/apis/apps/v1/namespaces/${kube.quote(ns)}/$plural/${kube.quote(name)}"
+            let w = try { c.get(path)? } catch { e => fail with_context("$kind $ns/$name", e) }
+            let selector = selector_text(w, w.at(w.root(), ["spec", "selector"]))
+            // An empty selector would match every pod in the namespace.
+            if selector.is_empty() { fail kube.said("$kind $ns/$name has no label selector") }
+            .Workload { selector, remote: remote.clone() }
+        }
+    }
+}
+
+fn get_service(mut c: kube.Client, ns: str, name: str) -> base.Json needs { kube.Online } fails { kube.Error } {
+    get_opt(mut c, "/api/v1/namespaces/${kube.quote(ns)}/services/${kube.quote(name)}")? ?? fail kube.said("service $ns/$name not found")
+}
+
+/// A LabelSelector in the form the API accepts.
+fn selector_text(j: base.Json, sel: u32) -> str {
+    let parts: Vec<str> = []
+    for v in j.items(j.get(sel, "matchLabels")) { parts.push("${j.key(v)}=${j.str_of(v)}") }
+    parts.sort()
+    for e in j.items(j.get(sel, "matchExpressions")) {
+        let key = j.text(e, ["key"])
+        let values: Vec<str> = []
+        for v in j.items(j.get(e, "values")) { values.push(j.str_of(v)) }
+        match j.text(e, ["operator"]) {
+            "In" => parts.push("$key in (${std.text.join(values, ",")})")
+            "NotIn" => parts.push("$key notin (${std.text.join(values, ",")})")
+            "Exists" => parts.push(key)
+            "DoesNotExist" => parts.push("!$key")
+            _ => ()
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+/// The remote port number to show, if known without a backend.
+fn Resolver.remote_number(r: Resolver) -> Option<u16> {
+    match r {
+        .Pod { port, .. } => .Some(port)
+        .Service { port, .. } => port_of(port.port)
+        .Workload { remote: .Number { port }, .. } => .Some(port)
+        .Workload { .. } => .None
+    }
+}
+
+/// The list the backends come from.
+fn Resolver.list_path(r: Resolver, ns: str) -> str {
+    let pods = "/api/v1/namespaces/${kube.quote(ns)}/pods"
+    match r {
+        .Pod { name, .. } => "$pods?&fieldSelector=${kube.quote("metadata.name=$name")}"
+        .Service { name, .. } => "/apis/discovery.k8s.io/v1/namespaces/${kube.quote(ns)}/endpointslices?&labelSelector=${kube.quote("kubernetes.io/service-name=$name")}"
+        .Workload { selector, .. } => "$pods?&labelSelector=${kube.quote(selector)}"
+    }
+}
+
+/// The backends that are ready right now, by pod name. A pod target is its pod, ready or not.
+fn Resolver.backends(r: Resolver, mut c: kube.Client, ns: str) -> Vec<Backend> needs { kube.Online } fails { kube.Error } {
+    if r is .Pod { name, port } {
+        return match get_opt(mut c, pod_path(ns, name))? {
+            .Some(pod) => [Backend { pod: name.clone(), port, uid: pod.text(pod.root(), ["metadata", "uid"]) }]
+            .None => []
+        }
+    }
+    let list = c.get(r.list_path(ns))?
+    match r {
+        .Service { port, .. } => slice_backends(list, port)
+        .Workload { remote, .. } => {
+            let out: Vec<Backend> = []
+            let ready = false
+            for p in list.items(list.get(list.root(), "items")) {
+                if !pod_is_ready(list, p) { continue }
+                ready = true
+                if container_port(list, p, remote) is .Some(port) {
+                    out.push(Backend { pod: list.text(p, ["metadata", "name"]), port, uid: list.text(p, ["metadata", "uid"]) })
+                }
+            }
+            if out.is_empty() && ready { fail kube.said("its ready pods have no port named '$remote'") }
+            out.sort_by_key({ b => b.pod.clone() })
+            out
+        }
+        .Pod { .. } => []
+    }
+}
+
+/// The Service port named or numbered `remote`.
+pub fn find_service_port(ports: [ServicePort], remote: RemotePort) -> ServicePort fails { kube.Error } {
+    let listed: Vec<str> = []
+    for port in ports {
+        listed.push(describe_service_port(port))
+        if !(match remote { .Number { port: n } => port.port == n.to_i64(), .Name { name } => port.name == name }) { continue }
+        if !port.protocol.is_empty() && port.protocol != "TCP" { fail kube.said("port $remote is ${port.protocol}: port-forward only supports TCP") }
+        return port.clone()
+    }
+    fail kube.said("has no port $remote (ports: ${list_or_none(listed)})")
+}
+
+/// `80/http -> 8080`, for messages and the UI.
+pub fn describe_service_port(p: ServicePort) -> str {
+    let target = if p.target.is_empty() { "${p.port}" } else { p.target.clone() }
+    if p.name.is_empty() { "${p.port} -> $target" } else { "${p.port}/${p.name} -> $target" }
+}
+
+/// The ready pod endpoints of a Service port in a list of EndpointSlices, by pod name. The slice's
+/// port (matched by the Service port's name) is the resolved `targetPort`, so a named one needs no
+/// pod lookup; a numeric one is used as is.
+pub fn slice_backends(list: base.Json, port: ServicePort) -> Vec<Backend> {
+    let fallback: Option<u16> = if port.named { .None } else if port.target.is_empty() { port_of(port.port) } else { port_of(std.text.parse_i64(port.target) ?? -1) }
+    let out: Vec<Backend> = []
+    for slice in list.items(list.get(list.root(), "items")) {
+        let number = fallback
+        for p in list.items(list.get(slice, "ports")) {
+            if list.text(p, ["name"]) == port.name {
+                if port_of(list.int_or(p, ["port"], -1)) is .Some(n) { number = .Some(n) }
+                break
+            }
+        }
+        if number is .Some(n) {
+            for e in list.items(list.get(slice, "endpoints")) {
+                // `ready` unset means ready; terminating endpoints are not ready.
+                let ready = list.at(e, ["conditions", "ready"])
+                if (list.kind(ready) == .Bool && !list.flag(e, ["conditions", "ready"])) || list.text(e, ["targetRef", "kind"]) != "Pod" { continue }
+                let pod = list.text(e, ["targetRef", "name"])
+                if !pod.is_empty() && !out.any({ b => b.pod == pod }) { out.push(Backend { pod, port: n, uid: list.text(e, ["targetRef", "uid"]) }) }
+            }
+        }
+    }
+    out.sort_by_key({ b => b.pod.clone() })
+    out
+}
+
+/// The port of the pod at `pod` for `remote`: a number as is, a name looked up in its containers.
+pub fn container_port(j: base.Json, pod: u32, remote: RemotePort) -> Option<u16> {
+    let name = match remote { .Number { port } => return .Some(port), .Name { name } => name.clone() }
+    for c in j.items(j.at(pod, ["spec", "containers"])) {
+        for p in j.items(j.get(c, "ports")) { if j.text(p, ["name"]) == name { return port_of(j.int_or(p, ["containerPort"], -1)) } }
+    }
+    .None
+}
+
+fn container_ports(j: base.Json) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in j.items(j.at(j.root(), ["spec", "containers"])) {
+        for p in j.items(j.get(c, "ports")) {
+            let name = j.text(p, ["name"])
+            out.push("${j.int_or(p, ["containerPort"], 0)}${if name.is_empty() { "" } else { "/$name" }}")
+        }
+    }
+    out
+}
+
+/// Ready and not being deleted.
+pub fn pod_is_ready(j: base.Json, pod: u32) -> bool {
+    if j.has(j.at(pod, ["metadata", "deletionTimestamp"])) { return false }
+    let ready = j.find(j.at(pod, ["status", "conditions"]), "type", "Ready")
+    j.text(ready, ["status"]) == "True"
+}
+
+priv fn list_or_none(items: [str]) -> str { if items.is_empty() { "none" } else { joined(items) } }
+
+/// One port of a Service, for the UI's per-port Forward buttons.
+@derive(Eq, std.Json)
+pub struct ServicePortInfo {
+    /// Empty when the port has no name.
+    name: str
+    port: u16
+    protocol: str
+    /// The `targetPort`: a number or a container port name.
+    target_port: str
+}
+
+/// The ports of a Service.
+pub fn service_ports(mut c: kube.Client, ns: str, name: str) -> Vec<ServicePortInfo> needs { kube.Online } fails { kube.Error } {
+    let out: Vec<ServicePortInfo> = []
+    for p in service_ports_of(get_service(mut c, ns, name)?) {
+        out.push(ServicePortInfo {
+            name: p.name.clone(), port: port_of(p.port) ?? 0, protocol: if p.protocol.is_empty() { "TCP" } else { p.protocol.clone() }
+            target_port: if p.target.is_empty() { "${p.port}" } else { p.target.clone() }
+        })
+    }
+    out
+}
