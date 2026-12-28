@@ -103,7 +103,7 @@ pub fn check<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, name: str, on: bool, 
 pub fn input<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, hint: str, f: ui.TextField, w: ui.Sizing, h: f32, send: (move ui.FieldChange) -> Msg) {
     let st = v.style(ui.Style {
         bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0
-        color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 0.0), font: ui.Font.sized(BASE, REGULAR)
+        color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, std.num.max(0.0f32, (h - 17.0) / 2.0)), font: ui.Font.sized(BASE, REGULAR)
         ..ui.Style.plain()
     })
     v.text_field(key, hint, f, ui.FieldSpec { w, h: .Fixed { pt: h }, font: .Some(ui.Font.sized(BASE, REGULAR)), style: st }, send)
