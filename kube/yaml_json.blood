@@ -4,36 +4,61 @@ namespace kube
 /// Aliases can repeat a big part many times over: more values than this is an attack, not a manifest.
 priv const MAX_YAML_NODES: u64 = 2_000_000
 
+/// Deeper than this is an attack too, or a list that holds itself.
+priv const MAX_YAML_DEPTH: u32 = 127
+
 /// The first document of `text`; `Null` when it is empty.
 pub fn yaml_to_json(text: str) -> std.json.Value fails { yaml.Error } {
-    let doc = yaml.parse(text)?
+    let doc = yaml_parse(text, false, true)?
     let left = MAX_YAML_NODES
     match doc.root_id() {
-        .Some(id) => node_to_json(doc, id, mut left)?
+        .Some(id) => yaml_value(text, doc, id, mut left)?
         .None => .Null
     }
 }
 
 /// Every document of `text`, empty ones left out.
 pub fn yaml_docs_to_json(text: str) -> Vec<std.json.Value> fails { yaml.Error } {
-    let doc = yaml.parse_all(text)?
+    let doc = yaml_parse(text, true, true)?
     let out: Vec<std.json.Value> = []
     let left = MAX_YAML_NODES
     for i in 0..doc.doc_count() {
         if doc.doc_root(i) is .Some(id) {
-            let v = node_to_json(doc, id, mut left)?
+            let v = yaml_value(text, doc, id, mut left)?
             if !v.is_null() { out.push(v) }
         }
     }
     out
 }
 
-fn yaml_refused(kind: yaml.ErrorKind, msg: str) -> yaml.Error { yaml.Error { kind, line: 0, col: 0, offset: 0, msg: msg.clone() } }
+/// A value that parses and is refused: where it is (`data.a[0]`), why, and its text in the source.
+priv struct Unfit { path: str, why: str, near: str }
 
-fn node_to_json(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> std.json.Value fails { yaml.Error } {
-    if left == 0 { fail yaml_refused(.AliasLimit, "too many values, aliases included") }
+fn unfit(why: str, near: str) -> Unfit { Unfit { path: "", why: why.clone(), near: near.clone() } }
+
+fn unfit_in(e: Unfit, part: str) -> Unfit {
+    // Those two are found before the values are looked at: no path.
+    if e.near.starts_with("&") || e.near.starts_with("*") { return Unfit { path: "", why: e.why.clone(), near: e.near.clone() } }
+    Unfit { path: "$part${if e.path.is_empty() || e.path.starts_with("[") { "" } else { "." }}${e.path}", why: e.why.clone(), near: e.near.clone() }
+}
+
+fn yaml_value(text: str, doc: yaml.Doc, id: yaml.NodeId, mut left: u64) -> std.json.Value fails { yaml.Error } {
+    try { node_to_json(doc, id, MAX_YAML_DEPTH, mut left)? } catch { e => {
+        // ponytail: the parser keeps no places, so this is the first text that looks like it.
+        let at = text.find(e.near) ?? 0
+        let (line, col) = yaml_place(text, at)
+        let skip: u64 = if e.near.starts_with("{") { 1 } else { 0 }
+        fail yaml.Error { kind: .Syntax, line, col: col + skip, offset: at, msg: if e.path.is_empty() { e.why.clone() } else { "${e.path}: ${e.why}" } }
+    } }
+}
+
+fn node_to_json(doc: yaml.Doc, at: yaml.NodeId, depth: u32, mut left: u64) -> std.json.Value fails { Unfit } {
+    if left == 0 { fail unfit("too many values, aliases included", "*") }
+    if depth == 0 { fail unfit("recursion limit exceeded", "&") }
     left = left - 1
-    let id = doc.resolve(at) ?? at
+    let id = doc.resolve(at) ?? fail unfit("unknown anchor", "*${std.text.from_utf8_lossy(doc.alias_name(at) ?? std.bytes.of_str("").view_of())}")
+    let tag = std.text.from_utf8_lossy(doc.tag(id) ?? std.bytes.of_str("").view_of())
+    if tag.len() > 1 && tag.starts_with("!") && !tag.starts_with("!!") && !tag.starts_with("!<") { fail unfit("invalid type: enum, expected any valid JSON value", tag) }
     match doc.kind(id) {
         .Map => {
             let o = std.json.object()
@@ -44,7 +69,14 @@ fn node_to_json(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> std.json.Value
                 match key {
                     .None => key = .Some(c)
                     .Some(k) => {
-                        o.push(doc.as_str(doc.resolve(k) ?? k) ?? "", node_to_json(doc, c, mut left)?)
+                        let k = doc.resolve(k) ?? k
+                        match doc.kind(k) {
+                            .Map => fail unfit("invalid type: map, expected a string key", "{{")
+                            .Seq => fail unfit("invalid type: sequence, expected a string key", "{[")
+                            _ => ()
+                        }
+                        let name = doc.as_str(k) ?? ""
+                        o.push(name, try { node_to_json(doc, c, depth - 1, mut left)? } catch { e => fail unfit_in(e, name) })
                         key = .None
                     }
                 }
@@ -56,19 +88,19 @@ fn node_to_json(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> std.json.Value
             let items: buf<std.json.Value> = std.buf.new()
             let cur = doc.first_child(id)
             while cur is .Some(c) {
-                items.push(node_to_json(doc, c, mut left)?)
+                items.push(try { node_to_json(doc, c, depth - 1, mut left)? } catch { e => fail unfit_in(e, "[${items.len()}]") })
                 cur = doc.next_child(id, c)
             }
             .List { items }
         }
-        _ => scalar_to_json(doc, id)?
+        _ => scalar_to_json(doc, id, tag)?
     }
 }
 
-fn scalar_to_json(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails { yaml.Error } {
+fn scalar_to_json(doc: yaml.Doc, id: yaml.NodeId, tag: str) -> std.json.Value fails { Unfit } {
     let text = doc.as_str(id) ?? ""
     // Only plain scalars have a type; a quoted "1" stays text.
-    if doc.scalar_style(id) == .Plain {
+    if doc.scalar_style(id) == .Plain && !tag.ends_with("str") {
         if doc.is_null(id) { return .Null }
         if doc.as_bool(id) is .Some(value) { return .Bool { value } }
         // Numbers as serde_yaml reads them: 0755 is text, 0b11 is 3, and what does not fit an f64 is text.
@@ -86,9 +118,10 @@ fn scalar_to_json(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails { yaml
         if doc.as_i64(id) is .Some(n) { return std.json.Value.from_i64(n) }
         if doc.as_u64(id) is .Some(n) { return std.json.Value.from_u64(n) }
         // Sending it as a float would store another number: refuse the document, as the original does.
-        if !digits.is_empty() && yaml_all_digits(digits) { fail yaml_refused(.Syntax, "the number $text does not fit in 64 bits") }
+        if !digits.is_empty() && yaml_all_digits(digits) { fail unfit("JSON number out of range", text) }
         if doc.as_f64(id) is .Some(n) { if digits.starts_with(".") || !n.is_infinite() { return std.json.Value.from_f64(n) } }
     }
+    if tag.ends_with(":int") || tag == "!!int" { fail unfit("invalid value: string ${debug_text(text)}, expected an integer", "!!int") }
     .Str { value: text }
 }
 
