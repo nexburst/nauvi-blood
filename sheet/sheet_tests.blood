@@ -110,3 +110,12 @@ test "a handle holds only once it is pressed" {
     on_bar(mut s, .ColOver { over: 2 }, front.Ctx {}, mut out)
     assert s.bar.held is .Some(h) && h.0 == "ready" && h.1 == 2
 }
+
+test "the wheel moves the table one way at a time, and it stops at its ends" {
+    let s = State {}
+    let out = front.Out.new<Msg, Job>()
+    for (dx, dy, far, to) in [(300.0f32, 0.0f32, 400.0f32, 300.0f32), (900.0, 0.0, 400.0, 400.0), (-100.0, 0.0, 400.0, 300.0), (-10.0, 50.0, 400.0, 300.0), (-50.0, 0.0, 200.0, 150.0), (-900.0, 0.0, 200.0, 0.0), (9.0, 0.0, 0.0, 0.0)] {
+        on(mut s, .Wheel { dx, dy, far }, front.Ctx {}, mut out)
+        assert s.side == to
+    }
+}

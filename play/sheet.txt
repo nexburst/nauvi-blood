@@ -73,6 +73,13 @@ quiet
 shot target/play/sheet-09-problems.png
 key z
 quiet
+# The wheel moves the table when it is higher than its place.
+size 1280 260
+wheel 700 200 -60
+wait 300
+quiet
+shot target/play/sheet-13-wheel.png
+wheel 700 200 900
 # Narrow: the toolbar shows icons, columns go.
 size 900 700
 quiet

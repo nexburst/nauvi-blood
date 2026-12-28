@@ -24,6 +24,8 @@ struct Laid {
     /// Hidden for lack of room.
     left: Vec<str> = []
     total: f32 = 0.0
+    /// How far it can go sideways.
+    far: f32 = 0.0
 }
 
 fn metrics_note(s: State) -> bool {
@@ -73,6 +75,7 @@ fn lay(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Laid {
     }
     out.w = fit_widths(kept, avail)
     out.total = (out.w.fold(0i64, { n, x => n + x }) + fixed).to_f32()
+    out.far = std.num.max(0.0f32, out.total - (c.room.w - 2.0 * PAD))
     out
 }
 
@@ -85,8 +88,7 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             v.col("body", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: PAD, bottom: PAD } }) { mut v =>
                 if !s.marks.is_empty() { bulk(s, c, mut v) }
                 let l = lay(s, c, mut v)
-                let room = c.room.w - 2.0 * PAD
-                let side = std.num.max(0.0f32, std.num.min(s.side, l.total - room))
+                let side = std.num.min(s.side, l.far)
                 v.col("grid", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
                     header(s, c, l, side, mut v)
                     grid(s, c, l, side, mut v)
@@ -151,7 +153,7 @@ fn header(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
                 let all = n > 0 && s.marks.len() == n
                 look.check(mut v, t, "box", "Select all visible rows", all, !all && !s.marks.is_empty(), .MarkAll)
             }
-            for i in 0..l.cols.len() { head_cell(l.cols[i], l.w[i].to_f32(), own, t, mut v) }
+            for i in 0..l.cols.len() { head_cell(l.cols[i], l.w[i].to_f32(), l.far, own, t, mut v) }
             v.row("more", ui.Box { w: .Fixed { pt: ((quick_of(s.how.kind.resource).len().to_i64() + 1) * ACT_W).to_f32() }, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                 if !l.left.is_empty() {
                     v.text("n", "+${l.left.len()}", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
@@ -171,7 +173,7 @@ fn header(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
     look.rule(mut v, "under", t.border, true)
 }
 
-fn head_cell(col: Column, w: f32, own: desk.KindSettings, t: look.Theme, mut v: ui.View<Msg>) {
+fn head_cell(col: Column, w: f32, far: f32, own: desk.KindSettings, t: look.Theme, mut v: ui.View<Msg>) {
     let sorted = own.sort_key == col.key
     let room = w - CELL_PAD.to_f32() - if sorted { 13.0 } else { 0.0 }
     let ink = ui.Style { inherit_hover: true, hover_color: .Some(t.text), ..look.ink(look.SM, look.MEDIUM, t.muted) }
@@ -182,7 +184,7 @@ fn head_cell(col: Column, w: f32, own: desk.KindSettings, t: look.Theme, mut v: 
         if sorted { v.text("arrow", if own.sort_desc { "▼" } else { "▲" }, v.style(ui.Style { font: ui.Font.sized(9.0, look.REGULAR), ..ink })) }
     }
     let key = col.key.clone()
-    v.on_input({ move e => match e.kind { .Down { button: .Right, .. } => .Send(.HeadMenu { key: key.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }), _ => .Pass } })
+    v.on_input({ move e => match e.kind { .Down { button: .Right, .. } => .Send(.HeadMenu { key: key.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }), .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
     let custom = own.custom.find({ x => "custom:${x.id}" == col.key })
     look.tip(mut v, match custom { .Some(x) => "${col.label} (${custom_text(x)})", .None => col.label.clone() })
 }
@@ -190,7 +192,7 @@ fn head_cell(col: Column, w: f32, own: desk.KindSettings, t: look.Theme, mut v: 
 /// The right edge of a column: drag it, or press it twice.
 fn edge(s: State, l: Laid, i: u64, t: look.Theme, mut v: ui.View<Msg>) {
     let key = l.cols[i].key.clone()
-    let (w, own) = (l.w[i], l.own[i])
+    let (w, own, far) = (l.w[i], l.own[i], l.far)
     let on = s.drag is .Some(d) && d.key == key
     v.stack("e:$key", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fill }) { mut v =>
         v.row("rest", ui.Box { h: .Fill, pad: ui.Insets { left: 4.0, top: 6.0, bottom: 6.0 } }) { mut v => look.rule(mut v, "l", t.border, false) }
@@ -203,6 +205,7 @@ fn edge(s: State, l: Laid, i: u64, t: look.Theme, mut v: ui.View<Msg>) {
             .Down { button: .Left, clicks } => .Send(if clicks > 1 { .FitTo { key: key.clone(), w: own } } else { .Grab { key: key.clone(), x: e.rect.x + e.x, w } })
             .Move => .Send(.Pull { x: e.rect.x + e.x })
             .Up { .. } | .Cancel => .Send(.Drop)
+            .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far })
             _ => .Pass
         }
     })
@@ -210,17 +213,18 @@ fn edge(s: State, l: Laid, i: u64, t: look.Theme, mut v: ui.View<Msg>) {
 }
 
 fn grid(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
-    let h = row_h(c)
+    let (h, far) = (row_h(c), l.far)
     let at = s.roll.at(s.rows.len(), h, list_h(s, c))
+    // The engine gives the wheel to the topmost node with an input of its own only: a cell or a row that has one hands it on.
     v.list("rows", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }, at) { mut v =>
-        v.on_input({ move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, view: e.rect.h }), _ => .Pass } })
+        v.on_input({ move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
         let open = match c.target { .Some(t) => if t.kind.group == s.how.kind.resource.group && t.kind.kind == s.how.kind.resource.kind { t.key() } else { "" }, .None => "" }
         for i in at.first..at.end { row(s, c, l, i, h, side, open, mut v) }
     }
 }
 
 fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mut v: ui.View<Msg>) {
-    let t = c.theme
+    let (t, far) = (c.theme, l.far)
     let r = s.rows.row(i)
     let key = r.key.clone()
     let marked = s.marks.contains(key)
@@ -242,7 +246,7 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
             v.row("check", ui.Box { w: .Fixed { pt: CHECK_W.to_f32() }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 look.check(mut v, t, "box", "Select ${r.name}", marked, false, .Mark { key: key.clone(), shift: false })
                 let k = key.clone()
-                v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => if e.mods.shift { .Send(.Mark { key: k.clone(), shift: true }) } else { .Pass }, _ => .Pass } })
+                v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => if e.mods.shift { .Send(.Mark { key: k.clone(), shift: true }) } else { .Pass }, .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
                 look.tip(mut v, r.problem)
             }
             for x in 0..l.cols.len() { cell(s, c, l.cols[x], l.w[x].to_f32(), r, base_bg, focused, mut v) }
@@ -250,7 +254,7 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
                 v.row("quick", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(on_row(focused && s.by_key)) }) { mut v =>
                     for q in quick_of(s.how.kind.resource) { row_button(mut v, "q:${q.2}", q.2, h, t.bg_hover, .Quick { key: key.clone(), verb: q.0 }) { mut v => look.icon(mut v, "i", q.1, 15.0, t.muted) } }
                 }
-                dots(mut v, key, h, t)
+                dots(mut v, key, h, far, t)
             }
         }
     }
@@ -264,6 +268,7 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
     v.on_input({ move e => match e.kind {
         .Down { button: .Right, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y, at_end: false })
         .Down { button: .Left, .. } => if e.mods.opt && e.x >= from && e.x < to { .Send(.AddAi { key: k.clone() }) } else { .Pass }
+        .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far })
         _ => .Pass
     } })
 }
@@ -281,12 +286,12 @@ fn row_button(mut v: ui.View<Msg>, key: str, name: str, h: f32, hover: ui.Color,
 }
 
 /// The ⋮ button: the row's menu under it.
-fn dots(mut v: ui.View<Msg>, key: str, h: f32, t: look.Theme) {
+fn dots(mut v: ui.View<Msg>, key: str, h: f32, far: f32, t: look.Theme) {
     v.row("dots", ui.Box { w: .Fixed { pt: ACT_W.to_f32() }, h: .Fixed { pt: std.num.min(h - 1.0, 24.0) }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
         v.canvas_static("d", ui.Size { w: 14.0, h: 14.0 }) { mut g => for y in [3.06f32, 7.0, 10.94] { g.line(ui.canvas.Pt.new(7.0, y), ui.canvas.Pt.new(7.02, y), ui.canvas.StrokeStyle { width: 2.46, ink: t.muted, caps: ui.CAP_ROUND }) } }
     }
     let k = key.clone()
-    v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h, at_end: true }), _ => .Pass } })
+    v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h, at_end: true }), .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
     look.tip(mut v, "Actions (Shift+F10)")
 }
 

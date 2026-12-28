@@ -77,7 +77,8 @@ pub enum Msg {
     Findings { list: Option<Vec<images.ImageVulns>> }
     Fit
     FlashEnd { keys: Vec<str> }
-    Wheel { dx: f32, dy: f32, view: f32 }
+    /// `far`: how far the table can go sideways, as drawn.
+    Wheel { dx: f32, dy: f32, far: f32 }
     Pick { key: str }
     AddAi { key: str }
     Mark { key: str, shift: bool }
@@ -162,11 +163,10 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         }
         .Fit => if s.wide_old { fit(mut s) }
         .FlashEnd { keys } => for k in keys { let _ = s.flash.remove(k) }
-        .Wheel { dx, dy, view } => {
-            s.roll.view = view
-            let _ = s.roll.to(s.roll.y - dy, s.rows.len(), row_h(c))
-            // How far it can go is known when it is drawn: it stops there.
-            if dx != 0.0 && dx * dx > dy * dy { s.side = std.num.max(0.0f32, std.num.min(s.side - dx, 4000.0)) }
+        .Wheel { dx, dy, far } => {
+            s.roll.view = list_h(s, c)
+            let _ = s.roll.to(s.roll.y + dy, s.rows.len(), row_h(c))
+            if dx * dx > dy * dy { s.side = std.num.max(0.0f32, std.num.min(std.num.min(s.side, far) + dx, far)) }
         }
         .Pick { key } => {
             focus(mut s, key, false, c)
