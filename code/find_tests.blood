@@ -1,0 +1,158 @@
+namespace code
+
+test "regular expressions find what JavaScript's do" {
+    let wrong: u64 = 0
+    for row in oracle_regex() {
+        let p = row.split("¦")
+        let s = p[1].replace("⏎", "\n")
+        let got = "bad"
+        if Pattern.read(p[0], p[2] == "1") is .Some(re) {
+            got = ""
+            if re.find(s, 0) is .Some(f) { for x in f.spans {
+                if !got.is_empty() { got.push(",") }
+                if x is .Some((a, b)) { got.push("$a-$b") } else { got.push("_") }
+            } }
+        }
+        if got != p[3] { wrong += 1; let m = "$row HERE $got"; let _ = dbg(m) }
+    }
+    assert wrong == 0
+}
+
+fn ft_ctx() -> front.Ctx { front.Ctx { now_ms: 5000 } }
+
+/// An editor with a search typed in.
+fn ft_state(text: str, query: str, with: str) -> State {
+    let s = State.of(text)
+    s.find.query.set(query)
+    s.find.with.set(with)
+    s.find.open = true
+    s
+}
+
+fn ft_on(mut s: State, move m: Msg) -> front.Out<Msg, Job> {
+    let out = front.Out.new<Msg, Job>()
+    on(mut s, move m, ft_ctx(), mut out)
+    out
+}
+
+test "search and replace" {
+    let s = ft_state("name: web\nName: x\nrename: y\n", "name", "id")
+    ft_on(mut s, .Do { cmd: .FindNext { back: false } })
+    assert kt_show(s).starts_with("0-4/0")
+    ft_on(mut s, .Do { cmd: .FindNext { back: false } })
+    assert kt_show(s).starts_with("10-14/0")
+    ft_on(mut s, .Do { cmd: .FindNext { back: true } })
+    ft_on(mut s, .Do { cmd: .FindNext { back: true } })
+    assert kt_show(s).starts_with("20-24/0")
+    ft_on(mut s, .Replace)
+    assert s.text() == "name: web\nName: x\nreid: y\n"
+    s.find.case = true
+    ft_on(mut s, .All)
+    assert kt_show(s).starts_with("0-4/0")
+    s.find.case = false
+    s.find.word = true
+    ft_on(mut s, .ReplaceAll)
+    assert s.text() == "id: web\nid: x\nreid: y\n"
+    // One step back undoes them all.
+    ft_on(mut s, .Do { cmd: .Undo { redo: false, moves: false } })
+    assert s.text() == "name: web\nName: x\nreid: y\n"
+}
+
+test "a replacement takes the groups of a regular expression" {
+    let s = ft_state("cpu: 10m\nmemory: 5Mi", r#"(\d+)(m|Mi)"#, r#"$2-$1-$&-$$-$9"#)
+    s.find.regexp = true
+    s.find.case = true
+    ft_on(mut s, .ReplaceAll)
+    assert s.text() == "cpu: m-10-10m-$$-$$9\nmemory: Mi-5-5Mi-$$-$$9"
+    s.find.query.set("(")
+    assert s.find.ready().is_none()
+    s.read_only = true
+    s.find.query.set("cpu")
+    ft_on(mut s, .ReplaceAll)
+    assert s.text().starts_with("cpu")
+}
+
+test "the line to go to" {
+    for (typed, want) in [("12", "12:0"), ("+3", "13:0"), ("-3", "7:0"), ("50%", "50:0"), ("+10%", "20:0"), ("12:4", "12:4"), ("0", "1:0"), ("500", "100:0"), ("x", "no"), (":7", "10:7")] {
+        let got = if find_line(typed, 10, 100) is .Some((l, c)) { "$l:$c" } else { "no" }
+        assert got == want
+    }
+}
+
+test "copy, cut and paste" {
+    let s = State.of("one\ntwo\nthree")
+    let _ = s.select(kt_sels("5-5"), 0)
+    // Without a selection the whole line goes, and comes back above the caret's.
+    let out = ft_on(mut s, .Do { cmd: .Cut })
+    assert out.wants[0] is .Copy { text, .. } && text == "two"
+    assert s.text() == "one\nthree"
+    s.geo.id = ui.Id.root().child("text")
+    tell(mut s, .Pasted { to: ui.Id.root().child("other"), text: "no" }, ft_ctx())
+    tell(mut s, .Pasted { to: ui.Id.root().child("text"), text: "two" }, ft_ctx())
+    assert s.text() == "one\ntwo\nthree"
+    let _ = s.select(kt_sels("0-3,8-13"), 0)
+    let both = ft_on(mut s, .Do { cmd: .Copy })
+    assert both.wants[0] is .Copy { text, .. } && text == "one\nthree"
+    // As many lines as carets: one each.
+    tell(mut s, .Pasted { to: ui.Id.root().child("text"), text: "1\r\n3" }, ft_ctx())
+    assert s.text() == "1\ntwo\n3"
+    s.read_only = true
+    assert ft_on(mut s, .Do { cmd: .Paste }).wants.is_empty()
+}
+
+fn ft_ev(move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods = ui.Mods {}) -> Msg {
+    .In { e: ui.InputEvent { kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods, time_ns: 0 }, geo: Geo { w: 400.0, h: 200.0, cw: 7.0, lh: 18.0, id: ui.Id.root().child("text") } }
+}
+
+/// Where the middle of a character is.
+fn ft_x(s: State, col: f32) -> f32 { s.gutter() + 6.0 + col * 7.0 }
+
+test "the pointer selects, folds and scrolls" {
+    let s = State.of("spec:\n  replicas: 3\n  paused: false\nend: 1")
+    ft_on(mut s, ft_ev(.Focus, 0.0, 0.0))
+    let (x, y): (f32, f32) = (ft_x(s, 4.2), 4.0 + 18.0 + 9.0)
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, x, y))
+    ft_on(mut s, ft_ev(.Up { button: .Left }, x, y))
+    assert kt_show(s).starts_with("10-10/0")
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 2 }, x, y))
+    assert kt_show(s).starts_with("8-16/0")
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 3 }, x, y))
+    assert kt_show(s).starts_with("6-20/0")
+    ft_on(mut s, ft_ev(.Up { button: .Left }, x, y))
+    // A second caret, then a block over both lines.
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, x, y))
+    ft_on(mut s, ft_ev(.Up { button: .Left }, x, y))
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, x, y + 18.0, if front.on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }))
+    ft_on(mut s, ft_ev(.Up { button: .Left }, x, y + 18.0))
+    assert kt_show(s).starts_with("10-10,24-24/1")
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, ft_x(s, 2.1), y, ui.Mods { opt: true }))
+    ft_on(mut s, ft_ev(.Move, x, y + 18.0))
+    ft_on(mut s, ft_ev(.Up { button: .Left }, x, y + 18.0))
+    assert kt_show(s).starts_with("8-10,22-24/1")
+    // The arrow in the gutter folds, and the mark in the text opens it.
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, s.gutter() - 5.0, 10.0))
+    assert s.row_count() == 2
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, ft_x(s, 5.5), 10.0))
+    assert s.row_count() == 4
+    // Held below the text, it goes on.
+    let long = State.of("a\n".repeat(100))
+    ft_on(mut long, ft_ev(.Down { button: .Left, clicks: 1 }, ft_x(long, 0.0), 10.0))
+    let out = ft_on(mut long, ft_ev(.Move, ft_x(long, 0.0), 230.0))
+    assert long.y == 30.0 && out.later.len() == 1
+    let n = long.beat
+    ft_on(mut long, .Pull { n })
+    assert long.y == 60.0
+}
+
+test "what is typed" {
+    let s = State.of("")
+    ft_on(mut s, ft_ev(.Focus, 0.0, 0.0))
+    ft_on(mut s, ft_ev(.Composing { text: "´", caret: 2 }, 0.0, 0.0))
+    assert s.marked == "´" && s.text() == ""
+    ft_on(mut s, ft_ev(.Text { text: "é" }, 0.0, 0.0))
+    ft_on(mut s, ft_ev(.Text { text: "[" }, 0.0, 0.0))
+    assert s.marked == "" && s.text() == "é[]"
+    s.read_only = true
+    ft_on(mut s, ft_ev(.Text { text: "x" }, 0.0, 0.0))
+    assert s.text() == "é[]"
+}

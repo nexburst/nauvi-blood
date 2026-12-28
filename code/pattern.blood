@@ -193,7 +193,7 @@ fn pattern_one(mut r: Reader) -> bool {
         if look is .Some(at) { r.ops.push(.Found); r.ops[at] = .Look { to: r.ops.len().to_u32(), not } }
         return true
     }
-    if b == 42 || b == 43 || b == 63 { return false }
+    if b == 42 || b == 43 || b == 63 || b == 93 || b == 123 || b == 125 { return false }
     if b == 46 { r.i += 1; r.ops.push(.Any); return true }
     if b == 94 { r.i += 1; r.ops.push(.Start); return true }
     if b == 36 { r.i += 1; r.ops.push(.End); return true }
