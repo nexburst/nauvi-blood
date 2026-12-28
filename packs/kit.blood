@@ -154,8 +154,12 @@ fn written_lines(mut v: ui.View<Msg>, s: str, w: f32) -> Vec<str> { fold_mono(ba
 fn facts(mut v: ui.View<Msg>, t: look.Theme, key: str, list: Vec<(str, str)>, w: f32, name_w: f32, face: u8) {
     v.col(key, ui.Box { h: .Hug, gap: if face == look.MONO { 2.0 } else { 4.0 } }) { mut v =>
         for x in list { v.row(x.0, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            let cut = (try x.1.split_once(" (app ")).ok()
             v.row("k", ui.Box { w: .Fixed { pt: name_w }, h: .Hug }) { mut v => v.text("t", x.0, v.style(inked(look.BASE, look.REGULAR, t.muted))) }
-            if x.0 == "Status" { status_line(mut v, t, x.1) } else { para(mut v, "v", base.multi_line(x.1), look.BASE, if face == look.MONO && x.0 == "Installs" { look.REGULAR } else { face }, t.text, w - name_w - 12.0) }
+            if x.0 == "Status" { status_line(mut v, t, x.1) } else if face == look.MONO && cut is .Some(cut) { v.row("v", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.text("chart", cut.before, v.style(inked(look.BASE, face, t.text)))
+                v.text("app", " (app ${cut.after}", v.style(inked(look.BASE, face, t.muted)))
+            } } else { para(mut v, "v", base.multi_line(x.1), look.BASE, if face == look.MONO && x.0 == "Installs" { look.REGULAR } else { face }, t.text, w - name_w - 12.0) }
         } }
     }
 }

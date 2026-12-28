@@ -11,48 +11,56 @@ pub enum Mark {
     Adrift
 }
 
-fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+/// `k` times its size, around the middle of its height.
+fn pt(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, 22.0 + (y - 22.0) * k) }
 
 /// The buoy that is adrift leans by 12 degrees around its foot.
-fn at(lean: bool, x: f32, y: f32) -> ui.canvas.Pt {
-    if !lean { return pt(x, y) }
+fn at(k: f32, lean: bool, x: f32, y: f32) -> ui.canvas.Pt {
+    if !lean { return pt(k, x, y) }
     let (cos, sin) = (0.97815f32, -0.20791f32)
-    pt(60.0 + (x - 60.0) * cos - (y - 30.0) * sin, 30.0 + (x - 60.0) * sin + (y - 30.0) * cos)
+    pt(k, 60.0 + (x - 60.0) * cos - (y - 30.0) * sin, 30.0 + (x - 60.0) * sin + (y - 30.0) * cos)
 }
 
 /// Waves from (`x`, `y`), each `len` long, up and down by turns.
-fn waves(mut c: ui.canvas.Ctx, x: f32, y: f32, len: f32, bend: f32, a: f32, b: f32, count: u64, st: ui.canvas.StrokeStyle) {
+fn waves(mut c: ui.canvas.Ctx, k: f32, x: f32, y: f32, len: f32, bend: f32, a: f32, b: f32, count: u64, st: ui.canvas.StrokeStyle) {
     for i in 0..count {
         let at = x + i.to_f32() * len
         let d = if i % 2 == 0 { -bend } else { bend }
-        c.cubic_bezier(pt(at, y), pt(at + a, y + d), pt(at + b, y + d), pt(at + len, y), st)
+        c.cubic_bezier(pt(k, at, y), pt(k, at + a, y + d), pt(k, at + b, y + d), pt(k, at + len, y), st)
     }
 }
 
 /// 120 × 44 points.
 // ponytail: still from the start. The original draws the first one of a session in; `draw` has nowhere to note that it did.
-pub fn water<Msg>(mut v: ui.View<Msg>, t: look.Theme, mark: Mark) {
+pub fn water<Msg>(mut v: ui.View<Msg>, t: look.Theme, mark: Mark) { water_in(mut v, t, mark, 120.0) }
+
+/// How wide it is in `room` beside text that would be `text` wide on one line: both give way.
+pub fn water_width(room: f32, text: f32) -> f32 { 120.0 - std.num.max(0.0f32, 134.0 + text - room) * 120.0 / (120.0 + text) }
+
+/// As wide as [[water_width]] says.
+pub fn water_in<Msg>(mut v: ui.View<Msg>, t: look.Theme, mark: Mark, w: f32) {
+    let k = w / 120.0
     let ink = if mark == .Adrift { t.muted } else { t.accent }
-    v.canvas_static("water", ui.Size { w: 120.0, h: 44.0 }) { mut c =>
-        let line = ui.canvas.StrokeStyle { width: 1.2, ink: t.muted, caps: ui.CAP_ROUND }
+    v.canvas_static("water", ui.Size { w, h: 44.0 }) { mut c =>
+        let line = ui.canvas.StrokeStyle { width: 1.2 * k, ink: t.muted, caps: ui.CAP_ROUND }
         let lean = mark == .Adrift
         if mark == .Lighthouse {
-            c.tri_solid(at(lean, 64.0, 8.5), at(lean, 82.0, 4.5), at(lean, 82.0, 12.5), look.mix(t.accent, 0.25, t.bg), 0u32)
-            shape(mut c, [at(lean, 55.0, 30.0), at(lean, 57.0, 10.0), at(lean, 63.0, 10.0), at(lean, 65.0, 30.0)], t.bg_hover, line)
-            shape(mut c, [at(lean, 56.0, 10.0), at(lean, 57.0, 7.0), at(lean, 63.0, 7.0), at(lean, 64.0, 10.0)], t.bg_hover, line)
-            c.line(at(lean, 56.0, 22.5), at(lean, 64.0, 22.5), line)
-            c.line(at(lean, 56.6, 16.0), at(lean, 63.4, 16.0), line)
+            c.tri_solid(at(k, lean, 64.0, 8.5), at(k, lean, 82.0, 4.5), at(k, lean, 82.0, 12.5), look.mix(t.accent, 0.25, t.bg), 0u32)
+            shape(mut c, [at(k, lean, 55.0, 30.0), at(k, lean, 57.0, 10.0), at(k, lean, 63.0, 10.0), at(k, lean, 65.0, 30.0)], t.bg_hover, line)
+            shape(mut c, [at(k, lean, 56.0, 10.0), at(k, lean, 57.0, 7.0), at(k, lean, 63.0, 7.0), at(k, lean, 64.0, 10.0)], t.bg_hover, line)
+            c.line(at(k, lean, 56.0, 22.5), at(k, lean, 64.0, 22.5), line)
+            c.line(at(k, lean, 56.6, 16.0), at(k, lean, 63.4, 16.0), line)
         } else {
-            shape(mut c, [at(lean, 54.0, 30.0), at(lean, 56.0, 18.0), at(lean, 64.0, 18.0), at(lean, 66.0, 30.0)], t.bg_hover, line)
-            c.line(at(lean, 55.3, 24.0), at(lean, 64.7, 24.0), line)
-            c.line(at(lean, 60.0, 18.0), at(lean, 60.0, 12.0), line)
-            if mark == .Adrift { c.arc(at(lean, 60.0, 10.5), 2.0, 0.0, 6.28318, ui.canvas.StrokeStyle { width: 1.2, ink: t.red }) } else {
-                c.line(at(lean, 59.99, 10.5), at(lean, 60.01, 10.5), ui.canvas.StrokeStyle { width: 4.0, ink: t.accent, caps: ui.CAP_ROUND })
+            shape(mut c, [at(k, lean, 54.0, 30.0), at(k, lean, 56.0, 18.0), at(k, lean, 64.0, 18.0), at(k, lean, 66.0, 30.0)], t.bg_hover, line)
+            c.line(at(k, lean, 55.3, 24.0), at(k, lean, 64.7, 24.0), line)
+            c.line(at(k, lean, 60.0, 18.0), at(k, lean, 60.0, 12.0), line)
+            if mark == .Adrift { c.arc(at(k, lean, 60.0, 10.5), 2.0 * k, 0.0, 6.28318, ui.canvas.StrokeStyle { width: 1.2 * k, ink: t.red }) } else {
+                c.line(at(k, lean, 59.99, 10.5), at(k, lean, 60.01, 10.5), ui.canvas.StrokeStyle { width: 4.0 * k, ink: t.accent, caps: ui.CAP_ROUND })
             }
         }
         let far: f32 = if mark == .Adrift { 0.3 } else { 0.4 }
-        waves(mut c, 4.0, 32.0, 16.0, 3.0, 6.0, 10.0, 7, ui.canvas.StrokeStyle { width: 1.5, ink: if mark == .Adrift { look.mix(ink, 0.6, t.bg) } else { ink }, caps: ui.CAP_ROUND })
-        waves(mut c, 22.0, 39.0, 13.0, 2.0, 5.0, 8.0, 5, ui.canvas.StrokeStyle { width: 1.5, ink: look.mix(ink, far, t.bg), caps: ui.CAP_ROUND })
+        waves(mut c, k, 4.0, 32.0, 16.0, 3.0, 6.0, 10.0, 7, ui.canvas.StrokeStyle { width: 1.5 * k, ink: if mark == .Adrift { look.mix(ink, 0.6, t.bg) } else { ink }, caps: ui.CAP_ROUND })
+        waves(mut c, k, 22.0, 39.0, 13.0, 2.0, 5.0, 8.0, 5, ui.canvas.StrokeStyle { width: 1.5 * k, ink: look.mix(ink, far, t.bg), caps: ui.CAP_ROUND })
     }
 }
 

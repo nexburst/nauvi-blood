@@ -44,16 +44,19 @@ fn draw_charts(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 /// No repository yet: well-known ones, one click each, and the form for any other.
 fn no_repos(l: Shelf, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
     v.col("start", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: 40.0 } }) { mut v =>
+        let detail = "Charts come from repositories, as with helm repo add. Add a well-known one, or any other by its URL below."
+        let picture = bits.water_width(w - 32.0, v.measure_text(detail, ui.Font.sized(look.BASE, look.REGULAR)))
+        let text = w - 46.0 - picture
         v.row("empty", ui.Box { w: .Fixed { pt: w }, h: .Hug, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
-            bits.water(mut v, t, .Buoy)
+            bits.water_in(mut v, t, .Buoy, picture)
             v.col("text", ui.Box { h: .Hug }) { mut v =>
                 v.text("title", "No chart repositories yet", v.style(look.ink(look.MD, look.MEDIUM, t.text)))
                 gap(mut v, "g1", 2.0)
-                bits.code_text(mut v, "detail", "Charts come from repositories, as with `helm repo add`. Add a well-known one, or any other by its URL below.", 390.0, look.BASE, t.muted, 19.0, false)
+                bits.code_text(mut v, "detail", detail, text, look.BASE, t.muted, 19.0, false)
                 gap(mut v, "g2", 10.0)
                 let wide: Vec<f32> = []
                 for x in SUGGESTED { wide.push(v.measure_text("Add ${x.0}", ui.Font.sized(look.SM, look.REGULAR)).ceil() + 22.0) }
-                let rows = bits.flow_rows(wide, 8.0, 410.0)
+                let rows = bits.flow_rows(wide, 8.0, text)
                 for i in 0..rows.len() {
                     if i > 0 { gap(mut v, "gap$i", 8.0) }
                     v.row("row$i", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
@@ -91,6 +94,8 @@ fn draw_repos(l: Shelf, t: look.Theme, hint: bool, w: f32, mut v: ui.View<Msg>) 
                 }
             }
         } else if hint && l.repos_loaded && l.repos_error.is_empty() { para(mut v, "none", "No chart repositories yet. Add one below, for example bitnami, https://charts.bitnami.com/bitnami.", look.BASE, look.REGULAR, t.muted, w - 28.0) }
+        // The empty list keeps its gap.
+        if l.repos.is_empty() && !hint { v.spacer("list", .Fixed { pt: 1.0 }, .Fixed { pt: 0.0 }) }
         for i in 0..l.notes.len() { para(mut v, "note$i", base.multi_line(l.notes[i]), look.SM, look.REGULAR, t.amber, w - 28.0); v.describe_live_polite() }
         v.row("add", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             look.input(mut v, t, "name", "name", l.name, .Fixed { pt: 110.0 }, 29.0, { move change => .Shelf { m: .Name { change: move change } } })

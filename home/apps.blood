@@ -77,12 +77,11 @@ fn app_widths(w: f32) -> Vec<f32> {
 
 fn draw_apps(a: Apps, now: i64, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
-    // The panel stands beside the table.
-    let w = c.room.w - 32.0 - if a.current.is_some() { APP_PANEL } else { 0.0f32 }
+    let w = c.room.w - 32.0
     let widths = app_widths(w)
     v.col("applications", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
         if a.list is .Some(l) && !l.notes.is_empty() { v.col("notes", ui.Box { h: .Hug, pad: ui.Insets { top: 8.0 } }) { mut v => note_list(mut v, t, l.notes) } }
-        v.row("head", ui.Box { h: .Fixed { pt: 27.0 }, align: .Center }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 27.0 }, align: .Center, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
             for i in 0..APP_COLUMNS.len() {
                 let (label, by, _, _) = APP_COLUMNS[i].clone()
                 v.row_ix(i, ui.Box { w: .Fixed { pt: widths[i] }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
@@ -146,7 +145,7 @@ fn draw_app(a: Apps, c: front.Ctx, mut v: ui.View<Msg>) {
                     v.on_click(.App { m: .Close })
                     v.describe_click_label("Close details")
                     look.tip(mut v, "Close (Esc)")
-                    look.icon(mut v, "x", .Close, 14.0, t.muted)
+                    v.text("x", "✕", v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.MD, look.REGULAR, t.muted) }))
                 }
             }
             look.rule(mut v, "rule", t.border, true)

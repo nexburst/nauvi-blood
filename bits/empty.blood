@@ -65,18 +65,27 @@ pub fn empty_state(i: EmptyInput) -> Empty {
 /// An empty state: a calm horizon beside a title, a line of detail and buttons, each with what it says; the first one leads. One per
 /// list, never two.
 pub fn empty<Msg: std.Clone>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, title: str, detail: str, actions: Vec<(str, Msg)>) {
+    let small = ui.Font.sized(look.BASE, look.REGULAR)
+    let wide: Vec<f32> = []
+    for a in actions { wide.push(v.measure_text(a.0, ui.Font.sized(look.SM, look.REGULAR)).ceil() + 22.0) }
+    let line = -8.0f32
+    for x in wide { line += x + 8.0 }
+    line = std.num.max(line, std.num.max(v.measure_text(title, ui.Font.sized(look.MD, look.MEDIUM)), v.measure_text(detail, small)))
+    let picture = water_width(528.0, line)
+    let text = std.num.min(line.ceil() + 1.0, 514.0 - picture)
     v.row(key, ui.Box { h: .Hug, max_w: 560.0, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
-        water(mut v, t, mark)
+        water_in(mut v, t, mark, picture)
         v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             v.text("title", title, v.style(look.ink(look.MD, look.MEDIUM, t.text)))
             if !detail.is_empty() {
                 v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 2.0 })
-                code_text(mut v, "detail", detail, 390.0, look.BASE, t.muted, 19.0, false)
+                code_text(mut v, "detail", detail, text, look.BASE, t.muted, 19.0, false)
             }
-            if actions.is_empty() { return }
-            v.spacer("gap2", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
-            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                for i in 0..actions.len() { look.button(mut v, t, "a$i", actions[i].0, "", look.ButtonSpec { kind: if i == 0 { .Primary } else { .Plain } }, actions[i].1.clone()) }
+            for (from, to) in flow_rows(wide, 8.0, text) {
+                v.spacer("gap$from", .Fixed { pt: 1.0 }, .Fixed { pt: if from == 0 { 10.0 } else { 8.0 } })
+                v.row_at("actions", from, ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    for i in from..to { look.button(mut v, t, "a$i", actions[i].0, "", look.ButtonSpec { kind: if i == 0 { .Primary } else { .Plain } }, actions[i].1.clone()) }
+                }
             }
         }
     }
