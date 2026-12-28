@@ -48,6 +48,7 @@ fn frame(w: Win, mut v: ui.View<Msg>) {
         }
         if w.asking { discard(t, mut v) }
         if !w.pending.is_empty() { protected(w, w.pending[0], mut v) }
+        if w.ring is .Some(r) { ring(r, t, mut v) }
         if w.tip.shown { tip(w, mut v) }
     }
 }
@@ -182,6 +183,21 @@ fn protected(w: Win, p: Pending, mut v: ui.View<Msg>) {
             look.button(mut v, t, "yes", "Confirm", "Confirm", look.ButtonSpec { kind: .Primary, disabled: !ok }, .Confirm { yes: true })
         }
     }
+}
+
+@derive(Eq, Copy)
+pub struct Ring { at: ui.Rect, radius: f32, field: bool, bg: Option<ui.Color> }
+
+/// One ring everywhere for the keyboard: soft round a field, whose border it colours; red round a button that destroys something.
+fn ring(r: Ring, t: look.Theme, mut v: ui.View<Msg>) {
+    let color = if r.bg == .Some(t.red) { t.red } else { t.accent }
+    let round = ui.Style { overlay: true, blocks_input: false, border_w: if r.field { 3.0 } else { 2.0 }, border: .Some(if r.field { t.accent_soft } else { look.mix(color, 0.7, t.bg_raised) }), radius: r.radius + 3.0, ..ui.Style.plain() }
+    mark(mut v, "ring", r.at.inset(-3.0), round)
+    if r.field { mark(mut v, "rim", r.at, ui.Style { overlay: true, blocks_input: false, border_w: 1.0, border: .Some(look.mix(t.accent, 0.6, t.border)), radius: r.radius, ..ui.Style.plain() }) }
+}
+
+fn mark(mut v: ui.View<Msg>, key: str, at: ui.Rect, st: ui.Style) {
+    v.col(key, ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: at.x, top: at.y }, ..ui.Style.plain() }) }) { mut v => v.rect("at", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: v.style(st) }) }
 }
 
 /// The tip under what the pointer rests on, above it when there is no room.

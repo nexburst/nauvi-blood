@@ -29,6 +29,7 @@ pub enum Msg {
     Tick
     Hover { id: ui.Id, at: ui.Rect, text: str }
     Pressing { on: bool }
+    Ringed { ring: Option<Ring> }
     TipDue { id: ui.Id }
     Resized { info: ui.WindowInfo }
     CloseAsked
@@ -102,6 +103,7 @@ pub struct Win {
     focused: ui.Id = ui.Id.none()
     keyed: bool = false
     presses: bool = false
+    ring: Option<Ring> = .None
     given: ui.Id = ui.Id.none()
     cursor: ui.PointerCursor = .Default
     title: str = "nauvi"
@@ -752,6 +754,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             if !id.is_none() { w.out.after(if warm { 60 } else { 300 }, .TipDue { id }) }
         }
         .Pressing { on } => w.presses = on
+        .Ringed { ring } => w.ring = ring
         .TipDue { id } => if id == w.tip.id { w.tip.shown = true }
         .Resized { info } => {
             w.c.w = info.w

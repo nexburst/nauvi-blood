@@ -284,8 +284,12 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
         app.wins[w].keyed = !s.session.scene.eph.pointer_focus || has == app.wins[w].given
     }
     let held = presses(s.session.scene, has, app.wins[w].keyed)
+    let ring = ring_of(s.session.scene, has, app.wins[w].keyed)
+    // The ring is ours ([[ring]]), not the engine's.
+    s.session.scene.slab.shown.focus_state_layer = true
     r.restore_slot(slot, move s)
     if held != app.wins[w].presses { let _ = r.send(mut app, id, .At { win: id, m: .Pressing { on: held } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
+    if ring != app.wins[w].ring { let _ = r.send(mut app, id, .At { win: id, m: .Ringed { ring } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     if laid != app.wins[w].c.laid { let _ = r.send(mut app, id, .At { win: id, m: .Laid { at: laid } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     if room is .Some(at) && at != app.wins[w].c.room { let _ = r.send(mut app, id, .At { win: id, m: .Room { at } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     let cursor: ui.PointerCursor = if on_it == panel_edge() || text == look.WIDTH_GRIP { .ResizeEW } else if text == look.HEIGHT_GRIP { .ResizeNS } else { .Default }
@@ -309,6 +313,22 @@ fn presses(s: ui.Scene<Root>, id: ui.Id, keyed: bool) -> bool {
     let up = d.parent[node.to_u64()]
     let rows = view_node().child("part").child("sheet").child("table").child("page").child("body").child("grid").child("rows")
     keyed && !(up != ui.NO_NODE && d.id[up.to_u64()] == rows)
+}
+
+/// The mark round what has the keyboard: a button that got it with the keyboard, or a field with a border.
+fn ring_of(s: ui.Scene<Root>, id: ui.Id, keyed: bool) -> Option<Ring> {
+    if id.is_none() || s.control(id).is_none() { return .None }
+    let node = s.slab.v.decl.find(id)?.to_u64()
+    let field = s.slab.v.decl.marks.any({ m => m.node.to_u64() == node && m.field_label.is_some() })
+    let shown = s.slab.shown
+    if node >= shown.style.len() { return .None }
+    let (at, clip, st) = (shown.presented[node], shown.clip[node], shown.style[node])
+    // The rows of a table mark themselves, a text area has no mark, and what is scrolled away shows none.
+    if at.h > 60.0 || if field { !(st.border_w > 0.0) } else { !presses(s, id, keyed) } { return .None }
+    // No clip is one of no size.
+    let whole = !(clip.w > 0.0) || at.x + 1.0 >= clip.x && at.y + 1.0 >= clip.y && at.right() <= clip.right() + 1.0 && at.bottom() <= clip.bottom() + 1.0
+    if at.w < 10.0 || !whole { return .None }
+    .Some(Ring { at, radius: st.radius, field, bg: st.bg })
 }
 
 /// The edge of the detail panel, whose own value is its width.
