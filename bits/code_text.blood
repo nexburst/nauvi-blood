@@ -66,7 +66,10 @@ fn wrap_pieces(list: Vec<Piece>, widths: Vec<f32>, gap: f32, w: f32) -> Vec<(u64
 }
 
 /// `message` with its marked names as code, wrapped at `w` points, lines `line_h` high.
-pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool) {
+pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool) { code_text_link(mut v, key, message, w, size, color, line_h, centre, "", { _v => () }) }
+
+/// The same with a link right after the text, which `link` draws ([[inline_link]]); `label` is its text, `""`: there is none.
+pub fn code_text_link<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool, label: str, link: (mut ui.View<Msg>) -> ()) {
     let list = pieces(code_spans(message))
     let plain = ui.Font.sized(size, look.REGULAR)
     let code = ui.Font.sized(size * 0.92, look.MONO)
@@ -75,6 +78,12 @@ pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size:
     let gap = v.measure_text("a b", plain) - v.measure_text("ab", plain)
     // A joined line may be a little wider than its pieces.
     let lines = wrap_pieces(list, widths, gap, w - 3.0)
+    // The link is a word of its own: it goes on the last line if there is room.
+    let used: f32 = 0.0
+    if !label.is_empty() && !lines.is_empty() {
+        for i in lines[lines.len() - 1].0..list.len() { used += widths[i] + if list[i].space { gap } else { 0.0 } }
+        if used + gap + v.measure_text(label, plain) > w { lines.push((list.len(), list.len())) }
+    }
     v.col(key, ui.Box { w: .Hug, h: .Hug, max_w: w, align: if centre { .Center } else { .Start } }) { mut v =>
         for n in 0..lines.len() {
             v.row("l$n", ui.Box { w: .Hug, h: .Fixed { pt: line_h }, align: .Center }) { mut v =>
@@ -91,7 +100,22 @@ pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size:
                     }
                     v.text("t$from", s, v.style(ui.Style { font: if list[from].code { code } else { plain }, color: .Some(color), ..ui.Style.plain() }))
                 }
+                if n + 1 == lines.len() && !label.is_empty() {
+                    if lines[n].0 < lines[n].1 { v.spacer("before", .Fixed { pt: gap }, .Fixed { pt: 1.0 }) }
+                    link(mut v)
+                }
             }
         }
+    }
+}
+
+/// An underlined link inside a text of `size`.
+pub fn inline_link<Msg>(mut v: ui.View<Msg>, label: str, size: f32, ink: ui.Color, move msg: Msg) {
+    let font = ui.Font.sized(size, look.REGULAR)
+    let wide = v.measure_text(label, font)
+    v.stack("link", ui.Box { w: .Fixed { pt: wide.ceil() }, h: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, v.style(ui.Style { font, color: .Some(ink), ..ui.Style.plain() }))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, size * 1.12, wide, 1.0), fill: ink })
     }
 }
