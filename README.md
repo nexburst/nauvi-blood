@@ -24,6 +24,22 @@ target/nauvi-desktop --kubeconfig PATH                      # the app
 `~/.kube/config`, as the original does. The app keeps its settings in the original's folder: give it `--config-dir DIR` to try it beside
 an installed nauvi.
 
+To see it next to the original, on a cluster of its own (needs docker and kubectl, takes a minute):
+
+```sh
+scripts/setup.sh                                            # the official v0.5.0 binary, checked, and a kind cluster with demo objects
+scripts/race.py .100x/kind.kubeconfig problems              # one command, both programs, side by side with the clock
+```
+
+```
+Rust  ██████████████████████████████████████████████████████████████ 26.4 ms
+Blood █████████████████████████████████████████████ 19.1 ms
+
+The same answer, byte for byte. Blood was first, 1.4 times as fast (median of 15).
+```
+
+`~/.kube/config` is not used by any of the scripts here.
+
 The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood has no TLS 1.2.
 
 ## Is it the same program?
@@ -81,7 +97,9 @@ work that a native window does not have.
 ```sh
 scripts/blood test                 # everything; scripts/blood test PACKAGE for one
 scripts/blood check PACKAGE
-scripts/parity.sh 'get pods'       # against the original, on the kind cluster in .100x/kind.kubeconfig
+scripts/parity.sh 'get pods'       # against the original, on the cluster of scripts/setup.sh; without an argument, all 677 cases
+scripts/mcp.sh                     # the MCP server against the original
+scripts/shots.sh .100x/kind.kubeconfig OUT                  # pictures of the app at four sizes
 target/nauvi-desktop --kubeconfig KIND --config-dir SCRATCH --play play/sheet.txt    # drives the app without a window and takes pictures
 ```
 
