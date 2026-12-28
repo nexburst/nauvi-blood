@@ -457,11 +457,14 @@ fn picker(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
     let list = options(s, c)
     let full = c.selected.len() >= MAX_NAMESPACES
     float(mut v, t, "picker", "Namespaces", x, y, 260.0, .None, .Bar { m: .Picker { on: false } }) { mut v =>
-        look.input(mut v, t, "query", if c.namespaces_forbidden { "Type a namespace…" } else { "Search…" }, s.bar.query, .Fill, LINE_H, { move change => .Bar { m: .PickType { change: move change } } })
-        v.on_key(.Enter, ui.Mods {}, .Bar { m: .PickEnter })
-        v.on_key(.Down, ui.Mods {}, .Bar { m: .PickArrow { down: true } })
-        v.on_key(.Up, ui.Mods {}, .Bar { m: .PickArrow { down: false } })
-        v.on_key(.Escape, ui.Mods {}, .Bar { m: .Picker { on: false } })
+        v.stack("top", ui.Box { h: .Fixed { pt: LINE_H } }) { mut v =>
+            look.input(mut v, t, "query", if c.namespaces_forbidden { "Type a namespace…" } else { "Search…" }, s.bar.query, .Fill, LINE_H, { move change => .Bar { m: .PickType { change: move change } } })
+            v.on_key(.Enter, ui.Mods {}, .Bar { m: .PickEnter })
+            v.on_key(.Down, ui.Mods {}, .Bar { m: .PickArrow { down: true } })
+            v.on_key(.Up, ui.Mods {}, .Bar { m: .PickArrow { down: false } })
+            v.on_key(.Escape, ui.Mods {}, .Bar { m: .Picker { on: false } })
+            if !s.bar.query.value.is_empty() { look.search_clear(mut v, t, LINE_H, .Bar { m: .PickNone }) }
+        }
         option(mut v, "all", "All namespaces", c.selected.is_empty(), false, false, t, .Bar { m: .AllNs })
         look.rule(mut v, "line", t.border, true)
         if list.is_empty() && !addable(s, c) { v.row("none", ui.Box { h: .Hug, pad: ui.Insets.xy(6.0, 4.0) }) { mut v => v.text("t", "No matching namespace.", v.style(look.ink(look.SM, look.REGULAR, t.muted))) } }
@@ -497,8 +500,11 @@ fn chooser(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
     let need: f32 = 18.0 + rows.to_f32() * COL_ROW + if more.is_empty() { 0.0 } else { 31.0 } + if find { 34.0 } else { 0.0 } + if rows == 0 { 28.0 } else { 0.0 } + 50.0
     float(mut v, t, "chooser", "Columns", x, y, 260.0, .Some(std.num.min(need, c.h * 0.7)), move shut) { mut v =>
         if find {
-            look.input(mut v, t, "find", "Find a column", s.bar.find, .Fill, LINE_H, { move change => .Bar { m: .FindType { change: move change } } })
-            v.on_key(.Escape, ui.Mods {}, .Bar { m: .Chooser { on: false } })
+            v.stack("top", ui.Box { h: .Fixed { pt: LINE_H } }) { mut v =>
+                look.input(mut v, t, "find", "Find a column", s.bar.find, .Fill, LINE_H, { move change => .Bar { m: .FindType { change: move change } } })
+                v.on_key(.Escape, ui.Mods {}, .Bar { m: .Chooser { on: false } })
+                if !s.bar.find.value.is_empty() { look.search_clear(mut v, t, LINE_H, .Bar { m: .FindNone }) }
+            }
             gap(mut v, "fg", 2.0)
         }
         v.col("list", ui.Box { h: .Hug }) { mut v => for i in 0..listed.len() { choice(s, listed, i, true, k, t, mut v) } }

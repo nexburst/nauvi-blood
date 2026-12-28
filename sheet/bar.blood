@@ -62,6 +62,7 @@ pub enum BarMsg {
     AnyStatus
     Picker { on: bool }
     PickType { change: ui.FieldChange }
+    PickNone
     PickArrow { down: bool }
     PickEnter
     Ns { ns: str }
@@ -69,6 +70,7 @@ pub enum BarMsg {
     AddNs
     Chooser { on: bool }
     FindType { change: ui.FieldChange }
+    FindNone
     Col { key: str }
     ColMove { key: str, by: i64 }
     ColHold { key: str, over: u64 }
@@ -220,12 +222,17 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
             // Namespaces made since the start show up while it is open.
             if on {
                 out.want(.NamespacesAgain)
-                out.focus = .Some(over_id().child("picker").child("place").child("box").child("query"))
+                out.focus = .Some(over_id().child("picker").child("place").child("box").child("top").child("query"))
             } else { out.focus = .Some(rows_id()) }
         }
         .PickType { change } => {
             let _ = s.bar.query.apply_change(change)
             s.bar.at = .None
+        }
+        .PickNone => {
+            s.bar.query = ui.TextField {}
+            s.bar.at = .None
+            out.focus = .Some(over_id().child("picker").child("place").child("box").child("top").child("query"))
         }
         .PickArrow { down } => {
             let n = options(s, c).len()
@@ -250,6 +257,10 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
             if on { open_chooser(mut s, mut out) } else { let _ = shut_bar(mut s) }
         }
         .FindType { change } => { let _ = s.bar.find.apply_change(change) }
+        .FindNone => {
+            s.bar.find = ui.TextField {}
+            out.focus = .Some(chooser_box().child("top").child("find"))
+        }
         .Col { key } => if s.cols.find({ x => x.key == key }) is .Some(col) { save_kind(s, toggle_column(c.settings.kind(s.kind), col), mut out) }
         .ColMove { key, by } => {
             let (listed, _) = chooser_lists(s, c)
@@ -433,7 +444,7 @@ fn open_chooser(mut s: State, mut out: front.Out<Msg, Job>) {
     shut_bar(mut s)
     s.bar.chooser = true
     s.bar.find = ui.TextField {}
-    if choices(s).len() >= FIND_FROM { out.focus = .Some(chooser_box().child("find")) }
+    if choices(s).len() >= FIND_FROM { out.focus = .Some(chooser_box().child("top").child("find")) }
 }
 
 /// From this many columns on there is a box to find one.
