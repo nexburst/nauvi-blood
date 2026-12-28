@@ -199,7 +199,8 @@ fn tip(w: Win, mut v: ui.View<Msg>) {
     let x = std.num.max(4.0f32, std.num.min(at.x + at.w / 2.0 - tw / 2.0, w.c.w - tw - 4.0))
     let below = at.y + at.h + 6.0
     let y = if below + th + 4.0 <= w.c.h { below } else { std.num.max(4.0f32, at.y - 6.0 - th) }
-    v.col("tip", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: y }, ..ui.Style.plain() }) }) { mut v =>
+    // Not an overlay itself: one that fills the window counts as a dialog and takes the focus from what is typed in.
+    v.col("tip", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: x, top: y }, ..ui.Style.plain() }) }) { mut v =>
         let st = ui.Style { overlay: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.3, ..ui.Style.plain() }
         v.col("card", ui.Box { w: .Fixed { pt: tw }, h: .Hug, style: v.style(st) }) { mut v =>
             for i in 0..lines.len() { v.text_box("l$i", lines[i], .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.text))) }
