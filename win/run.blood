@@ -31,10 +31,10 @@ pub struct App {
 /// What a job said, and which one; `None`: it is over.
 struct Said { task: u64, msg: Option<Root> }
 
-struct Work { task: u64, at: front.At, all: bool, job: Job }
+struct Work { task: u64, at: front.At, all: bool, job: Job, stop: std.tasks.CancelSource }
 
 /// `shown`: it works on the cluster the window shows, and ends when another one is.
-struct Running { task: u64, win: u64, cluster: str, shown: bool, stream: str, handle: std.tasks.Task<(), std.tasks.NoError> }
+struct Running { task: u64, win: u64, cluster: str, shown: bool, stream: str, stop: std.tasks.CancelSource, stopped: bool = false, handle: std.tasks.Task<(), std.tasks.NoError> }
 
 /// Messages of jobs handled per turn, so a flood of log lines cannot freeze the window.
 const PER_TURN: u64 = 256
@@ -140,8 +140,9 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
     provide { std.sys.Env.Snapshot } { scope {
         let tasks: Vec<Running> = []
         let count: u64 = 1
-        pool.give(Work { task: 1, at: front.At { place: desk.Place {} }, all: true, job: .Keep })
-        tasks.push(Running { task: 1, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d, 1) } })
+        let stop = std.tasks.CancelSource.new()
+        pool.give(Work { task: 1, at: front.At { place: desk.Place {} }, all: true, job: .Keep, stop: stop.share() })
+        tasks.push(Running { task: 1, win: u64.MAX, cluster: "", shown: false, stream: "", stop: move stop, handle: fork { work_one(pool, d, 1) } })
         while r.next(mut app, shell, draw, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) {
             let said = false
             let i: u64 = 0
@@ -164,8 +165,9 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
                         let cluster = cluster ?? app.wins[w].c.cluster.clone()
                         count = count + 1
                         let mine = count
-                        pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id, cluster: cluster.clone() }, confirm: move confirm }, all: false, job: move job })
-                        tasks.push(Running { task: mine, win: id, cluster, shown, stream: move stream, handle: fork { work_one(pool, d, mine) } })
+                        let stop = std.tasks.CancelSource.new()
+                        pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id, cluster: cluster.clone() }, confirm: move confirm }, all: false, job: move job, stop: stop.share() })
+                        tasks.push(Running { task: mine, win: id, cluster, shown, stream: move stream, stop: move stop, handle: fork { work_one(pool, d, mine) } })
                     }
                 }
                 if i == PER_TURN { break }
@@ -177,8 +179,8 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
                 let Some_at = tasks.find_index({ t => t.task == task })
                 if Some_at is .Some(at) {
                     match move msg {
-                        .None => end_at(mut tasks, at, false)
-                        .Some(m) => {
+                        .None => end_at(mut tasks, at)
+                        .Some(m) => if !tasks[at].stopped {
                             let win = match m { .At { win, .. } => win, _ => first_open(app) }
                             let _ = r.send(mut app, win, move m, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
                         }
@@ -226,8 +228,9 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
                     changed = true
                     count = count + 1
                     let mine = count
-                    pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id } }, all: false, job: .CloseWindow })
-                    tasks.push(Running { task: mine, win: u64.MAX, cluster: "", shown: false, stream: "", handle: fork { work_one(pool, d, mine) } })
+                    let stop = std.tasks.CancelSource.new()
+                    pool.give(Work { task: mine, at: front.At { place: desk.Place { win: id } }, all: false, job: .CloseWindow, stop: stop.share() })
+                    tasks.push(Running { task: mine, win: u64.MAX, cluster: "", shown: false, stream: "", stop: move stop, handle: fork { work_one(pool, d, mine) } })
                 }
             }
             if changed {
@@ -236,10 +239,11 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
             }
             if !app.wins.is_empty() { pool.host.store(r.window_handle(app.wins[0].id), .Release) }
         }
-        for t in move tasks { t.end(true) }
+        for t in tasks { t.stop.cancel() }
+        for t in move tasks { t.end() }
     } }
     let Pool { work, news, .. } = pool
-    let _ = move work.into_inner()
+    for w in move work.into_inner() { let Work { stop, .. } = move w; stop.close() }
     news.release()
     rc
 }
@@ -331,17 +335,21 @@ fn described(s: ui.Scene<Root>, id: ui.Id) -> str {
     out
 }
 
-fn Running.end(move t: Running, cancel: bool) needs { std.tasks.Tasks } {
-    let Running { handle, .. } = t
-    if cancel { handle.cancel() } else { handle.join_ok() }
+fn Running.end(move t: Running) needs { std.tasks.Tasks } {
+    let Running { handle, stop, .. } = t
+    handle.join_ok()
+    stop.close()
 }
 
-fn end_at(mut tasks: Vec<Running>, i: u64, cancel: bool) needs { std.tasks.Tasks } {
-    match move (try tasks.swap_remove(i)) { .Ok(t) => t.end(cancel), .Err(_) => () }
+/// Takes a job off the list that has said its last word.
+fn end_at(mut tasks: Vec<Running>, i: u64) needs { std.tasks.Tasks } {
+    match move (try tasks.swap_remove(i)) { .Ok(t) => t.end(), .Err(_) => () }
 }
 
-fn end_all(mut tasks: Vec<Running>, which: (Running) -> bool) needs { std.tasks.Tasks } {
-    while tasks.find_index({ t => which(t) }) is .Some(i) { end_at(mut tasks, i, true) }
+/// Stops jobs, each by its own source: `Task.cancel` would stop all the jobs of the app, as it cancels the scope they are in. They stay on
+/// the list until they have ended.
+fn end_all(mut tasks: Vec<Running>, which: (Running) -> bool) {
+    for i in 0..tasks.len() { if !tasks[i].stopped && which(tasks[i]) { tasks[i].stopped = true; tasks[i].stop.cancel() } }
 }
 
 fn Pool.give(p: Pool, move w: Work) { p.work.with({ mut l => l.push(move w) }) }
@@ -350,12 +358,23 @@ fn Pool.take(p: Pool, task: u64) -> Option<Work> {
     p.work.with({ mut l => if l.find_index({ w => w.task == task }) is .Some(i) { (try l.swap_remove(i)).ok() } else { .None } })
 }
 
+/// A job runs in a scope of its own, which its source ends.
 fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks } {
+    if move p.stop_of(task) is .Some(stop) {
+        race { work_in(p, d, task), stop.token().wait() }
+        stop.close()
+    }
+    tell(p, Said { task, msg: .None })
+}
+
+fn Pool.stop_of(p: Pool, task: u64) -> Option<std.tasks.CancelSource> { p.work.with({ mut l => { for w in l { if w.task == task { return .Some(w.stop.share()) } }; .None } }) }
+
+fn work_in(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks } {
     let .Some(w) = move p.take(task) else { return }
-    let Work { task, at, all, job } = w
+    let Work { task, at, all, job, stop } = w
+    stop.close()
     let win = at.place.win
     run_job(move job, d, at, { move m => tell(p, Said { task, msg: .Some(if all { .All { m: move m } } else { .At { win, m: move m } }) }) })
-    tell(p, Said { task, msg: .None })
 }
 
 fn tell(p: Pool, move said: Said) needs { WakePost } {
