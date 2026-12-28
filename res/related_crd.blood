@@ -1,0 +1,37 @@
+/// What a CustomResourceDefinition defines.
+namespace res
+
+fn crd_yes_no(j: base.Json, n: u32, key: str) -> str { if j.flag(n, [key.clone()]) { "yes" } else { "no" } }
+
+/// The name of the version the objects are stored in.
+priv fn storage_version(j: base.Json, n: u32) -> str {
+    for v in arr(j, n, ["spec", "versions"]) { if j.flag(v, ["storage"]) { return j.text(v, ["name"]) } }
+    ""
+}
+
+priv fn crd_summary(j: base.Json, n: u32) -> Vec<str> {
+    [cell_at(j, n, ["spec", "names", "kind"]), cell_at(j, n, ["spec", "scope"]), counted(arr(j, n, ["spec", "versions"]).len(), "version")]
+}
+
+priv fn crd_facts(j: base.Json, n: u32) -> Vec<Fact> {
+    let out: Vec<Fact> = [fact("Group", cell_at(j, n, ["spec", "group"])), fact("Plural", cell_at(j, n, ["spec", "names", "plural"])), fact("Storage version", storage_version(j, n))]
+    for w in [("Short names", "shortNames"), ("Categories", "categories")] {
+        let items = rbac_list(j, j.at(n, ["spec", "names"]), w.1, "")
+        if !arr(j, n, ["spec", "names", w.1.clone()]).is_empty() { out.push(fact(w.0, items)) }
+    }
+    out
+}
+
+priv fn crd_groups(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let rows: Vec<Vec<str>> = []
+    let printer: Vec<Vec<str>> = []
+    for v in arr(j, n, ["spec", "versions"]) {
+        let name = j.text(v, ["name"])
+        rows.push([name.clone(), crd_yes_no(j, v, "served"), crd_yes_no(j, v, "storage"), crd_yes_no(j, v, "deprecated")])
+        for c in arr(j, v, ["additionalPrinterColumns"]) {
+            printer.push([name.clone(), j.text(c, ["name"]), j.text(c, ["type"]), j.text(c, ["jsonPath"]), "${j.int_or(c, ["priority"], 0)}"])
+        }
+    }
+    [plain_group("Versions", ["Name", "Served", "Storage", "Deprecated"], rows)
+        plain_group("Printer columns", ["Version", "Name", "Type", "JSON path", "Priority"], printer)]
+}

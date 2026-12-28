@@ -1,0 +1,33 @@
+namespace res
+
+test "listed groups name their kind" { provide { std.sys.Clock.Live } {
+    let none = base.Json.empty()
+    let sets = listed_group(.ReplicaSets, none, [])
+    assert sets.api_version == "apps/v1" && sets.kind == "ReplicaSet"
+    assert listed_group(.Pods, none, []).api_version == "v1" && listed_group(.UsingPods, none, []).columns.len() == 4
+} }
+
+test "groups are printed with aligned columns" {
+    let g = plain_group("Ports", ["Name", "Port"], [["http", "80"], ["metrics", "9090"]])
+    std.test.assert_eq("table", g.to_text(), "Ports:\n  Name     Port\n  http     80\n  metrics  9090\n")
+    let none: Vec<Vec<str>> = []
+    let empty = plain_group("Taints", ["Key"], none)
+    std.test.assert_eq("empty", empty.to_text(), "Taints:\n  <none>\n")
+    empty.error = "pods is forbidden"
+    std.test.assert_eq("failed", empty.to_text(), "Taints:\n  pods is forbidden\n")
+}
+
+test "a definition shows its versions and columns" {
+    let j = js(r#"{"metadata": {"name": "widgets.example.com"}, "spec": {"group": "example.com", "scope": "Namespaced",
+        "names": {"kind": "Widget", "plural": "widgets", "shortNames": ["wg"]},
+        "versions": [{"name": "v1", "served": true, "storage": true, "additionalPrinterColumns": [{"name": "Size", "type": "integer", "jsonPath": ".spec.size"},
+          {"name": "Wide", "type": "string", "jsonPath": ".spec.wide", "priority": 1}]}, {"name": "v1beta1", "served": false, "storage": false, "deprecated": true}]}}"#)
+    let n = j.root()
+    assert_texts("summary", crd_summary(j, n), ["Widget", "Namespaced", "2 versions"])
+    std.test.assert_eq("storage", storage_version(j, n), "v1")
+    let facts = crd_facts(j, n)
+    assert facts.len() == 4 && facts[0] == fact("Group", "example.com") && facts[3] == fact("Short names", "wg")
+    let g = crd_groups(j, n)
+    assert g[0].items[0].cells == ["v1", "yes", "yes", "no"] && g[0].items[1].cells == ["v1beta1", "no", "no", "yes"]
+    assert g[1].items.len() == 2 && g[1].items[1].cells == ["v1", "Wide", "string", ".spec.wide", "1"]
+}

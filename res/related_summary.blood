@@ -1,0 +1,202 @@
+/// The summary line and the facts of the kinds with a related section.
+namespace res
+
+fn since(t: str) -> str needs { std.sys.Clock } { if t.is_empty() { "never" } else { "${age_text(t)} ago" } }
+
+fn desired(j: base.Json, n: u32) -> i64 { j.int_or(n, ["spec", "replicas"], 1) }
+
+fn status_int(j: base.Json, n: u32, key: str) -> i64 { j.int_or(n, ["status", key.clone()], 0) }
+
+priv fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+priv fn fact(label: str, value: str) -> Fact { Fact { label: label.clone(), value: value.clone() } }
+
+/// What each kind of object says about itself, a few words each.
+priv fn related_summary(id: str, j: base.Json, n: u32) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    match id {
+        "apps/Deployment" => {
+            out.push("${status_int(j, n, "readyReplicas")}/${desired(j, n)} ready")
+            let strategy = first_of([cell_at(j, n, ["spec", "strategy", "type"]), "RollingUpdate"])
+            out.push(if strategy == "RollingUpdate" {
+                let surge = first_of([cell_at(j, n, ["spec", "strategy", "rollingUpdate", "maxSurge"]), "25%"])
+                "RollingUpdate $surge/${first_of([cell_at(j, n, ["spec", "strategy", "rollingUpdate", "maxUnavailable"]), "25%"])}"
+            } else { strategy })
+            push_revision(mut out, j, n)
+            if j.flag(n, ["spec", "paused"]) { out.push("paused") }
+        }
+        "apps/StatefulSet" => {
+            out.push("${status_int(j, n, "readyReplicas")}/${desired(j, n)} ready")
+            out.push(first_of([cell_at(j, n, ["spec", "updateStrategy", "type"]), "RollingUpdate"]))
+        }
+        "apps/DaemonSet" => {
+            out.push("${status_int(j, n, "numberReady")}/${status_int(j, n, "desiredNumberScheduled")} ready")
+            out.push("${status_int(j, n, "updatedNumberScheduled")} up to date")
+            out.push(first_of([cell_at(j, n, ["spec", "updateStrategy", "type"]), "RollingUpdate"]))
+        }
+        "apps/ReplicaSet" => {
+            out.push("${status_int(j, n, "readyReplicas")}/${desired(j, n)} ready")
+            push_revision(mut out, j, n)
+        }
+        "batch/Job" => {
+            out.push("${status_int(j, n, "succeeded")}/${j.int_or(n, ["spec", "completions"], 1)} succeeded")
+            out.push(job_state(j, n))
+            let failed = status_int(j, n, "failed")
+            if failed > 0 { out.push("$failed failed") }
+            let took = job_duration(j, n)
+            if !took.is_empty() { out.push(took) }
+        }
+        "batch/CronJob" => {
+            out.push(cell_at(j, n, ["spec", "schedule"]))
+            out.push(if j.flag(n, ["spec", "suspend"]) { "suspended" } else { "active" })
+            let running = arr(j, n, ["status", "active"]).len()
+            if running > 0 { out.push("$running running") }
+            out.push("last run ${since(j.text(n, ["status", "lastScheduleTime"]))}")
+        }
+        "/Service" => {
+            out.push(first_of([cell_at(j, n, ["spec", "type"]), "ClusterIP"]))
+            let ip = cell_at(j, n, ["spec", "clusterIP"])
+            if !ip.is_empty() { out.push(ip) }
+            let external = balancer_addresses(j, n)
+            if !external.is_empty() { out.push("external ${base.join(external, ",")}") }
+            out.push(counted(arr(j, n, ["spec", "ports"]).len(), "port"))
+        }
+        "networking.k8s.io/Ingress" => {
+            let class = cell_at(j, n, ["spec", "ingressClassName"])
+            if !class.is_empty() { out.push("class $class") }
+            out.push(counted(arr(j, n, ["spec", "rules"]).len(), "rule"))
+            if !arr(j, n, ["spec", "tls"]).is_empty() { out.push("TLS") }
+        }
+        "/Node" => {
+            let ready = j.find(j.at(n, ["status", "conditions"]), "type", "Ready")
+            out.push(if ready == base.NONE { "Unknown" } else if j.text(ready, ["status"]) == "True" { "Ready" } else { "NotReady" })
+            if j.flag(n, ["spec", "unschedulable"]) { out.push("SchedulingDisabled") }
+            let roles: Vec<str> = []
+            for x in tree_fields(j, j.at(n, ["metadata", "labels"])) {
+                if (try j.key(x).strip_prefix("node-role.kubernetes.io/")) is .Ok(role) { roles.push(role.clone()) }
+            }
+            push_some(mut out, base.join(roles, ","))
+            push_some(mut out, cell_at(j, n, ["status", "nodeInfo", "kubeletVersion"]))
+        }
+        "/PersistentVolumeClaim" => {
+            push_some(mut out, cell_at(j, n, ["status", "phase"]))
+            push_some(mut out, first_of([cell_at(j, n, ["status", "capacity", "storage"]), cell_at(j, n, ["spec", "resources", "requests", "storage"])]))
+            push_some(mut out, cell_at(j, n, ["spec", "accessModes"]))
+            push_some(mut out, cell_at(j, n, ["spec", "storageClassName"]))
+        }
+        "/ConfigMap" => out.push(counted(count_keys(j, n, ["data"]) + count_keys(j, n, ["binaryData"]), "key"))
+        "/Secret" => {
+            out.push(first_of([cell_at(j, n, ["type"]), "Opaque"]))
+            out.push(counted(count_keys(j, n, ["data"]), "key"))
+        }
+        "autoscaling/HorizontalPodAutoscaler" => {
+            out.push("${status_int(j, n, "currentReplicas")} replicas (desired ${status_int(j, n, "desiredReplicas")})")
+            out.push("min ${j.int_or(n, ["spec", "minReplicas"], 1)} · max ${j.int_or(n, ["spec", "maxReplicas"], 0)}")
+        }
+        "policy/PodDisruptionBudget" => {
+            let allowed = status_int(j, n, "disruptionsAllowed")
+            out.push("$allowed disruption${if allowed == 1 { "" } else { "s" }} allowed")
+            out.push("${status_int(j, n, "currentHealthy")}/${status_int(j, n, "desiredHealthy")} healthy")
+        }
+        "rbac.authorization.k8s.io/Role" | "rbac.authorization.k8s.io/ClusterRole" => {
+            out.push(counted(arr(j, n, ["rules"]).len(), "rule"))
+            if j.get(n, "aggregationRule") != base.NONE { out.push("aggregated") }
+        }
+        "rbac.authorization.k8s.io/RoleBinding" | "rbac.authorization.k8s.io/ClusterRoleBinding" => {
+            out.push(role_ref(j, n))
+            out.push(counted(arr(j, n, ["subjects"]).len(), "subject"))
+        }
+        "apiextensions.k8s.io/CustomResourceDefinition" => return crd_summary(j, n)
+        _ => ()
+    }
+    out
+}
+
+fn push_some(mut out: Vec<str>, s: str) { if !s.is_empty() { out.push(s.clone()) } }
+
+fn push_revision(mut out: Vec<str>, j: base.Json, n: u32) {
+    let r = replicaset_revision(j, n)
+    if !r.is_empty() { out.push("revision $r") }
+}
+
+fn balancer_addresses(j: base.Json, n: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in arr(j, n, ["status", "loadBalancer", "ingress"]) { out.push(first_of([cell_at(j, i, ["ip"]), cell_at(j, i, ["hostname"])])) }
+    out
+}
+
+/// Where the rollout of a Deployment is, as `kubectl rollout status` says it.
+priv fn rollout_status(j: base.Json, n: u32) -> str {
+    if status_int(j, n, "observedGeneration") < j.int_or(n, ["metadata", "generation"], 0) { return "waiting for the new spec to be observed" }
+    for c in arr(j, n, ["status", "conditions"]) {
+        if j.text(c, ["type"]) == "Progressing" && j.text(c, ["reason"]) == "ProgressDeadlineExceeded" { return "progress deadline exceeded" }
+    }
+    let want = desired(j, n)
+    let updated = status_int(j, n, "updatedReplicas")
+    let replicas = status_int(j, n, "replicas")
+    let available = status_int(j, n, "availableReplicas")
+    if updated < want { "$updated of $want new replicas updated" } else if replicas > updated {
+        "${replicas - updated} old replicas pending termination"
+    } else if available < updated { "$available of $updated updated replicas available" } else { "complete" }
+}
+
+/// The labelled details of each kind.
+priv fn related_facts(id: str, j: base.Json, n: u32) -> Vec<Fact> needs { std.sys.Clock } {
+    let out: Vec<Fact> = []
+    match id {
+        "apps/Deployment" => {
+            out.push(fact("Rollout", rollout_status(j, n)))
+            out.push(fact("Replicas", "${status_int(j, n, "updatedReplicas")} updated · ${status_int(j, n, "readyReplicas")} ready · ${status_int(j, n, "availableReplicas")} available · ${desired(j, n)} desired"))
+            out.push(fact("Generation", "observed ${status_int(j, n, "observedGeneration")} of ${j.int_or(n, ["metadata", "generation"], 0)}"))
+        }
+        "apps/StatefulSet" => {
+            let update = cell_at(j, n, ["status", "updateRevision"])
+            out.push(fact("Rollout", if update.is_empty() || cell_at(j, n, ["status", "currentRevision"]) == update { "complete" } else {
+                "${status_int(j, n, "updatedReplicas")} of ${desired(j, n)} updated to $update"
+            }))
+            out.push(fact("Pod management", first_of([cell_at(j, n, ["spec", "podManagementPolicy"]), "OrderedReady"])))
+        }
+        "batch/Job" => {
+            let completed = j.text(n, ["status", "completionTime"])
+            out.push(fact("Started", since(j.text(n, ["status", "startTime"]))))
+            out.push(fact("Completed", if completed.is_empty() { "—" } else { since(completed) }))
+            out.push(fact("Parallelism", "${j.int_or(n, ["spec", "parallelism"], 1)}"))
+            out.push(fact("Backoff limit", "${j.int_or(n, ["spec", "backoffLimit"], 6)}"))
+        }
+        "batch/CronJob" => {
+            out.push(fact("Schedule", cell_at(j, n, ["spec", "schedule"])))
+            fact_some(mut out, "Time zone", cell_at(j, n, ["spec", "timeZone"]))
+            out.push(fact("Suspended", if j.flag(n, ["spec", "suspend"]) { "yes" } else { "no" }))
+            out.push(fact("Last schedule", since(j.text(n, ["status", "lastScheduleTime"]))))
+            out.push(fact("Last success", since(j.text(n, ["status", "lastSuccessfulTime"]))))
+            out.push(fact("Concurrency", first_of([cell_at(j, n, ["spec", "concurrencyPolicy"]), "Allow"])))
+        }
+        "/Service" => {
+            out.push(fact("Selector", first_of([labels_cell(j, tree_fields(j, j.at(n, ["spec", "selector"]))), "none (endpoints are managed by hand)"])))
+            out.push(fact("Session affinity", first_of([cell_at(j, n, ["spec", "sessionAffinity"]), "None"])))
+        }
+        "networking.k8s.io/Ingress" => {
+            let addresses = balancer_addresses(j, n)
+            out.push(fact("Address", if addresses.is_empty() { "—" } else { base.join(addresses, ", ") }))
+        }
+        "/Node" => {
+            for a in arr(j, n, ["status", "addresses"]) { out.push(fact(cell_at(j, a, ["type"]), cell_at(j, a, ["address"]))) }
+            for w in [("OS image", "osImage"), ("Kernel", "kernelVersion"), ("Architecture", "architecture"), ("Runtime", "containerRuntimeVersion"), ("Kubelet", "kubeletVersion")] {
+                fact_some(mut out, w.0, cell_at(j, n, ["status", "nodeInfo", w.1.clone()]))
+            }
+            fact_some(mut out, "Pod CIDR", cell_at(j, n, ["spec", "podCIDR"]))
+        }
+        "autoscaling/HorizontalPodAutoscaler" => out.push(fact("Last scaled", since(j.text(n, ["status", "lastScaleTime"]))))
+        "policy/PodDisruptionBudget" => {
+            fact_some(mut out, "Min available", cell_at(j, n, ["spec", "minAvailable"]))
+            fact_some(mut out, "Max unavailable", cell_at(j, n, ["spec", "maxUnavailable"]))
+            out.push(fact("Expected pods", "${status_int(j, n, "expectedPods")}"))
+            out.push(fact("Unhealthy pod eviction", first_of([cell_at(j, n, ["spec", "unhealthyPodEvictionPolicy"]), "IfHealthyBudget"])))
+        }
+        "apiextensions.k8s.io/CustomResourceDefinition" => return crd_facts(j, n)
+        _ => ()
+    }
+    out
+}
+
+fn fact_some(mut out: Vec<Fact>, label: str, value: str) { if !value.is_empty() { out.push(fact(label, value)) } }

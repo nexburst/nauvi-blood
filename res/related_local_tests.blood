@@ -1,0 +1,101 @@
+namespace res
+
+test "label selectors become selector strings" {
+    let rows: Vec<(str, str)> = [
+        (r#"{"matchLabels": {"app": "web"}, "matchExpressions": [{"key": "tier", "operator": "In", "values": ["a", "b"]}, {"key": "env", "operator": "NotIn", "values": ["dev"]},
+            {"key": "canary", "operator": "Exists"}, {"key": "legacy", "operator": "DoesNotExist"}]}"#, "app=web,tier in (a,b),env notin (dev),canary,!legacy")
+        ("{}", ""), (r#"{"matchLabels": {}}"#, "")
+    ]
+    for r in rows { let j = js(r.0); std.test.assert_eq(r.0, label_selector(j, j.root()), r.1) }
+}
+
+test "the selector of a service matches labels" {
+    let labels = r#"{"app": "web", "tier": "fe"}"#
+    let rows: Vec<(str, str, bool)> = [(r#"{"app": "web"}"#, labels.clone(), true), (r#"{"app": "db"}"#, labels.clone(), false), (r#"{"app": "web", "x": "y"}"#, labels.clone(), false)
+        ("null", labels.clone(), false), ("{}", labels.clone(), false), (r#"{"app": "web"}"#, "null", false)]
+    for r in rows { let s = js(r.0); let l = js(r.1); std.test.assert_eq(r.0, selector_matches(s, s.root(), l, l.root()), r.2) }
+}
+
+test "ownership goes by uid" {
+    let j = js(r#"{"metadata": {"ownerReferences": [{"uid": "d1", "kind": "Deployment"}]}}"#)
+    assert owned_by(j, j.root(), "d1") && !owned_by(j, j.root(), "d2") && !owned_by(j, j.root(), "")
+}
+
+test "config, secrets and claims a pod uses" { provide { std.sys.Clock.Live } {
+    let j = js(r#"[{"metadata": {"name": "p", "namespace": "ns"}, "spec": {"volumes": [{"name": "cfg", "configMap": {"name": "settings"}}, {"name": "certs", "secret": {"secretName": "tls"}},
+          {"name": "data", "persistentVolumeClaim": {"claimName": "pvc-1"}}, {"name": "all", "projected": {"sources": [{"configMap": {"name": "extra"}}, {"secret": {"name": "tls"}}]}}],
+        "initContainers": [{"name": "init", "envFrom": [{"secretRef": {"name": "db"}}]}],
+        "containers": [{"name": "app", "envFrom": [{"configMapRef": {"name": "settings"}}], "env": [{"name": "PASS", "valueFrom": {"secretKeyRef": {"name": "db", "key": "p"}}},
+          {"name": "MODE", "valueFrom": {"configMapKeyRef": {"name": "flags", "key": "m"}}}, {"name": "PLAIN", "value": "x"}]}], "imagePullSecrets": [{"name": "registry"}]}},
+        {"metadata": {"name": "q"}, "spec": {"containers": [{"name": "c"}]}}]"#)
+    let pods = j.items(j.root())
+    let rows: Vec<(RefKind, str, str)> = [(.ConfigMap, "settings", "volume cfg, envFrom (app)"), (.ConfigMap, "flags", "env MODE (app)"), (.ConfigMap, "extra", "volume all")
+        (.Secret, "tls", "volume certs, volume all"), (.Secret, "db", "envFrom (init), env PASS (app)"), (.Secret, "registry", "imagePullSecret")
+        (.Claim, "pvc-1", "volume data"), (.Secret, "settings", "")]
+    for r in rows { std.test.assert_eq(r.1, pod_uses(j, pods[0], r.0, r.1), r.2) }
+    let using = using_group(j, pods, .Secret, "db")
+    assert using.items.len() == 1 && using.items[0].cells[3] == "envFrom (init), env PASS (app)"
+    let g = pod_mounts(j, pods[0])
+    assert g.len() == 3 && g[0].title == "ConfigMaps" && g[1].title == "Secrets" && g[2].title == "PersistentVolumeClaims"
+    assert g[1].items[0].ns == "ns" && g[2].kind == "PersistentVolumeClaim"
+} }
+
+test "ports of a service" {
+    let j = js(r#"{"spec": {"ports": [{"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP"},
+        {"name": "metrics", "port": 9090, "targetPort": "metrics", "nodePort": 30090}, {"port": 53, "protocol": "UDP"}]}}"#)
+    std.test.assert_eq("ports", group_text(service_port_group(j, j.root())[0]), "Ports [ ] /=http|80|8080|TCP|; /=metrics|9090|metrics|TCP|30090; /=|53|53|UDP|")
+}
+
+test "ingress rules link services and TLS secrets" {
+    let j = js(r#"{"metadata": {"name": "i", "namespace": "ns"}, "spec": {"defaultBackend": {"service": {"name": "fallback", "port": {"number": 80}}},
+        "rules": [{"host": "a.example.com", "http": {"paths": [{"path": "/api", "backend": {"service": {"name": "api", "port": {"name": "http"}}}},
+            {"path": "/static", "backend": {"resource": {"kind": "Bucket", "name": "b"}}}]}},
+          {"http": {"paths": [{"backend": {"service": {"name": "web", "port": {"number": 8080}}}}]}}], "tls": [{"hosts": ["a.example.com"], "secretName": "a-tls"}]}}"#)
+    let g = ingress_rules(j, j.root())
+    std.test.assert_eq("rules", group_text(g[0]), "Rules [v1 Service] ns/fallback=*|(default)|fallback|80; ns/api=a.example.com|/api|api|http; ns/web=*|/|web|8080")
+    assert g[0].name_column == 2 && g[1].items[0].name == "a-tls"
+    let names: Vec<str> = []
+    for b in ingress_backends(j, j.root()) { names.push(b.service.clone()) }
+    assert_texts("services", names, ["fallback", "api", "web"])
+}
+
+test "the capacity of a node counts its running pods" {
+    let node = js(r#"{"status": {"allocatable": {"cpu": "2", "memory": "4Gi", "pods": "110"}}}"#)
+    let pod = r#"{"spec": {"initContainers": [{"resources": {"requests": {"cpu": "1"}}}], "containers": [{"resources": {"requests": {"cpu": "CPU", "memory": "1Gi"}, "limits": {"memory": "1Gi"}}},
+        {"resources": {"requests": {"cpu": "CPU"}}}]}, "status": {"phase": "PHASE"}}"#
+    let j = js("[${pod.replace("CPU", "250m").replace("PHASE", "Running")}, ${pod.replace("CPU", "100m").replace("PHASE", "Running")}, ${pod.replace("CPU", "1").replace("PHASE", "Succeeded")}]")
+    let g = node_capacity(node, node.root(), j, j.items(j.root()))
+    assert_texts("cpu", g.items[0].cells, ["cpu", "2 (100%)", "0m (0%)", "2"])
+    assert_texts("memory", g.items[1].cells, ["memory", "2Gi (50%)", "2Gi (50%)", "4Gi"])
+    assert_texts("pods", g.items[2].cells, ["pods", "2 (1%)", "", "110"])
+}
+
+test "metrics and target of an autoscaler" {
+    let j = js(r#"{"metadata": {"namespace": "ns"}, "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+        "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 80}}},
+          {"type": "Pods", "pods": {"metric": {"name": "rps"}, "target": {"type": "AverageValue", "averageValue": "100"}}},
+          {"type": "Resource", "resource": {"name": "memory", "target": {"type": "AverageValue", "averageValue": "500Mi"}}}]},
+        "status": {"currentReplicas": 2, "desiredReplicas": 3, "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": 95, "averageValue": "190m"}}},
+          {"type": "Pods", "pods": {"metric": {"name": "rps"}, "current": {"averageValue": "42"}}}]}}"#)
+    let g = hpa_metrics(j, j.root())
+    assert_texts("cpu", g[0].items[0].cells, ["cpu", "95%", "80%"])
+    assert_texts("rps", g[0].items[1].cells, ["rps", "42 (avg)", "100 (avg)"])
+    assert_texts("memory", g[0].items[2].cells, ["memory", "<unknown>", "500Mi (avg)"])
+    let t = hpa_target(j, j.root())
+    assert t[0].api_version == "apps/v1" && t[0].kind == "Deployment" && t[0].items[0].cells == ["web", "Deployment", "2/3"]
+}
+
+test "cells of workloads" { provide { std.sys.Clock.Live } {
+    let j = js(r#"[{"metadata": {"name": "a", "annotations": {"deployment.kubernetes.io/revision": "2"}}},
+        {"metadata": {"name": "web-1", "annotations": {"deployment.kubernetes.io/revision": "4"}}, "spec": {"replicas": 3}, "status": {"readyReplicas": 2}},
+        {"metadata": {"name": "c", "annotations": {"deployment.kubernetes.io/revision": "10"}}}]"#)
+    let sets = listed_group(.ReplicaSets, j, j.items(j.root()))
+    assert sets.items[0].name == "c" && sets.items[2].name == "a"
+    assert_texts("set", sets.items[1].cells[0..3], ["web-1", "4", "2/3"])
+    let job = js(r#"{"metadata": {"name": "j"}, "spec": {"completions": 2}, "status": {"succeeded": 2, "startTime": "2024-01-01T00:00:00Z", "completionTime": "2024-01-01T00:03:12Z",
+        "conditions": [{"type": "Complete", "status": "True"}]}}"#)
+    assert_texts("job", job_cells(job, job.root())[0..4], ["j", "Complete", "2/2", "3m12s"])
+    let slice = js(r#"{"metadata": {"name": "web-abc"}, "endpoints": [{"addresses": ["10.0.0.1"], "conditions": {"ready": true}}, {"addresses": ["10.0.0.2"], "conditions": {"ready": false}}],
+        "ports": [{"name": "http", "port": 8080}]}"#)
+    assert_texts("slice", slice_cells(slice, slice.root()), ["web-abc", "1/2", "10.0.0.1,10.0.0.2", "http:8080"])
+} }

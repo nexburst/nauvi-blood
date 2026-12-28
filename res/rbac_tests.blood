@@ -1,0 +1,50 @@
+namespace res
+
+const WEB_BINDING: str = r#"{"metadata": {"name": "web-read", "namespace": "demo"}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+    "subjects": [{"kind": "ServiceAccount", "name": "web"}, {"kind": "ServiceAccount", "name": "ci", "namespace": "tools"}, {"kind": "User", "name": "alice"}, {"kind": "Group", "name": "devs"}]}"#
+
+test "columns of a binding" {
+    let b = js(WEB_BINDING)
+    assert_texts("cells", binding_cells(b, b.root()), ["web-read", "Role/reader", "ServiceAccount:demo/web,ServiceAccount:tools/ci,User:alice +1 more"])
+    let none = js("{}")
+    assert_texts("empty", binding_cells(none, none.root()), ["", "", ""])
+}
+
+test "which bindings point where" {
+    let b = js(WEB_BINDING)
+    let n = b.root()
+    assert binds_role(b, n, "Role", "reader") && !binds_role(b, n, "ClusterRole", "reader")
+    assert binds_account(b, n, "demo", "web") && binds_account(b, n, "tools", "ci")
+    assert !binds_account(b, n, "tools", "web") && !binds_account(b, n, "demo", "alice")
+}
+
+test "the groups of a binding link its role and accounts" {
+    let b = js(WEB_BINDING)
+    assert_texts("binding", group_texts(binding_refs(b, b.root())), ["Role [$RBAC_V1 Role] demo/reader=reader|Role"
+        "Service accounts [v1 ServiceAccount] demo/web=web|demo; tools/ci=ci|tools", "Users and groups [ ] /=User|alice; /=Group|devs"])
+    let c = js(r#"{"metadata": {"name": "admins"}, "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"}, "subjects": [{"kind": "Group", "name": "system:masters"}]}"#)
+    assert_texts("cluster", group_texts(binding_refs(c, c.root())), ["Role [$RBAC_V1 ClusterRole] /cluster-admin=cluster-admin|ClusterRole", "Users and groups [ ] /=Group|system:masters"])
+}
+
+test "the rules of a role" {
+    let r = js(r#"{"rules": [{"apiGroups": [""], "resources": ["pods", "pods/log"], "verbs": ["get", "list"]},
+        {"apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["web"], "verbs": ["patch"]}]}"#)
+    let g = role_rules(r, r.root())
+    assert_texts("columns", g[0].columns, ["API groups", "Resources", "Resource names", "Verbs"])
+    assert g[0].items[0].cells == ["core", "pods, pods/log", "all", "get, list"] && g[0].items[1].cells == ["apps", "deployments", "web", "patch"]
+    let c = js(r#"{"rules": [{"nonResourceURLs": ["/healthz"], "verbs": ["get"]}],
+        "aggregationRule": {"clusterRoleSelectors": [{"matchLabels": {"rbac.example.com/aggregate-to-view": "true"}}]}}"#)
+    let all = role_rules(c, c.root())
+    assert all[0].columns[3] == "Non-resource URLs" && all[0].items[0].cells == ["", "", "all", "/healthz", "get"]
+    assert all[1].items[0].cells == ["rbac.example.com/aggregate-to-view=true"]
+}
+
+test "secrets and pods of an account" {
+    let a = js(r#"{"metadata": {"name": "web", "namespace": "demo"}, "secrets": [{"name": "web-token"}], "imagePullSecrets": [{"name": "registry"}]}"#)
+    let g = account_secrets(a, a.root())
+    assert g[0].kind == "Secret" && g[0].items[1].cells == ["registry", "image pull"] && g[0].items[1].ns == "demo"
+    let none = js("{}")
+    assert account_secrets(none, none.root()).is_empty() && pod_account(none, none.root()) == "default"
+    let p = js(r#"{"spec": {"serviceAccountName": "web"}}"#)
+    assert pod_account(p, p.root()) == "web"
+}

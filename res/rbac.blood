@@ -1,0 +1,85 @@
+/// Roles, bindings and service accounts for the related section.
+namespace res
+
+priv const RBAC_V1: str = "rbac.authorization.k8s.io/v1"
+
+priv fn binds_role(j: base.Json, binding: u32, kind: str, name: str) -> bool {
+    cell_at(j, binding, ["roleRef", "kind"]) == kind && cell_at(j, binding, ["roleRef", "name"]) == name
+}
+
+priv fn binds_account(j: base.Json, binding: u32, ns: str, name: str) -> bool {
+    for s in arr(j, binding, ["subjects"]) {
+        if j.text(s, ["kind"]) == "ServiceAccount" && j.text(s, ["name"]) == name && subject_namespace(j, s, binding) == ns { return true }
+    }
+    false
+}
+
+priv fn binding_cells(j: base.Json, n: u32) -> Vec<str> { [j.text(n, ["metadata", "name"]), role_ref(j, n), subjects_cell(j, n)] }
+
+priv fn pod_account(j: base.Json, pod: u32) -> str { first_of([j.text(pod, ["spec", "serviceAccountName"]), "default"]) }
+
+fn rbac_list(j: base.Json, n: u32, key: str, empty: str) -> str {
+    let out: Vec<str> = []
+    for x in arr(j, n, [key.clone()]) { out.push(cell_text(j, x)) }
+    if out.is_empty() { empty.clone() } else { base.join(out, ", ") }
+}
+
+/// The rules of a role, and what an aggregated ClusterRole collects.
+priv fn role_rules(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let all = arr(j, n, ["rules"])
+    let urls = false
+    for r in all { if !arr(j, r, ["nonResourceURLs"]).is_empty() { urls = true } }
+    let rows: Vec<Vec<str>> = []
+    for r in all {
+        let groups: Vec<str> = []
+        for g in arr(j, r, ["apiGroups"]) { groups.push(if j.is(g, "") { "core" } else { cell_text(j, g) }) }
+        let row: Vec<str> = [base.join(groups, ", "), rbac_list(j, r, "resources", ""), rbac_list(j, r, "resourceNames", "all")]
+        if urls { row.push(rbac_list(j, r, "nonResourceURLs", "")) }
+        row.push(rbac_list(j, r, "verbs", ""))
+        rows.push(row)
+    }
+    let columns: Vec<str> = ["API groups", "Resources", "Resource names"]
+    if urls { columns.push("Non-resource URLs") }
+    columns.push("Verbs")
+    let out: Vec<RelatedGroup> = [plain_group("Rules", columns, rows)]
+    let selectors: Vec<Vec<str>> = []
+    for s in arr(j, n, ["aggregationRule", "clusterRoleSelectors"]) { selectors.push([labels_cell(j, tree_fields(j, j.get(s, "matchLabels")))]) }
+    if !selectors.is_empty() { out.push(plain_group("Aggregated from ClusterRoles matching", ["Labels"], selectors)) }
+    out
+}
+
+/// The role and the subjects of a binding.
+priv fn binding_refs(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let out: Vec<RelatedGroup> = []
+    let name = cell_at(j, n, ["roleRef", "name"])
+    if !name.is_empty() {
+        let kind = cell_at(j, n, ["roleRef", "kind"])
+        let ns = if kind == "Role" { j.text(n, ["metadata", "namespace"]) } else { "" }
+        out.push(object_group("Role", RBAC_V1, kind, ["Name", "Kind"], [RelatedItem { ns, name: name.clone(), cells: [name.clone(), kind.clone()] }]))
+    }
+    let accounts: Vec<RelatedItem> = []
+    let others: Vec<Vec<str>> = []
+    for s in arr(j, n, ["subjects"]) {
+        let subject = j.text(s, ["name"])
+        if j.text(s, ["kind"]) == "ServiceAccount" {
+            let ns = subject_namespace(j, s, n)
+            accounts.push(RelatedItem { ns: ns.clone(), name: subject.clone(), cells: [subject.clone(), ns.clone()] })
+        } else { others.push([j.text(s, ["kind"]), subject]) }
+    }
+    if !accounts.is_empty() || others.is_empty() {
+        out.push(object_group("Service accounts", "v1", "ServiceAccount", ["Name", "Namespace"], accounts))
+    }
+    if !others.is_empty() { out.push(plain_group("Users and groups", ["Kind", "Name"], others)) }
+    out
+}
+
+priv fn account_secrets(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let items: Vec<RelatedItem> = []
+    for w in [("secrets", "token"), ("imagePullSecrets", "image pull")] {
+        for s in arr(j, n, [w.0.clone()]) {
+            let name = j.text(s, ["name"])
+            if !name.is_empty() { items.push(RelatedItem { ns: j.text(n, ["metadata", "namespace"]), name: name.clone(), cells: [name.clone(), w.1.clone()] }) }
+        }
+    }
+    if items.is_empty() { [] } else { [object_group("Secrets", "v1", "Secret", ["Name", "Used as"], items)] }
+}

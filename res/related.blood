@@ -1,0 +1,265 @@
+/// The objects that belong to another one: the pods of a Deployment, the services of a pod.
+namespace res
+
+@derive(Eq, std.Json)
+pub struct Related { summary: Vec<str> = [], facts: Vec<Fact> = [], groups: Vec<RelatedGroup> = [] }
+
+@derive(Eq, std.Json)
+pub struct Fact { label: str, value: str }
+
+/// A table of objects of one kind (`kind` is set) or of plain rows.
+@derive(Eq, std.Json)
+pub struct RelatedGroup {
+    title: str
+    api_version: str
+    kind: str
+    columns: Vec<str>
+    /// The column that names (and links) the object.
+    name_column: u32
+    items: Vec<RelatedItem>
+    /// Why the list could not be read.
+    error: str
+}
+
+@derive(Eq, std.Json)
+pub struct RelatedItem {
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    cells: Vec<str>
+}
+
+priv fn object_group(title: str, api_version: str, kind: str, columns: [str], move items: Vec<RelatedItem>) -> RelatedGroup {
+    let names: Vec<str> = []
+    for c in columns { names.push(c.clone()) }
+    RelatedGroup { title: title.clone(), api_version: api_version.clone(), kind: kind.clone(), columns: names, name_column: 0, items, error: "" }
+}
+
+priv fn plain_group(title: str, columns: [str], rows: [Vec<str>]) -> RelatedGroup {
+    let items: Vec<RelatedItem> = []
+    for r in rows { items.push(RelatedItem { ns: "", name: "", cells: r.clone() }) }
+    object_group(title, "", "", columns, items)
+}
+
+/// As `describe` prints it.
+pub fn RelatedGroup.to_text(g: RelatedGroup) -> str {
+    if !g.error.is_empty() { return "${g.title}:\n  ${g.error}\n" }
+    if g.items.is_empty() { return "${g.title}:\n  <none>\n" }
+    let table: Vec<Vec<str>> = [g.columns.clone()]
+    for i in g.items { table.push(i.cells.clone()) }
+    let out = "${g.title}:\n"
+    let lines = align_columns(table).split("\n")
+    for i in 0..lines.len() - 1 { out.push("  ${lines[i]}\n") }
+    out
+}
+
+/// The lists a related section asks for.
+priv enum RelList { Pods, NodePods, UsingPods, ReplicaSets, Jobs, EndpointSlices, Ingresses, Services, RoleBindings, AllRoleBindings, ClusterRoleBindings }
+
+priv struct Listed { title: str, r: ResourceRef, columns: Vec<str> }
+
+fn listed(title: str, group: str, kind: str, plural: str, columns: [str]) -> Listed {
+    let names: Vec<str> = []
+    for c in columns { names.push(c.clone()) }
+    Listed { title: title.clone(), r: ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: plural.clone(), namespaced: true }, columns: names }
+}
+
+fn listed_of(w: RelList) -> Listed {
+    let rbac = "rbac.authorization.k8s.io"
+    match w {
+        .Pods => listed("Pods", "", "Pod", "pods", ["Name", "Ready", "Status", "Restarts", "Age"])
+        .NodePods => listed("Pods", "", "Pod", "pods", ["Name", "Namespace", "Ready", "Status", "Restarts"])
+        .UsingPods => listed("Used by pods", "", "Pod", "pods", ["Name", "Ready", "Status", "Used as"])
+        .ReplicaSets => listed("ReplicaSets", "apps", "ReplicaSet", "replicasets", ["Name", "Revision", "Ready", "Age"])
+        .Jobs => listed("Jobs", "batch", "Job", "jobs", ["Name", "Status", "Completions", "Duration", "Age"])
+        .EndpointSlices => listed("EndpointSlices", "discovery.k8s.io", "EndpointSlice", "endpointslices", ["Name", "Ready", "Addresses", "Ports"])
+        .Ingresses => listed("Ingresses", "networking.k8s.io", "Ingress", "ingresses", ["Name", "Hosts", "Paths"])
+        .Services => listed("Services", "", "Service", "services", ["Name", "Type", "Cluster IP", "Ports"])
+        .RoleBindings => listed("Role bindings", rbac, "RoleBinding", "rolebindings", ["Name", "Role", "Subjects"])
+        .AllRoleBindings => listed("Role bindings", rbac, "RoleBinding", "rolebindings", ["Name", "Namespace", "Role", "Subjects"])
+        .ClusterRoleBindings => listed("Cluster role bindings", rbac, "ClusterRoleBinding", "clusterrolebindings", ["Name", "Role", "Subjects"])
+    }
+}
+
+fn listed_cells(w: RelList, j: base.Json, n: u32) -> Vec<str> needs { std.sys.Clock } {
+    match w {
+        .Pods | .UsingPods => pod_cells(j, n)
+        .NodePods => node_pod_cells(j, n)
+        .ReplicaSets => replicaset_cells(j, n)
+        .Jobs => job_cells(j, n)
+        .EndpointSlices => slice_cells(j, n)
+        .Ingresses => ingress_cells(j, n)
+        .Services => service_cells(j, n)
+        .RoleBindings | .ClusterRoleBindings => binding_cells(j, n)
+        .AllRoleBindings => [name_at(j, n), ns_at(j, n), role_ref(j, n), subjects_cell(j, n)]
+    }
+}
+
+/// The group of the objects: ReplicaSets by revision and Jobs by age, the newest first.
+priv fn listed_group(w: RelList, j: base.Json, objects: [u32]) -> RelatedGroup needs { std.sys.Clock } {
+    let l = listed_of(w)
+    let order: Vec<u32> = []
+    for o in objects { order.push(o) }
+    match w {
+        .ReplicaSets => order.sort_by({ (a: u32, b: u32) -> std.Ordering => revision_number(j, b).cmp(revision_number(j, a)) })
+        .Jobs => order.sort_by({ (a: u32, b: u32) -> std.Ordering => j.text(b, ["metadata", "creationTimestamp"]).cmp(j.text(a, ["metadata", "creationTimestamp"])) })
+        _ => ()
+    }
+    let items: Vec<RelatedItem> = []
+    for o in order { items.push(RelatedItem { ns: ns_at(j, o), name: name_at(j, o), cells: listed_cells(w, j, o) }) }
+    object_group(l.title, l.r.api_version(), l.r.kind, l.columns, items)
+}
+
+fn revision_number(j: base.Json, n: u32) -> i64 { std.num.parse_i64(replicaset_revision(j, n)) ?? 0 }
+
+fn listed_failed(w: RelList, error: str) -> RelatedGroup needs { std.sys.Clock } {
+    let g = listed_group(w, base.Json.empty(), [])
+    g.error = error.clone()
+    g
+}
+
+priv struct RelOwner { kind: str, ns: str, name: str, uid: str }
+
+/// Which of the listed objects belong to the one described.
+priv enum Keep { All, Owned, Routing, Selecting, Granting, Binding, Account }
+
+fn keeps(k: Keep, o: RelOwner, v: base.Json, n: u32, j: base.Json, x: u32) -> bool {
+    match k {
+        .All => true
+        .Owned => owned_by(j, x, o.uid)
+        .Routing => {
+            for b in ingress_backends(j, x) { if b.service == o.name { return true } }
+            false
+        }
+        .Selecting => selector_matches(j, j.at(x, ["spec", "selector"]), v, v.at(n, ["metadata", "labels"]))
+        .Granting => binds_role(j, x, o.kind, o.name)
+        .Binding => binds_account(j, x, o.ns, o.name)
+        .Account => pod_account(j, x) == o.name
+    }
+}
+
+/// The objects of a list, in one namespace or (`""`) all, or why they can't be read.
+fn rel_list(mut c: kube.Client, w: RelList, ns: str, labels: str, fields: str) -> Result<base.Json, str> needs { kube.Online } {
+    match move (try c.get("${listed_of(w).r.path(ns, "")}${list_query(labels, fields)}")) {
+        .Ok(j) => .Ok(j)
+        .Err(e) => .Err(describe_error(e))
+    }
+}
+
+fn rel_group(mut c: kube.Client, o: RelOwner, v: base.Json, n: u32, w: RelList, ns: str, labels: str, keep: Keep) -> RelatedGroup needs { kube.Online } {
+    match move rel_list(mut c, w, ns, labels, "") {
+        .Ok(j) => {
+            let kept: Vec<u32> = []
+            for x in arr(j, j.root(), ["items"]) { if keeps(keep, o, v, n, j, x) { kept.push(x) } }
+            listed_group(w, j, kept)
+        }
+        .Err(e) => listed_failed(w, e)
+    }
+}
+
+fn rel_pods(mut c: kube.Client, o: RelOwner, v: base.Json, n: u32) -> RelatedGroup needs { kube.Online } {
+    let selector = label_selector(v, v.at(n, ["spec", "selector"]))
+    if selector.is_empty() { listed_group(.Pods, base.Json.empty(), []) } else { rel_group(mut c, o, v, n, .Pods, o.ns, selector, .All) }
+}
+
+/// The pods that use a ConfigMap, Secret or claim, and how.
+fn rel_using(mut c: kube.Client, o: RelOwner, kind: RefKind) -> RelatedGroup needs { kube.Online } {
+    match move rel_list(mut c, .UsingPods, o.ns, "", "") {
+        .Ok(j) => using_group(j, arr(j, j.root(), ["items"]), kind, o.name)
+        .Err(e) => listed_failed(.UsingPods, e)
+    }
+}
+
+priv fn using_group(j: base.Json, pods: [u32], kind: RefKind, name: str) -> RelatedGroup needs { std.sys.Clock } {
+    let users: Vec<u32> = []
+    let how: Vec<str> = []
+    for p in pods {
+        let h = pod_uses(j, p, kind, name)
+        if !h.is_empty() {
+            users.push(p)
+            how.push(h)
+        }
+    }
+    let g = listed_group(.UsingPods, j, users)
+    for i in 0..g.items.len() {
+        g.items[i].cells.truncate(3)
+        g.items[i].cells.push(how[i].clone())
+    }
+    g
+}
+
+pub fn get_related(mut c: kube.Client, r: ResourceRef, ns: str, name: str) -> Related needs { kube.Online } fails { kube.Error } {
+    let j = get_resource(mut c, r, ns, name)?
+    related_objects(mut c, r, j, j.root())
+}
+
+/// What belongs to an object that was read already. A list that can't be read says so in its group.
+pub fn related_objects(mut c: kube.Client, r: ResourceRef, j: base.Json, n: u32) -> Related needs { kube.Online } {
+    let id = "${r.group}/${r.kind}"
+    let o = RelOwner { kind: r.kind.clone(), ns: ns_at(j, n), name: name_at(j, n), uid: j.text(n, ["metadata", "uid"]) }
+    let out: Vec<RelatedGroup> = []
+    match id {
+        "apps/Deployment" => {
+            out.push(rel_group(mut c, o, j, n, .ReplicaSets, o.ns, label_selector(j, j.at(n, ["spec", "selector"])), .Owned))
+            out.push(rel_pods(mut c, o, j, n))
+        }
+        "apps/StatefulSet" => {
+            out.push(rel_pods(mut c, o, j, n))
+            out.append_move(move statefulset_service(j, n))
+        }
+        "apps/DaemonSet" | "apps/ReplicaSet" | "batch/Job" | "policy/PodDisruptionBudget" => out.push(rel_pods(mut c, o, j, n))
+        "batch/CronJob" => out.push(rel_group(mut c, o, j, n, .Jobs, o.ns, "", .Owned))
+        "/Service" => {
+            out.append_move(move service_port_group(j, n))
+            let selector = labels_cell(j, tree_fields(j, j.at(n, ["spec", "selector"])))
+            if !selector.is_empty() { out.push(rel_group(mut c, o, j, n, .Pods, o.ns, selector, .All)) }
+            out.push(rel_group(mut c, o, j, n, .EndpointSlices, o.ns, "kubernetes.io/service-name=${o.name}", .All))
+            out.push(rel_group(mut c, o, j, n, .Ingresses, o.ns, "", .Routing))
+        }
+        "networking.k8s.io/Ingress" => out.append_move(move ingress_rules(j, n))
+        "/Node" => {
+            match move rel_list(mut c, .NodePods, "", "", "spec.nodeName=${o.name}") {
+                .Ok(pods) => {
+                    let all = arr(pods, pods.root(), ["items"])
+                    out.push(listed_group(.NodePods, pods, all))
+                    out.push(node_capacity(j, n, pods, all))
+                }
+                .Err(e) => out.push(listed_failed(.NodePods, e))
+            }
+            out.append_move(move node_taints(j, n))
+        }
+        "/PersistentVolumeClaim" => {
+            out.append_move(move pvc_volume(j, n))
+            out.push(rel_using(mut c, o, .Claim))
+        }
+        "/ConfigMap" => out.push(rel_using(mut c, o, .ConfigMap))
+        "/Secret" => out.push(rel_using(mut c, o, .Secret))
+        "autoscaling/HorizontalPodAutoscaler" => {
+            out.append_move(move hpa_target(j, n))
+            out.append_move(move hpa_metrics(j, n))
+        }
+        "/Pod" => {
+            out.push(rel_group(mut c, o, j, n, .Services, o.ns, "", .Selecting))
+            out.append_move(move pod_mounts(j, n))
+        }
+        "/ServiceAccount" => {
+            out.append_move(move account_secrets(j, n))
+            out.push(rel_group(mut c, o, j, n, .RoleBindings, o.ns, "", .Binding))
+            out.push(rel_group(mut c, o, j, n, .ClusterRoleBindings, "", "", .Binding))
+            out.push(rel_group(mut c, o, j, n, .Pods, o.ns, "", .Account))
+        }
+        "rbac.authorization.k8s.io/Role" => {
+            out.append_move(move role_rules(j, n))
+            out.push(rel_group(mut c, o, j, n, .RoleBindings, o.ns, "", .Granting))
+        }
+        "rbac.authorization.k8s.io/ClusterRole" => {
+            out.append_move(move role_rules(j, n))
+            out.push(rel_group(mut c, o, j, n, .ClusterRoleBindings, "", "", .Granting))
+            out.push(rel_group(mut c, o, j, n, .AllRoleBindings, "", "", .Granting))
+        }
+        "rbac.authorization.k8s.io/RoleBinding" | "rbac.authorization.k8s.io/ClusterRoleBinding" => out.append_move(move binding_refs(j, n))
+        "apiextensions.k8s.io/CustomResourceDefinition" => out.append_move(move crd_groups(j, n))
+        _ => return Related {}
+    }
+    Related { summary: related_summary(id, j, n), facts: related_facts(id, j, n), groups: out }
+}

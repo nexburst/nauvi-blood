@@ -1,0 +1,351 @@
+/// The related objects an object names itself, and the cells of the listed ones.
+namespace res
+
+priv fn name_at(j: base.Json, n: u32) -> str { j.text(n, ["metadata", "name"]) }
+
+priv fn ns_at(j: base.Json, n: u32) -> str { j.text(n, ["metadata", "namespace"]) }
+
+fn age_at(j: base.Json, n: u32) -> str needs { std.sys.Clock } {
+    let t = j.text(n, ["metadata", "creationTimestamp"])
+    if t.is_empty() { "" } else { age_text(t) }
+}
+
+priv fn pod_cells(j: base.Json, n: u32) -> Vec<str> needs { std.sys.Clock } {
+    [name_at(j, n), cell_fn(.PodReady, j, n), cell_fn(.PodStatus, j, n), cell_fn(.PodRestarts, j, n), age_at(j, n)]
+}
+
+priv fn node_pod_cells(j: base.Json, n: u32) -> Vec<str> {
+    [name_at(j, n), ns_at(j, n), cell_fn(.PodReady, j, n), cell_fn(.PodStatus, j, n), cell_fn(.PodRestarts, j, n)]
+}
+
+priv fn replicaset_revision(j: base.Json, n: u32) -> str { j.text(n, ["metadata", "annotations", "deployment.kubernetes.io/revision"]) }
+
+priv fn replicaset_cells(j: base.Json, n: u32) -> Vec<str> needs { std.sys.Clock } {
+    [name_at(j, n), replicaset_revision(j, n), ratio(j, n, ["status", "readyReplicas"], ["spec", "replicas"]), age_at(j, n)]
+}
+
+priv fn job_state(j: base.Json, n: u32) -> str {
+    if has_condition(j, n, "Complete", "True", "") { "Complete" } else if has_condition(j, n, "Failed", "True", "") { "Failed" } else if j.flag(n, ["spec", "suspend"]) {
+        "Suspended"
+    } else { "Running" }
+}
+
+priv fn short_duration(secs: i64) -> str {
+    let s = std.num.max(secs, 0)
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m${s % 60}s" } else if s < 86_400 { "${s / 3600}h${s % 3600 / 60}m" } else { "${s / 86_400}d${s % 86_400 / 3600}h" }
+}
+
+/// How long a Job ran, or has been running; `""` before it starts.
+priv fn job_duration(j: base.Json, n: u32) -> str needs { std.sys.Clock } {
+    let start = match try std.time.parse_rfc3339(j.text(n, ["status", "startTime"])) { .Ok(t) => t.ns, .Err(_) => return "" }
+    let end = match try std.time.parse_rfc3339(j.text(n, ["status", "completionTime"])) { .Ok(t) => t.ns, .Err(_) => std.time.wall_ns() }
+    short_duration((end - start) / 1_000_000_000)
+}
+
+priv fn job_cells(j: base.Json, n: u32) -> Vec<str> needs { std.sys.Clock } {
+    [name_at(j, n), job_state(j, n), "${j.int_or(n, ["status", "succeeded"], 0)}/${j.int_or(n, ["spec", "completions"], 1)}", job_duration(j, n), age_at(j, n)]
+}
+
+priv fn slice_cells(j: base.Json, n: u32) -> Vec<str> {
+    let endpoints = arr(j, n, ["endpoints"])
+    let ready: u64 = 0
+    let addresses: Vec<str> = []
+    for e in endpoints {
+        let r = j.at(e, ["conditions", "ready"])
+        if j.kind(r) != .Bool || j.flag(r, []) { ready = ready + 1 }
+        let a = j.item(j.get(e, "addresses"), 0)
+        if j.kind(a) == .Text { addresses.push(j.str_of(a)) }
+    }
+    let ports: Vec<str> = []
+    for p in arr(j, n, ["ports"]) {
+        let port = j.int_or(p, ["port"], 0)
+        let name = j.text(p, ["name"])
+        ports.push(if name.is_empty() { "$port" } else { "$name:$port" })
+    }
+    [name_at(j, n), "$ready/${endpoints.len()}", abbreviate(addresses), base.join(ports, ",")]
+}
+
+priv fn ingress_cells(j: base.Json, n: u32) -> Vec<str> {
+    let hosts: Vec<str> = []
+    let paths: Vec<str> = []
+    for r in arr(j, n, ["spec", "rules"]) {
+        hosts.push(first_of([cell_at(j, r, ["host"]), "*"]))
+        for p in arr(j, r, ["http", "paths"]) { paths.push(first_of([cell_at(j, p, ["path"]), "/"])) }
+    }
+    [name_at(j, n), abbreviate(hosts), abbreviate(paths)]
+}
+
+priv fn service_cells(j: base.Json, n: u32) -> Vec<str> {
+    [name_at(j, n), cell_at(j, n, ["spec", "type"]), cell_at(j, n, ["spec", "clusterIP"]), service_ports(j, n)]
+}
+
+/// A LabelSelector as the text of a request; `""` when it selects nothing.
+priv fn label_selector(j: base.Json, sel: u32) -> str {
+    let parts: Vec<str> = []
+    let labels = tree_fields(j, j.get(sel, "matchLabels"))
+    if !labels.is_empty() { parts.push(labels_cell(j, labels)) }
+    for e in arr(j, sel, ["matchExpressions"]) {
+        let key = cell_at(j, e, ["key"])
+        let values = cell_at(j, e, ["values"])
+        match cell_at(j, e, ["operator"]) {
+            "In" => parts.push("$key in ($values)")
+            "NotIn" => parts.push("$key notin ($values)")
+            "Exists" => parts.push(key)
+            "DoesNotExist" => parts.push("!$key")
+            _ => ()
+        }
+    }
+    base.join(parts, ",")
+}
+
+/// Whether a Service's selector matches the labels; an empty one matches nothing.
+priv fn selector_matches(j: base.Json, sel: u32, labels_of: base.Json, labels: u32) -> bool {
+    if j.kind(sel) != .Object || j.len(sel) == 0 { return false }
+    for x in j.items(sel) {
+        let l = labels_of.get(labels, j.key(x))
+        if l == base.NONE || !tree_eq(j, x, labels_of, l) { return false }
+    }
+    true
+}
+
+priv fn owned_by(j: base.Json, n: u32, uid: str) -> bool {
+    if uid.is_empty() { return false }
+    for o in arr(j, n, ["metadata", "ownerReferences"]) { if cell_at(j, o, ["uid"]) == uid { return true } }
+    false
+}
+
+/// What a pod can refer to.
+@derive(Copy, Eq)
+pub enum RefKind { ConfigMap, Secret, Claim }
+
+priv struct PodRef { kind: RefKind, name: str, how: Vec<str> }
+
+fn pod_ref_add(mut out: Vec<PodRef>, kind: RefKind, name: str, how: str) {
+    if name.is_empty() { return }
+    for i in 0..out.len() {
+        if out[i].kind == kind && out[i].name == name {
+            if !out[i].how.contains(how) { out[i].how.push(how.clone()) }
+            return
+        }
+    }
+    out.push(PodRef { kind, name: name.clone(), how: [how.clone()] })
+}
+
+/// The ConfigMaps, Secrets and claims a pod uses, and how.
+priv fn pod_refs(j: base.Json, pod: u32) -> Vec<PodRef> {
+    let out: Vec<PodRef> = []
+    for v in arr(j, pod, ["spec", "volumes"]) {
+        let how = "volume ${cell_at(j, v, ["name"])}"
+        pod_ref_add(mut out, .ConfigMap, cell_at(j, v, ["configMap", "name"]), how)
+        pod_ref_add(mut out, .Secret, cell_at(j, v, ["secret", "secretName"]), how)
+        pod_ref_add(mut out, .Claim, cell_at(j, v, ["persistentVolumeClaim", "claimName"]), how)
+        for s in arr(j, v, ["projected", "sources"]) {
+            pod_ref_add(mut out, .ConfigMap, cell_at(j, s, ["configMap", "name"]), how)
+            pod_ref_add(mut out, .Secret, cell_at(j, s, ["secret", "name"]), how)
+        }
+    }
+    for list in ["initContainers", "containers", "ephemeralContainers"] {
+        for c in arr(j, pod, ["spec", list.clone()]) {
+            let name = cell_at(j, c, ["name"])
+            for f in arr(j, c, ["envFrom"]) {
+                pod_ref_add(mut out, .ConfigMap, cell_at(j, f, ["configMapRef", "name"]), "envFrom ($name)")
+                pod_ref_add(mut out, .Secret, cell_at(j, f, ["secretRef", "name"]), "envFrom ($name)")
+            }
+            for e in arr(j, c, ["env"]) {
+                let how = "env ${cell_at(j, e, ["name"])} ($name)"
+                pod_ref_add(mut out, .ConfigMap, cell_at(j, e, ["valueFrom", "configMapKeyRef", "name"]), how)
+                pod_ref_add(mut out, .Secret, cell_at(j, e, ["valueFrom", "secretKeyRef", "name"]), how)
+            }
+        }
+    }
+    for s in arr(j, pod, ["spec", "imagePullSecrets"]) { pod_ref_add(mut out, .Secret, cell_at(j, s, ["name"]), "imagePullSecret") }
+    out
+}
+
+/// How a pod uses the object, `""` when it does not.
+priv fn pod_uses(j: base.Json, pod: u32, kind: RefKind, name: str) -> str {
+    for r in pod_refs(j, pod) { if r.kind == kind && r.name == name { return base.join(r.how, ", ") } }
+    ""
+}
+
+priv fn pod_mounts(j: base.Json, pod: u32) -> Vec<RelatedGroup> {
+    let refs = pod_refs(j, pod)
+    let out: Vec<RelatedGroup> = []
+    let kinds: [(RefKind, str); 3] = [(.ConfigMap, "ConfigMap"), (.Secret, "Secret"), (.Claim, "PersistentVolumeClaim")]
+    for k in kinds {
+        let items: Vec<RelatedItem> = []
+        for r in refs {
+            if r.kind == k.0 { items.push(RelatedItem { ns: ns_at(j, pod), name: r.name.clone(), cells: [r.name.clone(), base.join(r.how, ", ")] }) }
+        }
+        if !items.is_empty() { out.push(object_group("${k.1}s", "v1", k.1, ["Name", "Used as"], items)) }
+    }
+    out
+}
+
+priv fn service_port_group(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let rows: Vec<Vec<str>> = []
+    for p in arr(j, n, ["spec", "ports"]) {
+        let port = "${j.int_or(p, ["port"], 0)}"
+        rows.push([cell_at(j, p, ["name"]), port.clone(), first_of([cell_at(j, p, ["targetPort"]), port]), first_of([cell_at(j, p, ["protocol"]), "TCP"]), cell_at(j, p, ["nodePort"])])
+    }
+    [plain_group("Ports", ["Name", "Port", "Target", "Protocol", "NodePort"], rows)]
+}
+
+priv struct Backend { host: str, path: str, service: str, port: str }
+
+fn backend_add(mut out: Vec<Backend>, j: base.Json, b: u32, host: str, path: str) {
+    let service = cell_at(j, b, ["service", "name"])
+    if service.is_empty() { return }
+    let port = first_of([cell_at(j, b, ["service", "port", "number"]), cell_at(j, b, ["service", "port", "name"])])
+    out.push(Backend { host: host.clone(), path: path.clone(), service, port })
+}
+
+/// The services an Ingress routes to, the default one first.
+priv fn ingress_backends(j: base.Json, n: u32) -> Vec<Backend> {
+    let out: Vec<Backend> = []
+    backend_add(mut out, j, j.at(n, ["spec", "defaultBackend"]), "*", "(default)")
+    for r in arr(j, n, ["spec", "rules"]) {
+        let host = first_of([cell_at(j, r, ["host"]), "*"])
+        for p in arr(j, r, ["http", "paths"]) { backend_add(mut out, j, j.get(p, "backend"), host, first_of([cell_at(j, p, ["path"]), "/"])) }
+    }
+    out
+}
+
+priv fn ingress_rules(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let ns = ns_at(j, n)
+    let rules: Vec<RelatedItem> = []
+    for b in ingress_backends(j, n) {
+        rules.push(RelatedItem { ns: ns.clone(), name: b.service.clone(), cells: [b.host.clone(), b.path.clone(), b.service.clone(), b.port.clone()] })
+    }
+    let group = object_group("Rules", "v1", "Service", ["Host", "Path", "Service", "Port"], rules)
+    group.name_column = 2
+    let out: Vec<RelatedGroup> = [group]
+    let tls: Vec<RelatedItem> = []
+    for t in arr(j, n, ["spec", "tls"]) {
+        let secret = cell_at(j, t, ["secretName"])
+        if !secret.is_empty() { tls.push(RelatedItem { ns: ns.clone(), name: secret.clone(), cells: [secret.clone(), cell_at(j, t, ["hosts"])] }) }
+    }
+    if !tls.is_empty() { out.push(object_group("TLS", "v1", "Secret", ["Secret", "Hosts"], tls)) }
+    out
+}
+
+priv fn node_taints(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let rows: Vec<Vec<str>> = []
+    for t in arr(j, n, ["spec", "taints"]) { rows.push([cell_at(j, t, ["key"]), cell_at(j, t, ["value"]), cell_at(j, t, ["effect"])]) }
+    [plain_group("Taints", ["Key", "Value", "Effect"], rows)]
+}
+
+fn amount_of(cpu: bool, text: str) -> u64 { (if cpu { base.parse_cpu(text) } else { base.parse_memory(text) }) ?? 0 }
+
+/// What a pod asks for of a resource: its containers together, or its biggest init container.
+fn pod_amount(j: base.Json, pod: u32, field: str, resource: str) -> u64 {
+    let cpu = resource == "cpu"
+    let sum: u64 = 0
+    for c in arr(j, pod, ["spec", "containers"]) { sum = sum + amount_of(cpu, j.text(c, ["resources", field.clone(), resource.clone()])) }
+    for c in arr(j, pod, ["spec", "initContainers"]) { sum = std.num.max(sum, amount_of(cpu, j.text(c, ["resources", field.clone(), resource.clone()]))) }
+    sum
+}
+
+fn with_percent(amount: str, used: u64, total: u64) -> str { if total == 0 { amount.clone() } else { "$amount (${used * 100 / total}%)" } }
+
+/// What the running pods of a node ask for, of what it has.
+priv fn node_capacity(node_of: base.Json, node: u32, j: base.Json, pods: [u32]) -> RelatedGroup {
+    let running: Vec<u32> = []
+    for p in pods {
+        let phase = cell_at(j, p, ["status", "phase"])
+        if phase != "Succeeded" && phase != "Failed" { running.push(p) }
+    }
+    let rows: Vec<Vec<str>> = []
+    for r in ["cpu", "memory"] {
+        let total = amount_of(r == "cpu", node_of.text(node, ["status", "allocatable", r.clone()]))
+        let requests: u64 = 0
+        let limits: u64 = 0
+        for p in running {
+            requests = requests + pod_amount(j, p, "requests", r)
+            limits = limits + pod_amount(j, p, "limits", r)
+        }
+        rows.push([r.clone(), with_percent(capacity_text(r, requests), requests, total), with_percent(capacity_text(r, limits), limits, total), capacity_text(r, total)])
+    }
+    let most = std.num.parse_u64(node_of.text(node, ["status", "allocatable", "pods"])) ?? 0
+    rows.push(["pods", with_percent("${running.len()}", running.len(), most), "", "$most"])
+    plain_group("Allocated resources", ["Resource", "Requests", "Limits", "Allocatable"], rows)
+}
+
+fn capacity_text(resource: str, n: u64) -> str { if resource == "cpu" { base.format_cpu(n) } else { base.format_memory(n) } }
+
+fn one_object(title: str, api: str, kind: str, ns: str, name: str) -> RelatedGroup {
+    object_group(title, api, kind, ["Name"], [RelatedItem { ns: ns.clone(), name: name.clone(), cells: [name.clone()] }])
+}
+
+priv fn pvc_volume(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let out: Vec<RelatedGroup> = []
+    let pv = cell_at(j, n, ["spec", "volumeName"])
+    if !pv.is_empty() {
+        let cells: Vec<str> = [pv.clone(), cell_at(j, n, ["status", "capacity", "storage"]), cell_at(j, n, ["status", "accessModes"]), cell_at(j, n, ["status", "phase"])]
+        out.push(object_group("PersistentVolume", "v1", "PersistentVolume", ["Name", "Capacity", "Access modes", "Status"], [RelatedItem { ns: "", name: pv, cells }]))
+    }
+    let class = cell_at(j, n, ["spec", "storageClassName"])
+    if !class.is_empty() { out.push(one_object("StorageClass", "storage.k8s.io/v1", "StorageClass", "", class)) }
+    out
+}
+
+priv fn statefulset_service(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let service = cell_at(j, n, ["spec", "serviceName"])
+    if service.is_empty() { [] } else { [one_object("Service", "v1", "Service", ns_at(j, n), service)] }
+}
+
+priv fn hpa_target(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let target = j.at(n, ["spec", "scaleTargetRef"])
+    let name = cell_at(j, target, ["name"])
+    if name.is_empty() { return [] }
+    let kind = cell_at(j, target, ["kind"])
+    let cells: Vec<str> = [name.clone(), kind.clone(), ratio(j, n, ["status", "currentReplicas"], ["status", "desiredReplicas"])]
+    [object_group("Scale target", cell_at(j, target, ["apiVersion"]), kind, ["Name", "Kind", "Current/desired"], [RelatedItem { ns: ns_at(j, n), name, cells }])]
+}
+
+/// The part of a metric with its numbers.
+fn metric_body(j: base.Json, m: u32) -> u32 {
+    match cell_at(j, m, ["type"]) {
+        "Resource" => j.get(m, "resource")
+        "ContainerResource" => j.get(m, "containerResource")
+        "Pods" => j.get(m, "pods")
+        "Object" => j.get(m, "object")
+        "External" => j.get(m, "external")
+        _ => base.NONE
+    }
+}
+
+fn metric_name(j: base.Json, m: u32) -> str {
+    let b = metric_body(j, m)
+    let kind = cell_at(j, m, ["type"])
+    match kind {
+        "Resource" => cell_at(j, b, ["name"])
+        "ContainerResource" => "${cell_at(j, b, ["name"])} (${cell_at(j, b, ["container"])})"
+        "Pods" | "External" => cell_at(j, b, ["metric", "name"])
+        "Object" => "${cell_at(j, b, ["metric", "name"])} on ${cell_at(j, b, ["describedObject", "kind"])}/${cell_at(j, b, ["describedObject", "name"])}"
+        _ => kind.clone()
+    }
+}
+
+fn metric_value(j: base.Json, t: u32) -> str {
+    if j.int(t, ["averageUtilization"]) is .Some(u) { return "$u%" }
+    let average = j.get(t, "averageValue")
+    if average != base.NONE { return "${cell_text(j, average)} (avg)" }
+    cell_at(j, t, ["value"])
+}
+
+priv fn hpa_metrics(j: base.Json, n: u32) -> Vec<RelatedGroup> {
+    let rows: Vec<Vec<str>> = []
+    for m in arr(j, n, ["spec", "metrics"]) {
+        let name = metric_name(j, m)
+        let now = ""
+        for c in arr(j, n, ["status", "currentMetrics"]) {
+            if cell_at(j, c, ["type"]) == cell_at(j, m, ["type"]) && metric_name(j, c) == name {
+                now = metric_value(j, j.get(metric_body(j, c), "current"))
+                break
+            }
+        }
+        rows.push([name, first_of([now, "<unknown>"]), metric_value(j, j.get(metric_body(j, m), "target"))])
+    }
+    [plain_group("Metrics", ["Metric", "Current", "Target"], rows)]
+}

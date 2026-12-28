@@ -1,0 +1,17 @@
+namespace res
+
+/// The annotations the panel gets.
+fn detail_notes(kind: str, notes: std.json.Value) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let v = js_value("{\"apiVersion\": \"v1\", \"kind\": \"$kind\", \"metadata\": {\"name\": \"x\", \"namespace\": \"demo\"}, \"data\": {\"pw\": \"aHVudGVyMg==\"}}")
+    val_set(mut v, ["metadata", "annotations"], notes)
+    let j = base.Json.of(v)
+    detail_of(test_ref("", kind, "x", true), j, j.root(), []).annotations.items
+}
+
+test "copies of an object reach the panel masked or redacted" { provide { std.sys.Clock.Live } {
+    let map = detail_notes("ConfigMap", val_obj([(LAST_APPLIED, val_str(r#"{"kind":"ConfigMap","data":{"password":"hunter2","mode":"fast"}}"#)), ("team", val_str("a"))]))
+    assert map[0].0 == LAST_APPLIED && !map[0].1.contains("hunter2") && map[0].1.contains("\"mode\":\"fast\"") && map[1].1 == "a"
+    let secret = detail_notes("Secret", val_obj([(LAST_APPLIED, val_str(r#"{"data":{"k":"dg=="}}"#))
+        ("kapp.k14s.io/original", val_str(r#"{"kind":"Secret","stringData":{"pw":"hunter2"}}"#)), ("team", val_str("a"))]))
+    assert secret[0].1 == REDACTED && secret[1].1 == REDACTED && secret[2].1 == "a"
+} }

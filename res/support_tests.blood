@@ -20,3 +20,16 @@ fn test_kind(group: str, kind: str, plural: str, short: [str]) -> ResourceKind {
 fn error_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
 
 fn assert_texts(what: str, got: [str], want: [str]) needs { std.test.Asserts } { std.test.assert_eq(what, base.join(got, "|"), base.join(want, "|")) }
+
+/// A group as `Title [api kind] ns/name=cell|cell; ..`.
+fn group_text(g: RelatedGroup) -> str {
+    let items: Vec<str> = []
+    for i in g.items { items.push("${i.ns}/${i.name}=${base.join(i.cells, "|")}") }
+    "${g.title} [${g.api_version} ${g.kind}] ${base.join(items, "; ")}"
+}
+
+fn group_texts(groups: [RelatedGroup]) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in groups { out.push(group_text(g)) }
+    out
+}

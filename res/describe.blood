@@ -1,0 +1,162 @@
+/// `nauvi describe`: one object of any kind, laid out like kubectl describe.
+namespace res
+
+pub fn print_describe(mut c: kube.Client, kind: str, name: str, ns: Option<str>) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let k = resolve_kind_named(mut c, kind)?
+    let place = object_namespace(c, k.resource, ns)
+    print_out(describe_text(mut c, k.resource, place, name)?)
+}
+
+pub fn describe_text(mut c: kube.Client, r: ResourceRef, ns: str, name: str) -> str needs { kube.Online } fails { kube.Error } {
+    let detail = get_resource_detail(mut c, r, ns, name)?
+    let related = match move (try get_related(mut c, r, ns, name)) { .Ok(x) => x, .Err(_) => Related {} }
+    render_describe(detail, related)
+}
+
+pub fn render_describe(d: ResourceDetail, related: Related) -> str {
+    let out = ""
+    desc_field(mut out, "Name", d.name)
+    if !d.ns.is_empty() { desc_field(mut out, "Namespace", d.ns) }
+    desc_field(mut out, "Kind", d.kind)
+    desc_field(mut out, "API Version", d.api_version)
+    desc_field(mut out, "UID", d.uid)
+    desc_field(mut out, "Created", if d.created > 0 { "${std.time.format_rfc3339(std.time.Timestamp { ns: d.created * 1_000_000_000 })} (${d.age} ago)" } else { "<unknown>" })
+    desc_field(mut out, "Labels", desc_pairs(d.labels))
+    desc_field(mut out, "Annotations", desc_pairs(d.annotations))
+    desc_field(mut out, "Finalizers", or_none(base.join(d.finalizers, "\n")))
+    let owners: Vec<str> = []
+    for o in d.owners {
+        if o.controller { desc_field(mut out, "Controlled By", "${o.kind}/${o.name}") } else { owners.push("${o.kind}/${o.name}") }
+    }
+    if !owners.is_empty() { desc_field(mut out, "Owners", base.join(owners, "\n")) }
+    if d.kind == "Pod" { desc_pod(mut out, d.pod) }
+    if !related.summary.is_empty() { desc_field(mut out, "Summary", base.join(related.summary, " · ")) }
+    for f in related.facts { desc_field(mut out, f.label, f.value) }
+    for g in related.groups { out.push(base.multi_line(g.to_text())) }
+    if !d.conditions.is_empty() {
+        let table: Vec<Vec<str>> = [["Type", "Status", "Reason", "Age", "Message"]]
+        for c in d.conditions { table.push(desc_row([c.kind.clone(), c.status.clone(), desc_dash(c.reason), desc_dash(c.age), desc_dash(c.message)])) }
+        desc_section(mut out, "Conditions", table)
+    }
+    if d.kind == "Secret" {
+        if d.secret_keys.is_empty() { desc_field(mut out, "Data", "<none>") } else {
+            out.push("Data:\n")
+            for k in d.secret_keys { out.push("  ${k.key}: ${k.bytes} bytes\n") }
+        }
+    }
+    if d.events.is_empty() { desc_field(mut out, "Events", "<none>") } else {
+        let table: Vec<Vec<str>> = [["Type", "Reason", "Age", "Count", "Message"]]
+        for e in d.events { table.push(desc_row([e.kind.clone(), e.reason.clone(), e.age.clone(), "${e.count}", e.message.clone()])) }
+        desc_section(mut out, "Events", table)
+    }
+    out
+}
+
+fn desc_pod(mut out: str, p: PodExtras) {
+    desc_field(mut out, "Status", or_none(p.phase))
+    if !p.reason.is_empty() { desc_field(mut out, "Reason", p.reason) }
+    if !p.message.is_empty() { desc_field(mut out, "Message", p.message) }
+    desc_field(mut out, "Node", or_none(p.node))
+    desc_field(mut out, "IPs", or_none(base.join(p.pod_ips, "\n")))
+    desc_field(mut out, "Host IP", or_none(p.host_ip))
+    desc_field(mut out, "QoS Class", or_none(p.qos_class))
+    if !p.priority_class.is_empty() { desc_field(mut out, "Priority Class", p.priority_class) }
+    desc_field(mut out, "Service Account", or_none(p.service_account))
+    let titles: [(ContainerKind, str); 3] = [(.Init, "Init Containers"), (.Regular, "Containers"), (.Ephemeral, "Ephemeral Containers")]
+    for t in titles {
+        let titled = false
+        for c in p.containers {
+            if c.kind != t.0 { continue }
+            if !titled { out.push("${t.1}:\n") }
+            titled = true
+            out.push("  ${c.name}:\n")
+            let block = desc_container(c)
+            let body = txt_to(block, block.len() - 1)
+            for line in body.split("\n") { out.push("    $line\n") }
+        }
+    }
+}
+
+fn desc_container(c: ContainerDetail) -> str {
+    let out = ""
+    desc_field(mut out, "Image", c.image)
+    if !c.command.is_empty() { desc_field(mut out, "Command", base.join(c.command, "\n")) }
+    if !c.args.is_empty() { desc_field(mut out, "Args", base.join(c.args, "\n")) }
+    desc_field(mut out, "State", desc_state(c.state))
+    if !c.last_state.state.is_empty() { desc_field(mut out, "Last State", desc_state(c.last_state)) }
+    desc_field(mut out, "Ready", if c.ready { "True" } else { "False" })
+    desc_field(mut out, "Restarts", "${c.restarts}")
+    desc_field(mut out, "Requests", desc_pairs(c.requests))
+    desc_field(mut out, "Limits", desc_pairs(c.limits))
+    if !c.ports.is_empty() {
+        let ports: Vec<str> = []
+        for p in c.ports { ports.push("${p.port}/${p.protocol}${in_parens(p.name)}") }
+        desc_field(mut out, "Ports", base.join(ports, "\n"))
+    }
+    for p in c.probes { desc_field(mut out, capitalized(p.kind), p.summary) }
+    if !c.mounts.is_empty() {
+        let mounts: Vec<str> = []
+        for m in c.mounts {
+            let sub = if m.sub_path.is_empty() { "" } else { " (path ${m.sub_path})" }
+            mounts.push("${m.path} from ${m.name}${in_parens(m.source)}$sub${if m.read_only { " (ro)" } else { "" }}")
+        }
+        desc_field(mut out, "Mounts", base.join(mounts, "\n"))
+    }
+    let env: Vec<str> = []
+    for e in c.env { env.push("${e.name}${in_parens(e.source)}") }
+    desc_field(mut out, "Environment", or_none(base.join(env, "\n")))
+    out
+}
+
+fn in_parens(s: str) -> str { if s.is_empty() { "" } else { " ($s)" } }
+
+fn desc_state(s: StateInfo) -> str {
+    if s.state.is_empty() { return "<none>" }
+    let out = capitalized(s.state)
+    if !s.reason.is_empty() { out.push(": ${s.reason}") }
+    if s.state == "terminated" { out.push(" (exit code ${s.exit_code})") }
+    if !s.since.is_empty() { out.push(", ${if s.state == "running" { "started " } else { "" }}${s.since} ago") }
+    if !s.message.is_empty() { out.push("\n${s.message}") }
+    out
+}
+
+fn capitalized(s: str) -> str {
+    let cs = txt_chars(s)
+    if cs.is_empty() { return "" }
+    let first = txt_char(cs[0])
+    "${std.text.upper(first)}${s[first.len()..]}"
+}
+
+/// `Label:` padded to 16 columns, further lines of the value under it.
+fn desc_field(mut out: str, label: str, value: str) {
+    let clean = base.multi_line(value)
+    let head = base.pad("$label:", 16)
+    let lines = clean.split("\n")
+    // A line break at the end starts no line of its own.
+    let end = if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines.len() - 1 } else { lines.len() }
+    for i in 0..end {
+        if i == 0 { out.push("$head ${lines[0]}".trim_end()) } else { out.push("${" ".repeat(16)} ${lines[i]}") }
+        out.push("\n")
+    }
+}
+
+fn desc_section(mut out: str, label: str, table: [Vec<str>]) {
+    out.push("$label:\n")
+    let text = align_columns(table)
+    let body = txt_to(text, text.len() - 1)
+    for line in body.split("\n") { out.push("  $line\n") }
+}
+
+fn desc_row(cells: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cells { out.push(base.single_line(c)) }
+    out
+}
+
+fn desc_pairs(p: Pairs) -> str {
+    let out: Vec<str> = []
+    for x in p.items { out.push("${x.0}=${x.1}") }
+    or_none(base.join(out, "\n"))
+}
+
+fn desc_dash(s: str) -> str { if s.is_empty() { "-" } else { s.clone() } }

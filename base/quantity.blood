@@ -1,0 +1,58 @@
+/// Kubernetes quantities: `150m`, `128Mi`.
+namespace base
+
+fn quantity_scaled(number: str, times: f64) -> Option<u64> {
+    let f = match (try std.num.parse_f64(number)) { .Ok(f) => f, .Err(_) => return .None }
+    .Some(std.f64.round(f * times).to_u64())
+}
+
+/// A CPU quantity in millicores: `150m` is 150, `0.5` is 500.
+pub fn parse_cpu(s: str) -> Option<u64> {
+    let t = s.trim()
+    let n = t.len()
+    if t.ends_with("n") { return quantity_scaled(t[0..n - 1], 0.000001) }
+    if t.ends_with("u") { return quantity_scaled(t[0..n - 1], 0.001) }
+    if t.ends_with("m") { return quantity_scaled(t[0..n - 1], 1.0) }
+    quantity_scaled(t, 1000.0)
+}
+
+/// A memory quantity in bytes: `128Mi`, `100M`, `123456`.
+pub fn parse_memory(s: str) -> Option<u64> {
+    let t = s.trim()
+    let binary: f64 = 1.0
+    let decimal: f64 = 1.0
+    for unit in ["K", "M", "G", "T", "P", "E"] {
+        binary = binary * 1024.0
+        decimal = decimal * 1000.0
+        if t.ends_with("${unit}i") { return quantity_scaled(t[0..t.len() - 2], binary) }
+        if t.ends_with(unit) { return quantity_scaled(t[0..t.len() - 1], decimal) }
+    }
+    quantity_scaled(t, 1.0)
+}
+
+/// Two decimals at most, without the zeros at the end.
+fn quantity_text(f: f64) -> str {
+    let s = std.text.fmt_f64_fixed_ties_even(f, 2)
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 48 { end = end - 1 }
+    if end > 0 && s.byte(end - 1) == 46 { end = end - 1 }
+    s[0..end].clone()
+}
+
+/// 150 is `150m`, 1500 is `1.5`.
+pub fn format_cpu(millicores: u64) -> str {
+    if millicores < 1000 { "${millicores}m" } else { quantity_text(millicores.to_f64() / 1000.0) }
+}
+
+/// 134217728 is `128Mi`.
+pub fn format_memory(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let value = bytes.to_f64()
+    let unit = ""
+    for u in ["Ki", "Mi", "Gi", "Ti", "Pi"] {
+        if value < 1024.0 { break }
+        value = value / 1024.0
+        unit = u.clone()
+    }
+    "${quantity_text(value)}$unit"
+}

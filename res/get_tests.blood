@@ -1,0 +1,36 @@
+namespace res
+
+fn rendered(kind: ResourceKind, list: str, format: OutputFormat, reveal: bool, as_list: bool) -> str needs { std.sys.Clock } {
+    let j = js(list)
+    render_objects(kind, j, j.items(j.root()), format, reveal, as_list)
+}
+
+test "targets are split" {
+    let rows: Vec<(str, Option<str>, str)> = [("pod/web", .None, "pod web"), ("pod", .Some("web"), "pod web"), ("pods", .None, "pods -")
+        ("pod/web", .Some("x"), "!"), ("pod/", .None, "!"), ("/web", .None, "!")]
+    for r in rows {
+        let got = match (try split_target(r.0, r.1)) { .Ok(t) => "${t.0} ${t.1 ?? "-"}", .Err(_) => "!" }
+        std.test.assert_eq(r.0, got, r.2)
+    }
+}
+
+test "objects are printed in every format" { provide { std.sys.Clock.Live } {
+    let pod = r#"{"metadata": {"name": "NAME", "namespace": "demo", "labels": {"app": "web", "tier": "fe"}}, "status": {"podIP": "IP"}}"#
+    let web = pod.replace("NAME", "web").replace("\"IP\"", "\"\"")
+    let secret = r#"[{"metadata": {"name": "creds", "namespace": "demo"}, "data": {"password": "aHVudGVyMg=="}}]"#
+    let pods = test_kind("", "Pod", "pods", [])
+    let deploy = test_kind("apps", "Deployment", "deployments", [])
+    let secrets = test_kind("", "Secret", "secrets", [])
+    std.test.assert_eq("names", rendered(pods, "[${pod.replace("NAME", "b")}, ${pod.replace("NAME", "a")}]", .Name, false, true), "pod/a\npod/b\n")
+    std.test.assert_eq("names with a group", rendered(deploy, "[$web]", .Name, false, true), "deployment.apps/web\n")
+    let list = js(rendered(deploy, "[$web]", .Json, false, true))
+    let item = list.item(list.at(list.root(), ["items"]), 0)
+    assert list.text(list.root(), ["kind"]) == "List" && list.text(item, ["kind"]) == "Deployment" && list.text(item, ["apiVersion"]) == "apps/v1"
+    assert list.text(item, ["metadata", "name"]) == "web"
+    assert rendered(pods, "[$web]", .Yaml, false, false).starts_with("apiVersion: v1\nkind: Pod\nmetadata:")
+    let hidden = rendered(secrets, secret, .Json, false, true)
+    assert hidden.contains(REDACTED) && !hidden.contains("aHVudGVyMg==")
+    assert rendered(secrets, secret, .Yaml, true, false).contains("aHVudGVyMg==")
+    std.test.assert_eq("wide", rendered(pods, "[${pod.replace("NAME", "web").replace("\"IP\"", "\"10.0.0.7\"")}, ${pod.replace("NAME", "api").replace("\"IP\"", "\"\"")}]", .Wide, false, true)
+        "IP        NOMINATED NODE  LABELS\n<none>    <none>          app=web,tier=fe\n10.0.0.7  <none>          app=web,tier=fe\n")
+} }

@@ -1,0 +1,139 @@
+/// `nauvi get` and `nauvi yaml`: objects of any kind as a table, YAML, JSON or names.
+namespace res
+
+@derive(Copy, Eq)
+pub enum OutputFormat { Table, Wide, Yaml, Json, Name }
+
+pub struct GetOptions {
+    /// `None` is all namespaces for a list, the context's for one object.
+    ns: Option<str> = .None
+    output: OutputFormat = .Table
+    selector: str = ""
+    field_selector: str = ""
+    reveal: bool = false
+}
+
+/// What a command prints: `out` on stdout, `note` on stderr.
+pub struct Printed { out: str, note: str = "" }
+
+/// The kind and name of `<kind>/<name>` or `<kind> [<name>]`.
+pub fn split_target(first: str, second: Option<str>) -> (str, Option<str>) fails { kube.Error } {
+    if cut_once(first, "/") is .Some(cut) {
+        if second is .Some(_) { fail kube.said("give either <kind>/<name> or <kind> <name>, not both") }
+        if cut.0.is_empty() || cut.1.is_empty() { fail kube.said("expected <kind>/<name>, got '$first'") }
+        return (cut.0.clone(), .Some(cut.1.clone()))
+    }
+    (first.clone(), second.clone())
+}
+
+pub fn resolve_kind_named(mut c: kube.Client, kind: str) -> ResourceKind needs { kube.Online } fails { kube.Error } {
+    match resolve_kind(discover(mut c)?, kind) { .Some(k) => k, .None => fail kube.said("unknown resource type: $kind") }
+}
+
+/// The namespace an object is in: the one asked for or the context's, none for a cluster-scoped kind.
+pub fn object_namespace(c: kube.Client, r: ResourceRef, ns: Option<str>) -> str {
+    if !r.namespaced { "" } else { ns.clone() ?? c.target.ns.clone() }
+}
+
+pub fn get_text(mut c: kube.Client, kind: str, name: Option<str>, o: GetOptions) -> Printed needs { kube.Online } fails { kube.Error } {
+    let k = resolve_kind_named(mut c, kind)?
+    if name is .Some(one) {
+        if !o.selector.is_empty() || !o.field_selector.is_empty() { fail kube.said("-l and --field-selector filter a list; leave out the name") }
+        let ns = object_namespace(c, k.resource, o.ns)
+        let j = get_resource(mut c, k.resource, ns, one)?
+        return Printed { out: render_objects(k, j, [j.root()], o.output, o.reveal, false) }
+    }
+    let j = c.get("${k.resource.path(o.ns.clone() ?? "", "")}${list_query(o.selector, o.field_selector)}")?
+    let objects = arr(j, j.root(), ["items"])
+    if objects.is_empty() && (o.output == .Table || o.output == .Wide) {
+        let place = if k.resource.namespaced && o.ns is .Some(ns) { " in $ns" } else { "" }
+        return Printed { out: "", note: "No resources found$place." }
+    }
+    Printed { out: render_objects(k, j, objects, o.output, o.reveal, true) }
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }
+
+pub fn print_get(mut c: kube.Client, kind: str, name: Option<str>, o: GetOptions) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let p = get_text(mut c, kind, name, o)?
+    if !p.note.is_empty() { std.sys.Stdio.eprintln(p.note) }
+    print_out(p.out)
+}
+
+pub fn yaml_text(mut c: kube.Client, kind: str, name: str, ns: Option<str>, reveal: bool) -> str needs { kube.Online } fails { kube.Error } {
+    let k = resolve_kind_named(mut c, kind)?
+    let place = object_namespace(c, k.resource, ns)
+    get_resource_yaml(mut c, k.resource, place, name, reveal)?
+}
+
+pub fn print_yaml(mut c: kube.Client, kind: str, name: str, ns: Option<str>, reveal: bool) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    print_out(yaml_text(mut c, kind, name, ns, reveal)?)
+}
+
+/// The objects by namespace and name. `as_list`: YAML and JSON wrap them in a `List`.
+pub fn render_objects(kind: ResourceKind, j: base.Json, objects: [u32], format: OutputFormat, reveal: bool, as_list: bool) -> str needs { std.sys.Clock } {
+    let sorted: Vec<(str, str, u32)> = []
+    for o in objects { sorted.push((ns_at(j, o), name_at(j, o), o)) }
+    sorted.sort_by({ (a: (str, str, u32), b: (str, str, u32)) -> std.Ordering =>
+        let by_ns = a.0.cmp(b.0)
+        if by_ns == .Equal { a.1.cmp(b.1) } else { by_ns }
+    })
+    match format {
+        .Table => {
+            let rows: Vec<ResourceRow> = []
+            for o in sorted { rows.push(make_row(kind.resource, kind.columns, j, o.2)) }
+            render_table(kind, rows)
+        }
+        .Wide => render_wide(kind, j, sorted)
+        .Name => {
+            let out = ""
+            for o in sorted { out.push("${object_name(kind.resource, o.1)}\n") }
+            out
+        }
+        .Yaml | .Json => {
+            let items: buf<std.json.Value> = std.buf.new()
+            for o in sorted { items.push(object_value(kind.resource, j, o.2, reveal)) }
+            let value = if as_list {
+                val_obj([("apiVersion", val_str("v1")), ("kind", val_str("List")), ("metadata", val_obj([("resourceVersion", val_str(""))])), ("items", .List { items })])
+            } else if items.len() > 0 { items[0].clone() } else { std.json.Value.Null }
+            if format == .Yaml { to_yaml(value) } else {
+                let v = base.Json.of(value)
+                "${pretty_json(v, v.root())}\n"
+            }
+        }
+    }
+}
+
+/// `pod/web`, `deployment.apps/web`.
+pub fn object_name(r: ResourceRef, name: str) -> str {
+    let kind = std.text.lower(r.kind)
+    if r.group.is_empty() { "$kind/$name" } else { "$kind.${r.group}/$name" }
+}
+
+/// The table with IPs and labels.
+fn render_wide(kind: ResourceKind, j: base.Json, objects: [(str, str, u32)]) -> str needs { std.sys.Clock } {
+    let pods = kind.resource.is("", "Pod")
+    let nodes = kind.resource.is("", "Node")
+    let header = table_header(kind)
+    if pods {
+        header.push("IP")
+        header.push("NOMINATED NODE")
+    }
+    if nodes { header.push("INTERNAL-IP") }
+    header.push("LABELS")
+    let table: Vec<Vec<str>> = [header]
+    for o in objects {
+        let n = o.2
+        let cells = table_cells(kind, make_row(kind.resource, kind.columns, j, n))
+        if pods {
+            cells.push(or_none(j.text(n, ["status", "podIP"])))
+            cells.push(or_none(j.text(n, ["status", "nominatedNodeName"])))
+        }
+        if nodes { cells.push(or_none(j.text(j.find(j.at(n, ["status", "addresses"]), "type", "InternalIP"), ["address"]))) }
+        cells.push(or_none(labels_cell(j, tree_fields(j, j.at(n, ["metadata", "labels"])))))
+        table.push(cells)
+    }
+    align_columns(table)
+}
+
+priv fn or_none(s: str) -> str { if s.is_empty() { "<none>" } else { s.clone() } }

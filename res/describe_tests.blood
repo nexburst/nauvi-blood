@@ -1,0 +1,97 @@
+namespace res
+
+fn test_detail() -> ResourceDetail {
+    ResourceDetail {
+        name: "hungry", ns: "default", uid: "u-1", api_version: "v1", kind: "Pod", created: 1_700_000_000, age: "15h"
+        labels: Pairs { items: [("app", "hungry"), ("t", "x")] }, annotations: Pairs { items: [] }, finalizers: []
+        owners: [OwnerLink { api_version: "apps/v1", kind: "ReplicaSet", name: "web-1", controller: true }]
+        conditions: [ConditionInfo { kind: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/2 nodes are available", age: "15h" }]
+        secret_keys: []
+        events: [RelatedEvent { kind: "Warning", reason: "FailedScheduling", message: "0/2 nodes are available: Insufficient memory.", count: 3, age: "2m", time: 0 }]
+        pod: PodExtras { phase: "Pending", qos_class: "Burstable", service_account: "default", containers: [ContainerDetail {
+            name: "hungry", kind: .Regular, image: "nginx:1.27", image_id: "", command: [], args: [], secrets_hidden: false
+            state: StateInfo { state: "waiting", reason: "ContainerCreating" }
+            last_state: StateInfo { state: "terminated", reason: "Error", exit_code: 1, since: "5m" }
+            ready: false, restarts: 2, requests: Pairs { items: [("memory", "100Gi")] }, limits: Pairs { items: [] }
+            ports: [PortInfo { name: "http", port: 80, protocol: "TCP" }], probes: [ProbeInfo { kind: "liveness", summary: "http-get :80/ delay=0s" }]
+            mounts: [], env: [EnvInfo { name: "MODE", source: "" }, EnvInfo { name: "PASSWORD", source: "secret:creds/pw" }]
+        }] }
+    }
+}
+
+test "describe prints metadata, owners, containers, conditions and events" {
+    let want = """
+        Name:            hungry
+        Namespace:       default
+        Kind:            Pod
+        API Version:     v1
+        UID:             u-1
+        Created:         2023-11-14T22:13:20Z (15h ago)
+        Labels:          app=hungry
+                         t=x
+        Annotations:     <none>
+        Finalizers:      <none>
+        Controlled By:   ReplicaSet/web-1
+        Status:          Pending
+        Node:            <none>
+        IPs:             <none>
+        Host IP:         <none>
+        QoS Class:       Burstable
+        Service Account: default
+        Containers:
+          hungry:
+            Image:           nginx:1.27
+            State:           Waiting: ContainerCreating
+            Last State:      Terminated: Error (exit code 1), 5m ago
+            Ready:           False
+            Restarts:        2
+            Requests:        memory=100Gi
+            Limits:          <none>
+            Ports:           80/TCP (http)
+            Liveness:        http-get :80/ delay=0s
+            Environment:     MODE
+                             PASSWORD (secret:creds/pw)
+        Conditions:
+          Type          Status  Reason         Age  Message
+          PodScheduled  False   Unschedulable  15h  0/2 nodes are available
+        Events:
+          Type     Reason            Age  Count  Message
+          Warning  FailedScheduling  2m   3      0/2 nodes are available: Insufficient memory.
+        """.split("\n")
+    let got = render_describe(test_detail(), Related {}).split("\n")
+    for i in 0..want.len() { std.test.assert_eq("line ${i + 1}", got[i], want[i]) }
+}
+
+test "describe prints related objects" {
+    let related = Related { summary: ["2/2 ready", "revision 4"], facts: [fact("Rollout", "complete")]
+        groups: [object_group("Pods", "v1", "Pod", ["Name", "Status"], [RelatedItem { ns: "default", name: "web-1", cells: ["web-1", "Running"] }])] }
+    let out = render_describe(test_detail(), related)
+    assert out.contains("Summary:         2/2 ready · revision 4\nRollout:         complete\n") && out.contains("Pods:\n  Name   Status\n  web-1  Running\n")
+}
+
+test "a Secret shows its keys without values" {
+    let d = test_detail()
+    d.kind = "Secret"
+    d.pod = PodExtras {}
+    d.owners = []
+    d.conditions = []
+    d.events = []
+    d.secret_keys = [SecretKey { key: "password", bytes: 8 }]
+    let out = render_describe(d, Related {})
+    assert out.contains("Data:\n  password: 8 bytes\n") && out.ends_with("Events:          <none>\n")
+    assert !out.contains("Controlled By") && !out.contains("Conditions")
+}
+
+test "text of the cluster is cleaned" {
+    let d = test_detail()
+    d.pod.reason = "Evicted\u{1b}[2J"
+    d.pod.message = "low\u{202e}gnp.exe\u{202c} memory\r\nsecond\u{200b} line"
+    d.pod.containers[0].last_state.reason = "Error\u{1b}]0;title\u{7}"
+    d.conditions[0].message = "0/2 nodes\n\u{1b}[31mavailable\u{2066}"
+    d.events[0].reason = "Failed\u{feff}Scheduling"
+    d.events[0].message = "line one\nline two\u{202e}"
+    let out = render_describe(d, Related {})
+    for want in ["Reason:          Evicted[2J\n", "Message:         lowgnp.exe memory\n                 second line\n", "Terminated: Error]0;title (exit code 1)"
+        "0/2 nodes [31mavailable\n", "FailedScheduling", "line one line two\n"] { std.test.assert_eq(want, out.contains(want), true) }
+    for c in txt_chars(out) { assert c == 10 || !base.is_hidden(c) }
+}

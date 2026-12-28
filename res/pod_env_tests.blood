@@ -1,0 +1,95 @@
+namespace res
+
+const ENV_POD: str = r#"{"metadata": {"name": "web-1", "namespace": "shop", "labels": {"app": "web"}}, "spec": {"nodeName": "node-a", "containers": [{"name": "app",
+    "envFrom": [{"configMapRef": {"name": "base"}, "prefix": "CFG_"}, {"secretRef": {"name": "creds"}}, {"configMapRef": {"name": "gone", "optional": true}}],
+    "env": [{"name": "PLAIN", "value": "hello"}, {"name": "DB_PASSWORD", "value": "s3cr3t-literal"}, {"name": "DSN", "value": "postgres://u:pw-in-url@db/x"},
+      {"name": "LEVEL", "valueFrom": {"configMapKeyRef": {"name": "base", "key": "level"}}}, {"name": "TOKEN", "valueFrom": {"secretKeyRef": {"name": "creds", "key": "token"}}},
+      {"name": "NOKEY", "valueFrom": {"configMapKeyRef": {"name": "base", "key": "nope", "optional": true}}},
+      {"name": "MISSING", "valueFrom": {"configMapKeyRef": {"name": "absent", "key": "k"}}}, {"name": "HIDDEN", "valueFrom": {"secretKeyRef": {"name": "locked", "key": "k"}}},
+      {"name": "POD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}, {"name": "APP", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['app']"}}},
+      {"name": "NODE", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}, {"name": "CPU", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu"}}},
+      {"name": "CFG_mode", "value": "override"}]}],
+  "initContainers": [{"name": "init", "env": [{"name": "A", "value": "1"}]}]}}"#
+
+fn env_map(pairs: [(str, str)]) -> EnvSource {
+    let keys: Vec<(str, Option<str>)> = []
+    for p in pairs { keys.push((p.0.clone(), .Some(p.1.clone()))) }
+    .Found { keys }
+}
+
+fn test_sources() -> Vec<(SourceId, EnvSource)> {
+    [(SourceId { kind: .ConfigMap, name: "base" }, env_map([("level", "debug"), ("mode", "fast")]))
+        (SourceId { kind: .Secret, name: "creds" }, EnvSource.Found { keys: [("token", .None), ("user", .None)] })
+        (SourceId { kind: .ConfigMap, name: "gone" }, EnvSource.NotFound), (SourceId { kind: .ConfigMap, name: "absent" }, EnvSource.NotFound)
+        (SourceId { kind: .Secret, name: "locked" }, EnvSource.Failed { why: "not allowed to read Secret locked in shop" })]
+}
+
+/// `value|hidden|error` of the variables, in order.
+fn env_shown(rows: [EnvValue]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { out.push("${r.name}=${r.value}${if r.hidden { " hidden" } else { "" }}${if r.overridden { " overridden" } else { "" }}${if r.error.is_empty() { "" } else { " (${r.error})" }}") }
+    out
+}
+
+test "every source is listed once" {
+    let j = js(ENV_POD)
+    let got: Vec<str> = []
+    for s in env_sources(j, j.root(), "app") { got.push("${env_kind_text(s.kind)} ${s.name}") }
+    assert_texts("sources", got, ["ConfigMap absent", "ConfigMap base", "ConfigMap gone", "Secret creds", "Secret locked"])
+    assert env_sources(j, j.root(), "nope").is_empty()
+}
+
+test "variables of each kind are resolved" {
+    let j = js(ENV_POD)
+    let env = resolve_env(j, j.root(), "app", test_sources())?
+    assert_texts("env", env_shown(env.env), ["PLAIN=hello", "DB_PASSWORD= hidden", "DSN= hidden", "LEVEL=debug", "TOKEN= hidden"
+        "NOKEY= (ConfigMap base has no key nope (optional: not set))", "MISSING= (ConfigMap absent not found)", "HIDDEN= (not allowed to read Secret locked in shop)"
+        "POD=web-1", "APP=web", "NODE=node-a", "CPU=", "CFG_mode=override"])
+    assert env.env[0].kind == .Literal && env.env[3].object == "base" && env.env[3].key == "level" && env.env[11].kind == .Resource && env.env[11].key == "limits.cpu"
+    assert_texts("base", env_shown(env.from[0].rows), ["CFG_level=debug", "CFG_mode=fast overridden"])
+    assert_texts("creds", env_shown(env.from[1].rows), ["token= hidden", "user= hidden"])
+    assert env.from[0].prefix == "CFG_" && env.from[1].kind == .Secret
+    assert env.from[2].optional && env.from[2].rows.is_empty() && env.from[2].error == "ConfigMap gone not found (optional: nothing set)"
+    assert resolve_env(j, j.root(), "init", test_sources())?.env[0].value == "1"
+    assert (try resolve_env(j, j.root(), "nope", test_sources())).is_err()
+}
+
+test "sources that were not read or are forbidden say so" {
+    let j = js(ENV_POD)
+    for g in resolve_env(j, j.root(), "app", [])?.from { assert g.error == "not read" }
+    let env = resolve_env(j, j.root(), "app", [(SourceId { kind: .Secret, name: "creds" }, EnvSource.Failed { why: "not allowed to read Secret creds in shop" })])?
+    assert env.from[1].error == "not allowed to read Secret creds in shop" && env.from[1].rows.is_empty()
+}
+
+test "secret values never appear" {
+    let j = js(ENV_POD)
+    let sources = test_sources()
+    sources[1] = (SourceId { kind: .Secret, name: "creds" }, env_map([("token", "tok-from-secret"), ("user", "admin-from-secret")]))
+    let text = std.json.encode(resolve_env(j, j.root(), "app", sources)?)
+    for v in ["tok-from-secret", "admin-from-secret", "s3cr3t-literal", "pw-in-url"] { std.test.assert_eq(v, text.contains(v), false) }
+    let p = js(r#"{"spec": {"containers": [{"name": "app", "envFrom": [{"configMapRef": {"name": "cfg"}}],
+        "env": [{"name": "DB_PASSWORD", "valueFrom": {"configMapKeyRef": {"name": "cfg", "key": "mode"}}}]}]}}"#)
+    let env = resolve_env(p, p.root(), "app", [(SourceId { kind: .ConfigMap, name: "cfg" }, env_map([("API_KEY", "cm-key-value"), ("level", "debug"), ("mode", "cm-pw-value")]))])?
+    assert_texts("env", env_shown(env.env), ["DB_PASSWORD= hidden"])
+    assert_texts("from", env_shown(env.from[0].rows), ["API_KEY= hidden", "level=debug", "mode=cm-pw-value"])
+}
+
+test "a value is revealed by its place" {
+    let j = js(ENV_POD)
+    let rows: Vec<(str, i32, u32, str, str)> = [
+        ("app", 0 - 1, 1, "DB_PASSWORD", "value s3cr3t-literal"), ("app", 0 - 1, 8, "POD", "value web-1"), ("app", 0 - 1, 3, "LEVEL", "key base level")
+        ("app", 0, 0, "CFG_mode", "key base mode"), ("app", 0 - 1, 4, "TOKEN", "from the Secret"), ("app", 1, 0, "token", "from the Secret")
+        ("app", 0 - 1, 2, "DB_PASSWORD", "!"), ("app", 0 - 1, 99, "DB_PASSWORD", "!"), ("app", 9, 0, "CFG_mode", "!"), ("nope", 0 - 1, 0, "A", "!")
+    ]
+    for r in rows {
+        let got = match (try env_reveal_from(j, j.root(), r.0, r.1, r.2, r.3)) {
+            .Ok(x) => match x { .Value { text } => "value $text", .ConfigMapKey { name, key } => "key $name $key" }
+            .Err(e) => if e.message().contains("from the Secret") { "from the Secret" } else { "!" }
+        }
+        std.test.assert_eq("${r.0} ${r.1} ${r.2} ${r.3}", got, r.4)
+    }
+    let twice = js(r#"{"spec": {"containers": [{"name": "app", "env": [{"name": "API_TOKEN", "value": "first-token"}, {"name": "API_TOKEN", "value": "second-token"}]}]}}"#)
+    assert_texts("twice", env_shown(resolve_env(twice, twice.root(), "app", [])?.env), ["API_TOKEN= hidden overridden", "API_TOKEN= hidden"])
+    assert env_reveal_from(twice, twice.root(), "app", 0 - 1, 0, "API_TOKEN")? == RevealFrom.Value { text: "first-token" }
+    assert env_reveal_from(twice, twice.root(), "app", 0 - 1, 1, "API_TOKEN")? == RevealFrom.Value { text: "second-token" }
+}
