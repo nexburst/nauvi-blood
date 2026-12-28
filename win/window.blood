@@ -42,6 +42,8 @@ pub enum Msg {
     PanelWidth { w: f32, done: bool }
     DropTip
     Pasted { to: ui.Id, text: str }
+    /// Where the view was drawn.
+    Room { at: ui.Rect }
 }
 
 /// The window's own work.
@@ -747,6 +749,10 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
         }
         .Pasted { to, text } => w.tell(d, .Pasted { to, text })
         .DropTip => w.tip.shown = false
+        .Room { at } => {
+            w.c.room = at
+            w.tell(d, .Room)
+        }
     }
     if w.seen != d.revision() {
         w.seen = d.revision()

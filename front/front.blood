@@ -116,6 +116,8 @@ pub struct Ctx {
     match_case: bool = false
     /// What `nauvi show` opened, while the panel shows it: the panel says "Opened by Ask AI".
     ai_shown: Option<Target> = .None
+    /// Where the view is in the window, as it was drawn last: a part may lay out by it. `Event.Room` when it changes.
+    room: ui.Rect = ui.Rect { x: 220.0, y: 91.0, w: 1060.0, h: 682.0 }
 }
 
 /// Something changed around a part. The state it is about is in `Ctx` already.
@@ -146,6 +148,8 @@ pub enum Event {
     Discard
     /// The window closes; its streams end after this.
     Closing
+    /// The view has another size ([[Ctx.room]]).
+    Room
     /// The clipboard's text, for the one that asked ([[Want.Paste]]).
     Pasted { to: ui.Id, text: str }
     /// `nauvi show` was refused: a line for the Ask AI terminal that holds this token ([[desk.Desk.grant_show]]).

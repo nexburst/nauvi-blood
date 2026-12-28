@@ -267,7 +267,9 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
     let s = r.take_slot(slot) ?? return
     let on_it = s.session.scene.hovered()
     let (text, at) = if on_it == app.wins[w].tip.id { ("", Option<ui.Rect>.None) } else { (described(s.session.scene, on_it), s.session.scene.rect_of(on_it)) }
+    let room = s.session.scene.rect_of(view_node())
     r.restore_slot(slot, move s)
+    if room is .Some(at) && at != app.wins[w].c.room { let _ = r.send(mut app, id, .At { win: id, m: .Room { at } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     let cursor: ui.PointerCursor = if on_it == panel_edge() || text == look.WIDTH_GRIP { .ResizeEW } else if text == look.HEIGHT_GRIP { .ResizeNS } else { .Default }
     if on_it != app.wins[w].tip.id && cursor != app.wins[w].cursor {
         app.wins[w].cursor = cursor
@@ -281,6 +283,8 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
 
 /// The edge of the detail panel, whose own value is its width.
 fn panel_edge() -> ui.Id { front.root().child("page").child("main").child("edge") }
+
+fn view_node() -> ui.Id { ui.key("root").child("page").child("main").child("sheet").child("view") }
 
 /// What a node is described with: its tip ([[look.tip]]).
 fn described(s: ui.Scene<Root>, id: ui.Id) -> str {
