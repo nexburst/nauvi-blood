@@ -1,7 +1,7 @@
 /// The dialog of a port-forward: which port, which one here, and how to open it.
 namespace fwd
 
-fn field_id(row: str, key: str) -> ui.Id { front.root().child("fwd").child("forward").child("place").child("dialog").child(row).child(key) }
+fn field_id(row: str, key: str) -> ui.Id { front.root().child("part").child("fwd").child("forward").child("place").child("dialog").child(row).child(key) }
 
 /// `f` without an id is a new one.
 fn State.open(mut s: State, f: desk.SavedForward, c: front.Ctx, mut out: front.Out<Msg, Job>) {
@@ -55,8 +55,9 @@ fn State.on_dialog(mut s: State, m: DialogMsg, c: front.Ctx, mut out: front.Out<
             if i < b.ports.len() { b.remote.set("${b.ports[i].port}") }
             b.menu = .None
             b.follow(c)
+            out.focus = .Some(field_id("remote", "pick"))
         }
-        .Shut => b.menu = .None
+        .Shut => { b.menu = .None; out.focus = .Some(field_id("remote", "pick")) }
         .Go => {
             if b.busy { return }
             match move (try b.read()) {
@@ -147,7 +148,7 @@ pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         let now = b.port()
         let items: Vec<look.Item> = []
         for i in 0..b.ports.len() { items.push(look.Item { label: port_words(b.ports[i]), checked: now == .Some(i) }) }
-        look.menu(mut v, t, "ports", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, items, .Some(lit), send(.Shut), { i => send(.Pick { i }) })
+        look.menu_keyed(mut v, t, "ports", look.Spot { x: at.x, y: at.y + at.h + 4.0, w: at.w }, ui.Size { w: c.w, h: c.h }, items, lit, send(.Shut), { i => send(.Pick { i }) }, { by => send(.Step { by }) })
     }
 }
 
@@ -168,12 +169,7 @@ fn body(b: Dialog, t: look.Theme, mut v: ui.View<Msg>) {
             v.row("pick", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
                 v.on_click(send(.Menu))
                 v.describe_click_label("Service port")
-                if b.menu is .Some(lit) {
-                    v.on_key(.Down, ui.Mods {}, send(.Step { by: 1 }))
-                    v.on_key(.Up, ui.Mods {}, send(.Step { by: -1 }))
-                    v.on_key(.Enter, ui.Mods {}, send(.Pick { i: lit }))
-                    v.on_key(.Escape, ui.Mods {}, send(.Shut))
-                } else { v.on_key(.Down, ui.Mods {}, send(.Menu)) }
+                v.on_key(.Down, ui.Mods {}, send(.Menu))
                 v.text("t", port_words(b.ports[i]), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
                 look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
             }
