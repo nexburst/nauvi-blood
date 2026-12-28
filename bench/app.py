@@ -9,8 +9,9 @@ their own, so neither reads the user's kubeconfig or settings. They run from cop
 the claim on `nauvi://`.
 
 - window: from the start of the process until its window is on the screen. Both show it once it has something to show.
-- table: until the app is at rest after the pods arrived, which is when the rows stand. An app is at rest from the last
-  50 ms in which it used more than a fifth of a core.
+- start over: until the app is at rest after the pods arrived: the rows stand and what moved on the way in is still (both
+  let the counts swell for 0.6 s). The rows can be read before that. An app is at rest from the last 50 ms in which it
+  used more than a fifth of a core.
 - changes: 20,000 pod changes sent at once, until it is at rest again, and the CPU they took.
 - memory (macOS "footprint"), idle CPU: with the table standing. WebKit's processes count for the app that started them.
 """
@@ -52,6 +53,38 @@ def family(pid):
     pids = (ctypes.c_int * 8192)()
     n = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
     return [p for p in pids[:n] if p == pid or p and c.responsibility_get_pid_responsible_for_pid(p) == pid]
+
+
+class App:
+    """A process that answers for itself, as one opened from the Finder: else macOS holds the terminal responsible for its
+    WebKit helpers, and `family` misses them."""
+
+    def __init__(self, program, env):
+        attr, actions, pid = P(), P(), ctypes.c_int()
+        c.posix_spawnattr_init(ctypes.byref(attr))
+        if c.responsibility_spawnattrs_setdisclaim(ctypes.byref(attr), 1):
+            sys.exit("cannot make the app answer for itself")
+        c.posix_spawn_file_actions_init(ctypes.byref(actions))
+        for fd, how in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY)):
+            c.posix_spawn_file_actions_addopen(ctypes.byref(actions), fd, b"/dev/null", how, 0)
+        # Not in the repository: macOS asks the user before an app may look into Documents, and the app waits for the answer.
+        c.posix_spawn_file_actions_addchdir_np(ctypes.byref(actions), env["HOME"].encode())
+        texts = [f"{k}={v}".encode() for k, v in env.items()]
+        bad = c.posix_spawn(ctypes.byref(pid), program.encode(), ctypes.byref(actions), ctypes.byref(attr),
+                            (ctypes.c_char_p * 2)(program.encode(), None), (ctypes.c_char_p * (len(texts) + 1))(*texts, None))
+        if bad:
+            sys.exit(f"{program}: {os.strerror(bad)}")
+        self.pid, self.gone = pid.value, False
+
+    def poll(self):
+        self.gone = self.gone or os.waitpid(self.pid, os.WNOHANG)[0] != 0
+        return 0 if self.gone else None
+
+    def stop(self):
+        if self.poll() is None:
+            os.kill(self.pid, 9)
+            os.waitpid(self.pid, 0)
+            self.gone = True
 
 
 def used(pid):
@@ -102,7 +135,7 @@ def once(program, server, tmp):
            "KUBECONFIG": server.kubeconfig(f"{home}/config")}
     server.seen[0] = server.seen[1] = 0
     start = time.time()
-    p = subprocess.Popen([program], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = App(program, env)
     try:
         while not has_window(p.pid):
             if time.time() - start > 30 or p.poll() is not None:
@@ -129,12 +162,11 @@ def once(program, server, tmp):
         got["memory after"] = used(p.pid)[0]
         return got
     finally:
-        p.kill()
-        p.wait()
+        p.stop()
         server.go_event.clear()
 
 
-SHOWN = (("window", "window on screen", "ms"), ("asked", "pods asked for", "ms"), ("table", "table standing", "ms"), ("table cpu", "CPU until then", "ms"),
+SHOWN = (("window", "window on screen", "ms"), ("asked", "pods asked for", "ms"), ("table", "start over", "ms"), ("table cpu", "CPU until then", "ms"),
          ("memory", "memory", "MB"), ("idle cpu", "idle CPU per second", "ms"), ("changes", f"{BURST} changes", "ms"),
          ("changes cpu", "CPU for them", "ms"), ("memory after", "memory after them", "MB"))
 

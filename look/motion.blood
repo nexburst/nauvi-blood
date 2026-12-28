@@ -2,11 +2,19 @@
 namespace look
 
 /// 1 at the moment `n` changes, falling to 0 in about `secs`; 0 while it stays, on first sight, and with reduced motion.
-/// `n` is what is shown (a count) or anything that moves by 1 or more with each change.
+/// `n` is what is shown (a count) or anything that moves with each change.
+///
+/// One spring for each bit of `n`, so that any change, of 1 or of 1000, travels a distance of 1: a spring for the count
+/// itself runs longer the bigger the change is. ponytail: a change by a multiple of 251 goes unseen.
 pub fn stir<Msg>(mut v: ui.View<Msg>, name: str, n: u64, secs: f32) -> f32 {
-    let s = motion.Spring { duration: secs, bounce: 0.0 }
-    let to = n.to_f32()
-    std.num.clamp((to - v.spring(name, to, motion.Token { enter: s, exit: s })).abs(), 0.0, 1.0)
+    // Without a bounce a spring is within 0.001 of its rest after 1.47 of what it calls its duration.
+    let s = motion.Spring { duration: secs / 1.47, bounce: 0.0 }
+    let most: f32 = 0.0
+    for bit in 0..8u64 {
+        let to = ((n % 251) >> bit & 1).to_f32()
+        most = std.num.max(most, (to - v.spring("$name/$bit", to, motion.Token { enter: s, exit: s })).abs())
+    }
+    std.num.clamp(most, 0.0, 1.0)
 }
 
 /// The size of a count that has just changed: it swells by `most` and is back.

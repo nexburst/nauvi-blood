@@ -83,6 +83,8 @@ def serve(listener, bodies, burst, go, seen):
         ready[path] = both(body)
     missing = answer("404 Not Found", b'{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","message":"not recorded","code":404}', False)
 
+    none = answer("200 OK", b'{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"999999"},"items":[]}', False)
+
     def client(c):
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buf = b""
@@ -105,6 +107,9 @@ def serve(listener, bodies, burst, go, seen):
                     c.sendall(told)
                 c.recv(1)  # until the client leaves
                 return c.close()
+            if pods and "labelSelector" in query:  # no recorded pod has a label the apps ask for
+                c.sendall(none)
+                continue
             if pods:
                 seen[0] = seen[0] or time.time()
                 pair = page(int(query.get("continue", 0)), int(query.get("limit", 0)))
