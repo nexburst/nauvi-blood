@@ -43,7 +43,7 @@ pub fn Desk.fed(d: Desk, id: str) -> Vec<Feed> {
 pub fn Desk.claim(d: Desk, id: str) -> bool {
     d.wires.with { mut all =>
         let free = !all.any({ w => w.id == id })
-        if free { all.push(Wire { id: id.clone() }) }
+        if free { all.push(Wire { id: id.clone(), waker: .None }) }
         free
     }
 }
