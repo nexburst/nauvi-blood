@@ -442,6 +442,9 @@ def main():
     if node:
         check_node(node)
     # A bug of the original fixed here: the outputs must differ, or the entry in BUGS.md is out of date.
+    if os.path.samefile(BIN["rust"], BIN["ours"]):  # the original against itself
+        for c in cases:
+            c.opts.pop("bug", None)
     fixed = [c for c in cases if "bug" in c.opts and c.diff]
     for c in cases:
         if "bug" in c.opts:
