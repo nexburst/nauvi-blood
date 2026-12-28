@@ -38,8 +38,8 @@ test "about: the docs of this version, the system and a report without anything 
     assert os_release_name("NAME=Arch Linux\n") == "Arch Linux" && os_release_name("ID=x\n") == ""
     assert plist_value("<dict>\n<key>ProductName</key>\n<string>macOS</string>\n<key>ProductVersion</key>\n<string>27.3</string>", "ProductVersion") == "27.3"
     assert plist_value("<key>Other</key><string>x</string>", "ProductVersion") == "" && plist_value("<key>ProductVersion</key><string>x", "ProductVersion") == ""
-    let f = Facts { os: "macOS 27.3", arch: "aarch64" }
-    for part in [desk.VERSION.clone(), COMMIT.clone(), f.os.clone(), f.arch.clone()] { assert f.text().contains(part) }
+    let f = Facts { os: "macOS 27.3", arch: "aarch64", commit: "ad23411" }
+    for part in [desk.VERSION.clone(), f.commit.clone(), f.os.clone(), f.arch.clone()] { assert f.text().contains(part) }
     let url = bug_report_url(f)
     assert url.starts_with("$REPO_URL/issues/new?body=")
     let body = ""

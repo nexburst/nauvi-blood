@@ -5,15 +5,17 @@ namespace prefs
 const REPO_URL: str = "https://github.com/nexburst/nauvi"
 const DOCS_SITE: str = "https://nexburst.github.io/nauvi/docs/"
 const AI_DOCS: str = "reference/app/ask-ai.html"
-/// The commit it was built from; packaging may set it.
-const COMMIT: str = "unknown"
-
 @derive(Eq)
-pub struct Facts { os: str, arch: str }
+pub struct Facts {
+    os: str
+    arch: str
+    /// The commit it was built from: `scripts/app.sh` writes it in the bundle.
+    commit: str = "unknown"
+}
 
 fn docs_url(version: str, page: str) -> str { "${DOCS_SITE}v$version/$page" }
 
-fn read_facts() -> Facts needs { std.sys.Fs, std.sys.Env } {
+fn read_facts() -> Facts needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let os = if std.os.macos() {
         let v = plist_value(std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist") ?? "", "ProductVersion")
         if v.is_empty() { "macOS" } else { "macOS $v" }
@@ -23,7 +25,10 @@ fn read_facts() -> Facts needs { std.sys.Fs, std.sys.Env } {
         "${if name.is_empty() { "Linux" } else { name }}${if kernel.is_empty() { "" } else { ", Linux $kernel" }}"
     }
     let arch = match std.os.host_arch() { .Some(.Aarch64) => "aarch64", .Some(_) => "x86_64", .None => "unknown" }
-    Facts { os, arch: arch.clone() }
+    // Contents/MacOS/nauvi-desktop, so the list lies two up.
+    let exe = this_program() ?? ""
+    let bundle = plist_value(std.sys.Fs.read_text("${exe[0..exe.rfind("/MacOS/") ?? 0]}/Info.plist") ?? "", "NauviCommit")
+    Facts { os, arch: arch.clone(), commit: if bundle.is_empty() { "unknown" } else { bundle } }
 }
 
 /// The string after a key of a property list.
@@ -47,10 +52,10 @@ fn os_release_name(text: str) -> str {
     ""
 }
 
-fn Facts.text(f: Facts) -> str { "nauvi ${desk.VERSION}\nCommit: $COMMIT\nOS: ${f.os} (${f.arch})" }
+fn Facts.text(f: Facts) -> str { "nauvi ${desk.VERSION}\nCommit: ${f.commit}\nOS: ${f.os} (${f.arch})" }
 
 /// The first line of every run's log.
-fn Facts.line(f: Facts) -> str { "nauvi ${desk.VERSION} ($COMMIT) starting on ${f.os} (${f.arch})" }
+fn Facts.line(f: Facts) -> str { "nauvi ${desk.VERSION} (${f.commit}) starting on ${f.os} (${f.arch})" }
 
 /// A new issue with the diagnostics filled in.
 fn bug_report_url(f: Facts) -> str {

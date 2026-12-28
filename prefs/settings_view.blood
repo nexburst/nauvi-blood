@@ -12,7 +12,7 @@ fn Fieldset.words(f: Fieldset) -> str {
         match r {
             .Setting { name, about, .. } => { out.push(name.clone()); out.push(about.clone()) }
             .Line { label, .. } | .Choice { label, .. } => out.push(label.clone())
-            .Version => out.push("nauvi ${desk.VERSION} commit $COMMIT")
+            .Version { commit } => out.push("nauvi ${desk.VERSION} commit $commit")
             .Text { text, .. } => out.push(bits.without_backticks(text))
             .Status { text, list, .. } => { out.push(bits.without_backticks(text)); for b in list { out.push(b.label.clone()) } }
             .Buttons { list } => for b in list { out.push(b.label.clone()) }
@@ -62,7 +62,10 @@ fn draw_settings(s: State, p: Page, c: front.Ctx, mut v: ui.View<Msg>) {
         look.rule(mut v, "line", t.border, true)
         v.row("body", ui.Box { h: .Fill }) { mut v =>
             v.col("side", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fill, gap: 10.0, style: v.style(ui.Style { bg: .Some(t.bg_sunken), pad: ui.Insets { left: 11.0, top: 12.0, right: 10.0, bottom: 13.0 }, ..ui.Style.plain() }) }) { mut v =>
-                look.input(mut v, t, "find", "Search settings", p.find, .Fill, 29.0, { move x => page(.Find { change: move x }) })
+                v.stack("search", ui.Box { h: .Fixed { pt: 29.0 } }) { mut v =>
+                    look.input(mut v, t, "find", "Search settings", p.find, .Fill, 29.0, { move x => page(.Find { change: move x }) })
+                    if !p.find.value.is_empty() { look.search_clear(mut v, t, 29.0, page(.FindNone)) }
+                }
                 v.col("tabs", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
                     for (id, label) in sections() {
                         if id == "all" { v.spacer("gap", .Fill, .Fill) }
@@ -144,11 +147,19 @@ fn draw_ctl(mut v: ui.View<Msg>, t: look.Theme, p: Page, ctl: Ctl) {
             room(mut v, "after", 4.0)
         }
         .Segments { list } => v.row("segments", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: v.style(ui.Style { bg: .Some(t.bg_sunken), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.all(3.0), ..ui.Style.plain() }) }) { mut v =>
-            for (label, on, msg) in list {
+            for i in 0..list.len() {
+                let (label, on, msg) = list[i]
                 let st = ui.Style { bg: if on { .Some(t.bg_raised) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: if on { .Some(t.border_strong) } else { .None }, radius: 6.0, ..ui.Style.plain() }
                 v.row(label, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(st) }) { mut v =>
                     v.on_click(msg.clone())
                     v.describe_radio(on)
+                    // The arrows choose the one after or before the chosen one, round, as in any group of radio buttons.
+                    let at = list.find_index({ x => x.1 }) ?? i
+                    let (next, back) = (list[(at + 1) % list.len()].2.clone(), list[(at + list.len() - 1) % list.len()].2.clone())
+                    v.on_key(.Right, ui.Mods {}, next.clone())
+                    v.on_key(.Down, ui.Mods {}, next)
+                    v.on_key(.Left, ui.Mods {}, back.clone())
+                    v.on_key(.Up, ui.Mods {}, back)
                     v.text("t", label, v.style(ui.Style { hover_color: .Some(t.text), inherit_hover: true, ..look.ink(look.BASE, look.REGULAR, if on { t.text } else { t.muted }) }))
                 }
             }
@@ -205,9 +216,9 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
                 para(mut v, "t", label, look.BASE, t.text)
             }
         }
-        .Version => v.row(key, ui.Box { h: .Hug }) { mut v =>
+        .Version { commit } => v.row(key, ui.Box { h: .Hug }) { mut v =>
             v.text("name", "nauvi ${desk.VERSION} ", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
-            bits.code_text(mut v, "commit", "· commit `$COMMIT`", 300.0, look.BASE, t.muted, 19.0, false)
+            bits.code_text(mut v, "commit", "· commit `$commit`", 300.0, look.BASE, t.muted, 19.0, false)
         }
         .Text { text, ink } => bits.code_text(mut v, key, text, w, look.SM, ink.color(t), if f.gap > 8.0 { 18.0 } else { 15.0 }, false)
         .Status { text, ink, list } => v.row(key, ui.Box { h: .Hug, min_h: 24.0, align: .Center, gap: if list.len() > 1 { 6.0 } else { 8.0 } }) { mut v =>

@@ -46,7 +46,7 @@ text nowhere
 quiet
 shot target/play/settings-metrics-bad.png
 # The search shows the sections that hold it.
-tap root/part/prefs/settings/place/dialog/body/side/find
+tap root/part/prefs/settings/place/dialog/body/side/search/find
 text font
 quiet
 shot target/play/settings-search.png

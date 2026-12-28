@@ -40,7 +40,7 @@ enum Row {
     Rule { r: images.IgnoreRule, active: bool }
     Entry { key: str, client: str, place: str, text: str, name: str, body: str }
     Code { text: str }
-    Version
+    Version { commit: str }
     Repo { name: str, url: str, asks: bool, busy: bool }
     NewRepo { can: bool, busy: bool, any: bool }
     Pair { name: str, text: str }
@@ -77,7 +77,7 @@ fn fieldsets(s: State, p: Page, c: front.Ctx) -> Vec<Fieldset> {
     ] })
     let facts: Row = match s.facts { .Some(f) => .Code { text: f.text() }, .None => muted("Loading…") }
     out.push(Fieldset { section: "about", title: "About", tight: true, rows: [
-        .Version, facts
+        .Version { commit: s.facts.clone().map({ move f => f.commit }) ?? "…" }, facts
         .Status { text: if p.copied == "facts" { "Copied." } else { "" }, ink: .Muted, list: [
             Btn { label: "Open log folder", msg: .Want { w: .Help { item: .LogFolder } } }
             Btn { label: "Copy diagnostics", off: s.facts.is_none(), msg: page(.Copy { id: "facts", text: s.facts.clone().map({ move f => f.text() }) ?? "" }) }

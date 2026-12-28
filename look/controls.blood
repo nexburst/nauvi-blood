@@ -112,6 +112,17 @@ pub fn input<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, hint: str, f: ui.Text
     v.text_field(key, hint, f, ui.FieldSpec { w, h: .Fixed { pt: h }, font: .Some(ui.Font.sized(BASE, REGULAR)), style: st }, send)
 }
 
+/// The round ✕ of a search field that is not empty, on the right end of a field `h` high. Draw it in a stack, over the field.
+pub fn search_clear<Msg>(mut v: ui.View<Msg>, t: Theme, h: f32, move msg: Msg) {
+    v.row("clear-at", ui.Box { h: .Fixed { pt: h }, align: .Center, justify: .End, pad: ui.Insets { right: 7.0 } }) { mut v =>
+        v.row("clear", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.muted), hover_bg: .Some(t.text), radius: 6.5, ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(move msg)
+            v.describe_click_label("Clear the search")
+            icon(mut v, "x", .Close, 9.0, t.bg_raised)
+        }
+    }
+}
+
 /// A count or a word in a rounded tint of its colour.
 pub fn pill<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: str, color: ui.Color) {
     let st = v.style(ui.Style { bg: .Some(mix(color, 0.14, t.bg)), radius: 9.0, pad: ui.Insets.xy(7.0, 1.0), ..ui.Style.plain() })

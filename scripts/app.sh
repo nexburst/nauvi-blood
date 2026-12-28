@@ -12,6 +12,7 @@ cp target/nauvi-desktop "$app/Contents/MacOS/"
 cp target/nauvi "$app/Contents/Resources/"
 cp -R fonts "$app/Contents/Resources/"
 cp packaging/Info.plist "$app/Contents/"
+plutil -insert NauviCommit -string "$(git rev-parse --short HEAD)" "$app/Contents/Info.plist"
 set=$(mktemp -d)/icon.iconset; mkdir "$set"
 for n in 16 32 128 256 512; do
   sips -z $n $n packaging/icon.png --out "$set/icon_${n}x$n.png" >/dev/null
