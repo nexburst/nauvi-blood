@@ -1,0 +1,92 @@
+namespace prefs
+
+fn entry(id: str, kin: Kin, label: str, terms: Vec<str>) -> Entry { Entry { id: id.clone(), kin, label: label.clone(), terms: terms.clone(), act: .CheckUpdates } }
+
+fn some_entries() -> Vec<Entry> {
+    [
+        entry("cmd:create", .Command, "Create resource…", [])
+        entry("action:delete", .Action, "Delete", [])
+        entry("kind:pods", .Kind, "Pods", ["pods", "Pod", "po"])
+        entry("kind:deploy", .Kind, "Deployments", ["deployments", "Deployment", "deploy"])
+        entry("kind:ds", .Kind, "DaemonSets", ["daemonsets", "DaemonSet", "ds"])
+        entry("kind:ns", .Kind, "Namespaces", ["namespaces", "Namespace", "ns"])
+        entry("ns:demo", .Namespace, "demo", [])
+        entry("ctx:kind", .Context, "kind-nauvi-test", [])
+        entry("obj:web", .Object, "pods/web-1", ["web-1"])
+    ]
+}
+
+fn ids(all: Vec<Entry>, hits: Vec<Hit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hits { out.push(all[h.ix].id.clone()) }
+    out
+}
+
+fn picked(q: str, recent: Vec<str>) -> Vec<str> { ids(some_entries(), rank(some_entries(), q, recent)) }
+
+test "the prefixes of a query" {
+    let cases: Vec<(str, Reach, str)> = [
+        ("> scale", .Actions, "scale"), (">del", .Actions, "del"), ("ns demo", .Namespaces, "demo"), ("ctx kind", .Contexts, "kind"), ("win stag", .Windows, "stag")
+        ("win ", .Windows, ""), ("ns ", .Namespaces, ""), (":pods", .Kinds, "pods"), (":", .Kinds, ""), ("ns", .All, "ns"), ("nsfoo", .All, "nsfoo"), ("NS  Demo", .Namespaces, "Demo")
+    ]
+    for (q, reach, text) in cases { let (r, t) = read_query(q)
+        assert r == reach && t == text }
+}
+
+test "a query picks" {
+    assert picked("deploy", [])[0] == "kind:deploy" && picked("po", [])[0] == "kind:pods" && picked("ns", [])[0] == "kind:ns"
+    assert picked(">", []) == ["cmd:create", "action:delete"]
+    assert picked("ns ", []) == ["ns:demo"] && picked("ctx ", []) == ["ctx:kind"] && picked("ns dem", []) == ["ns:demo"]
+    assert !picked("", []).contains("obj:web") && picked("web", []) == ["obj:web"]
+}
+
+test "recent ones first, once" {
+    let hits = rank(some_entries(), "", ["ns:demo", "kind:pods"])
+    let got = ids(some_entries(), hits)
+    assert got[0] == "ns:demo" && got[1] == "kind:pods" && hits[0].kin == .Recent && hits[1].kin == .Recent && hits[2].kin != .Recent
+    assert got.filter({ x => x == "ns:demo" }).len() == 1
+    assert picked("d", ["kind:ds"])[0] == "kind:ds"
+    let r: Vec<str> = []
+    for i in 0..12 { r = push_recent(r, "x$i") }
+    assert r.len() == 10 && r[0] == "x11" && push_recent(["a", "b", "c"], "c") == ["c", "a", "b"]
+}
+
+test "at most fifty" {
+    let many: Vec<Entry> = []
+    for i in 0..200 { many.push(entry("obj:$i", .Object, "pods/p-$i", [])) }
+    assert rank(many, "p", []).len() == PALETTE_MAX
+}
+
+test "Tab completes after the prefix that was typed" {
+    let kind = Entry { full: "namespaces", ..entry("k", .Kind, "Namespaces", []) }
+    let ns = Entry { full: "kube-system", ..entry("n", .Namespace, "kube-system", []) }
+    let dev = Entry { full: "kind-dev", ..entry("c", .Context, "kind-dev", []) }
+    let cases: Vec<(str, Entry, str)> = [(":na", kind.clone(), ":namespaces"), ("  :na", kind.clone(), ":namespaces"), ("na", kind.clone(), "namespaces"), ("ns kube", ns.clone(), "ns kube-system"), ("NS  ku", ns, "NS kube-system"), ("ctx dev", dev.clone(), "ctx kind-dev"), ("win dev", dev, "win kind-dev")]
+    for (q, e, want) in cases { assert (completed(q, e) ?? "") == want }
+    assert completed("> ref", entry("r", .Command, "Refresh", [])).is_none() && completed(":namespaces", kind).is_none() && completed(":namespaces ", kind).is_none()
+}
+
+fn searched(q: str) -> Vec<str> {
+    let all = some_entries()
+    all.push(entry("kind:crd", .Kind, "Custom Resource Definitions", ["customresourcedefinitions"]))
+    let hits = rank(all, q, [])
+    let from = all.len()
+    let (reach, text) = read_query(q)
+    if reach == .All && !text.is_empty() { all.push(entry("search:pods", .Search, "Search pods for \"$text\"", [])) }
+    ids(all, with_search(hits, all, from))
+}
+
+test "the search comes after the good matches" {
+    assert searched("coredns")[0] == "search:pods" && searched("coredns").contains("kind:crd")
+    assert searched("deploy")[0] == "kind:deploy" && searched("deploy").contains("search:pods")
+    for q in ["web", ":coredns", ""] { assert !searched(q).contains("search:pods") }
+}
+
+test "fuzzy: exact, prefix, part, scattered" {
+    assert fuzzy("dpl", "deployments").is_some() && fuzzy("ldp", "deployments").is_none()
+    assert (fuzzy("deploy", "deploy") ?? 0.0) > (fuzzy("deploy", "deployments") ?? 0.0)
+    assert (fuzzy("deploy", "deployments") ?? 0.0) > (fuzzy("ploy", "deployments") ?? 0.0)
+    assert (fuzzy("ploy", "deployments") ?? 0.0) > (fuzzy("dpls", "deployments") ?? 0.0)
+    assert (fuzzy("pc", "PriorityClasses") ?? 0.0) > (fuzzy("pc", "spaces") ?? 0.0)
+    assert fuzzy("POD", "pods").is_some() && fuzzy("", "anything") == .Some(0.0) && fuzzy("svc", "svc") == .Some(1000.0) && fuzzy("zzz", "Services").is_none()
+}
