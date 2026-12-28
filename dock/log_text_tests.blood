@@ -1,0 +1,147 @@
+/// The cases of logs, logFilter, logLevel, logRun and logHeader.test.ts.
+namespace dock
+
+test "counts, labels and colours of merged lines" {
+    let table: [(u64, str); 6] = [(0, "0 lines"), (1, "1 line"), (1234, "1,234 lines"), (50_000, "50,000+ lines"), (52_241, "50,000+ lines"), (55_000, "50,000+ lines")]
+    for (n, want) in table { assert line_count_label(n) == want }
+    assert tag_label("web-1", "sidecar", true, true) == ("[sidecar]", pod_color("sidecar"))
+    assert tag_label("web-1", "sidecar", false, false) == ("[web-1]", pod_color("web-1"))
+    assert tag_label("web-1", "sidecar", false, true).0 == "[web-1/sidecar]"
+    // FNV-1a of nothing is 2166136261.
+    assert pod_color("") == POD_COLORS[2_166_136_261 % 12]
+    assert saved_label("/Users/me/Downloads/a.log") == "Downloads/a.log" && saved_label("/tmp/a.log") == "a.log" && saved_label("C:\\x\\downloads\\a.log") == "downloads/a.log"
+}
+
+test "levels of structured lines" {
+    let table: [(str, Level); 23] = [
+        ("{\"level\":\"error\",\"msg\":\"payment failed\"}", .Error), ("{\"ts\":1,\"level\":\"ERROR\",\"msg\":\"x\"}", .Error), ("{\"severity\":\"WARNING\",\"message\":\"slow\"}", .Warn)
+        ("{\"level\": \"fatal\"}", .Error), ("{\"level\":\"info\",\"msg\":\"ok\"}", .None), ("{\"level\":\"debug\"}", .None), ("{\"level\":30,\"msg\":\"ok\"}", .None)
+        ("{\"level\":40,\"msg\":\"slow\"}", .Warn), ("{\"level\":50,\"msg\":\"boom\"}", .Error), ("{\"level\":60,\"msg\":\"dead\"}", .Error)
+        ("2026-11-28T10:00:00.123456789Z {\"level\":\"error\",\"msg\":\"x\"}", .Error), ("time=2026-11-28T10:00:00Z level=error msg=\"db down\"", .Error), ("level=warn msg=slow", .Warn)
+        ("level=\"warning\" msg=slow", .Warn), ("lvl=ERR msg=x", .Error), ("level=info msg=ok", .None), ("ERROR payment timeout", .None), ("GET /health 200", .None), ("", .None)
+        ("loglevel_error=3", .None), ("sublevel=error", .None), ("level=errors", .None), ("{\"msg\":\"level=error in the text\"}", .None)
+    ]
+    for (line, want) in table { assert line_level(line) == want }
+}
+
+test "colour codes of a line" {
+    let table: [(str, str, Vec<(u32, u32)>); 9] = [
+        ("plain", "plain", []), ("\x1b[31mERROR\x1b[0m x", "ERROR x", [(0, 0xcc0000), (5, PLAIN)]), ("a \x1b[1;93mb\x1b[39mc", "a bc", [(2, 0xfce94f), (3, PLAIN)])
+        ("\x1b[38;5;196mr\x1b[38;2;1;2;3mg", "rg", [(0, 0xff0000), (1, 0x010203)]), ("\x1b[2K\x1b[48;5;1mx\r", "x", []), ("\x1b]8;;http://a\x1b\\l\x1b]8;;\x1b\\", "l", [])
+        ("cut \x1b[3", "cut ", []), ("tab\there", "tab\there", []), ("\x1b[38;5mé", "é", [])
+    ]
+    for (line, text, inks) in table { let got = read_ansi(line); assert got.0 == text && got.1 == inks }
+}
+
+fn hits(text: str, regex: bool, case: bool, line: str) -> Option<Vec<(u32, u32)>> { find_hits(read_query(text, regex, case), line) }
+
+test "what a search finds in a line" {
+    let none: Option<Vec<(u32, u32)>> = .None
+    assert read_query("", true, false) is .All && read_query("", false, false) is .All && read_query("(a", false, false) is .Text { .. }
+    assert read_query("(a", true, false) is .Bad { why } && why == "missing )"
+    assert hits("error", false, false, "Error: error") == .Some([(0, 5), (7, 12)])
+    assert hits("error", false, true, "Error: error") == .Some([(7, 12)])
+    assert hits("error", false, false, "all good") == none
+    assert hits("aa", false, true, "aaaa") == .Some([(0, 2), (2, 4)])
+    let long = ""
+    for _ in 0..1000u64 { long.push("x") }
+    for regex in [false, true] { assert hits(if regex { "." } else { "x" }, regex, true, long) is .Some(l) && l.len() == MAX_HITS }
+    assert hits("\\d+", true, false, "GET /a 200 in 35ms") == .Some([(7, 10), (14, 16)])
+    assert hits("5\\d\\d", true, false, "GET /a 200") == none
+    assert hits("error", true, true, "ERROR error") == .Some([(6, 11)]) && hits("error", true, false, "ERROR error") == .Some([(0, 5), (6, 11)])
+    for (re, line) in [("^", "anything"), ("x*", "abc"), ("$", ""), ("(?:)", "😀a")] { assert hits(re, true, false, line) == .Some([]) }
+    assert hits("x*", true, false, "axxb") == .Some([(1, 3)])
+}
+
+test "matches are counted and stepped through" {
+    let no: Option<u64> = .None
+    assert match_count_label(.None, 0) == "No matches" && match_count_label(.None, 1) == "1 match" && match_count_label(.None, 12) == "12 matches" && match_count_label(.Some(2), 12) == "3 of 12"
+    let ids: Vec<u64> = [3, 7, 20]
+    let table: [(Vec<u64>, Option<u64>, bool, Option<u64>, Option<u64>); 12] = [
+        (ids.clone(), .None, true, .None, .Some(0)), (ids.clone(), .None, false, .None, .Some(2)), ([], .None, true, .None, no)
+        (ids.clone(), .Some(3), true, .None, .Some(1)), (ids.clone(), .Some(20), true, .None, .Some(0)), (ids.clone(), .Some(7), false, .None, .Some(0)), (ids.clone(), .Some(3), false, .None, .Some(2))
+        ([7, 20], .Some(3), true, .None, .Some(0)), ([7, 20], .Some(10), false, .None, .Some(0))
+        // The line in view counts itself.
+        (ids.clone(), .None, true, .Some(8), .Some(2)), (ids.clone(), .None, true, .Some(7), .Some(1)), (ids.clone(), .None, false, .Some(7), .Some(1))
+    ]
+    for (list, current, ahead, from, want) in table { assert step_match(list, current, ahead, from) == want }
+    assert index_of([1, 4, 9], 4) == .Some(1) && index_of([1, 4, 9], 5) == no && index_of([], 5) == no
+}
+
+/// 2026-11-16 at this time in UTC.
+fn on_16(h: i64, m: i64, s: i64, ms: i64) -> i64 { 1_794_787_200_000 + ((h * 60 + m) * 60 + s) * 1000 + ms }
+
+test "the time a line starts with" {
+    // A zone of two hours ahead.
+    let z = front.Zone { steps: [(0, 7200)] }
+    let no: Option<i64> = .None
+    let table: [(str, Option<i64>); 11] = [
+        ("2026-11-16T10:00:00.123456789Z GET /", .Some(on_16(10, 0, 0, 123))), ("2026-11-16T10:00:00Z x", .Some(on_16(10, 0, 0, 0))), ("2026-11-16T12:00:00+02:00 x", .Some(on_16(10, 0, 0, 0)))
+        ("2026-11-16T05:30:00-0430 x", .Some(on_16(10, 0, 0, 0))), ("2026-11-16 10:00:00,250 INFO", .Some(on_16(8, 0, 0, 250))), ("[2026-11-16 10:00] x", .Some(on_16(8, 0, 0, 0)))
+        ("  2026-11-16 10:00:05", .Some(on_16(8, 0, 5, 0))), ("GET / 200", no), ("at 2026-11-16T10:00:00Z", no), ("2026-11-16", no), ("", no)
+    ]
+    for (line, want) in table { assert line_time(line, z) == want }
+}
+
+test "the time typed to jump to" {
+    let z = front.Zone { steps: [(0, 7200)] }
+    let utc = front.Zone {}
+    let no: Option<i64> = .None
+    let latest = on_16(12, 0, 0, 0)
+    // 14:00 there.
+    let table: [(str, Option<i64>); 13] = [
+        ("10:30", .Some(on_16(8, 30, 0, 0))), (" 9:05:07 ", .Some(on_16(7, 5, 7, 0))), ("10:30:00.5", .Some(on_16(8, 30, 0, 500))), ("23:00", .Some(on_16(-3, 0, 0, 0))), ("14:00:30", .Some(on_16(12, 0, 30, 0)))
+        ("2026-11-16T08:00:00Z", .Some(on_16(8, 0, 0, 0))), ("2026-11-16 08:00", .Some(on_16(6, 0, 0, 0))), ("", no), ("soon", no), ("25:00", no), ("10:61", no), ("10", no), ("10:30x", no)
+    ]
+    for (typed, want) in table { assert jump_time(typed, .Some(latest), 0, z, z) == want }
+    // Shown in UTC, a clock time is one of UTC; without lines the day is today.
+    assert jump_time("10:30", .Some(latest), 0, z, utc) == .Some(on_16(10, 30, 0, 0))
+    assert jump_time("10:30", .None, on_16(1, 0, 0, 0), z, utc) == .Some(on_16(10, 30, 0, 0))
+}
+
+fn at_second(lines: Vec<str>, s: i64) -> Jump { find_time(5, on_16(10, 0, 0, 0) + s * 1000, { i => line_time(lines[i], front.Zone {}) }) }
+
+test "the first line at a time" {
+    let lines: Vec<str> = ["no time here", "2026-11-16T10:00:00Z a", "2026-11-16T10:00:05Z b", "  continuation", "2026-11-16T10:00:10Z c"]
+    assert at_second(lines, 5) is .Line { index, first, .. } && index == 2 && !first
+    assert at_second(lines, 6) is .Line { index, .. } && index == 4
+    assert at_second(lines, -60) is .Line { index, first, .. } && index == 1 && first
+    assert at_second(lines, 60) is .AfterLast { index } && index == 4
+    assert find_time(2, 0, { _ => .None }) is .NoTimes
+}
+
+fn state(s: str, reason: str, code: i32, since: str) -> res.StateInfo { res.StateInfo { state: s.clone(), reason: reason.clone(), exit_code: code, since: since.clone() } }
+
+fn run_of(now: res.StateInfo, last: res.StateInfo, restarts: i32) -> Option<res.ContainerDetail> {
+    .Some(res.ContainerDetail { name: "worker", kind: .Regular, image: "busybox", image_id: "", command: [], args: [], secrets_hidden: false, state: now.clone(), last_state: last.clone(), ready: false, restarts, requests: res.Pairs { items: [] }, limits: res.Pairs { items: [] }, ports: [], probes: [], mounts: [], env: [] })
+}
+
+test "which run a log is of" {
+    let none = res.StateInfo {}
+    let (up, crashed, waits) = (state("running", "", 0, "51s"), state("terminated", "Error", 1, "93s"), state("waiting", "CrashLoopBackOff", 0, ""))
+    assert ended_text(crashed) == "exited with code 1, 93s ago" && ended_text(state("terminated", "OOMKilled", 137, "3m")) == "exited with code 137 (OOMKilled), 3m ago" && ended_text(state("terminated", "Completed", 0, "")) == "exited with code 0"
+    let table: [(Option<res.ContainerDetail>, bool, str); 10] = [
+        (run_of(waits, crashed, 2), true, "previous run, exited with code 1, 93s ago"), (run_of(up, none, 0), true, "previous run (it has not restarted)"), (.None, true, "previous run")
+        (run_of(waits, crashed, 3), false, "last run, exited with code 1, 93s ago; waiting to restart: CrashLoopBackOff"), (run_of(state("waiting", "ContainerCreating", 0, ""), none, 0), false, "waiting to start: ContainerCreating")
+        (run_of(state("terminated", "Completed", 0, "1m"), none, 0), false, "last run, exited with code 0, 1m ago"), (run_of(up, crashed, 1), false, "current run, started 51s ago after 1 restart")
+        (run_of(up, crashed, 2), false, "current run, started 51s ago after 2 restarts"), (run_of(up, none, 0), false, ""), (.None, false, "")
+    ]
+    for (c, previous, want) in table { assert run_label(c, previous) == want }
+    let no: Option<bool> = .None
+    assert previous_offer(run_of(up, crashed, 2), false, 0) == .Some(true) && previous_offer(run_of(up, state("terminated", "Completed", 0, "1m"), 1), false, 0) == .Some(false)
+    assert previous_offer(run_of(up, crashed, 2), false, 3) == no && previous_offer(run_of(up, crashed, 2), true, 0) == no && previous_offer(run_of(up, none, 0), false, 0) == no
+    assert previous_offer(run_of(waits, crashed, 2), false, 0) == no && previous_offer(.None, false, 0) == no
+}
+
+fn a_header() -> LogHeader { LogHeader { context: "kind-nauvi-test", ns: "demo", pod: "web-1", container: "app", tail: 200, since: 0, saved: 2, buffered: 2, range: .Some((on_16(10, 0, 0, 123), on_16(10, 5, 0, 0))), now_ms: on_16(32, 0, 0, 0) } }
+
+test "the header of a saved log" {
+    assert log_header(a_header()) == "# nauvi logs\n# Context:    kind-nauvi-test\n# Namespace:  demo\n# Pod:        web-1\n# Container:  app\n# Requested:  last 200 lines, all time\n# Time range: 2026-11-16T10:00:00.123Z to 2026-11-16T10:05:00.000Z\n# Filter:     none\n# Lines:      2\n# Saved:      2026-11-17T08:00:00.000Z\n#\n"
+    let h = log_header(LogHeader { workload: "Deployment/web", container: "", previous: true, tail: 0, since: 3600, saved: 3, buffered: 10, range: .None, ..a_header() })
+    for want in ["# Workload:   Deployment/web\n", "# Container:  all (previous)\n", "# Requested:  all lines, last 1h\n", "# Time range: unknown (no timestamps on the lines)\n", "# Lines:      3 of 10\n"] { assert h.contains(want) }
+    assert !h.contains("Pod:")
+    assert filter_summary(LogHeader { search: "err", regex: true, case: true, context_lines: 2, exclude: "health", pod_filter: "web-2", ..a_header() }) == "match \"err\" (regex, match case), 2 lines of context; exclude \"health\"; pod web-2"
+    assert filter_summary(LogHeader { search: "x", context_lines: 1, ..a_header() }) == "match \"x\" (text, ignore case), 1 line of context"
+    assert filter_summary(LogHeader { search: "x", highlight: true, context_lines: 3, ..a_header() }) == "highlight \"x\" (text, ignore case)"
+    assert filter_summary(LogHeader { exclude: "GET /health", ..a_header() }) == "exclude \"GET /health\" (text, ignore case)" && filter_summary(LogHeader { warn_only: true, ..a_header() }) == "level warn or higher"
+}

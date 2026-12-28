@@ -1,0 +1,476 @@
+/// What the log viewer works out from text: levels, colours, searches, times, and the header of a saved log.
+namespace dock
+
+pub const LOG_BUFFER_MAX: u64 = 50_000
+
+/// "1 line", "1,234 lines", and "50,000+ lines" once the buffer is full: it runs up to 10% over between trims.
+pub fn line_count_label(n: u64) -> str {
+    if n >= LOG_BUFFER_MAX { return "${thousands(LOG_BUFFER_MAX)}+ lines" }
+    if n == 1 { "1 line" } else { "${thousands(n)} lines" }
+}
+
+fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${n % 1000}"
+    while rest.len() < 3 { rest = "0$rest" }
+    "${thousands(n / 1000)},$rest"
+}
+
+const POD_COLORS: [u32; 12] = [0x4fb3ff, 0xff9f43, 0x4cd964, 0xd070e0, 0xf5d90a, 0x6c9cff, 0xff6b6b, 0x5fd3a2, 0xa88bff, 0xffb48a, 0x58d6e8, 0xe58fd8]
+
+/// The colour of a pod's name, the one the CLI picks too.
+pub fn pod_color(pod: str) -> u32 { POD_COLORS[logs.pod_color_index(pod, 12)] }
+
+/// The label of a merged line: by pod for a workload, by container for one pod.
+pub fn tag_label(pod: str, container: str, by_container: bool, with_container: bool) -> (str, u32) {
+    if by_container { return ("[$container]", pod_color(container)) }
+    (if with_container { "[$pod/$container]" } else { "[$pod]" }, pod_color(pod))
+}
+
+/// `Downloads/<file>` for one that is there, else the name of the file.
+pub fn saved_label(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/").filter({ x => !x.is_empty() })
+    let n = parts.len()
+    if n == 0 { return path.clone() }
+    if n > 1 && parts[n - 2].lower() == "downloads" { "${parts[n - 2]}/${parts[n - 1]}" } else { parts[n - 1].clone() }
+}
+
+// ---- Levels ----
+
+@derive(Eq, Copy)
+pub enum Level { None, Warn, Error }
+
+fn level_named(s: str) -> Level {
+    match s.lower() {
+        "error" | "err" | "fatal" | "panic" | "dpanic" | "critical" | "crit" | "alert" | "emerg" | "emergency" => .Error
+        "warn" | "warning" => .Warn
+        _ => .None
+    }
+}
+
+fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_blank(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// Where the bytes that pass `f` end, from `i` on.
+@inline
+fn past(s: str, i: u64, f: u8 -> bool) -> u64 {
+    let j = i
+    while j < s.len() && f(s.byte(j)) { j += 1 }
+    j
+}
+
+/// The level of a structured line: JSON (`"level":"error"`, pino's `"level":50`) or logfmt (`level=warn`). Plain lines have none.
+pub fn line_level(s: str) -> Level {
+    let n = s.len()
+    let brace = s.find_byte_in(0, n, '{')
+    if brace < n && brace < 64 && json_level(s) is .Some(l) { return l }
+    let eq = s.find_byte_in(0, n, '=')
+    while eq < n {
+        let at = eq
+        while at > 0 && is_letter(s.byte(at - 1)) { at -= 1 }
+        if at < eq && (at == 0 || is_blank(s.byte(at - 1))) && (s[at..eq].lower() is "level" | "severity" | "lvl") {
+            let quoted = eq + 1 < n && s.byte(eq + 1) == '"'
+            let from = if quoted { eq + 2 } else { eq + 1 }
+            let to = past(s, from, is_letter)
+            let end = if quoted { if to < n && s.byte(to) == '"' { to + 1 } else { n + 1 } } else { to }
+            if to > from && (end == n || end < n && is_blank(s.byte(end))) { return level_named(s[from..to]) }
+        }
+        eq = s.find_byte_in(eq + 1, n, '=')
+    }
+    .None
+}
+
+fn json_level(s: str) -> Option<Level> {
+    let n = s.len()
+    let open = s.find_byte_in(0, n, '"')
+    while open < n {
+        let shut = s.find_byte_in(open + 1, n, '"')
+        if shut >= n { return .None }
+        if shut - open <= 10 && (s[open + 1..shut].lower() is "level" | "severity" | "lvl" | "loglevel" | "log.level") {
+            let i = past(s, shut + 1, is_blank)
+            if i < n && s.byte(i) == ':' {
+                i = past(s, i + 1, is_blank)
+                if i < n && s.byte(i) == '"' {
+                    let to = past(s, i + 1, is_letter)
+                    if to > i + 1 && to < n && s.byte(to) == '"' { return .Some(level_named(s[i + 1..to])) }
+                } else {
+                    let to = past(s, i, is_digit)
+                    // pino and bunyan: 40 warn, 50 error, 60 fatal.
+                    if to > i { return .Some(if to - i > 2 { .Error } else { let v = std.num.parse_u64(s[i..to]) ?? 0; if v >= 50 { .Error } else if v >= 40 { .Warn } else { .None } }) }
+                }
+            }
+        }
+        open = shut
+    }
+    .None
+}
+
+// ---- Colour codes ----
+
+/// `rgb` of the colours 0 to 15 on the log's dark ground: the terminal's.
+pub const ANSI: [u32; 16] = [0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf, 0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec]
+/// The colour of the text around it.
+pub const PLAIN: u32 = 0xffffffff
+
+/// The 256 colours of a terminal.
+fn color_256(n: u64) -> u32 {
+    if n < 16 { return ANSI[n] }
+    if n >= 232 { let g = ((n - 232) * 10 + 8).to_u32(); return g * 0x10101 }
+    let k = n - 16
+    cube(k / 36) * 0x10000 + cube(k / 6 % 6) * 0x100 + cube(k % 6)
+}
+
+fn cube(x: u64) -> u32 { if x == 0 { 0 } else { (x * 40 + 55).to_u32() } }
+
+/// A line without its control codes, and from where on the text has which colour. ponytail: colours of the text only; no background, no bold.
+pub fn read_ansi(s: str) -> (str, Vec<(u32, u32)>) {
+    let out = ""
+    let inks: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != 127 || b == 9 { i += 1; continue }
+        out.push(s[from..i])
+        i += 1
+        if b == 27 && i < s.len() && s.byte(i) == '[' {
+            let to = past(s, i + 1, { x => x >= 0x20 && x < 0x40 })
+            if to < s.len() && s.byte(to) == 'm' {
+                let now = if inks.is_empty() { PLAIN } else { inks[inks.len() - 1].1 }
+                let next = sgr(s[i + 1..to], now)
+                if next != now { inks.push((out.len().to_u32(), next)) }
+            }
+            i = if to < s.len() && s.byte(to) < 128 { to + 1 } else { to }
+        } else if b == 27 && i < s.len() && s.byte(i) == ']' {
+            // A title or a link: up to BEL or ESC \.
+            let to = past(s, i + 1, { x => x != 7 && x != 27 })
+            i = if to < s.len() && s.byte(to) == 27 && to + 1 < s.len() && s.byte(to + 1) == '\\' { to + 2 } else if to < s.len() && s.byte(to) == 7 { to + 1 } else { to }
+        }
+        from = i
+    }
+    out.push(s[from..])
+    (out, inks)
+}
+
+fn sgr(codes: str, now: u32) -> u32 {
+    let n: Vec<u64> = []
+    for c in codes.replace(":", ";").split(";") { n.push(std.num.parse_u64(c) ?? 0) }
+    let out = now
+    let i: u64 = 0
+    while i < n.len() {
+        let c = n[i]
+        if c == 0 || c == 39 { out = PLAIN }
+        else if c >= 30 && c <= 37 { out = ANSI[c - 30] }
+        else if c >= 90 && c <= 97 { out = ANSI[c - 82] }
+        else if (c == 38 || c == 48) && i + 1 < n.len() {
+            if n[i + 1] == 5 && i + 2 < n.len() { if c == 38 && n[i + 2] < 256 { out = color_256(n[i + 2]) }; i += 2 }
+            else if n[i + 1] == 2 && i + 4 < n.len() { if c == 38 && n[i + 2] < 256 && n[i + 3] < 256 && n[i + 4] < 256 { out = (n[i + 2] * 0x10000 + n[i + 3] * 0x100 + n[i + 4]).to_u32() }; i += 4 }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- The search ----
+
+/// Ranges marked on one line at most.
+pub const MAX_HITS: u64 = 200
+
+
+/// What `f` finds in a line: the ranges, none for a match of nothing (`^`); `None`: it does not match.
+pub fn find_hits(f: bits.Filter, s: str) -> Option<Vec<(u32, u32)>> {
+    let out: Vec<(u32, u32)> = []
+    let at: u64 = 0
+    match f {
+        .Text { needle, case, .. } => {
+            while out.len() < MAX_HITS && at <= s.len() {
+                let found: Option<u64> = (try { if case { s.find_from(needle, at)? } else { s.find_fold_from(needle, at)? } }).ok()
+                let i = found ?? break
+                let end = std.num.min(i + needle.len(), s.len())
+                out.push((i.to_u32(), end.to_u32()))
+                at = end
+            }
+            if out.is_empty() { .None } else { .Some(out) }
+        }
+        .Regex { p } => {
+            let any = false
+            while out.len() < MAX_HITS {
+                let .Some(m) = p.find(s, at) else { break }
+                any = true
+                let (a, b) = m.spans[0] ?? break
+                if b > a { out.push((a.to_u32(), b.to_u32())); at = b; continue }
+                if a >= s.len() { break }
+                at = s.cluster_in(a, s.len()).end
+            }
+            if any { .Some(out) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// A search as typed: its text counts with its spaces. `Bad` says why it cannot be used.
+pub fn read_query(text: str, regex: bool, case: bool) -> bits.Filter {
+    if regex { return bits.Filter.read(text, true, case) }
+    if text.is_empty() { .All } else { .Text { needle: text.clone(), case, not: false } }
+}
+
+/// "3 of 120", "120 matches", "No matches".
+pub fn match_count_label(current: Option<u64>, count: u64) -> str {
+    if count == 0 { return "No matches" }
+    if current is .Some(i) { return "${thousands(i + 1)} of ${thousands(count)}" }
+    "${thousands(count)} ${if count == 1 { "match" } else { "matches" }}"
+}
+
+/// How many of `ids`, which grow, are before `id`.
+fn before(ids: Vec<u64>, id: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn index_of(ids: Vec<u64>, id: u64) -> Option<u64> {
+    let i = before(ids, id)
+    if i < ids.len() && ids[i] == id { .Some(i) } else { .None }
+}
+
+/// The match after the current one, or before it, around the end. Without one: from the line `from` in view, which itself counts.
+pub fn step_match(ids: Vec<u64>, current: Option<u64>, ahead: bool, from: Option<u64>) -> Option<u64> {
+    let n = ids.len()
+    if n == 0 { return .None }
+    let i = match current {
+        .Some(c) => if ahead { before(ids, c + 1) } else { before(ids, c) + n - 1 }
+        .None => match from { .Some(f) => if ahead { before(ids, f) } else { before(ids, f + 1) + n - 1 }, .None => if ahead { 0 } else { n - 1 } }
+    }
+    .Some(i % n)
+}
+
+// ---- Times ----
+
+/// Milliseconds since 1970 of these fields in UTC; a day or a month over the end goes on.
+fn civil_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, ms: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = (month + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 + day - 1 - 719_468
+    ((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + ms
+}
+
+/// The same fields on a clock that is ahead of UTC.
+fn zoned_ms(z: front.Zone, utc: i64) -> i64 {
+    let first = utc - z.offset(utc / 1000) * 1000
+    utc - z.offset(first / 1000) * 1000
+}
+
+struct Digits { s: str, i: u64 = 0 }
+
+/// `n` digits, or `None`.
+fn Digits.take(mut d: Digits, n: u64) -> Option<i64> {
+    if d.i + n > d.s.len() || past(d.s, d.i, is_digit) < d.i + n { return .None }
+    let v = std.num.parse_u64(d.s[d.i..d.i + n]) ?? return .None
+    d.i += n
+    .Some(v.to_i64())
+}
+
+fn Digits.sign(mut d: Digits, any: str) -> Option<u8> {
+    if d.i >= d.s.len() || !any.contains(d.s[d.i..d.i + 1]) { return .None }
+    d.i += 1
+    .Some(d.s.byte(d.i - 1))
+}
+
+/// Up to `most` digits after a point, as milliseconds.
+fn Digits.fraction(mut d: Digits, most: u64) -> i64 {
+    let end = std.num.min(past(d.s, d.i, is_digit), d.i + most)
+    let out: i64 = 0
+    for k in 0..3u64 { out = out * 10 + (if d.i + k < end { (d.s.byte(d.i + k) - '0').to_i64() } else { 0 }) }
+    d.i = end
+    out
+}
+
+/// The time a line starts with, in ms: the stamp of Kubernetes, or an application's own (`2026-11-16 10:00:00,123`, in `z` without a zone).
+pub fn line_time(line: str, z: front.Zone) -> Option<i64> {
+    let start = past(line, 0, is_blank)
+    if start < line.len() && line.byte(start) == '[' { start += 1 }
+    // Only the first of a long line are looked at.
+    if start + 16 > line.len() || !is_digit(line.byte(start)) || line.byte(start + 4) != '-' { return .None }
+    let end = past(line, start, { b => b < 128 && b >= 32 })
+    let d = Digits { s: line[start..std.num.min(end, start + 48)].clone() }
+    let y = d.take(4)?
+    d.sign("-")?
+    let mo = d.take(2)?
+    d.sign("-")?
+    let day = d.take(2)?
+    d.sign("Tt ")?
+    let h = d.take(2)?
+    d.sign(":")?
+    let mi = d.take(2)?
+    let (s, ms): (i64, i64) = (0, 0)
+    let was = d.i
+    if d.sign(":").is_some() {
+        if d.take(2) is .Some(x) {
+            s = x
+            let was = d.i
+            if d.sign(".,").is_some() { if d.i < d.s.len() && is_digit(d.s.byte(d.i)) { ms = d.fraction(9) } else { d.i = was } }
+        } else { d.i = was }
+    }
+    let utc = civil_ms(y, mo, day, h, mi, s, ms)
+    d.i = past(d.s, d.i, is_blank)
+    if d.sign("Zz").is_some() { return .Some(utc) }
+    if d.sign("+-") is .Some(sign) && d.take(2) is .Some(zh) {
+        let _ = d.sign(":")
+        if d.take(2) is .Some(zm) {
+            let ahead = (zh * 60 + zm) * 60_000
+            return .Some(if sign == '+' { utc - ahead } else { utc + ahead })
+        }
+    }
+    .Some(zoned_ms(z, utc))
+}
+
+/// The time typed in "Jump to time": a full one, or a clock time in `shown` on the day of the newest line (`latest`), or on the day
+/// before when that would be later than it.
+pub fn jump_time(typed: str, latest: Option<i64>, now_ms: i64, own: front.Zone, shown: front.Zone) -> Option<i64> {
+    let s = typed.trim().clone()
+    if line_time(s, own) is .Some(t) { return .Some(t) }
+    let d = Digits { s }
+    let n = past(d.s, 0, is_digit)
+    if n == 0 || n > 2 { return .None }
+    let h = d.take(n)?
+    d.sign(":")?
+    let mi = d.take(2)?
+    let (sec, ms): (i64, i64) = (0, 0)
+    if d.i < d.s.len() {
+        d.sign(":")?
+        sec = d.take(2)?
+        if d.i < d.s.len() { d.sign(".")?; if d.i >= d.s.len() { return .None }; ms = d.fraction(3) }
+    }
+    if d.i < d.s.len() || h > 23 || mi > 59 || sec > 59 { return .None }
+    let base = latest ?? now_ms
+    let there = base + shown.offset(base / 1000) * 1000
+    let day = there - there % 86_400_000 + ((h * 60 + mi) * 60 + sec) * 1000 + ms
+    let at = zoned_ms(shown, day)
+    // A minute of slack: "10:30" while the newest line is of 10:29:59.
+    .Some(if latest.is_some() && at > base + 60_000 { zoned_ms(shown, day - 86_400_000) } else { at })
+}
+
+pub enum Jump {
+    /// `first`: no line before it has a time, the buffer may not go back that far.
+    Line { index: u64, first: bool, at: i64 }
+    AfterLast { index: u64 }
+    NoTimes
+}
+
+/// The first line at or after `want`; `time(i)` is the time of line `i`. It looks at all of them: merged lines may be out of order.
+@inline
+pub fn find_time(count: u64, want: i64, time: u64 -> Option<i64>) -> Jump {
+    let last: Option<u64> = .None
+    for i in 0..count {
+        if time(i) is .Some(t) {
+            if t >= want { return .Line { index: i, first: last.is_none(), at: t } }
+            last = .Some(i)
+        }
+    }
+    match last { .Some(index) => .AfterLast { index }, .None => .NoTimes }
+}
+
+// ---- Which run ----
+
+/// "exited with code 1, 93s ago"; the reason when it says more than the code.
+pub fn ended_text(s: res.StateInfo) -> str {
+    let reason = if s.reason.is_empty() || s.reason == "Error" || s.reason == "Completed" { "" } else { " (${s.reason})" }
+    "exited with code ${s.exit_code}$reason${if s.since.is_empty() { "" } else { ", ${s.since} ago" }}"
+}
+
+/// The run a log is of, `""` when there is nothing to tell apart. `c`: unknown until the pod was read.
+pub fn run_label(c: Option<res.ContainerDetail>, previous: bool) -> str {
+    let .Some(c) = c else { return if previous { "previous run" } else { "" } }
+    let (s, last) = (c.state.clone(), c.last_state.clone())
+    let done = last.state == "terminated"
+    if previous { return if done { "previous run, ${ended_text(last)}" } else { "previous run (it has not restarted)" } }
+    let why = if s.reason.is_empty() { "" } else { ": ${s.reason}" }
+    if s.state == "waiting" { return if done { "last run, ${ended_text(last)}; waiting to restart$why" } else { "waiting to start$why" } }
+    if s.state == "terminated" { return "last run, ${ended_text(s)}" }
+    if s.state == "running" && c.restarts > 0 {
+        return "current run, started ${if s.since.is_empty() { "recently" } else { "${s.since} ago" }} after ${if c.restarts == 1 { "1 restart" } else { "${c.restarts} restarts" }}"
+    }
+    ""
+}
+
+/// Whether to offer the previous run: this one logged nothing yet, and one before it ended. `Some(true)`: it crashed.
+pub fn previous_offer(c: Option<res.ContainerDetail>, previous: bool, lines: u64) -> Option<bool> {
+    let c = c?
+    if previous || lines > 0 || c.state.state != "running" || c.last_state.state != "terminated" { return .None }
+    .Some(c.last_state.exit_code != 0)
+}
+
+// ---- The header of a saved log ----
+
+pub struct LogHeader {
+    context: str
+    ns: str
+    /// Kind and name of a workload, `""`: of the pod.
+    workload: str = ""
+    pod: str = ""
+    /// `""`: all.
+    container: str
+    previous: bool = false
+    /// 0: all of them.
+    tail: u64
+    since: u64
+    search: str = ""
+    regex: bool = false
+    case: bool = false
+    highlight: bool = false
+    exclude: str = ""
+    context_lines: u64 = 0
+    pod_filter: str = ""
+    warn_only: bool = false
+    saved: u64
+    buffered: u64
+    /// The times of the first and the last line that have one.
+    range: Option<(i64, i64)> = .None
+    now_ms: i64
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn iso(ms: i64) -> str {
+    let d = std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, 0)
+    let part = ms % 1000
+    "${d.date.year}-${two(d.date.month.to_u64())}-${two(d.date.day.to_u64())}T${two(d.time.hour.to_u64())}:${two(d.time.minute.to_u64())}:${two(d.time.second.to_u64())}.${if part < 100 { "0" } else { "" }}${if part < 10 { "0" } else { "" }}${part}Z"
+}
+
+/// What narrowed the saved lines, or "none".
+pub fn filter_summary(h: LogHeader) -> str {
+    let parts: Vec<str> = []
+    let how = " (${if h.regex { "regex" } else { "text" }}, ${if h.case { "match case" } else { "ignore case" }})"
+    if !h.search.is_empty() {
+        let around = if h.highlight || h.context_lines == 0 { "" } else { ", ${h.context_lines} ${if h.context_lines == 1 { "line" } else { "lines" }} of context" }
+        parts.push("${if h.highlight { "highlight" } else { "match" }} ${std.json.encode(h.search)}$how$around")
+    }
+    if !h.exclude.is_empty() { parts.push("exclude ${std.json.encode(h.exclude)}${if h.search.is_empty() { how } else { "" }}") }
+    if !h.pod_filter.is_empty() { parts.push("pod ${h.pod_filter}") }
+    if h.warn_only { parts.push("level warn or higher") }
+    if parts.is_empty() { "none" } else { base.join(parts, "; ") }
+}
+
+/// Lines that start with `#`, and a last one with nothing after it.
+pub fn log_header(h: LogHeader) -> str {
+    let since = if h.since == 0 { "all time" } else { since_label(h.since)[4..].clone() }
+    let rows = [
+        ("Context", h.context.clone()), ("Namespace", h.ns.clone())
+        if h.workload.is_empty() { ("Pod", h.pod.clone()) } else { ("Workload", h.workload.clone()) }
+        ("Container", "${if h.container.is_empty() { "all" } else { h.container }}${if h.previous { " (previous)" } else { "" }}")
+        ("Requested", "${if h.tail == 0 { "all lines" } else { "last ${h.tail} lines" }}, $since")
+        ("Time range", if h.range is .Some(r) { "${iso(r.0)} to ${iso(r.1)}" } else { "unknown (no timestamps on the lines)" })
+        ("Filter", filter_summary(h))
+        ("Lines", if h.saved == h.buffered { "${h.saved}" } else { "${h.saved} of ${h.buffered}" })
+        ("Saved", iso(h.now_ms))
+    ]
+    let out = "# nauvi logs\n"
+    for r in rows { out.push("# ${base.pad("${r.0}:", 11)} ${r.1}\n") }
+    out.push("#\n")
+    out
+}
