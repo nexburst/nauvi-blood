@@ -12,6 +12,7 @@ fn Fieldset.words(f: Fieldset) -> str {
         match r {
             .Setting { name, about, .. } => { out.push(name.clone()); out.push(about.clone()) }
             .Line { label, .. } | .Choice { label, .. } => out.push(label.clone())
+            .Version => out.push("nauvi ${desk.VERSION} commit $COMMIT")
             .Text { text, .. } => out.push(bits.without_backticks(text))
             .Status { text, list, .. } => { out.push(bits.without_backticks(text)); for b in list { out.push(b.label.clone()) } }
             .Buttons { list } => for b in list { out.push(b.label.clone()) }
@@ -81,7 +82,7 @@ fn draw_settings(s: State, p: Page, c: front.Ctx, mut v: ui.View<Msg>) {
                             room(mut v, "gap", 4.0)
                             v.spacer("wide", .Fill, .Fixed { pt: 0.0 })
                             for n in 0..f.rows.len() {
-                                if n > 0 { room(mut v, "g$n", f.gap) }
+                                if n > 0 { room(mut v, "g$n", gap(f.rows[n - 1], f.rows[n], f.gap)) }
                                 draw_row(mut v, t, p, f, n, w - 232.0)
                             }
                         }
@@ -105,6 +106,9 @@ fn tab(mut v: ui.View<Msg>, t: look.Theme, id: str, label: str, on: bool, here: 
         if here { v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.accent), ..ui.Style.plain() }) }) }
     }
 }
+
+/// The rows of a list lie closer to each other than what is around them.
+fn gap(a: Row, b: Row, usual: f32) -> f32 { if a is .Rule { .. } && b is .Rule { .. } { 6.0 } else if a is .Repo { .. } { if b is .Repo { .. } { 4.0 } else if b is .NewRepo { .. } { 5.0 } else { usual } } else { usual } }
 
 fn Ink.color(i: Ink, t: look.Theme) -> ui.Color { match i { .Muted => t.muted, .Text => t.text, .Red => t.red, .Amber => t.amber } }
 
@@ -201,8 +205,12 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
                 para(mut v, "t", label, look.BASE, t.text)
             }
         }
+        .Version => v.row(key, ui.Box { h: .Hug }) { mut v =>
+            v.text("name", "nauvi ${desk.VERSION} ", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            bits.code_text(mut v, "commit", "· commit `$COMMIT`", 300.0, look.BASE, t.muted, 19.0, false)
+        }
         .Text { text, ink } => bits.code_text(mut v, key, text, w, look.SM, ink.color(t), if f.gap > 8.0 { 18.0 } else { 15.0 }, false)
-        .Status { text, ink, list } => v.row(key, ui.Box { h: .Hug, min_h: 24.0, align: .Center, gap: 8.0 }) { mut v =>
+        .Status { text, ink, list } => v.row(key, ui.Box { h: .Hug, min_h: 24.0, align: .Center, gap: if list.len() > 1 { 6.0 } else { 8.0 } }) { mut v =>
             let free = w
             for b in list { free = free - v.measure_text(b.label, ui.Font.sized(look.SM, look.REGULAR)) - 32.0 }
             v.row("left", ui.Box { w: .Fill, h: .Hug }) { mut v => bits.code_text(mut v, "t", text, free, look.SM, ink.color(t), 15.0, false) }
@@ -223,7 +231,7 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
             v.text("t", text, v.style(look.ink(look.SM, look.SEMIBOLD, t.text)))
             v.describe_heading()
         }
-        .Card { name, path, note, good, error, btn } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+        .Card { name, path, note, good, error, btn } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
             v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 v.text("name", name, v.style(look.ink(look.SM, look.SEMIBOLD, t.text)))
                 v.text_box("path", path, .Fill, .Hug, v.style(look.ink(11.0, look.MONO, t.muted)))
@@ -232,7 +240,7 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
             }
             if btn is .Some(b) { draw_btn(mut v, t, "b", b, 24.0) }
         }
-        .Rule { r, active } => v.row(key, ui.Box { h: .Hug, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), opacity: if active { 1.0 } else { 0.6 }, ..ui.Style.plain() }) }) { mut v =>
+        .Rule { r, active } => v.row(key, ui.Box { h: .Hug, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(9.0, 7.0), opacity: if active { 1.0 } else { 0.6 }, ..ui.Style.plain() }) }) { mut v =>
             v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 v.row("top", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     v.text("id", r.id, v.style(look.ink(look.SM, look.MONO, t.text)))
@@ -255,7 +263,7 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
             }
             if !body.is_empty() { code_box(mut v, t, "body", body, 11.5, 17.25, t.code_bg) }
         }
-        .Code { text } => code_box(mut v, t, key, text, look.SM, 18.0, t.bg)
+        .Code { text } => code_box(mut v, t, key, text, look.SM, 14.0, t.bg)
         .Repo { name, url, asks, busy } => v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.text("name", name, v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
             let free = w - v.measure_text(name, ui.Font.sized(look.BASE, look.SEMIBOLD)) - 24.0 - 140.0
@@ -283,7 +291,7 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w:
 fn draw_ctl_flat(mut v: ui.View<Msg>, t: look.Theme, p: Page, ctl: Ctl) { if ctl is .Field { unit, .. } && !unit.is_empty() { v.row("unit", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v => draw_ctl(mut v, t, p, ctl) } } else if ctl is .Toggle { .. } { v.row("toggle", ui.Box { w: .Hug, h: .Hug }) { mut v => draw_ctl(mut v, t, p, ctl) } } else { draw_ctl(mut v, t, p, ctl) } }
 
 fn code_box(mut v: ui.View<Msg>, t: look.Theme, key: str, text: str, size: f32, line: f32, bg: ui.Color) {
-    let st = ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0), clip_children: true, ..ui.Style.plain() }
+    let st = ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(11.0, 9.0), clip_children: true, ..ui.Style.plain() }
     let ink = v.style(ui.Style { font: ui.Font { line_height: line, trim_line_height: false, ..ui.Font.sized(size, look.MONO) }, color: .Some(t.text), ..ui.Style.plain() })
     v.col(key, ui.Box { h: .Hug, style: v.style(st) }) { mut v =>
         let n: u64 = 0

@@ -21,6 +21,8 @@ pub struct State {
     panel: Option<bool> = .None
     /// The hotbar item that is dragged: where the press was, and before which it would go.
     drag: Option<Drag> = .None
+    /// Where the item moved with the keyboard is now, in words.
+    moved: str = ""
     /// How often refresh was pressed: its icon turns once each time.
     spins: u64 = 0
     /// A knot of the wake line the pointer is on.
@@ -78,6 +80,7 @@ pub enum Msg {
 
     ToHotbar { id: str }
     HotbarMove { id: str, up: bool }
+    HotbarFocus { i: u64 }
     HotbarDrag { id: str, over: Option<u64> }
     HotbarDrop
 
@@ -218,7 +221,15 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         }
 
         .ToHotbar { id } => patch(mut out, move desk.SettingsPatch { hotbar: .Some(toggle_item(c.settings.hotbar, id)) })
-        .HotbarMove { id, up } => patch(mut out, move desk.SettingsPatch { hotbar: .Some(move_by(c.settings.hotbar, hotbar_items(c), id, up)) })
+        .HotbarMove { id, up } => {
+            let shown = hotbar_items(c)
+            let i = shown.find_index({ x => x.context == id }) ?? return
+            let to = if up { if i == 0 { 0 } else { i - 1 } } else { std.num.min(i + 1, shown.len() - 1) }
+            s.moved = "${c.label(id)}: position ${to + 1} of ${shown.len()}"
+            out.focus = .Some(hotbar_id(to))
+            patch(mut out, move desk.SettingsPatch { hotbar: .Some(move_by(c.settings.hotbar, shown, id, up)) })
+        }
+        .HotbarFocus { i } => out.focus = .Some(hotbar_id(i))
         .HotbarDrag { id, over } => s.drag = if over is .Some(i) { .Some(Drag { id, over: i }) } else { .None }
         .HotbarDrop => if s.drag.clone() is .Some(d) {
             let items = hotbar_items(c)

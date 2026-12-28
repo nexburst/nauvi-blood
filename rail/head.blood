@@ -52,9 +52,50 @@ fn tip_keys(c: front.Ctx, k: front.Command) -> str { front.hint(k, front.on_mac(
 /// Other clusters this window is connected to, at most three by name.
 const CHIPS_MAX: u64 = 3
 
+/// What the header leaves out to fit its window.
+pub struct Fit { narrow: bool, chips: u64 }
+
+/// `lead`, `wide` and `tight`: how wide the left part is without the other clusters, and the tools with and without their room.
+/// The original only looks at the window: another connected cluster pushed the bell, the help and the settings out of 1280 points.
+pub fn head_fit(w: f32, lead: f32, wide: f32, tight: f32, also: f32, chips: Vec<f32>) -> Fit {
+    let n = std.num.min(chips.len(), CHIPS_MAX)
+    let taken: f32 = if n == 0 { 0.0 } else { also }
+    for i in 0..n { taken = taken + chips[i] }
+    if chips.len() > n { taken = taken + MORE_W }
+    if w > 1180.0 && lead + taken + 280.0 + wide <= w { return Fit { narrow: false, chips: n } }
+    while n > 0 && lead + taken + 120.0 + tight > w {
+        if n == chips.len() { taken = taken + MORE_W }
+        n = n - 1
+        taken = taken - chips[n]
+    }
+    Fit { narrow: true, chips: n }
+}
+
+const MORE_W: f32 = 40.0
+
+/// The other clusters this window is connected to.
+fn also_connected(s: State, c: front.Ctx) -> Vec<str> { c.contexts.filter({ x => x.name != c.cluster && s.node(x.name).state == .Connected }).map({ x => x.name.clone() }) }
+
+fn fit_in(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Fit {
+    let small = ui.Font.sized(look.SM, look.REGULAR)
+    let chips: Vec<f32> = []
+    for id in also_connected(s, c) { chips.push(6.0 + 48.0 + v.measure_text(look.cut(mut v, c.label(id), 105.0, small), small)) }
+    let also = 14.0 + v.measure_text("Also connected:", ui.Font.sized(look.XS, look.REGULAR))
+    let lead = 12.0 + 28.0 + v.measure_text("nauvi", ui.Font.sized(look.LG, look.SEMIBOLD)) + 80.0 + 34.0 + v.measure_text(c.status.text, small) + switch_w(c, mut v) + 32.0
+        + if bits.cluster_color(c, c.cluster).is_some() { 12.0 } else { 0.0 } + if c.contexts.is_empty() { 0.0 } else { 32.0 }
+        + match c.settings.context_mode(c.cluster) { .Normal => 0.0, .ReadOnly => 90.0, .Protected => 96.0 }
+    let ai = c.ai_found && !c.contexts.is_empty()
+    let total: Option<u64> = if seen_here(c) is .Some(x) { .Some(x.total) } else { .None }
+    let tools = 12.0 + 29.0 + 31.0 + 26.0 * 3.0 + if c.cluster.is_empty() { 0.0 } else { 40.0 + v.measure_text(pill_text(total), ui.Font.sized(look.SM, look.MEDIUM)) }
+        + if ai { 36.0 + v.measure_text("Ask AI", small) + if c.ai_offered() && !c.ai_list().is_empty() { 29.0 } else { 0.0 } } else { 0.0 }
+    let gaps = 24.0
+    head_fit(c.w, lead + gaps, tools + 5.0 + v.measure_text("Terminal", small) + 72.0, tools + 48.0, also, chips)
+}
+
 fn header(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
-    let narrow = c.w <= 1180.0
+    let fit = fit_in(s, c, mut v)
+    let narrow = fit.narrow
     v.stack("bar", ui.Box { h: .Fixed { pt: 40.0 }, style: v.style(ui.Style.plain().with_bg(t.bg_sunken)) }) { mut v =>
         if band(c) is .Some(k) { v.rect("band", ui.Box { h: .Fixed { pt: 3.0 }, style: v.style(ui.Style.plain().with_bg(k)) }) }
         v.col("edge", ui.Box { h: .Fill, justify: .End }) { mut v =>
@@ -66,14 +107,14 @@ fn header(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             }
         }
         v.row("line", ui.Box { h: .Fixed { pt: 39.0 }, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-            lead(s, c, mut v)
+            lead(s, c, fit.chips, mut v)
             goto(c, if narrow { 120.0 } else { 280.0 }, mut v)
             tail(s, c, narrow, mut v)
         }
     }
 }
 
-fn lead(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+fn lead(s: State, c: front.Ctx, chips: u64, mut v: ui.View<Msg>) {
     let t = c.theme
     v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
         v.canvas_static("mark", ui.Size { w: 20.0, h: 20.0 }) { mut g => mark(mut g, t) }
@@ -91,19 +132,18 @@ fn lead(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             gap(mut v, "g13", 2.0)
         }
         switcher(c, mut v)
-        let others: Vec<str> = []
-        for x in c.contexts { if x.name != c.cluster && s.node(x.name).state == .Connected { others.push(x.name.clone()) } }
+        let others = also_connected(s, c)
         if !others.is_empty() {
             gap(mut v, "g14", 12.0)
             v.text("also", "Also connected:", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
             look.tip(mut v, "Other clusters this window is still connected to")
-            for i in 0..std.num.min(others.len(), CHIPS_MAX) {
+            for i in 0..chips {
                 gap(mut v, "chip$i", if i == 0 { 2.0 } else { 6.0 })
                 chip(c, others[i], i, mut v)
             }
-            if others.len() > CHIPS_MAX {
+            if others.len() > chips {
                 let rest: Vec<str> = []
-                for i in CHIPS_MAX..others.len() { rest.push(c.label(others[i])) }
+                for i in chips..others.len() { rest.push(c.label(others[i])) }
                 gap(mut v, "g16", 6.0)
                 v.row("rest", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("n", "+${rest.len()}", v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
                 look.tip(mut v, "Also connected: ${base.join(rest, ", ")}")
@@ -159,15 +199,18 @@ fn switch_menu(c: front.Ctx, x: f32, w: f32) -> Menu {
     Menu { title: "Cluster context", x, y: 38.0, items, w }
 }
 
+/// As wide as its longest name.
+fn switch_w(c: front.Ctx, mut v: ui.View<Msg>) -> f32 {
+    let widest: f32 = 0.0
+    for x in listed(c) { widest = std.num.max(widest, v.measure_text(c.label(x.name), ui.Font.sized(look.BASE, look.REGULAR))) }
+    std.f32.ceil(widest) + 40.0
+}
+
 fn switcher(c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
-    let all = listed(c)
-    let font = ui.Font.sized(look.BASE, look.REGULAR)
-    let widest: f32 = 0.0
-    for x in all { widest = std.num.max(widest, v.measure_text(c.label(x.name), font)) }
-    let w = std.f32.ceil(widest) + 40.0
+    let w = switch_w(c, mut v)
     // With nothing to choose its place stays empty.
-    if all.len() <= 1 {
+    if listed(c).len() <= 1 {
         v.rect("switch", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 29.0 } })
         return
     }

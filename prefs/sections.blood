@@ -40,6 +40,7 @@ enum Row {
     Rule { r: images.IgnoreRule, active: bool }
     Entry { key: str, client: str, place: str, text: str, name: str, body: str }
     Code { text: str }
+    Version
     Repo { name: str, url: str, asks: bool, busy: bool }
     NewRepo { can: bool, busy: bool, any: bool }
     Pair { name: str, text: str }
@@ -75,9 +76,8 @@ fn fieldsets(s: State, p: Page, c: front.Ctx) -> Vec<Fieldset> {
         .Details { text: if mac { "⌃K kills (force deletes) the focused pod, and ⇧L opens a pod's previous logs. The other k9s keys (⌃D delete, d describe, ⇧F port-forward, ⇧J owner, o node, r restart, the sorts and :) always work. ? lists them all." } else { "Ctrl+K kills (force deletes) the focused pod, and the command palette stays on Ctrl+P, and Shift+L opens a pod's previous logs. The other k9s keys (Ctrl+D delete, d describe, Shift+F port-forward, Shift+J owner, o node, r restart, the sorts and :) always work. ? lists them all." } }
     ] })
     let facts: Row = match s.facts { .Some(f) => .Code { text: f.text() }, .None => muted("Loading…") }
-    let version: Row = .Text { text: "nauvi ${desk.VERSION} · commit `$COMMIT`", ink: .Text }
     out.push(Fieldset { section: "about", title: "About", tight: true, rows: [
-        version, facts
+        .Version, facts
         .Status { text: if p.copied == "facts" { "Copied." } else { "" }, ink: .Muted, list: [
             Btn { label: "Open log folder", msg: .Want { w: .Help { item: .LogFolder } } }
             Btn { label: "Copy diagnostics", off: s.facts.is_none(), msg: page(.Copy { id: "facts", text: s.facts.clone().map({ move f => f.text() }) ?? "" }) }

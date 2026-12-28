@@ -24,7 +24,14 @@ fn hotbar(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         for i in 0..items.len() { hotbar_item(s, c, items, i, labels[i], names[i], mut v) }
     }
     look.rule(mut v, "hotbar-edge", t.border, false)
+    if !s.moved.is_empty() {
+        // Only for a screen reader: where the cluster went.
+        v.text_box("moved", s.moved, .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }, v.style(ui.Style { opacity: 0.0, ..ui.Style.plain() }))
+        v.describe_live_polite()
+    }
 }
+
+fn hotbar_id(i: u64) -> ui.Id { front.root().child("page").child("main").child("part").child("rail").child("hotbar").index(i).child("place").child("item") }
 
 fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, label: str, name: str, mut v: ui.View<Msg>) {
     let t = c.theme
@@ -53,6 +60,10 @@ fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, labe
                 } })
                 v.on_key(.Up, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: true })
                 v.on_key(.Down, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: false })
+                v.on_key(.Up, ui.Mods {}, .HotbarFocus { i: if i == 0 { 0 } else { i - 1 } })
+                v.on_key(.Down, ui.Mods {}, .HotbarFocus { i: std.num.min(i + 1, n - 1) })
+                v.on_key(.Home, ui.Mods {}, .HotbarFocus { i: 0 })
+                v.on_key(.End, ui.Mods {}, .HotbarFocus { i: n - 1 })
                 let shortcut = if i < 9 { " (${if front.on_mac() { "⌥⌘" } else { "Ctrl+Alt+" }}${i + 1})" } else { "" }
                 v.describe_click_label("$name$shortcut")
                 let is = if here { if state == .Connected { "Shown in this window" } else { c.status.text.clone() } } else if state == .Idle && s.node(id).state == .Connected { "Disconnected while idle" } else { until(s.node(id).state.text(false), ":") }
