@@ -1,0 +1,89 @@
+/// Answers that come line by line: watches and followed logs.
+namespace kube
+
+pub struct Lines {
+    priv conn: Conn
+    priv answer: Answer
+    /// What came in and was not handed out yet, from `at`; no line ending before `seen`.
+    priv buf: std.bytes.Bytes
+    priv at: u64
+    priv seen: u64
+}
+
+pub enum Line {
+    /// Without its line ending. The last one may have had none.
+    Text { bytes: Vec<u8> }
+    /// The server ended the answer.
+    End
+    /// Nothing whole came by the deadline.
+    Quiet
+}
+
+/// Sends `r` and hands over the answer to be read line by line with [[Client.next_line]]. An answer
+/// of 400 or more is an error.
+pub fn Client.open_lines(mut c: Client, r: Request) -> Lines needs { Online } fails { Error } {
+    let ask = r.clone()
+    // A packed watch could not be read event by event.
+    ask.headers.push(Header { name: "accept-encoding", value: "identity" })
+    let (conn, answer) = try { c.start(ask)? } catch { e => fail Error.Net { error: e } }
+    if answer.status < 400 { return Lines { conn, answer, buf: std.bytes.Bytes.new(), at: 0, seen: 0 } }
+    let body = std.bytes.Bytes.new()
+    let read = try { while c.piece(mut conn, mut answer, mut body)? {} }
+    conn.close()
+    if read is .Err(e) { fail Error.Net { error: service_error(.Body, e) } }
+    fail (Reply { status: answer.status, headers: answer.headers.clone(), body }).error()
+}
+
+/// The next line, waiting for it until `deadline` ([[deadline_in]]; 0: as long as this client is
+/// patient). Nothing is lost by a deadline that passes.
+pub fn Client.next_line(mut c: Client, mut l: Lines, deadline: u64) -> Line needs { Online } fails { Error } {
+    let hard = deadline_in(c.read_timeout_ms)
+    while true {
+        if std.bytes.find_byte_opt(l.buf.view_range(l.seen, l.buf.len()), 10) is .Some(i) {
+            let end = l.seen + i
+            let cut = if end > l.at && l.buf.view_of()[end - 1] == 13 { end - 1 } else { end }
+            let bytes = std.slice.to_vec(l.buf.view_range(l.at, cut))
+            l.at = end + 1
+            l.seen = end + 1
+            return .Text { bytes }
+        }
+        // What is left moves to the front once most of the buffer was handed out.
+        if l.at > 0 && l.at * 2 >= l.buf.len() {
+            l.buf = std.bytes.Bytes.from_vec(std.slice.to_vec(l.buf.view_range(l.at, l.buf.len())))
+            l.at = 0
+        }
+        l.seen = l.buf.len()
+        let until = c.until(hard)
+        if deadline != 0 && (until == 0 || deadline < until) { until = deadline }
+        match move (try l.conn.piece(mut l.answer, mut l.buf, until)) {
+            .Ok(true) => {
+                c.heard()
+                hard = deadline_in(c.read_timeout_ms)
+            }
+            .Ok(false) => {
+                if l.at == l.buf.len() { return .End }
+                let bytes = std.slice.to_vec(l.buf.view_range(l.at, l.buf.len()))
+                l.at = l.buf.len()
+                l.seen = l.at
+                return .Text { bytes }
+            }
+            .Err(.Timeout { .. }) => {
+                if deadline != 0 && std.sys.Clock.now() >= deadline { return .Quiet }
+                if (try c.overdue(hard)) is .Err(e) { fail Error.Net { error: service_error(.Body, e) } }
+            }
+            .Err(e) => fail Error.Net { error: service_error(.Body, e) }
+        }
+    }
+    .End
+}
+
+/// True when `e` only means that the stream was cut or went quiet for too long: a watch that ended
+/// this way goes on with a new request.
+pub fn stream_over(e: Error) -> bool {
+    e is .Net { error: .Service { phase: .Body, detail, timed_out } } && (timed_out || detail.starts_with("end of file") || detail.starts_with("unexpected EOF"))
+}
+
+pub fn Lines.close(move l: Lines) needs { std.sys.Net, std.sys.Poll } {
+    let Lines { conn, .. } = l
+    conn.close()
+}

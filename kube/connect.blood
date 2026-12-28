@@ -1,0 +1,194 @@
+/// Building a client for a kubeconfig context and checking that it can log in: the first request
+/// (`/version`) is made here, so a missing plugin, rejected credentials or a certificate problem
+/// fail with a message that names the context.
+namespace kube
+
+/// How to connect. The defaults are a program at a terminal without settings of its own.
+pub struct ConnectOptions {
+    /// The kubeconfig file; `None` for `KUBECONFIG`, `~/.kube/config`, then the in-cluster config.
+    kubeconfig: Option<str> = .None
+    /// The context; `None` for the kubeconfig's current one.
+    context: Option<str> = .None
+    /// Whether a login plugin may prompt (it then gets our stdin and stderr).
+    interactive: bool = false
+    /// The proxy set for this cluster.
+    proxy: Option<ClusterProxy> = .None
+}
+
+/// A client for what `o` describes. `logins` is the program's credential cache; the client takes a
+/// handle of its own.
+pub fn connect(o: ConnectOptions, logins: Logins) -> Client needs { Online } fails { Error } {
+    if o.kubeconfig is .Some(path) {
+        let kc = try { Kubeconfig.read(path)? } catch { e => fail said(kubeconfig_error_text(e, .Some(path.clone()))) }
+        return connect_kubeconfig(kc, o, logins)?
+    }
+    match move (try Kubeconfig.read_default()) {
+        .Ok(kc) => connect_kubeconfig(kc, o, logins)?
+        .Err(e) => {
+            // No kubeconfig inside a pod: in-cluster config. A named context needs a kubeconfig.
+            if o.context.is_some() || !in_cluster() {
+                fail said(kubeconfig_read_message(e, std.sys.Env.var("KUBECONFIG"), std.sys.Env.var("HOME")))
+            }
+            let target = try { in_cluster_target()? } catch { bad => fail said("Cannot use the in-cluster config: $bad") }
+            let route = apply_proxy(mut target, o.proxy)
+            connect_target(target, route, o, logins)?
+        }
+    }
+}
+
+/// [[connect]] with a kubeconfig the caller loaded.
+pub fn connect_kubeconfig(kc: Kubeconfig, o: ConnectOptions, logins: Logins) -> Client needs { Online } fails { Error } {
+    let target = try { kc.target(o.context)? } catch { e => fail said(redact_credentials("$e")) }
+    let route = apply_proxy(mut target, o.proxy)
+    try {
+        // A bad HTTPS_PROXY is an error of the original too, though it is never used.
+        let env = std.sys.Env.var("HTTPS_PROXY") ?? std.sys.Env.var("https_proxy") ?? ""
+        if target.endpoint.proxy_url.is_empty() && !env.is_empty() {
+            if (try Uri.parse(env)) is .Err(e) { fail config_bad("failed to parse proxy url: $e") }
+        }
+        if route is .Kubeconfig { no_proxy_apply(mut target)? }
+    } catch { e => fail said(redact_credentials("$e")) }
+    connect_target(target, route, o, logins)?
+}
+
+/// Whether we run in a pod (the variable every pod gets).
+priv fn in_cluster() -> bool needs { std.sys.Env } { std.sys.Env.var("KUBERNETES_SERVICE_HOST").is_some() }
+
+priv const SERVICE_ACCOUNT: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+/// What a pod's service account connects to.
+priv fn in_cluster_target() -> Target needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let missing = config_bad("failed to read an incluster environment variable: environment variable not found")
+    let host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? fail missing
+    let port_text = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? fail missing
+    let port = std.num.parse_u16(port_text) ?? fail config_bad("failed to parse cluster port: invalid digit found in string")
+    let ns = try { std.sys.Fs.read("$SERVICE_ACCOUNT/namespace")? } catch { e => fail config_bad("failed to read the default namespace: ${io_text(e)}") }
+    let ca = try { std.sys.Fs.read("$SERVICE_ACCOUNT/ca.crt")? } catch { e => fail config_bad("failed to read a certificate bundle: ${io_text(e)}") }
+    let name = if host.contains(":") { "[$host]" } else { host.clone() }
+    Target {
+        context: "in-cluster", server: "https://$name${if port == 443 { "" } else { ":$port" }}/", ns: std.text.from_utf8_lossy(ns.view_of()).trim(),
+        endpoint: Endpoint { host: host.clone(), port, secure: true, server_name: host, ca_pem: ca, own_ca: true, cert_pem: [], key_pem: [] },
+        prefix: "", login: .TokenFile { path: "$SERVICE_ACCOUNT/token" }, impersonate: [],
+    }
+}
+
+/// A client for `target`, reached by `route`, after its first request.
+priv fn connect_target(to: Target, route: ProxyRoute, o: ConnectOptions, logins: Logins) -> Client needs { Online } fails { Error } {
+    let target = to.clone()
+    // A failure names the proxy it went through, without its credentials (nor any other URL's).
+    let via = match route {
+        .Setting { url } => " (through the proxy $url set for this cluster)"
+        .Kubeconfig => " (through the kubeconfig's proxy-url)"
+        .Direct | .LocalDirect => ""
+    }
+    // An https:// proxy's certificate: the setting's CA file counts when the setting's proxy is used.
+    if route is .Setting { .. } {
+        if o.proxy is .Some(s) { target.endpoint.proxy_trust = try { s.trust()? } catch { e => fail connect_failed(e.message(), via) } }
+    }
+    let about = AuthTarget { context: target.context.clone(), server: target.server.clone() }
+    if target.login is .Exec { exec } {
+        about.exec_command = exec.command.clone()
+        for v in exec.env { if v.name == "PATH" && about.exec_path.is_none() { about.exec_path = .Some(v.value.clone()) } }
+        let mine = exec.clone()
+        try { prepare_exec(mut mine, o.interactive, about)? } catch { e => fail said(redact_credentials(e.message())) }
+        target.login = .Exec { exec: mine }
+    }
+    let client = Client.sharing(target, logins.share())
+    if (try client.ask_json(version_request())) is .Err(e) {
+        // Rejected: the next attempt asks the plugin again.
+        if e.code() == 401 { client.forget_login() }
+        client.close()
+        let message = with_connect_timeout(describe_client_error(e, about), e, target.endpoint.connect_timeout_ms)
+        fail connect_failed(message, via)
+    }
+    client
+}
+
+priv fn connect_failed(message: str, via: str) -> Error {
+    let hint = if !via.is_empty() && message.contains("proxy authorization required") {
+        ". The proxy wants a user name and password, or rejected the ones in its URL."
+    } else { "" }
+    said(redact_credentials("$message$via$hint"))
+}
+
+/// `message` with " (timed out after 30 s)" when `e` is the connect timeout running out: the error
+/// itself says neither that the server never answered nor after how long.
+fn with_connect_timeout(message: str, e: Error, timeout_ms: u64) -> str {
+    match e {
+        .Net { error: .Service { phase: .Connect, timed_out: true, .. } } if timeout_ms > 0 => {
+            // Rounded half to even, as the original's formatter does.
+            let tenths = std.text.fmt_f64_fixed_ties_even(timeout_ms.to_f64() / 1000.0, 1)
+            "$message (timed out after ${if timeout_ms % 1000 == 0 { "${timeout_ms / 1000}" } else { tenths }} s)"
+        }
+        _ => message.clone()
+    }
+}
+
+/// The message for a default kubeconfig that could not be loaded: where we looked when there is
+/// none (it starts with [[NO_KUBECONFIG]]), otherwise what is wrong with it.
+pub fn kubeconfig_read_message(e: ConfigError, env: Option<str>, home: Option<str>) -> str needs { std.sys.Fs } {
+    let looked: Vec<str> = []
+    if env is .Some(v) { for p in std.path.split_paths(v) { if !p.is_empty() { looked.push(p.clone()) } } }
+    let how = "from KUBECONFIG"
+    if looked.is_empty() {
+        how = if env.is_some() { "KUBECONFIG is empty" } else { "KUBECONFIG is not set" }
+        if home is .Some(h) { if !h.is_empty() { looked.push(std.path.join(h, ".kube/config")) } }
+    }
+    for p in looked {
+        if (try std.sys.Fs.stat(p)) is .Ok(_) { return "${kubeconfig_error_text(e, .None)}." }
+    }
+    "$NO_KUBECONFIG (looked at ${if looked.is_empty() { "no home directory" } else { std.text.join(looked, ", ") }}; $how)."
+}
+
+priv fn version_request() -> Request { Request { path: "/version", headers: [Header { name: "accept", value: "application/json" }] } }
+
+/// The API server's release as it reports it (`v1.31.2`, `v1.31.2+k3s1`), waiting at most `wait_ms`.
+/// Text that does not look like a version is refused, so a server cannot put anything else on screen.
+pub fn server_version(c: Client, wait_ms: u64) -> str needs { Online } fails { Error } {
+    let mine = c.twin()
+    mine.read_timeout_ms = wait_ms
+    mine.target.endpoint.connect_timeout_ms = std.num.min(wait_ms, mine.target.endpoint.connect_timeout_ms)
+    let answer = try mine.ask_json(version_request())
+    mine.close()
+    match answer {
+        .Ok(j) => shown_version(j.text(j.root(), ["gitVersion"]))?
+        .Err(.Net { error: .Service { timed_out: true, .. } }) => fail said("the API server did not say its version in time")
+        .Err(e) => fail said("cannot read the API server's version: ${e.message()}")
+    }
+}
+
+/// `git_version` if it looks like a release.
+fn shown_version(git_version: str) -> str fails { Error } {
+    let v = git_version.trim()
+    let ok = v.len() > 1 && v.len() <= 40 && v.starts_with("v") && std.text.is_ascii_digit(v.byte(1))
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '+' || b == '-' || b == '_') { ok = false }
+    }
+    if ok { return v }
+    let shown = ""
+    let n: u64 = 0
+    for c in v.chars() {
+        if n < 64 { shown.push_scalar(c) }
+        n = n + 1
+    }
+    fail said("Not a Kubernetes version: ${debug_text(shown)}.")
+}
+
+/// `s` in quotes with what cannot be seen written as an escape.
+fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            0 => out.push("\\0")
+            _ => if c < 32 || base.is_hidden(c) { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else { out.push_scalar(c) }
+        }
+    }
+    out.push("\"")
+    out
+}

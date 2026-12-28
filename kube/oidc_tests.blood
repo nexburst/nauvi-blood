@@ -1,0 +1,46 @@
+namespace kube
+
+const JWT_HEAD: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9"
+const JWT_2123: str = "eyJpc3MiOiJPbmxpbmUgSldUIEJ1aWxkZXIiLCJpYXQiOjE2ODc5NjU0NTIsImV4cCI6NDg0MzYzOTA5MiwiYXVkIjoid3d3LmV4YW1wbGUuY29tIiwic3ViIjoianJvY2tldEBleGFtcGxlLmNvbSIsIkVtYWlsIjoiYmVlQGV4YW1wbGUuY29tIn0"
+const JWT_2023: str = "eyJpc3MiOiJPbmxpbmUgSldUIEJ1aWxkZXIiLCJpYXQiOjE2ODc5NjU0NTIsImV4cCI6MTY4Nzk2NTU5MywiYXVkIjoid3d3LmV4YW1wbGUuY29tIiwic3ViIjoianJvY2tldEBleGFtcGxlLmNvbSIsIkVtYWlsIjoiYmVlQGV4YW1wbGUuY29tIn0"
+
+fn expiry_text(token: str) -> str { match try jwt_expiry(token) { .Ok(n) => "$n", .Err(e) => "$e" } }
+
+test "oidc: when an ID token expires" {
+    std.test.assert_eq("2123", expiry_text("$JWT_HEAD.$JWT_2123.x"), "4843639092")
+    std.test.assert_eq("2023", expiry_text("$JWT_HEAD.$JWT_2023.x"), "1687965593")
+    std.test.assert_eq("malformed", expiry_text(JWT_HEAD), "failed OIDC: invalid ID token: not a valid JWT token")
+    assert expiry_text("$JWT_HEAD.?$JWT_2123.x").starts_with("failed OIDC: invalid ID token: failed to decode base64: ")
+    let claims = std.enc.base64_str(b"{\"sub\":\"x\"}", .UrlNoPad)
+    std.test.assert_eq("no expiry", expiry_text("$JWT_HEAD.$claims.x"), "failed OIDC: invalid ID token: failed to unmarshal JSON: missing field `exp` at line 1 column 11")
+}
+
+fn oidc_config(issuer: str, token: str, full: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id-token", .Str { value: token.clone() })
+    if full { for f in [("idp-issuer-url", issuer.clone()), ("refresh-token", "r 1"), ("client-id", "me"), ("client-secret", "s&t")] { o.push(f.0, .Str { value: f.1.clone() }) } }
+    o.finish()
+}
+
+test "oidc: an expired token without what refreshing takes" { provide { std.sys.Host } {
+    let o = Oidc.from_config(oidc_config("", "$JWT_HEAD.$JWT_2123.x", false))?
+    std.test.assert_eq("valid", o.token()?, "$JWT_HEAD.$JWT_2123.x")
+    let old = Oidc.from_config(oidc_config("", "$JWT_HEAD.$JWT_2023.x", false))?
+    std.test.assert_eq("expired", net_text(try old.token()), "failed OIDC: ID token expired and refreshing is not possible: missing field idp-issuer-url")
+    assert (try Oidc.from_config(std.json.object().finish())) is .Err(_)
+} }
+
+test "oidc: refreshing needs https, and tries the client's secret in the header, then in the form" { provide { std.sys.Host } {
+    let o = Oidc.from_config(oidc_config("http://127.0.0.1:1", "$JWT_HEAD.$JWT_2023.x", true))?
+    std.test.assert_eq("http", net_text(try o.token()), "failed OIDC: ID token expired and refreshing failed: hyper-util error: client error (Connect): invalid URL, scheme is not https")
+    let header = o.ask(1)
+    let form = o.ask(2)
+    std.test.assert_eq("header", header.headers.any({ h => h.name == "authorization" && h.value == "Basic ${std.enc.base64_str(b"me:s&t", .Standard)}" }), true)
+    std.test.assert_eq("body", std.text.from_utf8_lossy(header.body.view_of()), "grant_type=refresh_token&refresh_token=r+1")
+    std.test.assert_eq("form", form.headers.any({ h => h.name == "authorization" }), false)
+    std.test.assert_eq("form body", std.text.from_utf8_lossy(form.body.view_of()), "grant_type=refresh_token&refresh_token=r+1&client_id=me&client_secret=s%26t")
+} }
+
+test "oidc: a form is encoded as browsers do" {
+    std.test.assert_eq("form", form_text([("a", "x y&z"), ("b", "é*-._~")]), "a=x+y%26z&b=%C3%A9*-._%7E")
+}

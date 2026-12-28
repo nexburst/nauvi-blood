@@ -1,0 +1,253 @@
+/// A WebSocket client (RFC 6455) on a [[Conn]], for exec, attach and port-forward. One task drives
+/// it: queue what goes out, take what came in, wait on the connection in between.
+namespace kube
+
+pub struct Socket {
+    priv conn: Conn
+    /// The subprotocol the server chose.
+    protocol: str
+    /// Frames on their way out, from `sent`.
+    priv out: std.bytes.Bytes
+    priv sent: u64
+    /// The fragments of a message that is not whole yet, and its opcode (0: none).
+    priv part: std.bytes.Bytes
+    priv part_op: u8
+    /// A close frame came: nothing follows it.
+    priv over: bool
+    /// We sent a close frame.
+    priv ended: bool
+}
+
+pub enum Message {
+    Binary { bytes: Vec<u8> }
+    Text { bytes: Vec<u8> }
+    /// The server closed the socket; `code` is 1005 when it gave none.
+    Closed { code: u16, reason: str }
+}
+
+/// Exec and attach: v5 can close a single channel.
+pub const CHANNEL_PROTOCOLS: [str; 2] = ["v5.channel.k8s.io", "v4.channel.k8s.io"]
+
+priv const MAX_FRAME: u64 = 16 << 20
+priv const MAX_MESSAGE: u64 = 64 << 20
+
+priv fn upgrade_error(why: str) -> Error { said("failed to upgrade to a WebSocket connection: $why") }
+
+/// `200 OK`, for the few codes a server may answer an upgrade with.
+priv fn status_line(code: u16) -> str {
+    let name = match code {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 301 => "Moved Permanently", 302 => "Found",
+        303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect", _ => "<unknown status code>",
+    }
+    "$code $name"
+}
+
+/// The `Sec-WebSocket-Accept` that answers `key`.
+fn accept_key(key: str) -> str {
+    let all = std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    std.enc.base64_str(std.crypto.sha1(all.view_of()), .Standard)
+}
+
+/// Opens a WebSocket at `path` and offers `protocols`, best first. An answer of 400 or more is the
+/// API server's error.
+pub fn Client.open_socket(mut c: Client, path: str, protocols: [str]) -> Socket needs { Online } fails { Error } {
+    let random = try { std.sys.Random.bytes(16)? } catch { _ => fail said("no secure random numbers") }
+    let key = std.enc.base64_str(random.view_of(), .Standard)
+    let r = Request { path: path.clone(), headers: [
+        Header { name: "connection", value: "Upgrade" }
+        Header { name: "upgrade", value: "websocket" }
+        Header { name: "sec-websocket-version", value: "13" }
+        Header { name: "sec-websocket-key", value: key.clone() }
+        Header { name: "sec-websocket-protocol", value: std.text.join(protocols.to_vec(), ", ") }
+    ] }
+    let (conn, answer) = try { c.start(r)? } catch { e => fail Error.Net { error: e } }
+    if answer.status >= 400 {
+        let body = std.bytes.Bytes.new()
+        let read = try { while c.piece(mut conn, mut answer, mut body)? {} }
+        conn.close()
+        if read is .Err(e) { fail Error.Net { error: service_error(.Body, e) } }
+        fail (Reply { status: answer.status, headers: answer.headers.clone(), body }).error()
+    }
+    let protocol = answer.header("sec-websocket-protocol") ?? ""
+    let why = if answer.status != 101 { "failed to switch protocol: ${status_line(answer.status)}" }
+        else if !(answer.header("upgrade") ?? "").eq_ignore_ascii_case("websocket") { "upgrade header was not set to websocket" }
+        else if !(answer.header("connection") ?? "").eq_ignore_ascii_case("upgrade") { "connection header was not set to Upgrade" }
+        else if (answer.header("sec-websocket-accept") ?? "") != accept_key(key) { "Sec-WebSocket-Accept key mismatched" }
+        else if !protocols.any({ p => p == protocol }) { "Sec-WebSocket-Protocol mismatched" }
+        else { "" }
+    if !why.is_empty() {
+        conn.close()
+        fail upgrade_error(why)
+    }
+    Socket { conn, protocol, out: std.bytes.Bytes.new(), sent: 0, part: std.bytes.Bytes.new(), part_op: 0, over: false, ended: false }
+}
+
+/// Queues one masked frame.
+priv fn Socket.frame(mut s: Socket, op: u8, a: [u8], b: [u8]) needs { std.sys.Random } fails { NetError } {
+    if s.sent == s.out.len() {
+        s.out.clear()
+        s.sent = 0
+    }
+    let n = a.len() + b.len()
+    s.out.push_byte(0x80 | op)
+    if n < 126 { s.out.push_byte(0x80 | n.to_u8()) } else if n < 65536 {
+        s.out.push_byte(0x80 | 126)
+        s.out.push_u16_be(n.to_u16())
+    } else {
+        s.out.push_byte(0x80 | 127)
+        s.out.push_u64_be(n)
+    }
+    let mask = try { std.sys.Random.bytes(4)? } catch { _ => fail protocol("no secure random numbers") }
+    s.out.push_bytes(mask.view_of())
+    for i in 0..a.len() { s.out.push_byte(a[i] ^ mask[i % 4]) }
+    for i in 0..b.len() { s.out.push_byte(b[i] ^ mask[(a.len() + i) % 4]) }
+}
+
+/// Queues a binary message: `head` then `body`. [[Socket.flush]] sends it.
+pub fn Socket.queue(mut s: Socket, head: [u8], body: [u8]) needs { std.sys.Random } fails { NetError } {
+    if s.ended { fail protocol("WebSocket protocol error: Sending after closing is not allowed") }
+    s.frame(2, head, body)?
+}
+
+/// Queues an empty ping, which keeps an idle connection alive.
+pub fn Socket.ping(mut s: Socket) needs { std.sys.Random } fails { NetError } { if !s.ended { s.frame(9, [], [])? } }
+
+/// Queues a close frame (code 1000, or without a code for 0). What the server still sends can be
+/// taken.
+pub fn Socket.end(mut s: Socket, code: u16) needs { std.sys.Random } fails { NetError } {
+    if s.ended { return }
+    if code == 0 { s.frame(8, [], [])? } else { s.frame(8, [(code >> 8).to_u8(), (code & 255).to_u8()], [])? }
+    s.ended = true
+}
+
+/// Sends what is queued, without waiting. True when nothing is left.
+pub fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } fails { NetError } {
+    try {
+        while s.sent < s.out.len() {
+            match s.conn.push_some(s.out.view_range(s.sent, s.out.len()))? {
+                .Some(n) => s.sent = s.sent + n
+                .None => return false
+            }
+        }
+        return s.conn.flush()?
+    } catch { e => fail socket_error(e) }
+}
+
+/// Bytes queued and not handed to the connection yet.
+pub fn Socket.queued(s: Socket) -> u64 { s.out.len() - s.sent }
+
+priv fn socket_error(e: NetError) -> NetError {
+    match e {
+        .Io { detail } => NetError.Io { detail: "IO error: $detail" }
+        .Closed => protocol("WebSocket protocol error: Connection reset without closing handshake")
+        _ => e.clone()
+    }
+}
+
+/// The next message, if one is there; does not wait. Pings are answered (the answer is queued) and
+/// pongs dropped. After [[Message.Closed]] there is nothing more.
+pub fn Socket.take(mut s: Socket) -> Option<Message> needs { std.sys.Net, std.sys.Random } fails { NetError } {
+    while !s.over {
+        if s.unwrap()? is .Some(m) { return .Some(m.clone()) }
+        if s.over { break }
+        match try s.conn.receive() {
+            .Ok(.Some(true)) => ()
+            .Ok(.Some(false)) => fail socket_error(NetError.Closed)
+            .Ok(.None) => return .None
+            .Err(e) => fail socket_error(e)
+        }
+    }
+    .Some(.Closed { code: 1005, reason: "" })
+}
+
+/// Takes whole frames out of what was received until there is a message or no whole frame.
+priv fn Socket.unwrap(mut s: Socket) -> Option<Message> needs { std.sys.Random } fails { NetError } {
+    while true {
+        let p = s.conn.pending()
+        if p.len() < 2 { return .None }
+        let last = p[0] & 0x80 != 0
+        let op = p[0] & 0x0f
+        if p[0] & 0x70 != 0 { fail protocol("WebSocket protocol error: Reserved bits are non-zero") }
+        if p[1] & 0x80 != 0 { fail protocol("WebSocket protocol error: Received a masked frame from server") }
+        let short = (p[1] & 0x7f).to_u64()
+        let wide: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+        if p.len() < 2 + wide { return .None }
+        let n = if wide == 0 { short } else { 0u64 }
+        for i in 0..wide {
+            if n > MAX_MESSAGE { break }
+            n = (n << 8) | p[2 + i].to_u64()
+        }
+        if op >= 8 {
+            if op > 10 { fail protocol("WebSocket protocol error: Unknown control frame type: $op") }
+            if !last { fail protocol("WebSocket protocol error: Fragmented control frame") }
+            if n > 125 { fail protocol("WebSocket protocol error: Control frame too big (payload must be 125 bytes or less)") }
+        } else {
+            if op > 2 { fail protocol("WebSocket protocol error: Unknown data frame type: $op") }
+            if op == 0 && s.part_op == 0 { fail protocol("WebSocket protocol error: Continue frame but nothing to continue") }
+            if op != 0 && s.part_op != 0 { fail protocol("WebSocket protocol error: While waiting for more fragments received: ${if op == 1 { "TEXT" } else { "BINARY" }}") }
+            if n > MAX_FRAME { fail protocol("Space limit exceeded: Message too long: $n > $MAX_FRAME") }
+            if s.part.len() + n > MAX_MESSAGE { fail protocol("Space limit exceeded: Message too long: ${s.part.len() + n} > $MAX_MESSAGE") }
+        }
+        let from = 2 + wide
+        if p.len() < from + n { return .None }
+        let body = std.slice.to_vec(p[from..from + n])
+        s.conn.consume(from + n)
+        match op {
+            8 => {
+                s.over = true
+                if body.len() == 1 { fail protocol("WebSocket protocol error: Invalid close sequence") }
+                let code: u16 = if body.is_empty() { 1005 } else { (body[0].to_u16() << 8) | body[1].to_u16() }
+                s.end(if code == 1005 { 0 } else { code })?
+                return .Some(.Closed { code, reason: if body.len() > 2 { std.text.from_utf8_lossy(body.view_of()[2..]) } else { "" } })
+            }
+            9 => if !s.ended { s.frame(10, body.view_of(), [])? }
+            10 => ()
+            _ => {
+                let kind = if op == 0 { s.part_op } else { op }
+                if last && s.part.is_empty() {
+                    s.part_op = 0
+                    return .Some(if kind == 1 { .Text { bytes: body } } else { .Binary { bytes: body } })
+                }
+                s.part.push_bytes(body.view_of())
+                s.part_op = kind
+                if last {
+                    let bytes = std.slice.to_vec(s.part.view_of())
+                    s.part = std.bytes.Bytes.new()
+                    s.part_op = 0
+                    return .Some(if kind == 1 { .Text { bytes } } else { .Binary { bytes } })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Sends what is queued and waits for the next message; `None` when `deadline` passed.
+pub fn Socket.next(mut s: Socket, deadline: u64) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    while true {
+        let got = s.take()?
+        let _ = try s.flush()
+        if got is .Some(m) { return .Some(m.clone()) }
+        if !s.wait(deadline)? { return .None }
+    }
+    .None
+}
+
+/// Waits until the socket, a watched descriptor or a waker has something; false when the deadline
+/// passed. Call [[Socket.take]] until it returns `None` and [[Socket.flush]] before it.
+pub fn Socket.wait(mut s: Socket, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { NetError } { s.conn.wait(deadline)? }
+
+/// See [[Conn.watch]].
+pub fn Socket.watch(mut s: Socket, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { NetError } { s.conn.watch(fd, token)? }
+
+pub fn Socket.unwatch(mut s: Socket, fd: std.os.BorrowedFd) needs { std.sys.Poll } { s.conn.unwatch(fd) }
+
+/// See [[Conn.waker]].
+pub fn Socket.waker(mut s: Socket) -> std.sys.Waker fails { NetError } { s.conn.waker()? }
+
+/// Closes the connection, whatever was still on its way.
+pub fn Socket.close(move s: Socket) needs { std.sys.Net, std.sys.Poll } {
+    let Socket { conn, .. } = s
+    conn.close()
+}

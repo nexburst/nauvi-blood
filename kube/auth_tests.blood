@@ -1,0 +1,65 @@
+namespace kube
+
+fn aws_target() -> AuthTarget { AuthTarget { context: "prod", server: "https://k.example", exec_command: .Some("aws") } }
+
+fn described(e: Error) -> str { provide { std.sys.Env.Test } {
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+    describe_client_error(e, aws_target())
+} }
+
+fn login_failure(move error: LoginError) -> Error { .Net { error: .Login { error } } }
+
+test "auth: a failed connection in plain words" {
+    let unknown = NetError.Tls { detail: "invalid peer certificate: UnknownIssuer" }
+    let cases: Vec<(Error, str)> = [
+        (login_failure(.Start { detail: "x", missing: true }),
+            "Login to `prod` failed: the `aws` command it logs in with was not found. Searched PATH: /usr/bin, /bin. Install it, or start nauvi from a terminal.")
+        (login_failure(.TimedOut { after_ms: 60_000 }),
+            "Login to `prod` failed: `aws` did not finish within 1 min, so nauvi stopped it. If it waits for a login in the browser, finish the login and try again.")
+        (login_failure(.Exited { status: "exit code 255", stderr: "Error: SSO session expired. Run aws sso login" }),
+            "Login to `prod` failed: `aws` exited with exit code 255: Error: SSO session expired. Run aws sso login")
+        (login_failure(.Exited { status: "exit code 1", stderr: "" }), "Login to `prod` failed: `aws` exited with exit code 1: it printed no error message")
+        (api_error(401, "Unauthorized"),
+            "Login to `prod` failed: the cluster rejected the credentials (expired token?). Check that `aws` still has a valid login session.")
+        (.Net { error: service_error(.Connect, unknown) },
+            "Certificate problem connecting to `prod` (https://k.example): ServiceError: client error (Connect): invalid peer certificate: UnknownIssuer. Check the cluster's certificate-authority data in the kubeconfig.")
+        (said("$PROXY_TLS_FAILED: invalid peer certificate: UnknownIssuer"),
+            "Certificate problem with the proxy of `prod`: TLS with the proxy failed: invalid peer certificate: UnknownIssuer. An https:// proxy's certificate must be trusted by the system or signed by the CA file set with the proxy; the cluster's certificate-authority and insecure-skip-tls-verify are not used for it.")
+        (said("tcp connect error: Connection refused"), "Cannot reach the cluster for `prod` (https://k.example): tcp connect error: Connection refused")
+    ]
+    for c in cases { std.test.assert_eq(c.1, described(c.0), c.1) }
+    std.test.assert_eq("no folder", timed_out_message("/opt/bin/kubelogin", "x", 6000),
+        "Login to `x` failed: `kubelogin` did not finish within 6 s, so nauvi stopped it. If it waits for a login in the browser, finish the login and try again.")
+}
+
+test "auth: stderr is cut to its end and escaped" {
+    let many = ""
+    let last: Vec<str> = []
+    for i in 1..31u64 {
+        many.push("line $i\n")
+        if i > 20 { last.push("line $i") }
+    }
+    std.test.assert_eq("lines", stderr_tail(std.bytes.of_str(many).view_of()), "…${std.text.join(last, "\n")}")
+    let long = ""
+    for _ in 0..5000 { long.push("x") }
+    long.push("é end")
+    let t = stderr_tail(std.bytes.of_str(long).view_of())
+    assert t.starts_with("…") && t.ends_with("é end") && t.len() <= STDERR_BYTES + 3
+    let shown = stderr_tail(std.bytes.of_str("\u{1b}[31mred\u{1b}[0m \u{202e}evil\rx\nok").view_of())
+    std.test.assert_eq("escaped", shown, "\\u{1b}[31mred\\u{1b}[0m \\u{202e}evil\\u{d}x\nok")
+    std.test.assert_eq("again", stderr_tail(std.bytes.of_str(shown).view_of()), shown)
+    std.test.assert_eq("empty", stderr_tail(b"  \n "), "")
+}
+
+test "auth: a plugin that needs a prompt is refused without a terminal" {
+    let e = ExecConfig { command: .Some("kubelogin"), interactive_mode: .Some(.Always) }
+    prepare_exec(mut e, true, aws_target())?
+    assert e.interactive_mode is .Some(.Always)
+    assert error_text(try prepare_exec(mut e, false, aws_target())).contains("needs an interactive login (interactiveMode: Always)")
+    let modes: Vec<Option<InteractiveMode>> = [.Some(.IfAvailable), .None]
+    for mode in modes {
+        e.interactive_mode = mode
+        prepare_exec(mut e, false, aws_target())?
+        assert e.interactive_mode is .Some(.Never)
+    }
+}

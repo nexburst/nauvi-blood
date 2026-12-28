@@ -537,13 +537,24 @@ priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, Pub
     }
     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
     let leaf_span: std.bytes.Span = certs[0]
+    // nauvi patch: `skip_verify` takes the certificate as it is. No path, name or date is checked.
+    if fl.cfg.skip_verify {
+        let taken: Cert = Cert.parse_anchor(span_bytes(msg, leaf_span))?
+        if !x509_key_in_bounds(taken.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+        fl.transcript.update(msg)
+        return (leaf_span, taken.key, taken.not_after, 1)
+    }
     let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
         try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
         catch { err => Result<Verified, CertRejected>.Err { error: err } }
     })
     let verified: Verified = match verified_res {
         .Ok(value) => value
-        .Err(error) => fail error
+        .Err(error) => {
+            // nauvi patch
+            fl.refused = std.slice.to_vec(span_bytes(msg, leaf_span))
+            fail error
+        }
     }
     if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
     fl.transcript.update(msg)
@@ -749,7 +760,7 @@ priv fn hs_flight_record(mut fl: Flight, mut wait: HsWait, rx: [u8]) -> HsFlight
         }
     } catch {
         RuleBroken { rule } => HsFlightTook.Stop { error: Error.Protocol { rule, at: hs_phase(wait) } }
-        CertRejected { fault, depth } => HsFlightTook.Stop { error: Error.Cert { fault, depth } }
+        CertRejected { fault, depth } => HsFlightTook.Stop { error: Error.Cert { fault, depth, leaf: std.mem.replace<Vec<u8>>(mut fl.refused, []) } }
     }
 }
 

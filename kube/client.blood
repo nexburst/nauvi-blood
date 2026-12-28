@@ -3,9 +3,30 @@ namespace kube
 
 pub struct Client {
     target: Target
-    /// `Bearer ..` or `Basic ..`; empty when the client certificate is the login.
-    priv authorization: str
+    /// When the client certificate of a login plugin expires (Unix nanoseconds). It is part of the
+    /// connection's setup, so build a new client then.
+    valid_until: Option<i64>
+    /// How long an answer may stay silent.
+    read_timeout_ms: u64
+    priv login: LoginState
+    priv logins: Logins
     priv idle: Option<Conn>
+    /// Ends every wait at this point in time ([[deadline_in]]); 0 for never.
+    give_up_at: u64
+    /// Watches over the waits; see [[Client.guarded]].
+    guard: Option<Guard>
+}
+
+/// How requests prove who asks.
+priv enum LoginState {
+    /// The `authorization` header, `""` for none.
+    Header { value: str }
+    File { path: str, token: str, until_ns: i64 }
+    Exec { exec: ExecConfig }
+    Oidc { oidc: Oidc }
+    Gcp { config: std.json.Value, token: str, until_ns: i64 }
+    /// The login the kubeconfig describes cannot work.
+    Bad { error: LoginError }
 }
 
 /// A whole answer.
@@ -14,27 +35,119 @@ pub struct Reply { status: u16, headers: Vec<Header>, body: std.bytes.Bytes }
 /// How long a response may stay silent (the original's READ_TIMEOUT).
 pub const READ_TIMEOUT_MS: u64 = 295_000
 
+/// A token file is read again after this long.
+priv const TOKEN_FILE_NS: i64 = 50_000_000_000
+
+/// A client for `target` with a credential cache of its own. It sends nothing yet: a login that
+/// does not work fails the first request.
 pub fn Client.new(target: Target) -> Client needs { std.sys.Fs } fails { ConfigError } {
-    let token = target.token.clone()
-    if !target.token_file.is_empty() {
-        token = try { std.sys.Fs.read_text(target.token_file)?.trim() } catch {
-            _ => fail ConfigError.Read { path: target.token_file.clone(), detail: "cannot read the token file" }
+    Client.sharing(target, Logins.new())
+}
+
+/// [[Client.new]] with the credential cache `logins`, whose handle it takes.
+pub fn Client.sharing(target: Target, move logins: Logins) -> Client needs { std.sys.Fs } {
+    let login: LoginState = match target.login {
+        .None => .Header { value: "" }
+        .Basic { user, password } => {
+            let pair = std.bytes.of_str("$user:$password")
+            .Header { value: "Basic ${std.enc.base64_str(pair.view_of(), .Standard)}" }
+        }
+        .Token { token } => .Header { value: "Bearer $token" }
+        .TokenFile { path } => try { LoginState.File { path: path.clone(), token: std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()), until_ns: 0 } } catch {
+            e => LoginState.Bad { error: .Other { detail: "failed to read token file '\"$path\"': ${io_text(e)}" } }
+        }
+        .Exec { exec } => .Exec { exec: exec.clone() }
+        .Provider { name, config } => match name {
+            "oidc" => match try Oidc.from_config(config) {
+                .Ok(oidc) => .Oidc { oidc }
+                .Err(error) => .Bad { error }
+            }
+            "gcp" => .Gcp { config: config.clone(), token: "", until_ns: 0 }
+            "azure" => .Bad { error: .Other { detail: "failed exec auth: The azure auth plugin is not supported; use https://github.com/Azure/kubelogin instead" } }
+            _ => .Bad { error: .Other { detail: "failed exec auth: Authentication with provider $name not supported" } }
         }
     }
-    let authorization = if !token.is_empty() {
-        "Bearer $token"
-    } else if !target.username.is_empty() {
-        let pair = std.bytes.of_str("${target.username}:${target.password}")
-        "Basic ${std.enc.base64_str(pair.view_of(), .Standard)}"
-    } else { "" }
-    Client { target: target.clone(), authorization, idle: .None }
+    Client { target: target.clone(), valid_until: .None, read_timeout_ms: READ_TIMEOUT_MS, login, logins, idle: .None, give_up_at: 0, guard: .None }
+}
+
+/// A second client with the same login, for another task.
+pub fn Client.twin(c: Client) -> Client { c.twin_with(.None) }
+
+fn Client.twin_with(c: Client, move guard: Option<Guard>) -> Client {
+    Client {
+        target: c.target.clone(), valid_until: c.valid_until, read_timeout_ms: c.read_timeout_ms, login: c.login.clone(),
+        logins: c.logins.share(), idle: .None, give_up_at: 0, guard,
+    }
+}
+
+/// The `authorization` header for the next request. Runs the login plugin when its credential
+/// expired.
+priv fn Client.authorization(mut c: Client) -> str needs { Online } fails { NetError } {
+    let now = std.sys.Clock.wall().ns
+    let value = match c.login {
+        .Header { value } => value.clone()
+        .Bad { error } => fail NetError.Login { error: error.clone() }
+        .File { path, token, until_ns } => {
+            if now > until_ns {
+                let fresh = std.sys.Fs.read_text(path) ?? token.clone()
+                c.login = .File { path: path.clone(), token: fresh.clone(), until_ns: now + TOKEN_FILE_NS }
+                "Bearer $fresh"
+            } else { "Bearer $token" }
+        }
+        .Exec { exec } => {
+            let asked = exec.clone()
+            let cred: ExecCredential = loop () {
+                match move (try c.logins.credential_until(asked, c.until(0))) {
+                    .Ok(cred) => break cred
+                    .Err(.Timeout { .. }) => c.overdue(0)?
+                    .Err(e) => fail e
+                }
+                continue()
+            }
+            if cred.certificate is .Some(pair) {
+                // A certificate is the login of the connection: the same one for this client's life.
+                c.target.endpoint.cert_pem = std.slice.to_vec(std.bytes.of_str(pair.0).view_of())
+                c.target.endpoint.key_pem = std.slice.to_vec(std.bytes.of_str(pair.1).view_of())
+                c.target.identity_fault = ""
+                c.valid_until = cred.expires_ns
+                c.login = .Header { value: "" }
+                ""
+            } else if cred.token is .Some(token) { "Bearer $token" } else { "" }
+        }
+        .Oidc { oidc } => {
+            let next = oidc.clone()
+            let token = next.token()?
+            c.login = .Oidc { oidc: next }
+            "Bearer $token"
+        }
+        .Gcp { config, token, until_ns } => {
+            if token.is_empty() || now + 60_000_000_000 >= until_ns {
+                let (fresh, until) = gcp_token(config)?
+                c.login = .Gcp { config: config.clone(), token: fresh.clone(), until_ns: until }
+                "Bearer $fresh"
+            } else { "Bearer $token" }
+        }
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 { fail NetError.Login { error: .Other { detail: "invalid bearer token: failed to parse header value" } } }
+    }
+    value
+}
+
+/// Forgets the login plugin's credential after the cluster rejected it: the next request runs the
+/// plugin again.
+pub fn Client.forget_login(c: Client) {
+    if c.target.login is .Exec { exec } { c.logins.forget(exec) }
 }
 
 /// The request with the login and the path prefix of the cluster.
-priv fn Client.dress(c: Client, r: Request) -> Request {
+priv fn Client.dress(mut c: Client, r: Request) -> Request needs { Online } fails { NetError } {
     let out = r.clone()
     out.path = "${c.target.prefix}${r.path}"
-    if !c.authorization.is_empty() { out.headers.push(Header { name: "authorization", value: c.authorization.clone() }) }
+    let authorization = c.authorization()?
+    if !authorization.is_empty() { out.headers.push(Header { name: "authorization", value: authorization }) }
+    for h in c.target.impersonate { out.headers.push(h.clone()) }
     out
 }
 
@@ -44,30 +157,128 @@ priv fn Client.host(c: Client) -> str {
     if (e.secure && e.port == 443) || (!e.secure && e.port == 80) { name } else { "$name:${e.port}" }
 }
 
+/// When a wait that may last until `hard` (0: for ever) has to end or be looked at.
+fn Client.until(c: Client, hard: u64) -> u64 {
+    let at = hard
+    if c.give_up_at != 0 && (at == 0 || c.give_up_at < at) { at = c.give_up_at }
+    if c.guard is .Some(g) { if at == 0 || g.next < at { at = g.next } }
+    at
+}
+
+/// A wait until [[Client.until]] brought nothing: fails when that was the end of it, else asks
+/// whether the server still answers.
+fn Client.overdue(mut c: Client, hard: u64) needs { Online } fails { NetError } {
+    let now = std.sys.Clock.now()
+    if (hard != 0 && now >= hard) || (c.give_up_at != 0 && now >= c.give_up_at) { fail NetError.Timeout { what: "waiting for the server" } }
+    if std.mem.replace<Option<Guard>>(mut c.guard, .None) is .Some(kept) {
+        let g: Guard = kept
+        let alive = try g.quiet()
+        guard_drop(std.mem.replace<Option<Guard>>(mut c.guard, .Some(g)))
+        if alive is .Err(e) { fail e }
+    }
+}
+
+/// The server sent something.
+fn Client.heard(mut c: Client) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    if std.mem.replace<Option<Guard>>(mut c.guard, .None) is .Some(kept) {
+        let g: Guard = kept
+        g.heard()
+        guard_drop(std.mem.replace<Option<Guard>>(mut c.guard, .Some(g)))
+    }
+}
+
+fn guard_drop(move g: Option<Guard>) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    match move g {
+        .Some(old) => {
+            let Guard { prober, .. } = move old
+            prober.release()
+        }
+        .None => ()
+    }
+}
+
+/// A new connection to the server.
+priv fn Client.connect(mut c: Client) -> Conn needs { Online } fails { NetError } {
+    if !c.target.identity_fault.is_empty() { fail NetError.Setup { detail: c.target.identity_fault.clone() } }
+    let hard = deadline_in(c.target.endpoint.connect_timeout_ms)
+    while true {
+        let to = c.target.endpoint.clone()
+        let until = c.until(hard)
+        let now = std.sys.Clock.now()
+        if until != 0 { to.connect_timeout_ms = if until > now { (until - now) / MS + 1 } else { 1 } }
+        match move (try Conn.open(to)) {
+            .Ok(conn) => return conn
+            .Err(.Timeout { .. }) => c.overdue(hard)?
+            .Err(e) => fail e
+        }
+    }
+    fail NetError.Closed
+}
+
+/// The head of the answer on `conn`.
+priv fn Client.answer(mut c: Client, mut conn: Conn, host: str, r: Request) -> Answer needs { Online } fails { NetError } {
+    let hard = deadline_in(c.read_timeout_ms)
+    conn.begin(host, r, hard)?
+    let a: Answer = loop () {
+        match move (try conn.answer(c.until(hard))) {
+            .Ok(a) => break a.clone()
+            .Err(.Timeout { .. }) => c.overdue(hard)?
+            .Err(e) => fail e
+        }
+        continue()
+    }
+    c.heard()
+    a
+}
+
+/// [[Conn.piece]] with this client's patience: the timeout is for a silent server, not for a long
+/// answer.
+fn Client.piece(mut c: Client, mut conn: Conn, mut a: Answer, mut out: std.bytes.Bytes) -> bool needs { Online } fails { NetError } {
+    let hard = deadline_in(c.read_timeout_ms)
+    while true {
+        match move (try conn.piece(mut a, mut out, c.until(hard))) {
+            .Ok(more) => {
+                c.heard()
+                return more
+            }
+            .Err(.Timeout { .. }) => c.overdue(hard)?
+            .Err(e) => fail e
+        }
+    }
+    false
+}
+
 /// Sends `r` and hands over the connection with the answer's body still on it: for streams and
 /// upgrades. A kept-alive connection the server closed meanwhile is replaced once.
 pub fn Client.start(mut c: Client, r: Request) -> (Conn, Answer)
     needs { Online }
     fails { NetError } {
-    let full = c.dress(r)
+    let full = c.dress(r)?
     let host = c.host()
     match std.mem.replace<Option<Conn>>(mut c.idle, .None) {
-        .Some(old) => match move (try old.request(host, full, deadline_in(READ_TIMEOUT_MS))) {
-            .Ok(a) => return (old, a)
-            .Err(e) => {
-                old.close()
-                // Only a dead kept-alive connection is worth a second try, and only when asking twice is harmless.
-                if r.method != "GET" { fail e.clone() }
+        .Some(kept) => {
+            let old: Conn = kept
+            // Nothing may be there to read: a byte is not the answer to this request.
+            let alive = (try old.receive()) is .Ok(.None)
+            if !alive { old.close() } else {
+                match move (try c.answer(mut old, host, full)) {
+                    .Ok(a) => return (old, a)
+                    .Err(e) => {
+                        old.close()
+                        // Only a dead connection is worth a second try, and only when asking twice is harmless.
+                        if r.method != "GET" || !(e is .Closed | .Io { .. }) { fail service_error(.Send, e) }
+                    }
+                }
             }
         }
         .None => ()
     }
-    let conn = Conn.open(c.target.endpoint)?
-    match move (try conn.request(host, full, deadline_in(READ_TIMEOUT_MS))) {
+    let conn = match move (try c.connect()) { .Ok(conn) => conn, .Err(e) => fail service_error(.Connect, e) }
+    match move (try c.answer(mut conn, host, full)) {
         .Ok(a) => (conn, a)
         .Err(e) => {
             conn.close()
-            fail e.clone()
+            fail service_error(.Send, e)
         }
     }
 }
@@ -77,14 +288,13 @@ pub fn Client.send(mut c: Client, r: Request) -> Reply
     needs { Online }
     fails { NetError } {
     let ask = r.clone()
-    ask.headers.push(Header { name: "accept-encoding", value: "gzip" })
+    if !c.target.plain_answers { ask.headers.push(Header { name: "accept-encoding", value: "gzip" }) }
     let (conn, answer) = c.start(ask)?
-    let body = match move (try conn.body(mut answer, deadline_in(READ_TIMEOUT_MS))) {
-        .Ok(b) => b
-        .Err(e) => {
-            conn.close()
-            fail e.clone()
-        }
+    let body = std.bytes.Bytes.new()
+    let read = try { while c.piece(mut conn, mut answer, mut body)? {} }
+    if read is .Err(e) {
+        conn.close()
+        fail service_error(.Body, e)
     }
     if answer.reusable() { c.keep(conn) } else { conn.close() }
     if (answer.header("content-encoding") ?? "") == "gzip" {
@@ -103,7 +313,9 @@ priv fn Client.keep(mut c: Client, move conn: Conn) needs { std.sys.Net, std.sys
     }
 }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
-    let Client { target: _, authorization: _, idle } = c
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Client { logins, idle, guard, .. } = c
+    logins.release()
+    guard_drop(move guard)
     match move idle { .Some(conn) => conn.close(), .None => () }
 }

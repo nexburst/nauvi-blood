@@ -45,12 +45,13 @@ pub fn Reply.error(r: Reply) -> Error {
     let j = base.Json.parse(r.body.view_of().to_vec()) ?? base.Json.empty()
     let root = j.root()
     let text = std.text.from_utf8_lossy(r.body.view_of())
-    if j.is(j.get(root, "kind"), "Status") {
+    if root != base.NONE && j.kind(root) == .Object {
+        let code = (j.int_or(root, ["code"], 0)).to_u16()
         return .Api { status: Status {
-            code: r.status, reason: j.text(root, ["reason"]), message: j.text(root, ["message"]), body: text,
+            code: if code == 0 { r.status } else { code }, reason: j.text(root, ["reason"]), message: j.text(root, ["message"]), body: text,
         } }
     }
-    .Api { status: Status { code: r.status, reason: "Failed to parse error data", message: text.trim(), body: "" } }
+    .Api { status: Status { code: r.status, reason: "Failed to parse error data", message: text, body: "" } }
 }
 
 /// Sends `r`; an answer of 400 or more is an error.
@@ -63,7 +64,8 @@ pub fn Client.ask(mut c: Client, r: Request) -> Reply needs { Online } fails { E
 /// Sends `r` and parses the answer.
 pub fn Client.ask_json(mut c: Client, r: Request) -> base.Json needs { Online } fails { Error } {
     let reply = c.ask(r)?
-    try { base.Json.parse(reply.body.into_vec())? } catch { e => fail said("the API server's answer is not JSON: $e") }
+    let body = reply.body.into_vec()
+    try { base.Json.parse(body.clone())? } catch { e => fail said("Error deserializing response: ${json_fault_of(body.view_of(), e)}") }
 }
 
 pub fn Client.get(mut c: Client, path: str) -> base.Json needs { Online } fails { Error } {

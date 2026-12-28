@@ -1,0 +1,134 @@
+/// Readable messages for the ways connecting to a cluster fails: a login plugin that is missing,
+/// exits with an error or wants an interactive login, rejected credentials, and certificate
+/// problems. The desktop app picks its status text by the start of these messages.
+namespace kube
+
+/// Start of every message about a failed login.
+pub const LOGIN_FAILED: str = "Login to `"
+/// Start of every message about a TLS / certificate failure.
+pub const CERTIFICATE_PROBLEM: str = "Certificate problem"
+/// Start of every message about a cluster that could not be reached.
+pub const UNREACHABLE: str = "Cannot reach the cluster"
+/// Start of the message for a machine with no kubeconfig at all.
+pub const NO_KUBECONFIG: str = "No kubeconfig found"
+
+/// What a message is about: the context, its API server and the plugin it logs in with.
+pub struct AuthTarget {
+    context: str = ""
+    server: str = ""
+    /// The exec plugin's `command`, if the user logs in with one.
+    exec_command: Option<str> = .None
+    /// The `PATH` the plugin's own `env` sets, if any; the command is looked up there.
+    exec_path: Option<str> = .None
+}
+
+priv fn AuthTarget.command(t: AuthTarget) -> str { t.exec_command.clone() ?? "credential plugin" }
+
+/// Makes an exec plugin fit a process that can't prompt (`interactive` is false): one that always
+/// needs a prompt is refused, any other is told it is not interactive, which also captures its
+/// stderr, where hints like `aws sso login` appear.
+pub fn prepare_exec(mut exec: ExecConfig, interactive: bool, target: AuthTarget) fails { Error } {
+    if interactive { return }
+    if exec.interactive_mode is .Some(.Always) {
+        let ctx = target.context
+        fail said("$LOGIN_FAILED$ctx` failed: `${target.command()}` needs an interactive login (interactiveMode: Always), which nauvi can't show. Log in from a terminal first, for example with `kubectl --context $ctx get namespaces`, then retry.")
+    }
+    exec.interactive_mode = .Some(.Never)
+}
+
+/// The readable message for an error from building a client or from its first request. Anything
+/// that is none of the known cases is an unreachable cluster, with the full error.
+pub fn describe_client_error(e: Error, target: AuthTarget) -> str needs { std.sys.Env } {
+    let ctx = target.context
+    match e {
+        .Net { error: .Login { error } } => return describe_login_error(error, target)
+        .Api { status } => if status.code == 401 {
+            let hint = match target.exec_command { .Some(cmd) => " Check that `$cmd` still has a valid login session.", .None => "" }
+            return "$LOGIN_FAILED$ctx` failed: the cluster rejected the credentials (expired token?).$hint"
+        }
+        _ => ()
+    }
+    let chain = e.message()
+    // The proxy's certificate, not the cluster's: checked against the system's trust store and the
+    // proxy's CA file.
+    if chain.contains(PROXY_TLS_FAILED) {
+        return "$CERTIFICATE_PROBLEM with the proxy of `$ctx`: $chain. An https:// proxy's certificate must be trusted by the system or signed by the CA file set with the proxy; the cluster's certificate-authority and insecure-skip-tls-verify are not used for it."
+    }
+    if is_tls_error(chain) {
+        return "$CERTIFICATE_PROBLEM connecting to `$ctx` (${target.server}): $chain. Check the cluster's certificate-authority data in the kubeconfig."
+    }
+    "$UNREACHABLE for `$ctx` (${target.server}): $chain"
+}
+
+/// The message for a login that failed while a client was built or on its first request.
+pub fn describe_login_error(e: LoginError, target: AuthTarget) -> str needs { std.sys.Env } {
+    let ctx = target.context
+    let cmd = target.command()
+    match e {
+        .TimedOut { after_ms } => timed_out_message(cmd, ctx, after_ms)
+        .Start { detail, missing } => if missing {
+            not_found_message(cmd, ctx, target.exec_path.clone() ?? std.sys.Env.var("PATH") ?? "")
+        } else {
+            "$LOGIN_FAILED$ctx` failed: could not run `$cmd`: $detail"
+        }
+        .Exited { status, stderr } => exec_failed_message(cmd, ctx, status, stderr)
+        .BadOutput { .. } | .NoStatus => "$LOGIN_FAILED$ctx` failed: `$cmd` returned something that is not a valid ExecCredential: $e"
+        _ => "$LOGIN_FAILED$ctx` failed: $e"
+    }
+}
+
+/// The message for an exec plugin that is not on `PATH`.
+pub fn not_found_message(cmd: str, ctx: str, path: str) -> str {
+    let searched = if path.is_empty() { "(empty)" } else { std.text.join(std.text.split(path, ":"), ", ") }
+    "$LOGIN_FAILED$ctx` failed: the `$cmd` command it logs in with was not found. Searched PATH: $searched. Install it, or start nauvi from a terminal."
+}
+
+/// The message for an exec plugin that exited with an error. `status` is [[exit_text]]'s, `stderr`
+/// [[stderr_tail]]'s.
+pub fn exec_failed_message(cmd: str, ctx: str, status: str, stderr: str) -> str {
+    "$LOGIN_FAILED$ctx` failed: ${exec_exit_text("`$cmd`", status, stderr)}"
+}
+
+/// The message for an exec plugin that was stopped. It names the program without its folder.
+pub fn timed_out_message(cmd: str, ctx: str, after_ms: u64) -> str {
+    let slash = cmd.rfind("/") ?? cmd.len()
+    let name = if slash + 1 < cmd.len() { tail_from(cmd, slash + 1) } else { cmd.clone() }
+    "$LOGIN_FAILED$ctx` failed: `$name` did not finish within ${wait_text(after_ms)}, so nauvi stopped it. If it waits for a login in the browser, finish the login and try again."
+}
+
+/// "`who` exited with exit code N: stderr". Never the command's environment or its stdout, which
+/// may be a credential.
+priv fn exec_exit_text(who: str, status: str, stderr: str) -> str {
+    "$who exited with $status: ${if stderr.is_empty() { "it printed no error message" } else { stderr }}"
+}
+
+/// How much of a plugin's stderr a message keeps: its last lines and at most this many bytes.
+priv const STDERR_LINES: u64 = 10
+priv const STDERR_BYTES: u64 = 1024
+
+/// The end of a plugin's stderr for a message: trimmed, its last lines and bytes ("…" first when
+/// cut), with control, bidi and other invisible characters written as `\u{..}`, so they can't
+/// restyle a terminal or reorder the text. Newlines are kept. Running it again changes nothing.
+pub fn stderr_tail(stderr: [u8]) -> str {
+    let lines = std.text.lines(std.text.from_utf8_lossy(stderr).trim())
+    let first: u64 = if lines.len() > STDERR_LINES { lines.len() - STDERR_LINES } else { 0 }
+    let kept = ""
+    for i in first..lines.len() {
+        if i > first { kept.push("\n") }
+        kept.push(lines[i])
+    }
+    let start: u64 = if kept.len() > STDERR_BYTES { kept.len() - STDERR_BYTES } else { 0 }
+    while !kept.is_char_boundary(start) { start = start + 1 }
+    let out = if first > 0 || start > 0 { "…" } else { "" }
+    let tail = tail_from(kept, start)
+    for c in tail.chars() {
+        if c != '\n' && base.is_hidden(c) { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn is_tls_error(chain: str) -> bool {
+    let lower = std.text.ascii_lower_str(chain)
+    for needle in ["certificate", "x509", "tls handshake", "unknownissuer"] { if lower.contains(needle) { return true } }
+    false
+}

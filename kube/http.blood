@@ -11,7 +11,7 @@ pub struct Request {
     body: Vec<u8> = []
 }
 
-priv enum Framing { Length { left: u64 }, Chunked { left: u64, started: bool }, UntilClose, Done }
+priv enum Framing { Length { left: u64 }, Chunked { left: u64, started: bool }, Trailer, UntilClose, Done }
 
 /// The head of an answer. Its body is still on the connection: read it with [[Conn.body]] or
 /// [[Conn.piece]].
@@ -39,12 +39,19 @@ fn protocol(detail: str) -> NetError { NetError.Protocol { detail: detail.clone(
 /// Sends `r` and reads the head of the answer. `host` is the Host header.
 pub fn Conn.request(mut c: Conn, host: str, r: Request, deadline: u64) -> Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    c.begin(host, r, deadline)?
+    c.answer(deadline)?
+}
+
+/// Sends `r`; [[Conn.answer]] reads what comes back.
+pub fn Conn.begin(mut c: Conn, host: str, r: Request, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let out = std.bytes.Bytes.with_capacity(512 + r.body.len())
     out.push_str("${r.method} ${r.path} HTTP/1.1\r\nhost: ${host}\r\n")
     for h in r.headers {
         // A header value from a kubeconfig or plugin must not add lines of its own.
         if h.value.contains("\r") || h.value.contains("\n") || h.name.contains("\n") {
-            fail protocol("the header ${h.name} has a line break in it")
+            fail NetError.Setup { detail: "the header ${h.name} has a line break in it" }
         }
         out.push_str("${h.name}: ${h.value}\r\n")
     }
@@ -54,7 +61,14 @@ pub fn Conn.request(mut c: Conn, host: str, r: Request, deadline: u64) -> Answer
     out.push_str("\r\n")
     out.push_bytes(r.body.view_of())
     c.send(out.view_of(), deadline)?
+}
+
+/// The head of the answer to a request that was sent. Nothing is lost when `deadline` passes: call
+/// it again to wait longer.
+pub fn Conn.answer(mut c: Conn, deadline: u64) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     while true {
+        c.whole_head(deadline)?
         let a = c.head(deadline)?
         // 1xx answers other than an upgrade come before the real one.
         if a.status >= 200 || a.status == 101 { return a }
@@ -82,11 +96,32 @@ priv fn Conn.line(mut c: Conn, deadline: u64) -> str
     fail NetError.Closed
 }
 
+/// Receives until the empty line after the headers is there.
+priv fn Conn.whole_head(mut c: Conn, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let from: u64 = 0
+    while true {
+        let p = c.pending()
+        while std.bytes.find_byte_opt(p[from..], 10) is .Some(i) {
+            let next = from + i + 1
+            if next < p.len() && p[next] == 10 { return }
+            if next + 1 < p.len() && p[next] == 13 && p[next + 1] == 10 { return }
+            // The line after this one may still be on its way.
+            if next + 1 >= p.len() { break }
+            from = next
+        }
+        // An answer in another protocol fails now, not after a wait for its headers.
+        if p.len() >= 7 && !std.text.from_utf8_lossy(p[0..7]).eq("HTTP/1.") { return }
+        if p.len() > MAX_HEAD { fail protocol("the server sent too many headers") }
+        if !c.fill(deadline)? { fail NetError.Closed }
+    }
+}
+
 priv fn Conn.head(mut c: Conn, deadline: u64) -> Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let first = c.line(deadline)?
-    if !first.starts_with("HTTP/1.") || first.len() < 12 { fail protocol("not an HTTP answer") }
-    let status = try { std.num.parse_u16(first[9..12])? } catch { _ => fail protocol("not an HTTP answer") }
+    if !first.starts_with("HTTP/1.") || first.len() < 12 { fail protocol("invalid HTTP version parsed") }
+    let status = try { std.num.parse_u16(first[9..12])? } catch { _ => fail protocol("invalid HTTP version parsed") }
     let headers: Vec<Header> = []
     let size: u64 = 0
     while true {
@@ -111,12 +146,14 @@ priv fn Conn.head(mut c: Conn, deadline: u64) -> Answer
     a
 }
 
-/// Appends the next piece of the body to `out`, waiting for it. False when the body is over.
+/// Appends the next piece of the body to `out`, waiting for it. False when the body is over. After
+/// a timeout the next call goes on where this one stopped.
 pub fn Conn.piece(mut c: Conn, mut a: Answer, mut out: std.bytes.Bytes, deadline: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     while true {
         match a.framing {
             .Done => return false
+            .Trailer => if c.line(deadline)?.is_empty() { a.framing = .Done }
             .UntilClose => {
                 if c.pending().is_empty() && !c.fill(deadline)? {
                     a.framing = .Done
@@ -137,16 +174,17 @@ pub fn Conn.piece(mut c: Conn, mut a: Answer, mut out: std.bytes.Bytes, deadline
             }
             .Chunked { left, started } => {
                 if left == 0 {
-                    if started { let _ = c.line(deadline)? }
-                    let l = c.line(deadline)?
+                    if started {
+                        let _ = c.line(deadline)?
+                        a.framing = .Chunked { left: 0, started: false }
+                    }
+                    let l = try { c.line(deadline)? } catch {
+                        NetError.Closed => fail protocol("unexpected EOF during chunk size line")
+                        e => fail e
+                    }
                     let digits: view str = l[0..l.find(";") ?? l.len()]
                     let n = try { std.num.parse_u64_radix(digits.trim(), 16)? } catch { _ => fail protocol("a bad chunk size") }
-                    if n == 0 {
-                        while !c.line(deadline)?.is_empty() {}
-                        a.framing = .Done
-                        return false
-                    }
-                    a.framing = .Chunked { left: n, started: true }
+                    a.framing = if n == 0 { .Trailer } else { .Chunked { left: n, started: true } }
                 } else {
                     if c.pending().is_empty() && !c.fill(deadline)? { fail NetError.Closed }
                     let n = std.num.min(left, c.pending().len())

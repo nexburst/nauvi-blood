@@ -1,0 +1,174 @@
+/// Requests, streams and WebSockets against a scripted server.
+namespace kube
+
+/// Runs `acts` as the server while `ask` uses a client of it: what the server read.
+@inline
+fn against(acts: Vec<Act>, ask: (mut Client) -> ()) -> Vec<str> needs { Online, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let seen: Vec<str> = []
+    scope {
+        let server = fork { play(listener, acts) }
+        let c = local_client(port)
+        ask(mut c)
+        c.close()
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    seen
+}
+
+fn body_text(r: Result<Reply, NetError>) -> str { match r { .Ok(a) => "${a.status} ${std.text.from_utf8_lossy(a.body.view_of())}", .Err(e) => "$e" } }
+
+fn get_req(path: str) -> Request { Request { path: path.clone() } }
+
+@timeout(ms: 30000)
+test "http: answers framed in every way, on one connection while it lasts" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let got: Vec<str> = []
+    let seen = against([
+        .Accept
+        .Head, .Say { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" }
+        .Head, .Say { text: "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n" }
+        .Pause { ms: 30 }, .Say { text: "4\r\ndefg\r" }, .Pause { ms: 30 }, .Say { text: "\n0\r\nTrailer: x\r\n\r\n" }
+        .Head, .Say { text: "HTTP/1.1 204 No Content\r\n\r\n" }
+        .Head, .Say { text: "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nto the end" }, .Shut
+        // The kept connection is gone: a new one.
+        .Accept, .Head, .Say { text: "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n1" }, .Shut
+        .Accept, .Head, .Say { text: "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n1" }, .Shut
+        .Accept, .Head, .Say { text: "SSH-2.0-OpenSSH_9.9\r\n" }, .Hang
+    ]) { mut c => for i in 0..7u64 { got.push(body_text(try c.send(get_req("/$i")))) } }?
+    let want: Vec<str> = [
+        "200 hello", "200 abcdefg", "204 ", "200 to the end", "200 1"
+        "ServiceError: error reading a body from connection: end of file before message length reached"
+        "ServiceError: client error (SendRequest): invalid HTTP version parsed"
+    ]
+    for i in 0..want.len() { std.test.assert_eq("answer $i", got[i], want[i]) }
+    assert seen[0].starts_with("GET /0 HTTP/1.1\r\nhost: 127.0.0.1:")
+} } }
+
+@timeout(ms: 30000)
+test "http: gzip answers are unpacked" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let packed = std.compress.gzip.compress(b"{\"a\":1}")
+    let got = ""
+    let seen = against([.Accept, .Head, .Say { text: "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: ${packed.len()}\r\n\r\n" }, .Raw { bytes: packed.clone() }]) { mut c =>
+        got = body_text(try c.send(get_req("/")))
+    }?
+    std.test.assert_eq("body", got, "200 {\"a\":1}")
+    assert seen[0].contains("accept-encoding: gzip")
+} } }
+
+@timeout(ms: 30000)
+test "http: login, impersonation and prefix go with every request" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let seen = against([.Accept, .Head, .Say { text: "HTTP/1.1 204 X\r\n\r\n" }, .Hang]) { mut c =>
+        c.target.prefix = "/k8s/c-1"
+        c.target.login = .Token { token: "s3cret" }
+        c.target.impersonate = [Header { name: "Impersonate-User", value: "jane" }]
+        let d = Client.sharing(c.target, Logins.new())
+        let _ = try d.send(get_req("/version"))
+        d.close()
+    }?
+    std.test.assert_eq("line", std.text.lines(seen[0])[0], "GET /k8s/c-1/version HTTP/1.1")
+    assert seen[0].contains("authorization: Bearer s3cret") && seen[0].contains("Impersonate-User: jane")
+} } }
+
+@timeout(ms: 30000)
+test "http: API errors keep the server's words" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let got: Vec<str> = []
+    let _ = against([
+        .Accept, .Head, answer_json(404, "{\"kind\":\"Status\",\"code\":404,\"message\":\"pods \\\"x\\\" not found\"}"), .Hang
+        .Accept, .Head, answer_json(502, "bad gateway"), .Head, ok_json("{\"a\":")
+    ]) { mut c =>
+        let two = c.twin()
+        got.push(error_text(try c.get("/x")))
+        if std.mem.replace<Option<Conn>>(mut c.idle, .None) is .Some(conn) { conn.close() }
+        got.push(error_text(try two.get("/y")))
+        got.push(error_text(try two.get("/z")))
+        two.close()
+    }?
+    std.test.assert_eq("all", std.text.join(got, "|"), "pods \"x\" not found|bad gateway|Error deserializing response: EOF while parsing a value at line 1 column 5")
+} } }
+
+@timeout(ms: 30000)
+test "http: a silent server ends the wait at the read timeout" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let got = ""
+    let _ = against([.Accept, .Head, .Hang]) { mut c =>
+        c.read_timeout_ms = 200
+        got = body_text(try c.send(get_req("/")))
+    }?
+    std.test.assert_eq("text", got, "ServiceError: client error (SendRequest): connection error: timed out")
+} } }
+
+@timeout(ms: 30000)
+test "http: a cancelled scope ends the wait" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (dead, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move dead)
+    let start = std.sys.Clock.now()
+    provide { std.sys.Env.Snapshot } { scope {
+        let t = fork {
+            let c = local_client(port)
+            let got = body_text(try c.send(get_req("/")))
+            c.close()
+            got
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+        std.tasks.scope_token().cancel()
+        std.test.assert_eq("text", std.tasks.Task.join_ok(move t), "cancelled")
+    } }
+    assert elapsed_ms(start) < 5000
+} }
+
+fn line_text(r: Result<Line, Error>) -> str {
+    match r {
+        .Ok(.Text { bytes }) => std.text.from_utf8_lossy(bytes.view_of())
+        .Ok(.End) => "<end>"
+        .Ok(.Quiet) => "<quiet>"
+        .Err(e) => e.message()
+    }
+}
+
+@timeout(ms: 30000)
+test "lines: whole lines whatever the pieces, and quiet waits lose nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let quiet: u64 = 0
+    let got: Vec<str> = []
+    let _ = against([
+        .Accept, .Head, .Say { text: "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\none\ntw\r\n" }
+        .Pause { ms: 300 }, .Say { text: "9\r\no\r\nthree\n\r\n" }, .Say { text: "4\r\nlast\r\n0\r\n\r\n" }, .Hang
+    ]) { mut c =>
+        match move (try c.open_lines(get_req("/log?follow=true"))) {
+            .Ok(l) => {
+                while got.len() < 5 {
+                    let line = line_text(try c.next_line(mut l, deadline_in(100)))
+                    if line == "<quiet>" { quiet = quiet + 1 } else { got.push(line) }
+                }
+                l.close()
+            }
+            .Err(e) => got.push(e.message())
+        }
+    }?
+    let all = std.text.join(got, "|")
+    std.test.assert_eq("lines $all", all, "one|two|three|last|<end>")
+    assert quiet > 0
+} } }
+
+@timeout(ms: 30000)
+test "lines: a cut stream is an error a watch goes on after" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let cut_off = false
+    let refused = ""
+    let _ = against([
+        .Accept, .Head, .Say { text: "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\none\n" }, .Shut
+        .Accept, .Head, answer_json(403, "{\"code\":403,\"message\":\"not allowed!\"}"), .Hang
+    ]) { mut c =>
+        if (try c.open_lines(get_req("/a"))) is .Ok(l) {
+            let l: Lines = l
+            let _ = try c.next_line(mut l, 0)
+            if (try c.next_line(mut l, 0)) is .Err(e) { cut_off = stream_over(e) }
+            l.close()
+        }
+        match move (try c.open_lines(get_req("/b"))) {
+            .Ok(l) => l.close()
+            .Err(e) => refused = e.message()
+        }
+    }?
+    assert cut_off
+    std.test.assert_eq("refused", refused, "not allowed!")
+    assert !stream_over(.Net { error: service_error(.Connect, .Closed) })
+} } }

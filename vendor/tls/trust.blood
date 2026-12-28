@@ -206,7 +206,7 @@ priv struct PemLine { priv from: u64, priv to: u64, priv next: u64 }
 priv struct PemLabel { priv from: u64, priv to: u64 }
 
 /// What broken armor fails with.
-priv fn pem_broken() -> Error { Error.Cert { fault: CertError.BadEncoding, depth: 0 } }
+priv fn pem_broken() -> Error { Error.Cert { fault: CertError.BadEncoding, depth: 0, leaf: [] } }
 
 /// The line that starts at `at`. A line ends at CR or LF (RFC 7468 §3), so CRLF reads as a line
 /// and an empty one, and an empty line is nothing to any reader here.

@@ -438,13 +438,15 @@ pub fn verify_server_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Sp
     if roots.is_denied(leaf_der) { fail CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
     let leaf: Cert = Cert.parse(leaf_der)?
     if x509_leaf_fault(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
-    let covered: bool = try { x509_covers(leaf, leaf_der, name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
-    if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
     let sent: Vec<X509Sent> = Vec.with_capacity<X509Sent>(certs.len() - 1)
     for i in 1..certs.len() { sent.push(x509_sent(src, certs[i])) }
     let path: Vec<X509Link> = [X509Link { at: certs[0], cert: leaf }]
     let search: X509Search = X509Search { signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
     if !x509_climb(roots, src, sent, when, mut path, mut search)? { fail search.worst }
+    // nauvi patch: the name is checked after the path instead of before it, as rustls does, so an
+    // unknown issuer is what a user hears about first.
+    let covered: bool = try { x509_covers(leaf, leaf_der, name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+    if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
     Verified { leaf, chain_len: path.len().to_u8() }
 }
 
@@ -494,8 +496,9 @@ priv fn x509_out_of_date(cert: Cert, when: i64) -> Option<CertError> {
 
 /// The first rule a leaf breaks, its names aside, in the order `verify_server_chain` lists them.
 priv fn x509_leaf_fault(leaf: Cert, when: i64) -> Option<CertError> {
-    if x509_leaf_policy(leaf) is .Some(fault) { return .Some(fault) }
-    x509_out_of_date(leaf, when)
+    // nauvi patch: the dates first, as rustls does.
+    if x509_out_of_date(leaf, when) is .Some(fault) { return .Some(fault) }
+    x509_leaf_policy(leaf)
 }
 
 /// Usage policy shared with static server configuration, which has no validation clock.

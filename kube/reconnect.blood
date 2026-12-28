@@ -1,0 +1,86 @@
+/// Getting a watch going again after it failed, and what to tell people meanwhile. After an error
+/// the caller waits with [[RetryBackoff]] and lists everything again.
+namespace kube
+
+/// The first wait after an error.
+pub const RETRY_MIN_MS: u64 = 800
+/// The longest wait between two attempts.
+pub const RETRY_MAX_MS: u64 = 10_000
+/// A stream that ran this long before it failed counts as having worked: the next wait is
+/// [[RETRY_MIN_MS]] again. (Not its items: a list that works followed by a watch that fails at once
+/// must not list again every second.)
+pub const STABLE_MS: u64 = 30_000
+
+/// Exponential backoff, each wait shortened by up to a fifth at random so that the watches of a
+/// window, which fail together, don't all list again in the same instant.
+pub struct RetryBackoff { priv next_ms: u64, priv seed: u64 }
+
+pub fn RetryBackoff.new() -> RetryBackoff needs { std.sys.Random } {
+    let seed: u64 = 1
+    if (try std.sys.Random.bytes(8)) is .Ok(bytes) { for b in bytes { seed = (seed << 8) | b.to_u64() } }
+    RetryBackoff { next_ms: RETRY_MIN_MS, seed: seed | 1 }
+}
+
+/// How long to wait now, in milliseconds. `ran_ms` is how long the stream that failed had run.
+pub fn RetryBackoff.next(mut b: RetryBackoff, ran_ms: u64) -> u64 {
+    if ran_ms >= STABLE_MS { b.next_ms = RETRY_MIN_MS }
+    let wait = b.next_ms
+    b.next_ms = std.num.min(wait * 2, RETRY_MAX_MS)
+    b.seed = b.seed ^ (b.seed << 13)
+    b.seed = b.seed ^ (b.seed >> 7)
+    b.seed = b.seed ^ (b.seed << 17)
+    wait - wait * (b.seed % 1000) / 5000
+}
+
+/// Sleeps `ms`; ends early, with [[NetError.Cancelled]], when the task's scope is cancelled.
+pub fn nap(ms: u64) needs { std.sys.Clock } fails { NetError } {
+    let until = std.sys.Clock.now() + ms * MS
+    while true {
+        if std.tasks.scope_cancelled() { fail NetError.Cancelled }
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 50 * MS)))
+    }
+}
+
+/// "Lost the connection to the cluster (`server`)", or without the parentheses when the server is
+/// not known.
+pub fn lost_connection(server: str) -> str {
+    let shown = display_server(server)
+    if shown.is_empty() { "Lost the connection to the cluster" } else { "Lost the connection to the cluster ($shown)" }
+}
+
+/// `url` without a trailing slash and without the user and password a kubeconfig may put in it.
+pub fn display_server(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end = end - 1 }
+    let scheme = url[0..end].find("://") ?? end
+    let from: u64 = if scheme < end { scheme + 3 } else { 0 }
+    let slash = from + (url[from..end].find("/") ?? end - from)
+    let user = url[from..slash].rfind("@") ?? end
+    let host = if user < end { from + user + 1 } else { from }
+    "${url[0..from]}${url[host..end]}"
+}
+
+/// What a watch or list that failed says while it retries, for the status banner; `server` is the
+/// cluster's URL (`""`: unknown). Every text ends with "; retrying."
+pub fn failure_text(e: Error, server: str) -> str {
+    retrying(match e {
+        .Api { .. } => "The API server answered with an error: ${e.message()}"
+        .Net { error: .Login { error } } => match error {
+            .Exited { .. } => "Could not refresh the login: $error"
+            _ => "$error"
+        }
+        .Net { error: .Lost { detail } } => detail.clone()
+        .Net { error: .Setup { detail } } => detail.clone()
+        .Net { .. } => lost_connection(server)
+        _ => e.message()
+    })
+}
+
+/// `text` followed by "; retrying."
+pub fn retrying(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '.' { end = end - 1 }
+    "${text[0..end]}; retrying."
+}

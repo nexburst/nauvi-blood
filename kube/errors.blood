@@ -1,0 +1,128 @@
+/// Plain text for errors shown to people. An API error is the server's own message; an error of a
+/// kubeconfig never quotes the file, which may hold a token.
+namespace kube
+
+priv const TYPED_PATCH_FAILED: str = "failed to create typed patch object"
+
+/// Go's `%#v` dump of the offending value in a typed-patch error.
+priv const VALUE_DUMP: str = "&value.valueUnstructured{Value:"
+
+/// The problems in a server-side apply error about a field of the wrong type (a 500), or `None`:
+/// the field paths and what was wrong, with Go's dump of the value replaced by its kind.
+pub fn typed_patch_problem(message: str) -> Option<str> {
+    let start = message.find(TYPED_PATCH_FAILED) ?? return .None
+    let rest: str = message[start + TYPED_PATCH_FAILED.len()..].trim_start()
+    // Drop the "(ns/name; /v1, Kind=ConfigMap):" that names the object.
+    if rest.starts_with("(") && (rest.find("):") ?? 0) > 0 {
+        rest = tail_from(rest, (rest.find("):") ?? 0) + 2).trim_start()
+    } else {
+        while rest.starts_with(":") { rest = tail_from(rest, 1) }
+        rest = rest.trim_start()
+    }
+    let out = ""
+    while (rest.find(VALUE_DUMP) ?? rest.len()) < rest.len() {
+        let i = rest.find(VALUE_DUMP) ?? 0
+        out.push(rest[..i])
+        let value: str = tail_from(rest, i + VALUE_DUMP.len())
+        out.push(if value.starts_with("[]") { "a list" }
+            else if value.starts_with("map[") { "a map" }
+            else if value.starts_with("\"") { "a string" }
+            else { "a value of another type" })
+        rest = tail_from(value, go_dump_len(value))
+    }
+    out.push(rest)
+    let text = out.trim()
+    if text.is_empty() { return .Some("the object does not match its schema.") }
+    .Some(if text.ends_with(".") { text } else { "$text." })
+}
+
+/// The length of the Go dump at the start of `s`, with the `}` that closes the brace before it.
+/// Braces in string literals do not count.
+priv fn go_dump_len(s: str) -> u64 {
+    let depth: u64 = 1
+    let in_str = false
+    let escaped = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if escaped {
+            escaped = false
+        } else if c == '\\' && in_str {
+            escaped = true
+        } else if c == '"' {
+            in_str = !in_str
+        } else if c == '{' && !in_str {
+            depth = depth + 1
+        } else if c == '}' && !in_str {
+            depth = depth - 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    s.len()
+}
+
+/// Text for a kubeconfig that could not be loaded; `path` is the file the user named, `None` the
+/// default ones.
+pub fn kubeconfig_error_text(e: ConfigError, path: Option<str>) -> str {
+    match e {
+        .Missing { paths } => "Cannot read the kubeconfig ${if paths.is_empty() { "" } else { paths[0].clone() }}: No such file or directory (os error 2)"
+        .Read { path: read, detail } => "Cannot read the kubeconfig $read: $detail"
+        other => match path {
+            .Some(p) => "Cannot use the kubeconfig $p: $other"
+            .None => "Cannot use the kubeconfig: $other"
+        }
+    }
+}
+
+priv const HIDDEN_VALUE: str = "(value hidden)"
+
+/// A parser's message with the values it quotes hidden (`invalid type: string "s3cret"`): in a
+/// kubeconfig that may be a password typed in the wrong place. Only the kind stays.
+pub fn hide_values(msg: str) -> str {
+    let out = ""
+    let rest: str = msg.clone()
+    while true {
+        let at = rest.len()
+        let prefix = ""
+        for p in ["invalid type: ", "invalid value: ", "unknown variant "] {
+            let i = rest.find(p) ?? rest.len()
+            if i < at {
+                at = i
+                prefix = p.clone()
+            }
+        }
+        if prefix.is_empty() { break }
+        out.push(rest[..at + prefix.len()])
+        let after: str = tail_from(rest, at + prefix.len())
+        // The kind comes before the quoted value: `string`, `floating point`, nothing for a variant.
+        let open: u64 = 0
+        while open < after.len() && (std.text.is_ascii_alpha(after.byte(open)) || after.byte(open) == ' ') { open = open + 1 }
+        if open == after.len() || (after.byte(open) != '"' && after.byte(open) != '`') {
+            rest = after
+            continue
+        }
+        out.push(after[..open])
+        out.push(HIDDEN_VALUE)
+        match quoted_len(after[open + 1..], after.byte(open)) {
+            .Some(n) => rest = tail_from(after, open + 1 + n + 1)
+            // No closing quote: hide everything after it.
+            .None => return out
+        }
+    }
+    out.push(rest)
+    out
+}
+
+/// The length of a quoted value up to its closing quote. A backquoted one is not escaped, so it
+/// ends at the backquote before ", expected", or at the last one.
+priv fn quoted_len(s: str, quote: u8) -> Option<u64> {
+    if quote == '`' {
+        let i = s.find("`, expected") ?? s.len()
+        return if i < s.len() { .Some(i) } else { (try s.rfind("`")).ok() }
+    }
+    let escaped = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { return .Some(i) }
+    }
+    .None
+}

@@ -1,0 +1,116 @@
+/// Kinds that cannot be watched (no `watch` verb, like `componentstatuses`) are listed again every
+/// so often instead. The updates are a watch's: a snapshot after the first list, then what each
+/// later list changed. The state is [[WatchState.Polling]], so the UI can say the table is not live.
+namespace kube
+
+/// Time between lists of a kind that cannot be watched.
+pub const POLL_INTERVAL_MS: u64 = 30_000
+
+/// A row of a watched table.
+pub trait Keyed {
+    /// What identifies it.
+    fn key(x: Self) -> str
+    /// True when it would look the same.
+    fn same(a: Self, b: Self) -> bool
+}
+
+/// The state of a watch.
+@derive(Eq)
+pub enum WatchState {
+    Connecting
+    Live
+    Reconnecting { error: str }
+    Forbidden { error: str }
+    Polling { interval_secs: u32 }
+}
+
+/// What a watch says.
+pub enum Update<T> {
+    /// Everything there is; replaces what was known.
+    Snapshot { items: Vec<T> }
+    Applied { item: T }
+    Deleted { item: T }
+    State { state: WatchState }
+}
+
+/// Turns the result of each list into [[Update]]s.
+struct Poller<T> {
+    interval_secs: u32
+    server: str
+    /// The rows of the last successful list; `None` before the first.
+    known: Option<Vec<T>>
+    /// The last list failed (only the first failure of a streak is reported).
+    failing: bool
+    /// `Polling` was announced since the last failure.
+    announced: bool
+    /// A 403 ended the polling.
+    done: bool
+}
+
+fn Poller.new<T: Keyed + std.Clone>(interval_ms: u64, server: str) -> Poller<T> {
+    Poller { interval_secs: std.num.clamp(interval_ms / 1000, 1, 4_294_967_295).to_u32(), server: server.clone(), known: .None, failing: false, announced: false, done: false }
+}
+
+fn Poller.step<T: Keyed + std.Clone>(mut p: Poller<T>, listed: Result<Vec<T>, Error>) -> Vec<Update<T>> {
+    let rows = match listed {
+        .Err(e) => {
+            if e.code() == 403 {
+                p.done = true
+                return [.State { state: .Forbidden { error: e.message() } }]
+            }
+            return p.lost(failure_text(e, p.server))
+        }
+        .Ok(rows) => rows
+    }
+    let out: Vec<Update<T>> = []
+    p.failing = false
+    match p.known {
+        .None => out.push(.Snapshot { items: rows.clone() })
+        .Some(before) => {
+            let now: Set<str> = []
+            for r in rows { now.insert(Keyed.key<T>(r)) }
+            let gone: Vec<(str, T)> = []
+            for b in before { if !now.contains(Keyed.key<T>(b)) { gone.push((Keyed.key<T>(b), b.clone())) } }
+            gone.sort_by_key({ g => g.0.clone() })
+            for g in gone { out.push(.Deleted { item: g.1.clone() }) }
+            for r in rows { out.push(.Applied { item: r.clone() }) }
+        }
+    }
+    p.known = .Some(rows.clone())
+    if !p.announced {
+        p.announced = true
+        out.push(.State { state: .Polling { interval_secs: p.interval_secs } })
+    }
+    out
+}
+
+/// A list failed, or the server stopped answering. Only the first failure of a streak is reported.
+fn Poller.lost<T: Keyed + std.Clone>(mut p: Poller<T>, error: str) -> Vec<Update<T>> {
+    if p.failing { return [] }
+    p.failing = true
+    p.announced = false
+    [.State { state: .Reconnecting { error: error.clone() } }]
+}
+
+/// Lists `path` now and then every `interval_ms` and hands `sink` the updates; `convert` makes the
+/// row of an item, and only the rows of the last list are kept. Give it a [[Client.guarded]] client.
+/// Ends after a 403, or with [[NetError.Cancelled]]; `server` is the cluster's URL for messages.
+pub fn Client.poll<T: Keyed + std.Clone>(mut c: Client, server: str, path: str, interval_ms: u64, convert: (base.Json, u32) -> T, sink: Update<T> -> ())
+    needs { Online } fails { NetError } {
+    sink(.State { state: .Connecting })
+    let p: Poller<T> = Poller.new(interval_ms, server)
+    while !p.done {
+        let listed: Result<Vec<T>, Error> = match move (try c.get(path)) {
+            .Ok(j) => {
+                let rows: Vec<T> = []
+                for i in j.items(j.get(j.root(), "items")) { rows.push(convert(j, i)) }
+                .Ok(rows)
+            }
+            .Err(e) => .Err(e)
+        }
+        if listed is .Err(.Net { error: .Cancelled }) { fail NetError.Cancelled }
+        for u in p.step(listed) { sink(u) }
+        // Lost: lists again, at once, when the server answers.
+        if listed is .Err(.Net { error: .Lost { .. } }) { c.recover()? } else if !p.done { nap(interval_ms)? }
+    }
+}

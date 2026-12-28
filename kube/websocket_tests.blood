@@ -1,0 +1,109 @@
+namespace kube
+
+test "websocket: the accept key of the RFC's example" {
+    std.test.assert_eq("key", accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+fn message_text(r: Result<Option<Message>, NetError>) -> str {
+    match r {
+        .Ok(.Some(.Binary { bytes })) => "b${bytes.len()}:${if bytes.len() > 40 { "" } else { std.text.from_utf8_lossy(bytes.view_of()) }}"
+        .Ok(.Some(.Text { bytes })) => "t:${std.text.from_utf8_lossy(bytes.view_of())}"
+        .Ok(.Some(.Closed { code, reason })) => "closed:$code:$reason"
+        .Ok(.None) => "quiet"
+        .Err(e) => "$e"
+    }
+}
+
+/// A scripted WebSocket server: `frames` go out after the handshake, whose key it works out itself.
+fn ws_play(listener: std.os.Fd, accept: str, acts: Vec<Act>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let conn = match move (try std.sys.Net.accept(listener)) { .Ok(c) => c, .Err(_) => return seen }
+    let rx = std.bytes.Bytes.new()
+    let _ = play_one(conn, .Head, mut rx, mut seen) ?? false
+    let key = ""
+    for l in std.text.lines(seen[0]) { if l.starts_with("sec-websocket-key: ") { key = tail_from(l, 19) } }
+    let ok = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${if accept.is_empty() { accept_key(key) } else { accept }}\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n\r\n"
+    let _ = play_one(conn, .Say { text: ok }, mut rx, mut seen) ?? false
+    for a in acts { let _ = play_one(conn, a, mut rx, mut seen) ?? false }
+    std.sys.Net.close_quiet(move conn)
+    seen
+}
+
+/// What a client gets from a server that plays `acts`, and what that server saw.
+@inline
+fn ws_against(accept: str, acts: Vec<Act>, ask: (mut Socket) -> ()) -> (str, Vec<str>) needs { Online, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let seen: Vec<str> = []
+    let refused = ""
+    scope {
+        let server = fork { ws_play(listener, accept, acts) }
+        let c = local_client(port)
+        match move (try c.open_socket("/exec", CHANNEL_PROTOCOLS)) {
+            .Ok(opened) => {
+                let s: Socket = opened
+                ask(mut s)
+                s.close()
+            }
+            .Err(e) => refused = e.message()
+        }
+        c.close()
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    (refused, seen)
+}
+
+@timeout(ms: 30000)
+test "websocket: messages, fragments, pings and the close" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let long: Vec<u8> = [0x82, 126, 1, 0]
+    for _ in 0..256 { long.push(7) }
+    let got: Vec<str> = []
+    let (refused, seen) = ws_against("", [
+        .Raw { bytes: [0x82, 3, 1, 'h', 'i'] }
+        // One message in two frames with a ping in between.
+        .Raw { bytes: [0x02, 2, 1, 'a', 0x89, 2, 'p', 'g', 0x80, 1, 'b'] }
+        .Raw { bytes: long }
+        .Raw { bytes: [0x81, 1, 'x', 0x8a, 0] }
+        .Raw { bytes: [0x82] }, .Pause { ms: 50 }, .Raw { bytes: [1, 9] }
+        .Frame, .Frame, .Frame
+        .Raw { bytes: [0x88, 5, 3, 0xe8, 'b', 'y', 'e'] }
+        .Frame, .Hang
+    ]) { mut s =>
+        for _ in 0..5 { got.push(message_text(try s.next(0))) }
+        let big: Vec<u8> = []
+        for _ in 0..300 { big.push(1) }
+        let _ = try s.queue([0u8], b"ls\n")
+        let _ = try s.queue([0u8], big.view_of())
+        got.push(message_text(try s.next(0)))
+        got.push(message_text(try s.next(0)))
+        let _ = try s.flush()
+    }?
+    std.test.assert_eq("refused", refused, "")
+    std.test.assert_eq("got", std.text.join(got, "|"), "b3:\u{1}hi|b3:\u{1}ab|b256:|t:x|b1:\t|closed:1000:bye|closed:1005:")
+    assert seen[0].contains("sec-websocket-protocol: v5.channel.k8s.io, v4.channel.k8s.io")
+    // The pong, both messages (masked, as a client must), then the answer to the close.
+    std.test.assert_eq("sent", std.text.join([seen[1].clone(), seen[2].clone(), seen[3].clone()], "|"), "10m pg|2m \u{0}ls\n|2m 301")
+    assert seen[4].starts_with("8m ")
+} }
+
+@timeout(ms: 30000)
+test "websocket: broken servers are refused" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([0x82, 0x81, 1, 2, 3, 4, 5], "WebSocket protocol error: Received a masked frame from server")
+        ([0xc2, 0], "WebSocket protocol error: Reserved bits are non-zero")
+        ([0x80, 0], "WebSocket protocol error: Continue frame but nothing to continue")
+        ([0x83, 0], "WebSocket protocol error: Unknown data frame type: 3")
+        ([0x89, 126, 1, 0], "WebSocket protocol error: Control frame too big (payload must be 125 bytes or less)")
+        ([0x82, 127, 0, 0, 0, 0, 1, 0, 0, 1], "Space limit exceeded: Message too long: 16777217 > 16777216")
+        ([0x82, 127, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 1], "Space limit exceeded")
+        ([0x82, 5, 1], "WebSocket protocol error: Connection reset without closing handshake")
+    ]
+    for c in cases {
+        let got = ""
+        let (refused, _) = ws_against("", [.Raw { bytes: c.0.clone() }, .Shut]) { mut s => got = message_text(try s.next(0)) }?
+        std.test.assert_eq("open", refused, "")
+        assert got.starts_with(c.1)
+    }
+    let (refused, _) = ws_against("AAAA", []) { mut s => { let _ = try s.flush() } }?
+    std.test.assert_eq("key", refused, "failed to upgrade to a WebSocket connection: Sec-WebSocket-Accept key mismatched")
+} }

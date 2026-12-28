@@ -1,0 +1,209 @@
+/// A proxy set for one cluster: an `http://`, `https://` or `socks5://` URL every connection to it
+/// goes through. A proxy URL may carry a user and password: they only ever reach the connection,
+/// and [[redact_credentials]] masks them in every message.
+namespace kube
+
+/// What replaces a URL's user and password.
+pub const CREDENTIALS_MASK: str = "[redacted]"
+
+/// A checked proxy URL. Always has a host and a port.
+@derive(Eq)
+pub struct ProxyUrl {
+    priv scheme_name: str
+    /// `user:password` as written, `""` without one.
+    priv userinfo: str
+    /// An IPv6 host keeps its brackets.
+    priv host_name: str
+    priv port_number: u16
+}
+
+priv fn proxy_authority_ok(host: str) -> bool {
+    let u = Uri.parse(host) ?? return false
+    u.scheme.is_empty() && u.path.is_empty() && u.userinfo().is_none() && u.authority == host && u.named_port().is_none()
+}
+
+/// Checks `text` (spaces around it ignored) and adds the scheme's own port if it has none. The
+/// error never repeats the user or password.
+pub fn ProxyUrl.parse(typed: str) -> ProxyUrl fails { Error } {
+    let text = typed.trim()
+    if text.is_empty() { fail said("Type a proxy URL, for example http://proxy.example:3128.") }
+    let sep = text.find("://") ?? text.len()
+    // The text is not repeated: without a scheme a password is not recognised.
+    if sep == text.len() { fail said("Start the proxy URL with http://, https:// or socks5://, for example http://proxy.example:3128.") }
+    let shown = redact_credentials(text)
+    let scheme = std.text.ascii_lower_str(cut(text, 0, sep))
+    let rest = tail_from(text, sep + 3)
+    if scheme != "http" && scheme != "https" && scheme != "socks5" {
+        fail said("A proxy URL starts with http://, https:// or socks5://, not ${redact_credentials(scheme)}://.")
+    }
+    for c in text.chars() {
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c < 160) { fail said("A proxy URL has no spaces ($shown).") }
+    }
+    let end = rest.find_byte_from(0, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()
+    let authority = cut(rest, 0, end)
+    let tail = tail_from(rest, end)
+    if !(tail.is_empty() || tail == "/") {
+        fail said("A proxy URL is only a scheme, host and port, with no path or query ($shown).")
+    }
+    let at = authority.rfind("@") ?? authority.len()
+    let has_user = at < authority.len()
+    let userinfo = if has_user { cut(authority, 0, at) } else { "" }
+    let hostport = if has_user { tail_from(authority, at + 1) } else { authority.clone() }
+    if has_user && scheme == "socks5" {
+        fail said("A user name and password are not supported for SOCKS5 proxies; use an HTTP proxy for that, or a SOCKS5 proxy without them.")
+    }
+    if has_user && userinfo.is_empty() { fail said("The proxy URL has an empty user name ($shown).") }
+    // `[v6]:port` or `host:port`, the port optional.
+    let colon = hostport.rfind(":") ?? hostport.len()
+    if tail_from(hostport, colon).contains("]") { colon = hostport.len() }
+    let host = cut(hostport, 0, colon)
+    if host.is_empty() { fail said("The proxy URL has no host ($shown).") }
+    if !proxy_authority_ok(host) { fail said("Not a valid proxy host: $shown.") }
+    let port: u16 = if scheme == "http" { 80 } else if scheme == "https" { 443 } else { 1080 }
+    if colon < hostport.len() {
+        let digits = tail_from(hostport, colon + 1)
+        if digits.is_empty() { fail said("The proxy URL has an empty port ($shown).") }
+        port = std.num.parse_u16(digits) ?? fail said("Not a valid proxy port: $shown.")
+        if port == 0 { fail said("The proxy port must not be 0 ($shown).") }
+    }
+    let url = ProxyUrl { scheme_name: scheme, userinfo, host_name: host, port_number: port }
+    if (try Uri.parse(url.secret_text())) is .Err(_) { fail said("Not a valid proxy URL: $shown.") }
+    url
+}
+
+/// The full URL, credentials included, for saving the setting. Never show or log it: use
+/// [[ProxyUrl.redacted]].
+pub fn ProxyUrl.secret_text(p: ProxyUrl) -> str {
+    let user = if p.userinfo.is_empty() { "" } else { "${p.userinfo}@" }
+    "${p.scheme_name}://$user${p.host_name}:${p.port_number}"
+}
+
+/// The URL with its user and password masked.
+pub fn ProxyUrl.redacted(p: ProxyUrl) -> str { redact_credentials(p.secret_text()) }
+
+pub fn ProxyUrl.scheme(p: ProxyUrl) -> str { p.scheme_name.clone() }
+
+/// Whether the URL has a user (and password).
+pub fn ProxyUrl.has_credentials(p: ProxyUrl) -> bool { !p.userinfo.is_empty() }
+
+impl std.Show for ProxyUrl { fn show(x: Self, mut s: str) { s.push(x.redacted()) } }
+
+/// A cluster's proxy setting.
+@derive(Eq)
+pub struct ClusterProxy {
+    url: ProxyUrl
+    /// Use the proxy for a cluster on this machine too (else such a cluster is reached directly).
+    local: bool = false
+    /// For an `https://` proxy: a PEM file of CA certificates its certificate may also be signed
+    /// by, besides the system's trust store.
+    ca_file: Option<str> = .None
+}
+
+/// The CA file's certificates, `""` when none applies.
+pub fn ClusterProxy.trust(p: ClusterProxy) -> ProxyTrust needs { std.sys.Fs } fails { Error } {
+    if p.ca_file is .Some(path) { if p.url.scheme_name == "https" { return ProxyTrust.from_ca_file(path)? } }
+    ProxyTrust.system()
+}
+
+/// How a client reaches its cluster.
+@derive(Eq)
+pub enum ProxyRoute {
+    /// Directly (an environment proxy, `HTTPS_PROXY`, is never used).
+    Direct
+    /// Through the proxy-url of the kubeconfig's cluster entry.
+    Kubeconfig
+    /// Through the cluster's proxy setting.
+    Setting { url: ProxyUrl }
+    /// Directly, though a proxy is set: the cluster is on this machine and the setting does not
+    /// ask for the proxy there.
+    LocalDirect
+}
+
+/// Whether `host` is this machine: exactly `localhost` or a loopback address. Not a name under
+/// `.localhost`, which not every resolver keeps here.
+pub fn is_local_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(bare_host(host))
+    while h.ends_with(".") { h = cut(h, 0, h.len() - 1) }
+    if h == "localhost" { return true }
+    let ip = std.sys.IpAddr.parse(h) ?? return false
+    match ip {
+        .V4(_) => h.starts_with("127.")
+        .V6(v) => {
+            let text = std.sys.IpAddr.V6(v).text()
+            text == "::1" || text.starts_with("::ffff:127.") || text.starts_with("::ffff:7f")
+        }
+    }
+}
+
+/// [[is_local_host]] of a server URL as a kubeconfig has it (false if it does not parse).
+pub fn is_local_server_url(server: str) -> bool {
+    let u = Uri.parse(server) ?? return false
+    is_local_host(u.host())
+}
+
+/// Sets the proxy of `target`: the setting's (unless the cluster is on this machine and the setting
+/// does not ask for it there), else the kubeconfig's own proxy-url, else none. Never one from the
+/// environment, which has no idea of clusters on this machine.
+pub fn apply_proxy(mut target: Target, setting: Option<ClusterProxy>) -> ProxyRoute {
+    if setting is .Some(s) {
+        if s.local || !is_local_host(target.endpoint.host) {
+            target.endpoint.proxy_url = s.url.secret_text()
+            return .Setting { url: s.url.clone() }
+        }
+    }
+    if !target.endpoint.proxy_url.is_empty() { return .Kubeconfig }
+    if setting.is_some() { .LocalDirect } else { .Direct }
+}
+
+/// `text` with the user and password of every URL in it masked
+/// (`http://user:pass@host` -> `http://[redacted]@host`).
+pub fn redact_credentials(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let start = (text.find_from("://", at) ?? break) + 3
+        out.push(text[at..start])
+        // The authority ends at a path, query, fragment, space or quote.
+        let end = text.len()
+        for ci in text.char_indices() {
+            if ci.0 < start { continue }
+            let c = ci.1
+            if c == '/' || c == '?' || c == '#' || c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' || c == ',' || c == ';' || std.text.is_whitespace(c) {
+                end = ci.0
+                break
+            }
+        }
+        let authority = cut(text, start, end)
+        let sign = authority.rfind("@") ?? authority.len()
+        if sign < authority.len() {
+            out.push(CREDENTIALS_MASK)
+            out.push(authority[sign..])
+        } else {
+            out.push(authority)
+        }
+        at = end
+    }
+    out.push(text[at..])
+    out
+}
+
+/// `%XX` escapes decoded; anything malformed is kept as it is.
+fn proxy_percent_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let pair = std.bytes.of_str(s)
+            if std.enc.hex_nibble(pair.view_of()[i + 1]) is .Some(hi) {
+                if std.enc.hex_nibble(pair.view_of()[i + 2]) is .Some(lo) {
+                    out.push(hi * 16 + lo)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out.push(s.byte(i))
+        i = i + 1
+    }
+    out
+}

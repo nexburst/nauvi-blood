@@ -1,0 +1,96 @@
+/// What an `https://` proxy's certificate is checked against: the system's trust store plus the CA
+/// file set with the proxy. Never the cluster's CA, tls-server-name or insecure-skip-tls-verify,
+/// and it never gets the client certificate: a kubeconfig could otherwise make nauvi trust a host
+/// that impersonates the proxy, which would get the proxy's password.
+namespace kube
+
+/// Start of the error of a failed TLS handshake with the proxy.
+pub const PROXY_TLS_FAILED: str = "TLS with the proxy failed"
+
+/// The largest CA file read (a bundle of a few hundred certificates).
+priv const MAX_CA_FILE: u64 = 1024 * 1024
+
+@derive(Eq)
+pub struct ProxyTrust { priv extra: Vec<Vec<u8>> }
+
+/// The system's trust store only.
+pub fn ProxyTrust.system() -> ProxyTrust { ProxyTrust { extra: [] } }
+
+/// How many certificates the CA file added.
+pub fn ProxyTrust.extra_roots(t: ProxyTrust) -> u64 { t.extra.len() }
+
+/// The system's trust store and the certificates of the PEM file at `path` (at least one).
+pub fn ProxyTrust.from_ca_file(path: str) -> ProxyTrust needs { std.sys.Fs } fails { Error } {
+    if !path.starts_with("/") { fail said("Give the full path of the proxy's CA file, not $path.") }
+    let meta = try { std.sys.Fs.stat(path)? } catch { e => fail said("Cannot read the proxy's CA file $path: ${io_text(e)}.") }
+    if meta.kind != .File { fail said("The proxy's CA file $path is not a file.") }
+    if meta.len > MAX_CA_FILE { fail said("The proxy's CA file $path is too big for a certificate file.") }
+    let pem = try { std.sys.Fs.read(path)? } catch { e => fail said("Cannot read the proxy's CA file $path: ${io_text(e)}.") }
+    try { ProxyTrust.from_pem(pem.view_of())? } catch { e => fail said("The proxy's CA file $path ${e.message()}.") }
+}
+
+fn ProxyTrust.from_pem(pem: [u8]) -> ProxyTrust fails { Error } {
+    let extra = pem_certificates(pem)?
+    if extra.is_empty() { fail said("has no PEM certificate (-----BEGIN CERTIFICATE-----)") }
+    // A certificate that cannot be a root is refused now, not at the first connection.
+    let store = tls.TrustStore.new()
+    for der in extra {
+        try { store.insert_der(der.view_of())? } catch {
+            e => fail said("has a certificate that cannot be a CA (${tls.refusal_text(e.fault, der.view_of(), "", 0)})")
+        }
+    }
+    ProxyTrust { extra }
+}
+
+/// The DER of every `CERTIFICATE` block.
+fn pem_certificates(pem: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let body: Option<str> = .None
+    for line in std.text.lines(std.text.from_utf8_lossy(pem)) {
+        let l = line.trim()
+        if l == "-----BEGIN CERTIFICATE-----" {
+            body = .Some("")
+        } else if l == "-----END CERTIFICATE-----" {
+            if body is .Some(b) {
+                let der = try { std.enc.base64_decode_vec_with(std.bytes.of_str(b).view_of(), .Standard, .Strict)? } catch {
+                    _ => fail said("is not valid PEM (base64 decode error: ${base64_fault(b)})")
+                }
+                out.push(der)
+            }
+            body = .None
+        } else if body is .Some(b) {
+            let more = b.clone()
+            more.push(l)
+            body = .Some(more)
+        }
+    }
+    if body.is_some() { fail said("is not valid PEM (section end \"-----END CERTIFICATE-----\" missing)") }
+    out
+}
+
+/// Why `text` is not base64, in the words of the original's library.
+fn base64_fault(text: str) -> str {
+    let pads: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '=' {
+            pads = pads + 1
+            if pads > 2 || i + 2 < text.len() { return "Invalid symbol 61, offset $i." }
+            continue
+        }
+        if pads > 0 || !(std.text.is_ascii_alnum(b) || b == '+' || b == '/') { return "Invalid symbol $b, offset $i." }
+    }
+    if text.len() % 4 != 0 {
+        if text.len() % 4 == 1 { return "Invalid input length: ${text.len()}" }
+        return "Invalid padding"
+    }
+    let last = text.len() - pads - 1
+    "Invalid last symbol ${text.byte(last)}, offset $last."
+}
+
+/// The store a proxy's certificate is checked against.
+fn ProxyTrust.store(t: ProxyTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { tls.Error } {
+    let store = tls.TrustStore.system()?
+    for der in t.extra { let _ = try store.insert_der(der.view_of()) }
+    store
+}

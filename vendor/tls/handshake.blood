@@ -65,6 +65,8 @@ priv struct Flight {
     priv cert_request: bool
     /// nauvi patch: whether that request takes the signature scheme of `cfg.identity`.
     priv cert_scheme_ok: bool
+    /// nauvi patch: the certificate that was refused, for the message.
+    priv refused: Vec<u8> = []
     priv ccs_sent: bool
     priv idle: u8
 }
@@ -794,9 +796,9 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes, identity } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, identity, skip_verify } = cfg
     ClientHandshakeConfig {
-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, identity,
+        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, identity, skip_verify,
     }
 }
 
@@ -807,6 +809,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         alpn: cfg.alpn.clone(),
         sig_schemes: cfg.sig_schemes.clone(),
         identity: cfg.identity.clone(),
+        skip_verify: cfg.skip_verify,
     }
 }
 

@@ -1,0 +1,80 @@
+/// The `NO_PROXY` list, which switches a kubeconfig's own proxy-url off for a server.
+namespace kube
+
+priv enum NoProxyRule {
+    Everything
+    Net { ip: std.sys.IpAddr, bits: u64 }
+    Ip { ip: std.sys.IpAddr }
+    /// `suffix`: `.example.com` and `*.example.com` match every name under it.
+    Name { name: str, suffix: bool, port: u16 }
+}
+
+priv fn no_proxy_bad(why: str) -> ConfigError { config_bad("failed to parse NO_PROXY/no_proxy env var: $why") }
+
+priv fn ip_octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip { .V4(v) => std.slice.to_vec(v.octets()), .V6(v) => std.slice.to_vec(v.octets()) }
+}
+
+priv fn no_proxy_rule(item: str) -> NoProxyRule fails { ConfigError } {
+    let slash = item.find("/") ?? item.len()
+    if slash < item.len() {
+        if (try std.sys.IpAddr.parse(cut(item, 0, slash))).ok() is .Some(ip) {
+            let bits = std.num.parse_u64(tail_from(item, slash + 1)) ?? 999
+            if bits <= ip_octets(ip).len() * 8 { return .Net { ip, bits } }
+        }
+    }
+    if (try std.sys.IpAddr.parse(item)).ok() is .Some(ip) { return .Ip { ip } }
+    let u = Uri.parse(item) ?? fail no_proxy_bad("failed to parse \"$item\" as matcher. supported matchers are: cidr, ip address, and host")
+    let host = u.host()
+    if host.is_empty() { fail no_proxy_bad("failed to parse \"$item\" as matcher. supported matchers are: cidr, ip address, and host") }
+    let name = if host.starts_with("*.") { tail_from(host, 1) } else { host }
+    let port = u.named_port() ?? if u.scheme == "https" { 443 } else if u.scheme == "http" { 80 } else { 0 }
+    .Name { suffix: name.starts_with("."), name, port }
+}
+
+/// The rules of a `NO_PROXY` value.
+priv fn no_proxy_rules(text: str) -> Vec<NoProxyRule> fails { ConfigError } {
+    let all = text.trim()
+    if all == "*" { return [.Everything] }
+    let out: Vec<NoProxyRule> = []
+    for item in std.text.split(all, ",") {
+        let one = item.trim()
+        if one.is_empty() { fail no_proxy_bad("comma-separated value is empty") }
+        out.push(no_proxy_rule(one)?)
+    }
+    out
+}
+
+priv fn no_proxy_net(ip: std.sys.IpAddr, bits: u64, host: std.sys.IpAddr) -> bool {
+    let a = ip_octets(ip)
+    let b = ip_octets(host)
+    if a.len() != b.len() { return false }
+    for i in 0..bits { if (a[i / 8] ^ b[i / 8]) & (128u8 >> (i % 8).to_u8()) != 0 { return false } }
+    true
+}
+
+/// Whether the server at `host:port` is reached without the proxy.
+fn no_proxy_matches(text: str, host: str, port: u16) -> bool fails { ConfigError } {
+    let target = (try std.sys.IpAddr.parse(host)).ok()
+    for rule in no_proxy_rules(text)? {
+        let hit = match rule {
+            .Everything => true
+            .Net { ip, bits } => match target { .Some(t) => no_proxy_net(ip, bits, t), .None => false }
+            .Ip { ip } => match target { .Some(t) => ip == t, .None => false }
+            .Name { name, suffix, port: want } => {
+                let same = if suffix { host.ends_with(name) } else { host == name }
+                target.is_none() && same && (want == 0 || want == port)
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Drops the kubeconfig's proxy of `target` when `NO_PROXY` (or `no_proxy`) names its server.
+fn no_proxy_apply(mut target: Target) needs { std.sys.Env } fails { ConfigError } {
+    let text = std.sys.Env.var("NO_PROXY") ?? ""
+    if text.is_empty() { text = std.sys.Env.var("no_proxy") ?? "" }
+    if text.is_empty() || target.endpoint.proxy_url.is_empty() { return }
+    if no_proxy_matches(text, target.endpoint.host, target.endpoint.port)? { target.endpoint.proxy_url = "" }
+}

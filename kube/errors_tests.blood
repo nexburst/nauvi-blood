@@ -1,0 +1,61 @@
+namespace kube
+
+priv fn api_err(reason: str, message: str, code: u16) -> Error {
+    .Api { status: Status { code, reason: reason.clone(), message: message.clone(), body: "" } }
+}
+
+test "errors: the API message, or the reason and code without one" {
+    std.test.assert_eq("message", api_err("Forbidden", "pods is forbidden", 403).message(), "pods is forbidden")
+    std.test.assert_eq("empty", api_err("Forbidden", "", 403).message(), "Forbidden (403)")
+}
+
+test "errors: a typed patch error names the field and the kind of value" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("failed to create typed patch object (tmp/qa-bad; /v1, Kind=ConfigMap): .data.k: expected string, got &value.valueUnstructured{Value:[]interface {}{\"not\", \"a\", \"string\"}}",
+            .Some(".data.k: expected string, got a list.")),
+        ("failed to create typed patch object (tmp/d; apps/v1, Kind=Deployment): .spec.replicas: expected numeric (int or float), got &value.valueUnstructured{Value:map[string]interface {}{\"a\":\"}{\"}}",
+            .Some(".spec.replicas: expected numeric (int or float), got a map.")),
+        ("failed to create typed patch object (tmp/d; apps/v1, Kind=Deployment): .spec.replicas: expected numeric (int or float), got string",
+            .Some(".spec.replicas: expected numeric (int or float), got string.")),
+        ("failed to create typed patch object (x; /v1, Kind=ConfigMap): errors:\n  .data.a: expected string, got &value.valueUnstructured{Value:[]interface {}{}}\n  .data.b: expected string, got &value.valueUnstructured{Value:map[string]interface {}{}}",
+            .Some("errors:\n  .data.a: expected string, got a list\n  .data.b: expected string, got a map.")),
+        ("etcdserver: request timed out", .None),
+        ("failed to create typed patch object", .Some("the object does not match its schema.")),
+    ]
+    for c in cases { std.test.assert_eq(c.0, typed_patch_problem(c.0) ?? "none", c.1.clone() ?? "none") }
+}
+
+test "errors: a kubeconfig path is shown as it is" {
+    let read = ConfigError.Read { path: "/x y/config", detail: "not found" }
+    std.test.assert_eq("read", kubeconfig_error_text(read, .None), "Cannot read the kubeconfig /x y/config: not found")
+    let unset = ConfigError.Invalid { detail: "failed to determine current context" }
+    std.test.assert_eq("use", kubeconfig_error_text(unset, .Some("/k")), "Cannot use the kubeconfig /k: failed to determine current context")
+}
+
+test "errors: a kubeconfig parse error shows no content" {
+    for yaml in [
+        "apiVersion: v1\nusers:\n- name: u\n  user:\n    token: s3cret-tok\n\tbad: x\n",
+        "apiVersion: v1\nusers:\n- name: u\n  user:\n    token: s3cret-tok\n   bad: [\n",
+        "apiVersion: v1\nusers:\n- name: u\n  user:\n    token: s3cret-tok\n    exec: s3cret-exec\n",
+        "apiVersion: v1\nusers:\n- name: u\n  user:\n    exec:\n      interactiveMode: s3cret-k\n",
+    ] {
+        match try Kubeconfig.parse(yaml, "/k") {
+            .Ok(_) => std.test.assert_eq("parsed", yaml, "refused")
+            .Err(e) => std.test.assert_eq(yaml, "${kubeconfig_error_text(e, .None).contains("s3cret")}", "false")
+        }
+    }
+}
+
+test "errors: values that serde quotes are hidden" {
+    let cases: Vec<(str, str)> = [
+        ("invalid type: string \"s3cret\", expected a boolean at line 3, column 4", "invalid type: string (value hidden), expected a boolean at line 3, column 4"),
+        ("invalid value: string \"a \\\"s3cret\\\" b\", expected base64", "invalid value: string (value hidden), expected base64"),
+        ("unknown variant `s3c`ret`, expected one of `A`, `B`", "unknown variant (value hidden), expected one of `A`, `B`"),
+        ("invalid type: floating point `1.5`, expected a string", "invalid type: floating point (value hidden), expected a string"),
+        ("invalid type: map, expected one of `Never`", "invalid type: map, expected one of `Never`"),
+        ("expected mapping start at line 4", "expected mapping start at line 4"),
+        ("invalid type: string \"s3cret", "invalid type: string (value hidden)"),
+        ("invalid type: string \"s3cret-1\", then unknown variant `s3cret-2`, expected x", "invalid type: string (value hidden), then unknown variant (value hidden), expected x"),
+    ]
+    for c in cases { std.test.assert_eq(c.0, hide_values(c.0), c.1) }
+}

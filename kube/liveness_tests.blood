@@ -1,0 +1,149 @@
+namespace kube
+
+/// Fast enough for a test; the shapes are those of the real one.
+fn quick() -> Liveness { Liveness { quiet_ms: 200, timeout_ms: 300, failures: 2, retry_ms: 100 } }
+
+fn quick_prober(port: u16) -> Prober needs { std.sys.Fs } { Prober.with_timeout(local_client(port), "https://u:p@k.example/", 300) }
+
+fn health(p: Prober) -> str needs { Online } { try { p.health()? } catch { e => "$e" } }
+
+const DEAD: str = "The API server is not answering (no reply within 0 s)"
+
+fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / MS }
+
+test "liveness: the default notices a dead server within 23 s" {
+    let l = Liveness {}
+    std.test.assert_eq("sum", l.quiet_ms + l.timeout_ms + l.retry_ms + l.timeout_ms, 23_000)
+}
+
+@timeout(ms: 30000)
+test "liveness: health says whether the server answers" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    // Its backlog takes connections, but nobody answers.
+    let (dead, dead_port) = listen_here()?
+    defer std.sys.Net.close_quiet(move dead)
+    scope {
+        let server = fork { serve_ready(listener) }
+        let p = quick_prober(port)
+        std.test.assert_eq("server", p.server(), "https://k.example")
+        std.test.assert_eq("up", health(p), "")
+        // A second question shortly after is answered by the first one's probe.
+        std.test.assert_eq("again", health(p), "")
+        p.release()
+        stop_ready(port)
+        std.test.assert_eq("probes", std.tasks.Task.join_ok(move server), 1)
+    }
+    let p = quick_prober(dead_port)
+    std.test.assert_eq("dead", health(p), "$DEAD; retrying.")
+    p.release()
+    let closed = quick_prober(1)
+    std.test.assert_eq("refused", health(closed), "Lost the connection to the cluster (https://k.example); retrying.")
+    closed.release()
+} }
+
+@timeout(ms: 30000)
+test "liveness: a quiet healthy server is never lost" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let (quiet, quiet_port) = listen_here()?
+    defer std.sys.Net.close_quiet(move quiet)
+    scope {
+        let server = fork { serve_ready(listener) }
+        let silent = fork { play(quiet, [.Accept, .Head, .Pause { ms: 1000 }, ok_json("{\"a\":1}"), .Hang]) }
+        let p = quick_prober(port)
+        let base_client = local_client(quiet_port)
+        let c = base_client.guarded(p, quick())
+        base_client.close()
+        let got = try c.get("/x")
+        c.close()
+        p.release()
+        std.test.assert_eq("answer", error_text(got), "")
+        stop_ready(port)
+        let probes = std.tasks.Task.join_ok(move server)
+        assert probes >= 1
+        let _ = std.tasks.Task.join_ok(move silent)
+    }
+} }
+
+@timeout(ms: 30000)
+test "liveness: a dead server is lost, then found again" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (dead, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move dead)
+    scope {
+        let p = quick_prober(port)
+        let first = local_client(port)
+        let c = first.guarded(p, quick())
+        first.close()
+        let start = std.sys.Clock.now()
+        std.test.assert_eq("lost", error_text(try c.get("/x")), DEAD)
+        // quiet 200 + timeout 300 + retry 100 + timeout 300
+        let took = elapsed_ms(start)
+        assert took >= 850 && took < 3000
+        // It comes back: the connections it never answered are served one after the other.
+        let server = fork {
+            std.sys.Clock.sleep(std.time.millis(500))
+            serve_ready(dead)
+        }
+        let back = net_text(try c.recover())
+        std.test.assert_eq("recovered", back, "")
+        c.close()
+        p.release()
+        stop_ready(port)
+        let _ = std.tasks.Task.join_ok(move server)
+    }
+} }
+
+@timeout(ms: 30000)
+test "liveness: many quiet clients share one probe" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let (dead, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move dead)
+    let p = quick_prober(port)
+    let all: Vec<str> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+        for _ in 0..8 {
+            tasks.push(fork {
+                let first = local_client(port)
+                let c = first.guarded(p, quick())
+                first.close()
+                let text = error_text(try c.get("/x"))
+                c.close()
+                text
+            })
+        }
+        for t in move tasks { all.push(std.tasks.Task.join_ok(move t)) }
+    }
+    std.test.assert_eq("told", all.len(), 8)
+    for t in all { std.test.assert_eq("text", t, DEAD) }
+    // Two rounds of probes, not two per client.
+    let rounds = Shared.with_mutex(p.book, { b => b.rounds })
+    p.release()
+    std.test.assert_eq("rounds", rounds, 2)
+} } }
+
+@timeout(ms: 30000)
+test "liveness: a slow login is not a lost server" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let server = fork { serve_ready(listener) }
+        // Past the probe's timeout; it finishes anyway and the next probe finds the token.
+        let target = local_target(port)
+        target.login = .Exec { exec: ExecConfig {
+            command: .Some("/bin/sh"), interactive_mode: .Some(.Never)
+            args: ["-c", "sleep 0.5; echo '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\"}}'"]
+        } }
+        let first = Client.sharing(target, Logins.new())
+        let p = Prober.with_timeout(first.twin(), "", 300)
+        let c = first.guarded(p, quick())
+        let got = try c.send(Request { path: "/x" })
+        std.test.assert_eq("answer", net_text(got), "")
+        std.test.assert_eq("runs", c.logins.plugin_runs(), 1)
+        c.close()
+        first.close()
+        p.release()
+        stop_ready(port)
+        let _ = std.tasks.Task.join_ok(move server)
+    }
+} }

@@ -1,0 +1,175 @@
+namespace kube
+
+fn proxy_ok(text: str) -> str { match try ProxyUrl.parse(text) { .Ok(u) => u.secret_text(), .Err(e) => "error: $e" } }
+
+test "proxy: the supported schemes and their default ports" {
+    let cases: Vec<(str, str)> = [
+        ("http://proxy.example:3128", "http://proxy.example:3128")
+        (" http://proxy.example ", "http://proxy.example:80")
+        ("http://proxy.example/", "http://proxy.example:80")
+        ("SOCKS5://10.0.0.1", "socks5://10.0.0.1:1080")
+        ("http://[::1]:8080", "http://[::1]:8080")
+        ("http://me:p%40ss@proxy.example:3128", "http://me:p%40ss@proxy.example:3128")
+        ("HTTPS://me:hunter2@proxy.example", "https://me:hunter2@proxy.example:443")
+        ("https://10.0.0.1:3129", "https://10.0.0.1:3129")
+    ]
+    for c in cases { std.test.assert_eq(c.0, proxy_ok(c.0), c.1) }
+    let u = ProxyUrl.parse("HTTPS://me:hunter2@proxy.example")?
+    assert u.has_credentials()
+    std.test.assert_eq("scheme", u.scheme(), "https")
+    std.test.assert_eq("redacted", u.redacted(), "https://[redacted]@proxy.example:443")
+    assert !ProxyUrl.parse("http://proxy.example")?.has_credentials()
+}
+
+test "proxy: what is not a proxy URL, without repeating its password" {
+    let cases: Vec<(str, str)> = [
+        ("", "Type a proxy URL")
+        ("proxy.example:3128", "Start the proxy URL with")
+        ("ftp://proxy.example", "not ftp://")
+        ("socks4://proxy.example", "not socks4://")
+        ("file:///etc/passwd", "not file://")
+        ("http://", "proxy")
+        ("http://proxy.example:3128/path", "no path")
+        ("http://proxy.example:3128?x=1", "no path")
+        ("http://proxy .example", "no spaces")
+        ("http://proxy.example:99999", "Not a valid proxy port")
+        ("http://proxy.example:12ab", "Not a valid proxy port")
+        ("http://pro%xy:1", "Not a valid proxy host")
+        ("http://proxy.example:0", "must not be 0")
+        ("http://proxy.example:", "empty port")
+        ("http://@proxy.example", "empty user")
+        ("socks5://me:pw@proxy.example", "not supported for SOCKS5")
+        ("http://me:hunter2@proxy.example:3128/path", "no path")
+        ("http://me:hunter2@proxy .example", "no spaces")
+        ("http://me:hunter2@proxy.example:99999", "Not a valid proxy port")
+        ("socks5://me:hunter2@proxy.example", "not supported")
+        ("ftp://me:hunter2@proxy.example", "not ftp://")
+        ("me:hunter2@proxy.example", "Start the proxy URL with")
+    ]
+    for c in cases {
+        let got = proxy_ok(c.0)
+        assert got.starts_with("error: ") && got.contains(c.1) && !got.contains("hunter2")
+    }
+}
+
+test "proxy: credentials are redacted in any text" {
+    let cases: Vec<(str, str)> = [
+        ("tunnel to http://me:pw@proxy:3128 failed", "tunnel to http://[redacted]@proxy:3128 failed")
+        ("a https://u:p@a/x?y and socks5://u@b, c", "a https://[redacted]@a/x?y and socks5://[redacted]@b, c")
+        ("http://u:p@ss@host:1", "http://[redacted]@host:1")
+        ("\"http://u:p@h\"", "\"http://[redacted]@h\"")
+        ("no url, https://host:443/path, me@example.com", "no url, https://host:443/path, me@example.com")
+        ("ends with ://", "ends with ://")
+    ]
+    for c in cases { std.test.assert_eq(c.0, redact_credentials(c.0), c.1) }
+}
+
+test "proxy: servers on this machine" {
+    let cases: Vec<(str, bool)> = [
+        ("https://127.0.0.1:6443", true), ("https://127.1.2.3:6443", true), ("https://localhost:6443", true)
+        ("https://LOCALHOST.:6443", true), ("https://kind.localhost", false), ("https://localhost.localhost:6443", false)
+        ("https://[::1]:6443", true), ("https://[::ffff:127.0.0.1]:6443", true), ("https://10.0.0.1:6443", false)
+        ("https://localhost.example.com", false), ("https://k8s.example.com", false)
+    ]
+    for c in cases { std.test.assert_eq(c.0, is_local_server_url(c.0), c.1) }
+}
+
+fn proxied_target(server: str) -> Target {
+    let t = local_target(1)
+    t.server = server.clone()
+    let u = Url.parse(server) ?? Url { secure: true, host: "", port: 1, path: "" }
+    t.endpoint.host = u.host
+    t.endpoint.proxy_url = "http://from-env:3128"
+    t
+}
+
+fn cluster_proxy(local: bool) -> Option<ClusterProxy> {
+    match try ProxyUrl.parse("http://proxy.example:3128") {
+        .Ok(url) => .Some(ClusterProxy { url, local, ca_file: .None })
+        .Err(_) => .None
+    }
+}
+
+test "proxy: the setting applies, but not to this machine unless asked" {
+    // (server, the kubeconfig has a proxy, setting for this machine too (0 none, 1 no, 2 yes), route, proxy)
+    let cases: Vec<(str, bool, u8, str, str)> = [
+        ("https://k8s.example.com", false, 1, "setting", "http://proxy.example:3128")
+        ("https://127.0.0.1:6443", false, 1, "local", "")
+        ("https://127.0.0.1:6443", false, 2, "setting", "http://proxy.example:3128")
+        // The setting wins over the kubeconfig's proxy-url.
+        ("https://k8s.example.com", true, 1, "setting", "http://proxy.example:3128")
+        ("https://k8s.example.com", true, 0, "kubeconfig", "http://from-env:3128")
+    ]
+    for c in cases {
+        let t = proxied_target(c.0)
+        if !c.1 { t.endpoint.proxy_url = "" }
+        let route = apply_proxy(mut t, if c.2 == 0 { .None } else { cluster_proxy(c.2 == 2) })
+        let name = match route { .Setting { .. } => "setting", .LocalDirect => "local", .Kubeconfig => "kubeconfig", .Direct => "direct" }
+        std.test.assert_eq(c.0, name, c.3)
+        std.test.assert_eq(c.3, t.endpoint.proxy_url, c.4)
+    }
+    let t = proxied_target("https://k8s.example.com")
+    t.endpoint.proxy_url = ""
+    assert apply_proxy(mut t, .None) is .Direct
+}
+
+test "proxy: credentials are percent-decoded" {
+    let cases: Vec<(str, str)> = [("us%40er:p%3Ass%25", "us@er:p:ss%"), ("plain:pw", "plain:pw"), ("bad%zz%4", "bad%zz%4")]
+    for c in cases { std.test.assert_eq(c.0, std.text.from_utf8_lossy(proxy_percent_decode(c.0).view_of()), c.1) }
+}
+
+fn no_proxy_says(rules: str, target: str) -> str {
+    let https = target.starts_with("https://")
+    let u = Url.parse(if target.contains("://") { target.clone() } else { "http://$target" }) ?? Url { secure: false, host: "?", port: 0, path: "" }
+    let port: u16 = if u.port != 0 { u.port } else if https { 443 } else { 80 }
+    match try no_proxy_matches(rules, u.host, port) { .Ok(m) => if m { "yes" } else { "no" }, .Err(_) => "bad" }
+}
+
+test "no_proxy: the original's tables" {
+    for bad in ["example.org,", "no/host", "  ", ",,", ",", ""] { std.test.assert_eq("bad $bad", no_proxy_says(bad, "h"), "bad") }
+    for all in [" * ", "* ", " *", "*"] {
+        for h in ["10.255.255.255", "1.2.3.4", "my.nested.exception.example.org", "localhost"] { std.test.assert_eq(h, no_proxy_says(all, h), "yes") }
+    }
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("10.0.0.0/8, 1.2.3.0/24", ["10.255.255.255", "10.100.100.100", "10.0.0.1", "1.2.3.255", "1.2.3.4"],
+            ["192.168.0.1", "127.0.0.1", "1.2.4.255", "1.2.4.3", "my.nested.exception.example.org", "example.net", "localhost"])
+        ("10.255.255.255, 10.0.0.1, 1.2.3.4", ["10.255.255.255", "10.0.0.1", "1.2.3.4"],
+            ["10.100.100.100", "192.168.0.1", "10.10.10.10", "1.2.4.255", "1.2.3.255", "example.org", "localhost"])
+        ("*.example.org, .example.com, kube.rs, localhost",
+            ["my.nested.exception.example.org", "my.nested.exception.example.com", "exception.example.org", "exception.example.com", "kube.rs", "localhost"],
+            ["exception.kube.rs", "example.org", "example.com", "example.net", "local", "10.255.255.255", "1.2.3.4"])
+        ("kube.rs", ["https://kube.rs", "http://kube.rs", "https://kube.rs:6443"], ["https://other.kube.rs"])
+        (".example.com", ["https://api.example.com:6443"], [])
+        ("10.2.2.5", ["https://10.2.2.5:6443"], [])
+        ("kube.rs:443", ["https://kube.rs"], [])
+        (".example.com:443", ["https://api.example.com"], ["https://api.example.com:6443"])
+        ("kube.rs:6443", ["https://kube.rs:6443"], ["https://kube.rs"])
+    ]
+    for c in cases {
+        for h in c.1 { std.test.assert_eq("${c.0} $h", no_proxy_says(c.0, h), "yes") }
+        for h in c.2 { std.test.assert_eq("${c.0} $h", no_proxy_says(c.0, h), "no") }
+    }
+}
+
+test "no_proxy: is matched against the API server, and only read with a proxy" {
+    let cases: Vec<(str, str)> = [
+        ("10.2.2.5", ""), ("10.0.0.0/8", ""), ("localhost, 10.2.2.5", ""), ("proxy.corporate.com", "p"), ("proxy.corporate.com:80", "p"), ("1.2.3.4", "p")
+    ]
+    for c in cases {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("NO_PROXY", c.0)
+            let t = local_target(6443)
+            t.endpoint.host = "10.2.2.5"
+            t.endpoint.proxy_url = "p"
+            no_proxy_apply(mut t)?
+            std.test.assert_eq(c.0, t.endpoint.proxy_url, c.1)
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NO_PROXY", ",")
+        let t = local_target(6443)
+        no_proxy_apply(mut t)?
+        t.endpoint.proxy_url = "p"
+        assert (try no_proxy_apply(mut t)) is .Err(_)
+    }
+}

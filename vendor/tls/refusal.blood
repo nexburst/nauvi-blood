@@ -1,0 +1,79 @@
+/// nauvi patch, not part of upstream `pkg/tls`: why a server's certificate was refused, in the
+/// words rustls uses, with what the certificate says about itself.
+namespace tls
+
+/// The text for `Error.Cert { fault, leaf, .. }`: `name` is the name that was asked for, `now` the
+/// time (Unix seconds) the certificate was judged at.
+pub fn refusal_text(fault: CertError, leaf: [u8], name: str, now: i64) -> str {
+    let cert: Option<Cert> = (try Cert.parse_anchor(leaf)).ok()
+    "invalid peer certificate: ${refusal_reason(fault, cert, leaf, name, now)}"
+}
+
+priv fn refusal_reason(fault: CertError, cert: Option<Cert>, leaf: [u8], name: str, now: i64) -> str {
+    match fault {
+        .UnknownIssuer => "UnknownIssuer"
+        .BadSignature => "BadSignature"
+        .BadEncoding => "BadEncoding"
+        .UnknownCriticalExtension => "UnhandledCriticalExtension"
+        .NotVersion3 => "Other(OtherError(UnsupportedCertVersion))"
+        .CaAsLeaf => "Other(OtherError(CaUsedAsEndEntity))"
+        .NotCa => "Other(OtherError(EndEntityUsedAsCa))"
+        .PathLenExceeded => "Other(OtherError(PathLenConstraintViolated))"
+        .NameConstraints => "Other(OtherError(NameConstraintViolation))"
+        .Expired => match cert {
+            .Some(c) if now > c.not_after =>
+                "certificate expired: verification time $now (UNIX), but certificate is not valid after ${c.not_after} (${now - c.not_after} seconds ago)"
+            _ => "Expired"
+        }
+        .NotYetValid => match cert {
+            .Some(c) if now < c.not_before =>
+                "certificate not valid yet: verification time $now (UNIX), but certificate is not valid before ${c.not_before} (${c.not_before - now} seconds in future)"
+            _ => "NotValidYet"
+        }
+        .NameMismatch => refusal_names(cert, leaf, name)
+        .ExtendedKeyUsage => {
+            let allows = match cert { .Some(c) => match c.eku { .Some(e) if e.client_auth => "client authentication", _ => "other purposes" }, .None => "other purposes" }
+            "certificate does not allow extended key usage for server authentication, allows $allows"
+        }
+        other => "$other"
+    }
+}
+
+priv fn refusal_names(cert: Option<Cert>, leaf: [u8], name: str) -> str {
+    let names: Vec<str> = []
+    if cert is .Some(c) {
+        if c.san is .Some(san) {
+            let _ = try refusal_read_names(leaf, san, mut names)
+        }
+    }
+    let head = "certificate not valid for name \"$name\"; certificate is"
+    if names.is_empty() { return "$head not valid for any names (according to its subjectAltName extension)" }
+    let list = ""
+    for i in 0..names.len() {
+        if i > 0 { list.push(if i + 1 == names.len() { " or " } else { ", " }) }
+        list.push(names[i])
+    }
+    "$head only valid for $list"
+}
+
+priv fn refusal_read_names(der: [u8], san: std.bytes.Span, mut out: Vec<str>) fails { BadDer } {
+    let top: DerReader = DerReader.new(der)
+    let entries: DerReader = top.over(san)?
+    while !entries.done() {
+        let entry: DerItem = entries.next(der)?
+        let body: [u8] = span_bytes(der, entry.body)
+        if entry.tag == X509_NAME_DNS {
+            out.push("DnsName(\"${std.text.from_utf8_lossy(body)}\")")
+        } else if entry.tag == X509_NAME_IP && body.len == 4 {
+            out.push("IpAddress(${body[0]}.${body[1]}.${body[2]}.${body[3]})")
+        } else if entry.tag == X509_NAME_IP && body.len == 16 {
+            let ip: [u8; 16] = [0; 16]
+            for i in 0..16 { ip[i] = body[i] }
+            out.push("IpAddress(${std.sys.format_ipv6(ip)})")
+        } else if entry.tag == X509_NAME_URI {
+            out.push("UniformResourceIdentifier(\"${std.text.from_utf8_lossy(body)}\")")
+        } else if entry.tag == X509_NAME_DIRECTORY {
+            out.push("DirectoryName")
+        }
+    }
+}

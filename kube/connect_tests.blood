@@ -1,0 +1,70 @@
+namespace kube
+
+test "connect: server versions are shown as reported or refused" {
+    for c in [("v1.31.2", "v1.31.2"), (" v1.31.2+k3s1\n", "v1.31.2+k3s1"), ("v1.30.5-eks-ce1d5eb", "v1.30.5-eks-ce1d5eb")] { std.test.assert_eq(c.0, shown_version(c.0)?, c.1) }
+    for bad in ["", "1.31.2", "vx", "v1.31.2 <b>", "v1.31.2\u{202e}", "v1.111111111111111111111111111111111111111111111"] {
+        assert error_text(try shown_version(bad)).starts_with("Not a Kubernetes version: \"")
+    }
+    std.test.assert_eq("escaped", error_text(try shown_version("v1\u{202e}\"")), "Not a Kubernetes version: \"v1\\u{202e}\\\"\".")
+}
+
+test "connect: a timeout says how long it waited" {
+    let slow = Error.Net { error: service_error(.Connect, .Timeout { what: "" }) }
+    std.test.assert_eq("30", with_connect_timeout("m", slow, 30_000), "m (timed out after 30 s)")
+    std.test.assert_eq("1.5", with_connect_timeout("m", slow, 1500), "m (timed out after 1.5 s)")
+    std.test.assert_eq("none", with_connect_timeout("m", slow, 0), "m")
+    std.test.assert_eq("refused", with_connect_timeout("m", .Net { error: service_error(.Connect, .Connect { addr: "", detail: "x" }) }, 30_000), "m")
+    // A read timeout is not the connect phase.
+    std.test.assert_eq("read", with_connect_timeout("m", .Net { error: service_error(.Body, .Timeout { what: "" }) }, 30_000), "m")
+}
+
+test "connect: no kubeconfig says where it looked" { provide { std.sys.Host } {
+    let e = ConfigError.Read { path: "/x", detail: "No such file or directory (os error 2)" }
+    let home: Option<str> = .Some("/nonexistent-131/home")
+    let cases: Vec<(Option<str>, Option<str>, str)> = [
+        (.None, home.clone(), "No kubeconfig found (looked at /nonexistent-131/home/.kube/config; KUBECONFIG is not set).")
+        (.Some("/nonexistent-131/a:/nonexistent-131/b"), home.clone(), "No kubeconfig found (looked at /nonexistent-131/a, /nonexistent-131/b; from KUBECONFIG).")
+        (.Some(""), home.clone(), "No kubeconfig found (looked at /nonexistent-131/home/.kube/config; KUBECONFIG is empty).")
+        (.None, .None, "No kubeconfig found (looked at no home directory; KUBECONFIG is not set).")
+    ]
+    for c in cases { std.test.assert_eq(c.2, kubeconfig_read_message(e, c.0, c.1), c.2) }
+    let dir = std.test.TempDir.new()?
+    defer dir.close_quiet()
+    let file = dir.join("config")?
+    std.sys.write_text(file, "not: [valid")?
+    let bad = (try Kubeconfig.read(file)).err()
+    assert bad is .Some(why) && kubeconfig_read_message(why, .Some(file), .None).starts_with("Cannot use the kubeconfig: ")
+} }
+
+@timeout(ms: 30000)
+test "connect: checks the login first, and names what failed" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let dir = std.test.TempDir.new()?
+    defer dir.close_quiet()
+    let file = dir.join("config")?
+    std.sys.write_text(file, "current-context: c\ncontexts: [{name: c, context: {cluster: c, user: u}}]\nclusters: [{name: c, cluster: {server: 'http://127.0.0.1:$port'}}]\nusers: [{name: u, user: {token: t1}}]\n")?
+    let text = ""
+    scope {
+        let server = fork { play(listener, [
+            .Accept, .Head, ok_json("{\"gitVersion\":\"v1.36.1\"}"), .Head, ok_json("{\"gitVersion\":\"v1.36.1\"}"), .Hang
+            .Accept, .Head, answer_json(401, "{\"message\":\"Unauthorized\",\"code\":401}"), .Hang
+        ]) }
+        let logins = Logins.new()
+        let o = ConnectOptions { kubeconfig: .Some(file.clone()) }
+        match move (try connect(o, logins)) {
+            .Ok(c) => {
+                let c: Client = c
+                text = error_text(try c.get("/version"))
+                c.close()
+            }
+            .Err(e) => text = e.message()
+        }
+        std.test.assert_eq("connected", text, "")
+        match move (try connect(o, logins)) { .Ok(c) => c.close(), .Err(e) => text = e.message() }
+        logins.release()
+        let seen = std.tasks.Task.join_ok(move server)
+        assert seen[0].starts_with("GET /version ") && seen[0].contains("authorization: Bearer t1")
+    }
+    std.test.assert_eq("rejected", text, "Login to `c` failed: the cluster rejected the credentials (expired token?).")
+} }

@@ -1,0 +1,143 @@
+/// The way to a server through a proxy: an HTTP `CONNECT` tunnel or SOCKS5.
+namespace kube
+
+/// The most a proxy's answer to CONNECT may be.
+priv const MAX_TUNNEL_HEAD: u64 = 8192
+
+priv fn tunnel_error(detail: str) -> NetError { NetError.Protocol { detail: "tunnel error: $detail" } }
+priv fn socks_error(detail: str) -> NetError { NetError.Protocol { detail: "SOCKS error: $detail" } }
+
+/// Connects to the proxy of `to` and asks it for the server.
+fn Conn.tunnel(mut c: Conn, to: Endpoint, deadline: u64) needs { Dialing } fails { NetError } {
+    let proxy = try { Uri.parse(to.proxy_url)? } catch { e => fail NetError.Setup { detail: "failed to parse proxy url: $e" } }
+    let socks = proxy.scheme == "socks5" || proxy.scheme == "socks5h"
+    if !socks && proxy.scheme != "http" && proxy.scheme != "https" {
+        fail NetError.Setup { detail: "configured proxy $proxy uses an unsupported protocol" }
+    }
+    let host = bare_host(proxy.host())
+    try { c.dial(host, proxy.port(), deadline)? } catch {
+        NetError.Timeout { what } => fail NetError.Timeout { what }
+        NetError.Cancelled => fail NetError.Cancelled
+        e => fail if socks { socks_error("failed to create underlying connection") } else { tunnel_error("failed to create underlying connection: $e") }
+    }
+    if proxy.scheme == "https" {
+        try { c.proxy_handshake(host, to.proxy_trust, deadline)? } catch {
+            NetError.Timeout { what } => fail NetError.Timeout { what }
+            NetError.Cancelled => fail NetError.Cancelled
+            e => fail tunnel_error("failed to create underlying connection: $PROXY_TLS_FAILED: ${if e is .Closed { "tls handshake eof" } else { "$e" }}")
+        }
+    }
+    if socks { c.socks5(to.host, to.port, deadline)? } else { c.connect_through(to, proxy, deadline)? }
+}
+
+/// TLS with the proxy: its own trust, never the cluster's settings, and no client certificate.
+priv fn Conn.proxy_handshake(mut c: Conn, host: str, trust: ProxyTrust, deadline: u64) needs { Dialing } fails { NetError } {
+    let server_name = try { tls.ServerName.parse(host)? } catch { _ => fail NetError.Protocol { detail: "invalid dns name" } }
+    let roots = try { trust.store()? } catch { e => fail tls_error(e, host, 0) }
+    c.handshake(tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }, host, deadline)?
+}
+
+/// The bytes that ask an HTTP proxy for a tunnel. A user and password of the proxy URL go along
+/// with their percent escapes decoded.
+fn connect_request(to: Endpoint, proxy: Uri) -> str {
+    let host = if to.host.contains(":") { "[${to.host}]" } else { to.host.clone() }
+    let auth = match proxy.userinfo() {
+        .Some(u) => "Proxy-Authorization: Basic ${std.enc.base64_str(proxy_percent_decode(u).view_of(), .Standard)}\r\n"
+        .None => ""
+    }
+    "CONNECT $host:${to.port} HTTP/1.1\r\nHost: $host:${to.port}\r\n$auth\r\n"
+}
+
+priv fn Conn.connect_through(mut c: Conn, to: Endpoint, proxy: Uri, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let ask = std.bytes.of_str(connect_request(to, proxy))
+    try {
+        c.send(ask.view_of(), deadline)?
+        while true {
+            let p = c.pending()
+            if std.text.from_utf8_lossy(p).contains("\r\n\r\n") { break }
+            if p.len() >= MAX_TUNNEL_HEAD { fail tunnel_error("proxy response headers too long") }
+            if !c.fill(deadline)? { fail tunnel_error("unexpected end of file") }
+        }
+    } catch {
+        NetError.Io { detail } => fail tunnel_error("io error establishing tunnel: $detail")
+        e => fail e
+    }
+    let answer = std.text.from_utf8_lossy(c.pending())
+    // Whatever came with the head is not the server's: nothing was sent to it yet.
+    c.consume(c.pending().len())
+    if (answer.starts_with("HTTP/1.1 ") || answer.starts_with("HTTP/1.0 ")) && answer.len() > 12 && !std.text.is_ascii_digit(answer.byte(12)) {
+        let code = cut(answer, 9, 12)
+        if code == "200" { return }
+        if code == "407" { fail tunnel_error("proxy authorization required") }
+    }
+    fail tunnel_error("unsuccessful")
+}
+
+/// The SOCKS5 request for `host`, by name unless it is an address: the proxy resolves it.
+fn socks5_request(host: str, port: u16) -> std.bytes.Bytes fails { NetError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([5, 1, 0])
+    match try std.sys.IpAddr.parse(host) {
+        .Ok(ip) => {
+            match ip {
+                .V4(v) => {
+                    out.push_byte(1)
+                    out.push_bytes(v.octets())
+                }
+                .V6(v) => {
+                    out.push_byte(4)
+                    out.push_bytes(v.octets())
+                }
+            }
+        }
+        .Err(_) => {
+            if host.len() > 255 { fail socks_error("host address is more than 255 characters") }
+            out.push_byte(3)
+            out.push_byte(host.len().to_u8())
+            out.push_str(host)
+        }
+    }
+    out.push_byte((port / 256).to_u8())
+    out.push_byte((port % 256).to_u8())
+    out
+}
+
+/// Waits until `n` bytes are there.
+priv fn Conn.socks_need(mut c: Conn, n: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    while c.pending().len() < n {
+        let more = try { c.fill(deadline)? } catch {
+            NetError.Io { .. } => fail socks_error("io error during SOCKS handshake")
+            e => fail e
+        }
+        if !more { fail socks_error("io error during SOCKS handshake") }
+    }
+}
+
+priv fn Conn.socks5(mut c: Conn, host: str, port: u16, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let bad = socks_error("failed parsing server response")
+    // One method: no authentication.
+    c.send([5, 1, 0], deadline)?
+    c.socks_need(2, deadline)?
+    let method = c.pending()[1]
+    if c.pending()[0] != 5 { fail bad }
+    if method == 0xff { fail socks_error("server does not support user/pass authentication") }
+    if method == 2 { fail socks_error("server implements authentication incorrectly") }
+    if method != 0 { fail bad }
+    c.consume(2)
+    c.send(socks5_request(host, port)?.view_of(), deadline)?
+    c.socks_need(5, deadline)?
+    let p = c.pending()
+    let status = p[1]
+    if p[0] != 5 || p[2] != 0 || status > 8 { fail bad }
+    let n: u64 = match p[3] { 1 => 10, 3 => 7 + p[4].to_u64(), 4 => 22, _ => fail bad }
+    c.socks_need(n, deadline)?
+    c.consume(n)
+    if status != 0 {
+        fail socks_error(match status {
+            1 => "general server failure", 2 => "connection not allowed", 3 => "network unreachable", 4 => "host unreachable",
+            5 => "connection refused", 6 => "ttl expired", 7 => "command not supported", _ => "address type not supported",
+        })
+    }
+}

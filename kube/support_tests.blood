@@ -1,0 +1,152 @@
+/// What the network tests share: a scripted server on 127.0.0.1.
+namespace kube
+
+enum Act {
+    Accept
+    /// Reads until an empty line and notes the text.
+    Head
+    /// Reads `n` bytes and notes them as hex.
+    Take { n: u64 }
+    /// Reads one frame of a WebSocket client and notes its opcode and text.
+    Frame
+    Say { text: str }
+    Raw { bytes: Vec<u8> }
+    Pause { ms: u64 }
+    /// Waits until the client closes.
+    Hang
+    Shut
+}
+
+fn listen_here() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(l) ?? 0
+    (l, port)
+}
+
+/// Plays `acts`: what was read. Ends at the first thing that fails.
+fn play(listener: std.os.Fd, acts: Vec<Act>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let conn: Option<std.os.Fd> = .None
+    let rx = std.bytes.Bytes.new()
+    for act in acts {
+        if act is .Accept {
+            hang_up(std.mem.replace<Option<std.os.Fd>>(mut conn, .None))
+            rx = std.bytes.Bytes.new()
+            match move (try std.sys.Net.accept(listener)) {
+                .Ok(c) => hang_up(std.mem.replace<Option<std.os.Fd>>(mut conn, .Some(c)))
+                .Err(_) => break
+            }
+            continue
+        }
+        if act is .Shut {
+            hang_up(std.mem.replace<Option<std.os.Fd>>(mut conn, .None))
+            continue
+        }
+        let ok = false
+        if conn is .Some(c) { ok = play_one(c, act, mut rx, mut seen) ?? false }
+        if !ok { seen.push("!") }
+    }
+    hang_up(move conn)
+    seen
+}
+
+fn hang_up(move c: Option<std.os.Fd>) needs { std.sys.Net } { match move c { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () } }
+
+fn play_one(conn: std.os.Fd, act: Act, mut rx: std.bytes.Bytes, mut seen: Vec<str>) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match act {
+        .Head => {
+            while true {
+                let text = std.text.from_utf8_lossy(rx.view_of())
+                let i = text.find("\r\n\r\n") ?? text.len()
+                if i < text.len() {
+                    seen.push(cut(text, 0, i))
+                    rx.consume(i + 4)
+                    return true
+                }
+                if std.sys.Net.recv(conn, mut rx)? == 0 { return false }
+            }
+        }
+        .Take { n } => {
+            while rx.len() < n { if std.sys.Net.recv(conn, mut rx)? == 0 { return false } }
+            seen.push(std.enc.hex_str(rx.view_of()[0..n]))
+            rx.consume(n)
+        }
+        .Frame => {
+            while rx.len() < 6 { if std.sys.Net.recv(conn, mut rx)? == 0 { return false } }
+            let v = std.slice.to_vec(rx.view_of())
+            let n = (v[1] & 0x7f).to_u64()
+            let from: u64 = 6
+            if n == 126 {
+                n = (v[2].to_u64() << 8) | v[3].to_u64()
+                from = 8
+            }
+            while rx.len() < from + n { if std.sys.Net.recv(conn, mut rx)? == 0 { return false } }
+            v = std.slice.to_vec(rx.view_of())
+            let body: Vec<u8> = []
+            for i in 0..n { body.push(v[from + i] ^ v[from - 4 + i % 4]) }
+            seen.push("${v[0] & 0x0f}${if v[1] & 0x80 != 0 { "m" } else { "" }} ${if n > 200 { "$n" } else { std.text.from_utf8_lossy(body.view_of()) }}")
+            rx.consume(from + n)
+        }
+        .Say { text } => std.sys.Net.send(conn, std.bytes.of_str(text).view_of())?
+        .Raw { bytes } => std.sys.Net.send(conn, bytes.view_of())?
+        .Pause { ms } => std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        .Hang => while std.sys.Net.recv(conn, mut rx)? > 0 {}
+        _ => ()
+    }
+    true
+}
+
+fn answer_json(code: u16, body: str) -> Act { .Say { text: "HTTP/1.1 $code X\r\ncontent-length: ${body.len()}\r\n\r\n$body" } }
+
+fn ok_json(body: str) -> Act { answer_json(200, body) }
+
+/// Answers one request per connection with 200, one connection at a time, until it is asked for
+/// `/stop`: how many requests came.
+fn serve_ready(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let count: u64 = 0
+    while true {
+        let conn = match move (try std.sys.Net.accept(listener)) { .Ok(c) => c, .Err(_) => return count }
+        let rx = std.bytes.Bytes.new()
+        let stop = false
+        while (try std.sys.Net.recv(conn, mut rx)) is .Ok(n) && n > 0 {
+            let text = std.text.from_utf8_lossy(rx.view_of())
+            if text.starts_with("GET /stop") {
+                stop = true
+                break
+            }
+            if !text.contains("\r\n\r\n") { continue }
+            rx.clear()
+            count = count + 1
+            let _ = try std.sys.Net.send(conn, b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok")
+            break
+        }
+        std.sys.Net.close_quiet(move conn)
+        if stop { return count }
+    }
+    count
+}
+
+fn stop_ready(port: u16) needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Ok(c) => {
+            let _ = try std.sys.Net.send(c, b"GET /stop\r\n\r\n")
+            std.sys.Net.close_quiet(move c)
+        }
+        .Err(_) => ()
+    }
+}
+
+fn local_target(port: u16) -> Target {
+    Target {
+        context: "t", server: "http://127.0.0.1:$port", ns: "default", prefix: "", login: .None, impersonate: []
+        endpoint: Endpoint { host: "127.0.0.1", port, secure: false, server_name: "127.0.0.1", ca_pem: [], cert_pem: [], key_pem: [] }
+    }
+}
+
+fn local_client(port: u16) -> Client needs { std.sys.Fs } { Client.sharing(local_target(port), Logins.new()) }
+
+fn error_text<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn net_text<T>(r: Result<T, NetError>) -> str { match r { .Ok(_) => "", .Err(e) => "$e" } }
+
+fn api_error(code: u16, message: str) -> Error { .Api { status: Status { code, reason: "x", message: message.clone(), body: "" } } }

@@ -1,0 +1,176 @@
+/// Noticing an API server that stopped answering. One that is paused, overloaded or behind a VPN
+/// that dropped often leaves the connection open and just sends nothing, so a watch would wait for
+/// the read timeout (about 5 minutes) while the table still says Live. A client made with
+/// [[Client.guarded]] asks `GET /readyz` whenever what it waits for has been quiet for a while. Any
+/// HTTP answer counts, even an error status. After a few unanswered probes in a row the wait ends
+/// with [[NetError.Lost]]; [[Client.recover]] then waits until the server answers again.
+namespace kube
+
+/// When and how a guarded client probes.
+@derive(Eq, Copy)
+pub struct Liveness {
+    /// Probe after this long without anything from the server.
+    quiet_ms: u64 = 10_000
+    /// A probe without an answer within this time failed.
+    timeout_ms: u64 = 5_000
+    /// Failed probes in a row before the connection counts as lost.
+    failures: u32 = 2
+    /// Time between probes after a failed one, and while lost.
+    retry_ms: u64 = 3_000
+}
+
+/// A probe asked for within this time of the start of another one gets that one's answer.
+pub const REUSE_MS: u64 = 3_000
+
+priv struct ProbeBook {
+    /// The client that asks; taken out while it does.
+    client: Option<Client>
+    started: u64
+    /// Finished probes so far.
+    rounds: u64
+    /// The last answer: `""` when the server answered, else what to say.
+    answer: Option<str>
+}
+
+/// Asks whether the API server answers, for every guarded client of one cluster connection. Clients
+/// that go quiet together wait for one probe instead of sending one each.
+pub struct Prober {
+    priv book: Shared<Mutex<ProbeBook>>
+    priv server: str
+    priv timeout_ms: u64
+}
+
+/// Probes `client`'s API server; `server` is its URL as the kubeconfig has it (`""`: unknown), which
+/// the messages about a lost connection name.
+pub fn Prober.for_server(move client: Client, server: str) -> Prober { Prober.with_timeout(move client, server, 5_000) }
+
+/// [[Prober.for_server]] with another time to answer in.
+pub fn Prober.with_timeout(move client: Client, server: str, timeout_ms: u64) -> Prober {
+    let c: Client = client
+    c.target.endpoint.connect_timeout_ms = timeout_ms
+    Prober {
+        book: Shared.new_mutex(ProbeBook { client: .Some(c), started: 0, rounds: 0, answer: .None }),
+        server: display_server(server), timeout_ms,
+    }
+}
+
+/// Another handle of the same prober.
+pub fn Prober.share(p: Prober) -> Prober { Prober { book: Shared.share(p.book), server: p.server.clone(), timeout_ms: p.timeout_ms } }
+
+/// The API server's URL (`""`: unknown).
+pub fn Prober.server(p: Prober) -> str { p.server.clone() }
+
+pub fn Prober.release(move p: Prober) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Prober { book, .. } = p
+    // The last handle closes the client.
+    Shared.release_mutex_with(move book) { move b =>
+        let ProbeBook { client, .. } = move b
+        if move client is .Some(c) { c.close() }
+    }
+}
+
+priv enum ProbeTurn { Have { answer: str }, Wait { round: u64 }, Mine { client: Client } }
+
+/// Asks whether the API server answers within the timeout: `""`, or what is wrong. The answer may be
+/// one of a probe started less than [[REUSE_MS]] ago.
+pub fn Prober.probe(p: Prober) -> str needs { Online } fails { NetError } {
+    let waited: Option<u64> = .None
+    // [[REUSE_MS]], or less for a prober with a shorter timeout.
+    let reuse = std.num.min(REUSE_MS, p.timeout_ms * 3 / 5) * MS
+    let client: Client = loop () {
+        let now = std.sys.Clock.now()
+        let turn = Shared.with_mutex(p.book) { mut b =>
+            let joined = match waited { .Some(r) => r != b.rounds, .None => false }
+            let fresh = joined || (b.started != 0 && now < b.started + reuse)
+            if b.client is .Some(_) && fresh && b.answer is .Some(answer) {
+                ProbeTurn.Have { answer: answer.clone() }
+            } else {
+                match std.mem.replace<Option<Client>>(mut b.client, .None) {
+                    .None => ProbeTurn.Wait { round: b.rounds }
+                    .Some(client) => {
+                        b.started = now
+                        ProbeTurn.Mine { client }
+                    }
+                }
+            }
+        }
+        match move turn {
+            .Have { answer } => return answer
+            .Mine { client } => break client
+            .Wait { round } => {
+                if waited.is_none() { waited = .Some(round) }
+                nap(20)?
+                continue()
+            }
+        }
+    }
+    let answer = try p.ask(mut client)
+    let back: Option<Client> = .Some(client)
+    Shared.with_mutex(p.book) { mut b =>
+        std.mem.swap(mut b.client, mut back)
+        b.rounds = b.rounds + 1
+        b.answer = match answer { .Ok(a) => .Some(a.clone()), .Err(_) => .None }
+    }
+    if move back is .Some(c) { c.close() }
+    match answer { .Ok(a) => a, .Err(e) => fail e }
+}
+
+priv fn Prober.ask(p: Prober, mut client: Client) -> str needs { Online } fails { NetError } {
+    client.give_up_at = deadline_in(p.timeout_ms)
+    match move (try client.send(Request { path: "/readyz" })) {
+        .Ok(_) => ""
+        .Err(.Cancelled) => fail NetError.Cancelled
+        // A failed login is not a connection problem, and the watches report it themselves.
+        .Err(.Login { .. }) => ""
+        .Err(.Timeout { .. }) | .Err(.Service { timed_out: true, .. }) => "The API server is not answering (no reply within ${p.timeout_ms / 1000} s)"
+        .Err(_) => lost_connection(p.server)
+    }
+}
+
+/// The health check of a view that watches nothing: [[Prober.probe]], worded like a watch's error
+/// while it reconnects, or `""`.
+pub fn Prober.health(p: Prober) -> str needs { Online } fails { NetError } {
+    let bad = p.probe()?
+    if bad.is_empty() { bad } else { retrying(bad) }
+}
+
+/// Watches over the waits of one client.
+struct Guard {
+    prober: Prober
+    cfg: Liveness
+    /// Failed probes in a row.
+    misses: u32
+    /// When to probe next.
+    next: u64
+}
+
+/// A second client with the same login whose waits end when the server stops answering.
+pub fn Client.guarded(c: Client, prober: Prober, cfg: Liveness) -> Client needs { std.sys.Clock } {
+    c.twin_with(.Some(Guard { prober: prober.share(), cfg, misses: 0, next: deadline_in(cfg.quiet_ms) }))
+}
+
+fn Guard.heard(mut g: Guard) needs { std.sys.Clock } {
+    g.misses = 0
+    g.next = deadline_in(g.cfg.quiet_ms)
+}
+
+/// Probes after a wait that brought nothing. Fails when the server counts as lost.
+fn Guard.quiet(mut g: Guard) needs { Online } fails { NetError } {
+    let bad = g.prober.probe()?
+    if bad.is_empty() {
+        g.heard()
+        return
+    }
+    g.misses = g.misses + 1
+    g.next = deadline_in(g.cfg.retry_ms)
+    if g.misses >= g.cfg.failures { fail NetError.Lost { detail: bad } }
+}
+
+/// After [[NetError.Lost]]: waits until the server answers again.
+pub fn Client.recover(mut c: Client) needs { Online } fails { NetError } {
+    while c.guard is .Some(g) {
+        nap(g.cfg.retry_ms)?
+        if g.prober.probe()?.is_empty() { break }
+    }
+    c.heard()
+}

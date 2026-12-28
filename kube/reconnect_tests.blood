@@ -1,0 +1,48 @@
+namespace kube
+
+test "reconnect: the backoff doubles up to ten seconds and starts over after a stable run" { provide { std.sys.Host } {
+    let b = RetryBackoff.new()
+    let full: Vec<u64> = [800, 1600, 3200, 6400, 10000, 10000, 10000, 10000]
+    for f in full {
+        // A list that works followed by a watch that fails at once keeps backing off.
+        let wait = b.next(100)
+        assert wait <= f && wait * 10 >= f * 8
+    }
+    assert b.next(STABLE_MS) <= RETRY_MIN_MS
+} }
+
+test "reconnect: the server is shown without credentials" {
+    std.test.assert_eq("lost", lost_connection("https://admin:s3cret@10.0.0.1:6443/"), "Lost the connection to the cluster (https://10.0.0.1:6443)")
+    let cases: Vec<(str, str)> = [
+        ("https://k8s.example/path@x", "https://k8s.example/path@x")
+        ("https://u@h/path@x", "https://h/path@x")
+        ("", "")
+        ("host", "host")
+        ("u:p@host:1", "host:1")
+    ]
+    for c in cases { std.test.assert_eq(c.0, display_server(c.0), c.1) }
+}
+
+test "reconnect: what a failed watch says" {
+    let login = LoginError.Exited { status: "exit code 255", stderr: "Error: SSO session expired. Run aws sso login" }
+    let cases: Vec<(Error, str, str)> = [
+        (.Net { error: service_error(.Body, .Closed) }, "https://127.0.0.1:45613", "Lost the connection to the cluster (https://127.0.0.1:45613); retrying.")
+        (.Net { error: service_error(.Connect, .Connect { addr: "x", detail: "Connection refused (os error 61)" }) }, "", "Lost the connection to the cluster; retrying.")
+        (api_error(500, "etcdserver: request timed out"), "https://x", "The API server answered with an error: etcdserver: request timed out; retrying.")
+        (.Net { error: .Login { error: login } }, "https://x", "Could not refresh the login: the credential plugin exited with exit code 255: Error: SSO session expired. Run aws sso login; retrying.")
+        (said("no metadata.resourceVersion in watch result (does resource support watch?)"), "https://x", "no metadata.resourceVersion in watch result (does resource support watch?); retrying.")
+        (.Net { error: .Lost { detail: "The API server is not answering (no reply within 5 s)" } }, "https://x", "The API server is not answering (no reply within 5 s); retrying.")
+    ]
+    for c in cases { std.test.assert_eq(c.2, failure_text(c.0, c.1), c.2) }
+}
+
+test "reconnect: a nap ends when its scope is cancelled" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let start = std.sys.Clock.now()
+    scope {
+        let t = fork { net_text(try nap(20_000)) }
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.tasks.scope_token().cancel()
+        std.test.assert_eq("nap", std.tasks.Task.join_ok(move t), "cancelled")
+    }
+    assert std.sys.Clock.now() - start < 2_000 * MS
+} }

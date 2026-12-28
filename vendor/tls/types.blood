@@ -462,7 +462,8 @@ pub fn CertError.alert(e: CertError) -> Alert {
 @derive(Eq, Show)
 pub enum Error {
     /// The peer's certificate path was refused at `depth` certificates above the leaf.
-    Cert { fault: CertError, depth: u8 }
+    /// nauvi patch: `leaf` is the certificate the server showed (DER), for a message that says why.
+    Cert { fault: CertError, depth: u8, leaf: Vec<u8> }
     /// The peer sent a fatal alert.
     Alert { code: u8, at: Phase }
     /// The peer broke a rule of the protocol.
@@ -953,6 +954,10 @@ pub struct ClientConfig {
     pub sig_schemes: Vec<SigScheme> = []
     /// nauvi patch: what a CertificateRequest is answered with; none declines it.
     pub identity: Option<ClientIdentity> = .None
+    /// nauvi patch: DANGEROUS. Takes any server certificate, whoever signed it and whatever it is
+    /// for; only its key's signature over this handshake is still checked. For a kubeconfig that
+    /// sets `insecure-skip-tls-verify`, and nothing else.
+    pub skip_verify: bool = false
 }
 
 /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
@@ -963,6 +968,8 @@ priv struct ClientHandshakeConfig {
     priv alpn: Vec<str>
     priv sig_schemes: Vec<SigScheme>
     priv identity: Option<ClientIdentity>
+    /// nauvi patch: see `ClientConfig.skip_verify`.
+    priv skip_verify: bool = false
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying

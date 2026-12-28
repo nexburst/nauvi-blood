@@ -1,5 +1,10 @@
-/// One TCP or TLS connection with a blocking interface and a deadline on every wait.
+/// One TCP or TLS connection with a blocking interface and a deadline on every wait. Every wait also
+/// ends when its task's scope is cancelled.
 namespace kube
+
+/// What a request was doing when it failed.
+@derive(Eq, Copy)
+pub enum Phase { Connect, Send, Body }
 
 /// Why a connection or an answer did not happen. `detail` is a phrase for the user.
 pub enum NetError {
@@ -7,21 +12,58 @@ pub enum NetError {
     Connect { addr: str, detail: str }
     Timeout { what: str }
     Tls { detail: str }
+    /// The other side ended the connection.
     Closed
+    /// The operating system's word for a broken connection.
+    Io { detail: str }
     Protocol { detail: str }
+    /// The connection's settings (certificates, proxy) cannot be used; nothing was sent.
+    Setup { detail: str }
+    /// Logging in did not work.
+    Login { error: LoginError }
+    /// The scope of the task that waited was cancelled.
+    Cancelled
+    /// The server stopped answering; see [[Client.guarded]].
+    Lost { detail: str }
+    /// A failed request of a [[Client]], in the original's words.
+    Service { phase: Phase, detail: str, timed_out: bool }
 }
 
 impl std.Show for NetError {
     fn show(x: Self, mut s: str) {
         match x {
-            .Resolve { host } => s.push("cannot find the host ${host}")
-            .Connect { addr, detail } => s.push("cannot connect to ${addr}: ${detail}")
-            .Timeout { what } => s.push("timed out ${what}")
-            .Tls { detail } => s.push(detail)
-            .Closed => s.push("the server closed the connection")
-            .Protocol { detail } => s.push(detail)
+            .Resolve { .. } => s.push("dns error: failed to lookup address information: nodename nor servname provided, or not known")
+            .Connect { detail, .. } => s.push("tcp connect error: $detail")
+            .Timeout { .. } => s.push("deadline has elapsed")
+            .Closed => s.push("connection closed before message completed")
+            .Tls { detail } | .Io { detail } | .Protocol { detail } | .Setup { detail } | .Lost { detail } => s.push(detail)
+            .Login { error } => s.push("$error")
+            .Cancelled => s.push("cancelled")
+            .Service { phase, detail, .. } => {
+                s.push(match phase {
+                    .Connect => "ServiceError: client error (Connect): "
+                    .Send => "ServiceError: client error (SendRequest): "
+                    .Body => "ServiceError: error reading a body from connection: "
+                })
+                s.push(detail)
+            }
         }
     }
+}
+
+/// `e` as what a request that failed in `phase` says.
+fn service_error(phase: Phase, e: NetError) -> NetError {
+    let timed_out = e is .Timeout { .. }
+    let detail = match e {
+        .Setup { .. } | .Login { .. } | .Cancelled | .Lost { .. } | .Service { .. } => return e.clone()
+        .Timeout { .. } if phase == .Send => "connection error: timed out"
+        .Timeout { .. } if phase == .Body => "timed out"
+        .Io { detail } if phase == .Send => "connection error: $detail"
+        .Closed if phase == .Connect => "tls handshake eof"
+        .Closed if phase == .Body => "end of file before message length reached"
+        other => "$other"
+    }
+    NetError.Service { phase, detail, timed_out }
 }
 
 /// Where to connect and how to prove who is who.
@@ -30,18 +72,30 @@ pub struct Endpoint {
     port: u16
     secure: bool
     server_name: str
-    /// PEM; empty means the system's trust store.
+    /// PEM; empty means the system's trust store, unless `own_ca` is set.
     ca_pem: Vec<u8>
     /// PEM; both empty means no client certificate.
     cert_pem: Vec<u8>
     key_pem: Vec<u8>
     connect_timeout_ms: u64 = 30_000
+    /// Trust `ca_pem` alone, even if there is nothing in it.
+    own_ca: bool = false
+    /// DANGEROUS: takes any server certificate. Only for `insecure-skip-tls-verify`.
+    skip_verify: bool = false
+    /// The proxy to go through, credentials included; `""` for none. Never show it as it is.
+    proxy_url: str = ""
+    /// What an `https://` proxy's certificate is checked against.
+    proxy_trust: ProxyTrust = ProxyTrust { extra: [] }
 }
 
 priv enum Link { Plain { fd: std.os.Fd }, Secure { stream: tls.io.Stream }, Gone }
 
+/// TLS to the server inside the TLS connection to an `https://` proxy.
+priv struct Inner { session: tls.Session, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 }
+
 pub struct Conn {
     priv link: Link
+    priv inner: Option<Inner>
     priv poll: std.sys.Poller
     priv events: Vec<std.sys.PollEvent>
     /// Bytes received and not consumed yet, from `at`.
@@ -75,13 +129,33 @@ pub fn io_text(e: std.sys.IoError) -> str {
     }
 }
 
-priv fn tls_text(e: tls.Error) -> str {
+priv fn alert_name(code: u8) -> str {
+    match code {
+        10 => "UnexpectedMessage", 20 => "BadRecordMac", 22 => "RecordOverflow", 41 => "NoCertificate", 42 => "BadCertificate",
+        43 => "UnsupportedCertificate", 44 => "CertificateRevoked", 45 => "CertificateExpired", 46 => "CertificateUnknown",
+        47 => "IllegalParameter", 48 => "UnknownCA", 49 => "AccessDenied", 50 => "DecodeError", 51 => "DecryptError",
+        71 => "InsufficientSecurity", 80 => "InternalError", 90 => "UserCanceled", 109 => "MissingExtension",
+        110 => "UnsupportedExtension", 112 => "UnrecognisedName", 115 => "UnknownPSKIdentity", 116 => "CertificateRequired",
+        120 => "NoApplicationProtocol",
+        // The two a server without TLS 1.3 sends.
+        40 => "HandshakeFailure (alert 40): the server may not offer TLS 1.3, the only version nauvi speaks"
+        70 => "ProtocolVersion (alert 70): the server does not offer TLS 1.3, the only version nauvi speaks"
+        _ => "Unknown($code)"
+    }
+}
+
+/// `name` is the server's, `now` the time in Unix seconds.
+priv fn tls_error(e: tls.Error, name: str, now: i64) -> NetError {
     match e {
-        .Cert { fault, .. } => "the server's certificate was refused: ${fault}"
-        .Alert { code, .. } => "the server refused the TLS connection (alert ${code})"
-        .Truncated { .. } => "the server closed the connection"
-        .Io { fault } => io_text(fault)
-        .Protocol { rule, .. } => "TLS error: ${rule}"
+        .Cert { fault, leaf, .. } => .Tls { detail: tls.refusal_text(fault, leaf.view_of(), name, now) }
+        .Alert { code, .. } => .Tls { detail: "received fatal alert: ${alert_name(code)}" }
+        .Truncated { at } => if at == .Connected {
+            .Io { detail: "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof" }
+        } else { .Closed }
+        .Io { fault } => .Io { detail: io_text(fault) }
+        .Protocol { rule: .BadRecord, .. } => .Tls { detail: "received corrupt message of type InvalidContentType" }
+        .Protocol { rule: .VersionDowngrade, .. } => .Tls { detail: "TLS error: VersionDowngrade (the server does not offer TLS 1.3, the only version nauvi speaks)" }
+        .Protocol { rule, .. } => .Tls { detail: "TLS error: $rule" }
     }
 }
 
@@ -94,66 +168,121 @@ priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.s
     }
 }
 
-priv fn dial(host: str, port: u16, timeout_ms: u64) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { NetError } {
-    let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * MS).to_i64() }
+/// What an address of the first family may take before the other family gets its turn.
+priv const FAMILY_HEAD_START_MS: u64 = 300
+
+/// Connects to the first address that answers and puts the socket in the link.
+fn Conn.dial(mut c: Conn, host: str, port: u16, deadline: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let all = addresses(host, port)?
+    let other = all.find({ a => a.family() != all[0].family() })
+    // A machine without working IPv6 gets no answer from an IPv6 address: after a short try the
+    // other family goes first.
+    let turns: Vec<(std.sys.SocketAddr, u64)> = []
+    if other.is_some() {
+        turns.push((all[0], deadline_in(FAMILY_HEAD_START_MS)))
+        for a in all { if a.family() != all[0].family() { turns.push((a, deadline)) } }
+    }
+    for a in all { if other.is_none() || a.family() == all[0].family() { turns.push((a, deadline)) } }
     let last: NetError = NetError.Resolve { host: host.clone() }
-    for addr in addresses(host, port)? {
-        match try std.sys.Net.connect(addr, .Some(limit)) {
-            .Ok(fd) => return fd
-            .Err(e) => last = NetError.Connect { addr: "${addr}", detail: io_text(e) }
+    for turn in turns {
+        match move (try c.dial_one(turn.0, turn.1)) {
+            .Ok(true) => return
+            .Ok(false) => if turn.1 == deadline { fail NetError.Timeout { what: "connecting" } }
+            .Err(e) => {
+                if e is .Cancelled { fail NetError.Cancelled }
+                last = e.clone()
+            }
         }
     }
     fail last
 }
 
-/// Connects and, for a secure endpoint, finishes the TLS handshake and checks the server's
-/// certificate.
-pub fn Conn.open(to: Endpoint) -> Conn
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { NetError } {
+priv fn dial_error(addr: std.sys.SocketAddr, e: std.sys.IoError) -> NetError { NetError.Connect { addr: "$addr", detail: io_text(e) } }
+
+/// False when `deadline` passed first.
+priv fn Conn.dial_one(mut c: Conn, addr: std.sys.SocketAddr, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let (fd, connected) = match move (try { std.sys.Net.connect_start(addr)? } catch { e => fail dial_error(addr, e) }) {
+        .Connected { fd } => (fd, true)
+        .InProgress { fd } => (fd, false)
+    }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        // Edge-triggered: a wait ends when something changed, not while the socket could be written.
+        std.sys.Poll.register_fd(mut c.poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable).with(.Writable).with(.Edge))?
+    }
+    let result: Result<bool, NetError> = match ready { .Ok(_) => .Ok(true), .Err(e) => .Err(dial_error(addr, e)) }
+    while !connected && result is .Ok(_) {
+        match try c.wait(deadline) {
+            .Ok(true) => if !c.events.is_empty() {
+                connected = true
+                if (try std.sys.Net.connect_finish(fd)) is .Err(e) { result = .Err(dial_error(addr, e)) }
+            }
+            .Ok(false) => {
+                result = .Ok(false)
+                break
+            }
+            .Err(e) => result = .Err(e.clone())
+        }
+    }
+    if result is .Ok(true) {
+        link_put(mut c.link, .Plain { fd })
+        return true
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut c.poll, fd.borrow())
+    std.sys.Net.close_quiet(fd)
+    match result { .Ok(done) => done, .Err(e) => fail e }
+}
+
+/// What opening a connection needs.
+pub bundle Dialing = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// Connects, through the proxy if there is one, and, for a secure endpoint, finishes the TLS
+/// handshake and checks the server's certificate.
+pub fn Conn.open(to: Endpoint) -> Conn needs { Dialing } fails { NetError } {
     let deadline = deadline_in(to.connect_timeout_ms)
     // Everything that can fail before there is a socket goes first.
     let cfg: Option<tls.ClientConfig> = if to.secure { .Some(client_config(to)?) } else { .None }
-    let seed: [u8; 32] = [0; 32]
-    if to.secure {
-        let entropy = try { std.sys.Random.bytes(32)? } catch { _ => fail NetError.Tls { detail: "no secure random numbers" } }
-        for i in 0..32 { seed[i] = entropy[i] }
-    }
-    let poll = try { std.sys.Poll.open()? } catch { e => fail NetError.Protocol { detail: "${e}" } }
-    let fd = dial(to.host, to.port, to.connect_timeout_ms)?
-    let ready = try {
-        std.sys.Net.set_nonblocking(fd, true)?
-        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable).with(.Writable))?
-    }
-    let conn = Conn { link: .Plain { fd }, poll, events: [], rx: std.bytes.Bytes.new(), at: 0 }
-    if ready is .Err(e) {
-        conn.close()
-        fail NetError.Protocol { detail: "${e}" }
-    }
-    match move cfg {
-        .None => return conn
-        .Some(c) => match move (try conn.handshake(move c, seed, deadline)) {
-            .Ok(_) => conn
-            .Err(e) => {
-                conn.close()
-                fail e
-            }
+    let poll = try { std.sys.Poll.open()? } catch { e => fail NetError.Protocol { detail: io_text(e) } }
+    let conn = Conn { link: .Gone, inner: .None, poll, events: [], rx: std.bytes.Bytes.new(), at: 0 }
+    let up = try {
+        if to.proxy_url.is_empty() { conn.dial(to.host, to.port, deadline)? } else { conn.tunnel(to, deadline)? }
+        match move cfg {
+            .Some(c) => conn.handshake(move c, to.server_name, deadline)?
+            .None => ()
         }
     }
+    if up is .Err(e) {
+        conn.close()
+        fail e
+    }
+    conn
 }
 
-priv fn Conn.handshake(mut c: Conn, move cfg: tls.ClientConfig, seed: [u8; 32], deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+priv fn tls_seed() -> [u8; 32] needs { std.sys.Random } fails { NetError } {
+    let seed: [u8; 32] = [0; 32]
+    let entropy = try { std.sys.Random.bytes(32)? } catch { _ => fail NetError.Setup { detail: "no secure random numbers" } }
+    for i in 0..32 { seed[i] = entropy[i] }
+    seed
+}
+
+/// Turns the plain link into a TLS one, or puts TLS inside the TLS link to a proxy.
+fn Conn.handshake(mut c: Conn, move cfg: tls.ClientConfig, name: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let seed = tls_seed()?
+    let now = std.sys.Clock.wall()
+    let secs = now.ns / 1_000_000_000
     let fd = match std.mem.replace<Link>(mut c.link, .Gone) {
         .Plain { fd } => fd
         other => {
-            c.put(move other)
-            fail NetError.Closed
+            link_put(mut c.link, move other)
+            return c.handshake_inside(tls.TlsHandshake.client(move cfg, seed, now), name, secs, deadline)?
         }
     }
-    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)
     let stream = loop (cur: tls.io.Handshake = hs) {
-        let step = try { cur.advance()? } catch { e => fail NetError.Tls { detail: tls_text(e) } }
+        let step = try { cur.advance()? } catch { e => fail tls_error(e, name, secs) }
         match move step {
             .Open { stream } => break stream
             .Waiting { hs: next } => match move (try c.wait(deadline)) {
@@ -169,39 +298,106 @@ priv fn Conn.handshake(mut c: Conn, move cfg: tls.ClientConfig, seed: [u8; 32], 
             }
         }
     }
-    c.put(.Secure { stream })
+    link_put(mut c.link, .Secure { stream })
 }
 
-/// Puts the link back after an operation took it out.
-priv fn Conn.put(mut c: Conn, move link: Link) needs { std.sys.Net } {
-    match std.mem.replace<Link>(mut c.link, move link) {
+priv fn Conn.handshake_inside(mut c: Conn, move hs: tls.TlsHandshake, name: str, secs: i64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(c.pending())
+    c.consume(rx.len())
+    let session = loop (cur: tls.TlsHandshake = hs) {
+        let tx = std.bytes.Bytes.new()
+        match move (try cur.step(mut rx, mut tx)) {
+            .Err(e) => {
+                let _ = try c.link_send(tx.view_of(), deadline)
+                fail tls_error(e, name, secs)
+            }
+            .Ok(.Established { session, .. }) => {
+                if (try c.link_send(tx.view_of(), deadline)) is .Err(e) {
+                    session.abort()
+                    fail e
+                }
+                break session
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                let more = try {
+                    c.link_send(tx.view_of(), deadline)?
+                    c.link_fill(mut rx, deadline)?
+                }
+                match more {
+                    .Ok(true) => continue(next)
+                    .Ok(false) => {
+                        let _ = next.abort()
+                        fail NetError.Closed
+                    }
+                    .Err(e) => {
+                        let _ = next.abort()
+                        fail e.clone()
+                    }
+                }
+            }
+        }
+    }
+    let old = std.mem.replace<Option<Inner>>(mut c.inner, .Some(Inner { session, rx, tx: std.bytes.Bytes.new(), sent: 0 }))
+    inner_drop(move old)
+}
+
+priv fn inner_drop(move inner: Option<Inner>) {
+    match move inner {
+        .Some(i) => {
+            let Inner { session, .. } = i
+            session.abort()
+        }
+        .None => ()
+    }
+}
+
+/// Puts a link in place of the one that is there, which is closed.
+priv fn link_put(mut at: Link, move link: Link) needs { std.sys.Net } {
+    match std.mem.replace<Link>(mut at, move link) {
         .Plain { fd } => std.sys.Net.close_quiet(move fd)
         .Secure { stream } => stream.close()
         .Gone => ()
     }
 }
 
-/// Waits until the socket changes; false when the deadline passed.
-priv fn Conn.wait(mut c: Conn, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { NetError } {
+/// Waits until the socket (or a watched descriptor) changes; false when the deadline passed.
+pub fn Conn.wait(mut c: Conn, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { NetError } {
+    c.events.clear()
+    if std.tasks.scope_cancelled() { fail NetError.Cancelled }
     let left: Option<u64> = if deadline == 0 { .None } else {
         let now = std.sys.Clock.now()
         if now >= deadline { return false }
         .Some(deadline - now)
     }
-    c.events.clear()
     try {
         let _ = std.sys.Poll.wait(mut c.poll, mut c.events, left)?
-    } catch { e => fail NetError.Protocol { detail: "${e}" } }
+    } catch { e => fail NetError.Protocol { detail: io_text(e) } }
+    if std.tasks.scope_cancelled() { fail NetError.Cancelled }
     true
+}
+
+/// Makes [[Conn.wait]] end when `fd` changes too.
+pub fn Conn.watch(mut c: Conn, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { NetError } {
+    try {
+        std.sys.Poll.register_fd(mut c.poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable).with(.Writable).with(.Edge))?
+    } catch { e => fail NetError.Protocol { detail: io_text(e) } }
+}
+
+/// Undoes [[Conn.watch]], before the descriptor is closed.
+pub fn Conn.unwatch(mut c: Conn, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut c.poll, fd)
+}
+
+/// Lets another thread end a [[Conn.wait]]. Release it.
+pub fn Conn.waker(mut c: Conn) -> std.sys.Waker fails { NetError } {
+    try { c.poll.waker(std.sys.Token { raw: 0 })? } catch { e => fail NetError.Protocol { detail: io_text(e) } }
 }
 
 /// Receives whatever is there, waiting for the first byte. False when the server is done.
 pub fn Conn.fill(mut c: Conn, deadline: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
-    if c.at > 0 && c.at == c.rx.len() {
-        c.rx.clear()
-        c.at = 0
-    }
     while true {
         match c.receive()? {
             .Some(more) => return more
@@ -213,26 +409,103 @@ pub fn Conn.fill(mut c: Conn, deadline: u64) -> bool
 
 /// One receive that does not wait: `None` when nothing is there yet, `Some(false)` at the end.
 pub fn Conn.receive(mut c: Conn) -> Option<bool> needs { std.sys.Net } fails { NetError } {
-    match std.mem.replace<Link>(mut c.link, .Gone) {
+    if c.at > 0 && c.at == c.rx.len() {
+        c.rx.clear()
+        c.at = 0
+    }
+    match std.mem.replace<Option<Inner>>(mut c.inner, .None) {
+        .None => link_receive(mut c.link, mut c.rx)?
+        .Some(i) => {
+            let got = try inner_receive(mut i, mut c.link, mut c.rx)
+            inner_drop(std.mem.replace<Option<Inner>>(mut c.inner, .Some(i)))
+            match got { .Ok(g) => g, .Err(e) => fail e }
+        }
+    }
+}
+
+priv fn inner_receive(mut i: Inner, mut link: Link, mut out: std.bytes.Bytes) -> Option<bool> needs { std.sys.Net } fails { NetError } {
+    while true {
+        let before = out.len()
+        let opened = try { i.session.open(mut i.rx, mut out, mut i.tx)? } catch { e => fail tls_error(e, "", 0) }
+        let _ = inner_flush(mut i, mut link)?
+        match opened {
+            .Data => if out.len() > before { return .Some(true) }
+            .PeerClosed => return .Some(false)
+            .Handled => ()
+            .NeedMore => match link_receive(mut link, mut i.rx)? {
+                .Some(true) => ()
+                .Some(false) => fail NetError.Closed
+                .None => return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn inner_push(mut i: Inner, mut link: Link, rest: [u8]) -> Option<u64> needs { std.sys.Net } fails { NetError } {
+    if !inner_flush(mut i, mut link)? { return .None }
+    let n = std.num.min(rest.len(), 16384)
+    if i.session.seal(rest[0..n], mut i.tx) is .Err(e) { fail tls_error(e, "", 0) }
+    let _ = inner_flush(mut i, mut link)?
+    .Some(n)
+}
+
+/// True when everything sealed so far is on its way.
+priv fn inner_flush(mut i: Inner, mut link: Link) -> bool needs { std.sys.Net } fails { NetError } {
+    while i.sent < i.tx.len() || link_unsent(link) {
+        match link_push(mut link, i.tx.view_range(i.sent, i.tx.len()))? {
+            .Some(n) => i.sent = i.sent + n
+            .None => return false
+        }
+    }
+    i.tx.clear()
+    i.sent = 0
+    true
+}
+
+priv fn link_receive(mut link: Link, mut into: std.bytes.Bytes) -> Option<bool> needs { std.sys.Net } fails { NetError } {
+    match std.mem.replace<Link>(mut link, .Gone) {
         .Gone => fail NetError.Closed
         .Plain { fd } => {
-            let got = try std.sys.Net.recv(fd, mut c.rx)
-            c.put(.Plain { fd })
+            let got = try std.sys.Net.recv(fd, mut into)
+            link_put(mut link, .Plain { fd })
             match got {
                 .Ok(n) => .Some(n > 0)
                 .Err(e) if e.kind == .WouldBlock => .None
-                .Err(e) => fail NetError.Protocol { detail: io_text(e) }
+                .Err(e) => fail NetError.Io { detail: io_text(e) }
             }
         }
         .Secure { stream } => {
-            let (back, flow) = stream.read(mut c.rx)
-            c.put(.Secure { stream: back })
+            let (back, flow) = stream.read(mut into)
+            link_put(mut link, .Secure { stream: back })
             match flow {
                 .Moved { .. } => .Some(true)
                 .Blocked => .None
                 .Ended => .Some(false)
-                .Failed { error } => fail NetError.Tls { detail: tls_text(error) }
+                .Failed { error } => fail tls_error(error, "", 0)
             }
+        }
+    }
+}
+
+priv fn Conn.link_fill(mut c: Conn, mut into: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    while true {
+        match link_receive(mut c.link, mut into)? {
+            .Some(more) => return more
+            .None => if !c.wait(deadline)? { fail NetError.Timeout { what: "during the TLS handshake" } }
+        }
+    }
+    false
+}
+
+priv fn Conn.link_send(mut c: Conn, bytes: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let at: u64 = 0
+    while at < bytes.len() || link_unsent(c.link) {
+        match link_push(mut c.link, bytes[at..])? {
+            .Some(n) => at = at + n
+            .None => if !c.wait(deadline)? { fail NetError.Timeout { what: "sending to the server" } }
         }
     }
 }
@@ -241,48 +514,78 @@ pub fn Conn.receive(mut c: Conn) -> Option<bool> needs { std.sys.Net } fails { N
 pub fn Conn.send(mut c: Conn, bytes: [u8], deadline: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let at: u64 = 0
-    while at < bytes.len() || c.unsent() {
-        match c.push_some(bytes[at..])? {
-            .Some(n) => at = at + n
-            .None => if !c.wait(deadline)? { fail NetError.Timeout { what: "sending to the server" } }
+    while true {
+        while at < bytes.len() {
+            match c.push_some(bytes[at..])? {
+                .Some(n) => at = at + n
+                .None => break
+            }
+        }
+        if c.flush()? && at == bytes.len() { return }
+        if !c.wait(deadline)? { fail NetError.Timeout { what: "sending to the server" } }
+    }
+}
+
+/// Takes some of `rest` without waiting; `None` when the socket takes no more now. What was taken
+/// may still wait here: call [[Conn.flush]] after each wait.
+pub fn Conn.push_some(mut c: Conn, rest: [u8]) -> Option<u64> needs { std.sys.Net } fails { NetError } {
+    match std.mem.replace<Option<Inner>>(mut c.inner, .None) {
+        .None => link_push(mut c.link, rest)?
+        .Some(i) => {
+            let sent = try inner_push(mut i, mut c.link, rest)
+            inner_drop(std.mem.replace<Option<Inner>>(mut c.inner, .Some(i)))
+            match sent { .Ok(n) => n, .Err(e) => fail e }
         }
     }
 }
 
-priv fn Conn.unsent(c: Conn) -> bool {
-    match c.link { .Secure { stream } => stream.wants_write(), _ => false }
+/// Sends what is still queued, without waiting. True when nothing is left.
+pub fn Conn.flush(mut c: Conn) -> bool needs { std.sys.Net } fails { NetError } {
+    match std.mem.replace<Option<Inner>>(mut c.inner, .None) {
+        .None => while link_unsent(c.link) { if link_push(mut c.link, [])?.is_none() { return false } }
+        .Some(i) => {
+            let done = try inner_flush(mut i, mut c.link)
+            inner_drop(std.mem.replace<Option<Inner>>(mut c.inner, .Some(i)))
+            return match done { .Ok(all) => all, .Err(e) => fail e }
+        }
+    }
+    true
+}
+
+priv fn link_unsent(link: Link) -> bool {
+    match link { .Secure { stream } => stream.wants_write(), _ => false }
 }
 
 /// Hands some of `rest` to the socket; `None` when it takes no more now.
-priv fn Conn.push_some(mut c: Conn, rest: [u8]) -> Option<u64> needs { std.sys.Net } fails { NetError } {
-    match std.mem.replace<Link>(mut c.link, .Gone) {
+priv fn link_push(mut link: Link, rest: [u8]) -> Option<u64> needs { std.sys.Net } fails { NetError } {
+    match std.mem.replace<Link>(mut link, .Gone) {
         .Gone => fail NetError.Closed
         .Plain { fd } => {
             let sent = try std.sys.Net.send_vectored2(fd, rest, [])
-            c.put(.Plain { fd })
+            link_put(mut link, .Plain { fd })
             match sent {
                 .Ok(n) => .Some(n)
                 .Err(e) if e.kind == .WouldBlock => .None
-                .Err(e) => fail NetError.Protocol { detail: io_text(e) }
+                .Err(e) => fail NetError.Io { detail: io_text(e) }
             }
         }
         .Secure { stream } => {
             if stream.wants_write() {
                 let flushed = stream.flush()
-                c.put(.Secure { stream })
+                link_put(mut link, .Secure { stream })
                 return match flushed {
                     .Done => .Some(0)
                     .Pending => .None
-                    .Failed { error } => fail NetError.Tls { detail: tls_text(error) }
+                    .Failed { error } => fail tls_error(error, "", 0)
                 }
             }
             let (back, flow) = stream.write(rest)
-            c.put(.Secure { stream: back })
+            link_put(mut link, .Secure { stream: back })
             match flow {
                 .Moved { n } => .Some(n)
                 .Blocked => .None
                 .Ended => fail NetError.Closed
-                .Failed { error } => fail NetError.Tls { detail: tls_text(error) }
+                .Failed { error } => fail tls_error(error, "", 0)
             }
         }
     }
@@ -294,8 +597,9 @@ pub fn Conn.pending(c: Conn) -> [u8] from { c } { c.rx.view_range(c.at, c.rx.len
 pub fn Conn.consume(mut c: Conn, n: u64) { c.at = c.at + n }
 
 pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
-    let Conn { link, poll, events: _, rx: _, at: _ } = c
+    let Conn { link, inner, poll, events: _, rx: _, at: _ } = c
     let _ = try std.sys.Poll.close(mut poll)
+    inner_drop(move inner)
     match move link {
         .Plain { fd } => std.sys.Net.close_quiet(move fd)
         .Secure { stream } => stream.close()
@@ -303,19 +607,33 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
+priv fn setup(detail: str) -> NetError { NetError.Setup { detail: "rustls tls error: $detail" } }
+
+/// Why a client certificate cannot be used when it has no key.
+priv const NO_PRIVATE_KEY: str = "identity PEM is missing a private key: the key must be PKCS8 or RSA/PKCS1"
+
 priv fn client_config(to: Endpoint) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { NetError } {
-    let server_name = try { tls.ServerName.parse(to.server_name)? } catch {
-        _ => fail NetError.Tls { detail: "not a valid server name: ${to.server_name}" }
+    let roots = if to.ca_pem.is_empty() {
+        if to.own_ca { tls.TrustStore.new() } else {
+            try { tls.TrustStore.system()? } catch { e => fail setup("no valid native root CA certificates found: ${tls_error(e, "", 0)}") }
+        }
+    } else {
+        let bad = setup("failed to add a root certificate: invalid peer certificate: BadEncoding")
+        let store = try { tls.TrustStore.from_pem(to.ca_pem.view_of())? } catch { _ => fail bad }
+        if store.skipped() > 0 { fail bad }
+        store
     }
-    let roots = try {
-        if to.ca_pem.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(to.ca_pem.view_of())? }
-    } catch {
-        e => fail NetError.Tls { detail: "cannot read the certificate authority: ${tls_text(e)}" }
-    }
-    let identity: Option<tls.ClientIdentity> = if to.cert_pem.is_empty() { .None } else {
-        try { .Some(tls.ClientIdentity.from_pem(to.cert_pem.view_of(), to.key_pem.view_of())?) } catch {
-            e => fail NetError.Tls { detail: "cannot use the client certificate: ${e}" }
+    let identity: Option<tls.ClientIdentity> = .None
+    if !to.cert_pem.is_empty() || !to.key_pem.is_empty() {
+        let key = std.text.from_utf8_lossy(to.key_pem.view_of())
+        if !key.contains("PRIVATE KEY-----") { fail setup(NO_PRIVATE_KEY) }
+        if !std.text.from_utf8_lossy(to.cert_pem.view_of()).contains("-----BEGIN CERTIFICATE-----") { fail setup("identity PEM is missing certificate") }
+        identity = try { .Some(tls.ClientIdentity.from_pem(to.cert_pem.view_of(), to.key_pem.view_of())?) } catch {
+            tls.ServerConfigError.KeyMismatch => fail setup("invalid private key: keys may not be consistent: KeyMismatch")
+            tls.ServerConfigError.BadPem => fail setup("identity PEM is invalid")
+            e => fail setup("invalid private key: $e")
         }
     }
-    tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], identity }
+    let server_name = try { tls.ServerName.parse(to.server_name)? } catch { _ => fail setup("invalid server name: invalid dns name") }
+    tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], identity, skip_verify: to.skip_verify }
 }

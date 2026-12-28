@@ -1,0 +1,204 @@
+/// The two old `auth-provider` logins that still work: `oidc` with a refresh token, and `gcp` with
+/// a command.
+namespace kube
+
+/// An ID token and what it takes to get the next one.
+struct Oidc {
+    id_token: str
+    issuer: str
+    refresh_token: str
+    client_id: str
+    client_secret: str
+    /// The first field the kubeconfig lacks for refreshing, `""` when it has all.
+    missing: str
+    /// Found on the first refresh.
+    endpoint: str = ""
+    /// Where the client's id and secret go: 0 not known, 1 in the header, 2 in the form.
+    style: u64 = 0
+}
+
+priv fn login_fault(detail: str) -> LoginError { LoginError.Other { detail: detail.clone() } }
+priv fn oidc_bad(what: str) -> NetError { NetError.Login { error: login_fault("failed OIDC: invalid ID token: $what") } }
+priv fn refresh_bad(what: str) -> NetError { NetError.Login { error: login_fault("failed OIDC: ID token expired and refreshing failed: $what") } }
+
+fn Oidc.from_config(config: std.json.Value) -> Oidc fails { LoginError } {
+    let id_token = config_opt(config, "id-token") ?? fail login_fault("failed OIDC: missing field id-token")
+    let missing = ""
+    for name in ["idp-issuer-url", "refresh-token", "client-id", "client-secret"] {
+        if missing.is_empty() && config_opt(config, name).is_none() { missing = name.clone() }
+    }
+    Oidc {
+        id_token, issuer: text_at(config, "idp-issuer-url"), refresh_token: text_at(config, "refresh-token"),
+        client_id: text_at(config, "client-id"), client_secret: text_at(config, "client-secret"), missing,
+    }
+}
+
+/// When a JWT expires, in Unix seconds.
+fn jwt_expiry(token: str) -> i64 fails { NetError } {
+    let parts = std.text.split(token, ".")
+    if parts.len() < 2 { fail oidc_bad("not a valid JWT token") }
+    let part = std.text.join(std.text.split(parts[1], "="), "")
+    let bytes = try { std.enc.base64_decode_vec_with(std.bytes.of_str(part).view_of(), .UrlNoPad, .Lenient)? } catch {
+        _ => fail oidc_bad("failed to decode base64: ${base64_fault(parts[1])}")
+    }
+    let j = try { base.Json.parse(bytes.clone())? } catch { e => fail oidc_bad("failed to unmarshal JSON: ${json_fault_of(bytes.view_of(), e)}") }
+    let exp = j.get(j.root(), "exp")
+    let (line, column) = json_place(bytes.view_of(), bytes.len())
+    if !j.has(exp) { fail oidc_bad("failed to unmarshal JSON: missing field `exp` at line $line column $column") }
+    if j.kind(exp) != .Number { fail oidc_bad("failed to unmarshal JSON: the expiry is not a number at line $line column $column") }
+    j.int(j.root(), ["exp"]) ?? (j.float(j.root(), ["exp"]) ?? 0.0).to_i64()
+}
+
+/// The ID token, refreshed when it has less than 10 s left.
+fn Oidc.token(mut o: Oidc) -> str needs { Dialing } fails { NetError } {
+    if std.sys.Clock.wall().ns / 1_000_000_000 + 10 < jwt_expiry(o.id_token)? { return o.id_token.clone() }
+    if !o.missing.is_empty() {
+        fail NetError.Login { error: login_fault("failed OIDC: ID token expired and refreshing is not possible: missing field ${o.missing}") }
+    }
+    if o.endpoint.is_empty() {
+        let found = web_ask(Request { path: "" }, "${o.issuer}/.well-known/openid-configuration")?
+        if !found.ok() { fail refresh_bad("request failed with status code: ${status_text(found.status)}") }
+        let j = found.json("invalid metadata received from the provider")?
+        o.endpoint = j.text(j.root(), ["token_endpoint"])
+        if o.endpoint.is_empty() { fail refresh_bad("invalid metadata received from the provider: missing field `token_endpoint`") }
+    }
+    let reply: Option<Reply> = .None
+    for style in [1u64, 2] {
+        if o.style != 0 && o.style != style { continue }
+        let got = web_ask(o.ask(style), o.endpoint)?
+        if o.style != 0 && !got.ok() { fail refresh_bad("request failed with status code: ${status_text(got.status)}") }
+        if got.ok() {
+            o.style = style
+            reply = .Some(got)
+            break
+        }
+    }
+    let answer = reply ?? fail refresh_bad("failed to authorize with the provider using any of known authorization styles")
+    let j = answer.json("invalid token response received from the provider")?
+    if j.has(j.get(j.root(), "refresh_token")) { o.refresh_token = j.text(j.root(), ["refresh_token"]) }
+    if !j.has(j.get(j.root(), "id_token")) { fail refresh_bad("no ID token received from the provider") }
+    o.id_token = j.text(j.root(), ["id_token"])
+    o.id_token.clone()
+}
+
+fn form_text(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, p.0, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, p.1, .Form)
+    }
+    out
+}
+
+fn Oidc.ask(o: Oidc, style: u64) -> Request {
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", o.refresh_token.clone())]
+    let headers: Vec<Header> = [Header { name: "content-type", value: "application/x-www-form-urlencoded" }]
+    if style == 1 {
+        let pair = std.bytes.of_str("${o.client_id}:${o.client_secret}")
+        headers.push(Header { name: "authorization", value: "Basic ${std.enc.base64_str(pair.view_of(), .Standard)}" })
+    } else {
+        form.push(("client_id", o.client_id.clone()))
+        form.push(("client_secret", o.client_secret.clone()))
+    }
+    Request { method: "POST", path: "", headers, body: std.slice.to_vec(std.bytes.of_str(form_text(form)).view_of()) }
+}
+
+priv fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+priv fn Reply.json(r: Reply, what: str) -> base.Json fails { NetError } {
+    try { base.Json.parse(r.body.view_of().to_vec())? } catch { e => fail refresh_bad("$what: ${json_fault_of(r.body.view_of(), e)}") }
+}
+
+priv fn status_text(status: u16) -> str {
+    let name = match status {
+        400 => " Bad Request", 401 => " Unauthorized", 403 => " Forbidden", 404 => " Not Found", 429 => " Too Many Requests",
+        500 => " Internal Server Error", 502 => " Bad Gateway", 503 => " Service Unavailable", 504 => " Gateway Timeout", _ => "",
+    }
+    "$status$name"
+}
+
+/// `r` to an https URL outside the cluster, on a connection of its own that trusts the system's
+/// certificates only.
+priv fn web_ask(r: Request, url: str) -> Reply needs { Dialing } fails { NetError } {
+    let u = try { Uri.parse(url)? } catch { e => fail refresh_bad("invalid URI: $e") }
+    if u.scheme != "https" { fail refresh_bad("hyper-util error: client error (Connect): invalid URL, scheme is not https") }
+    let host = bare_host(u.host())
+    let conn = match move (try Conn.open(Endpoint {
+        host: host.clone(), port: u.port(), secure: true, server_name: host, ca_pem: [], cert_pem: [], key_pem: [],
+    })) {
+        .Ok(conn) => conn
+        .Err(e) => fail refresh_bad("hyper-util error: client error (Connect): $e")
+    }
+    let ask = r.clone()
+    ask.path = u.path.clone()
+    let out: Result<Reply, NetError> = try {
+        let a = conn.request(u.authority, ask, deadline_in(30_000))?
+        let body = conn.body(mut a, deadline_in(30_000))?
+        Reply { status: a.status, headers: a.headers.clone(), body }
+    }
+    conn.close()
+    match move out { .Ok(reply) => reply, .Err(e) => fail refresh_bad("hyper-util error: client error (SendRequest): $e") }
+}
+
+/// The token of a `gcp` provider and when it expires (Unix nanoseconds).
+priv fn gcp_token(config: std.json.Value) -> (str, i64) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { NetError } {
+    try { gcp_token_of(config)? } catch { error => fail NetError.Login { error } }
+}
+
+priv const NO_END: i64 = 9_000_000_000_000_000_000
+
+priv fn gcp_token_of(config: std.json.Value) -> (str, i64) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { LoginError } {
+    if config_opt(config, "id-token") is .Some(token) { return (token, NO_END) }
+    if config_opt(config, "access-token") is .Some(token) {
+        if config_opt(config, "expiry") is .Some(expiry) {
+            let until = parse_expiry(expiry)?
+            if std.sys.Clock.wall().ns + 60_000_000_000 < until { return (token, until) }
+        }
+    }
+    let cmd = config_opt(config, "cmd-path") ?? fail login_fault("failed exec auth: Enable oauth feature to use Google Application Credentials-based token source")
+    let dropped = std.text.split(text_at(config, "cmd-drop-env").trim(), " ")
+    let env: Vec<str> = []
+    for v in std.sys.Env.vars() { if !dropped.contains(v.0) { env.push("${v.0}=${v.1}") } }
+    let ran = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: cmd.clone(), args: std.text.split(text_at(config, "cmd-args").trim(), " "), cwd: "", env: .Some(env),
+            stdout: .Capture, stderr: .Capture, timeout_ns: DEFAULT_PLUGIN_TIMEOUT_MS * MS,
+        })?
+    } catch {
+        e => fail login_fault("failed exec auth: Executing $cmd failed: ${match e.kind {
+            .NotFound => "Os { code: 2, kind: NotFound, message: \"No such file or directory\" }"
+            .Denied => "Os { code: 13, kind: PermissionDenied, message: \"Permission denied\" }"
+            _ => io_text(e)
+        }}")
+    }
+    let ok = match ran.status { .Code(c) => c == 0, _ => false }
+    if !ok { fail LoginError.Exited { status: exit_text(ran.status), stderr: stderr_tail(std.bytes.of_str(ran.stderr).view_of()) } }
+    let field = config_opt(config, "token-key") ?? return (ran.stdout.clone(), NO_END)
+    let j = try { base.Json.parse_text(ran.stdout)? } catch { e => fail login_fault("failed to parse token-key: ${json_fault_of(std.bytes.of_str(ran.stdout).view_of(), e)}") }
+    let token = gcp_field(j, "token-key", field)?
+    let until = match config_opt(config, "expiry-key") { .Some(key) => parse_expiry(gcp_field(j, "expiry-key", key)?)?, .None => NO_END }
+    (token, until)
+}
+
+/// The text at a path such as `{.credential.access_token}`.
+fn gcp_field(j: base.Json, what: str, typed: str) -> str fails { LoginError } {
+    let bare = typed.trim_bytes({ b => b == '"' || b == '{' || b == '}' })
+    let path = if bare.starts_with("$") { bare } else if bare.starts_with(".") { "$$$bare" } else { "$$.$bare" }
+    let n = j.root()
+    for step in std.text.split(path, ".") {
+        if step.is_empty() || step == "$" { continue }
+        let open = step.find("[") ?? step.len()
+        n = j.get(n, cut(step, 0, open))
+        for part in std.text.split(tail_from(step, open), "[") {
+            let inner = part.trim_matches("]").trim_matches("'").trim_matches("\"")
+            if inner.is_empty() { continue }
+            let i = std.num.parse_u64(inner) ?? std.u64.MAX
+            n = if i == std.u64.MAX { j.get(n, inner) } else { j.item(n, i) }
+        }
+    }
+    if !j.has(n) { fail login_fault("failed exec auth: Target \"$what\" value \"$path\" not found") }
+    if j.kind(n) != .Text { fail login_fault("failed exec auth: Target \"$what\" value \"$path\" is not a string") }
+    j.str_of(n)
+}
