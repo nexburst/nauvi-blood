@@ -5,6 +5,7 @@
 #
 #   scripts/mcp.sh                              all of it
 #   OURS=target/rust/nauvi scripts/mcp.sh       the original against itself
+[ -n "$OURS" ] && { OURS=$(realpath "$OURS") || exit 1; export OURS; }
 cd "$(dirname "$0")/mcp" || exit 1
 out=$(mktemp -d) || exit 1
 trap 'rm -rf "$out"' EXIT
