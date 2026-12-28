@@ -1,0 +1,78 @@
+namespace win
+
+fn kind(id: str, name: str) -> res.ResourceKind { res.ResourceKind { id: id.clone(), label: name.clone(), category: .Workloads, crd: false, verbs: [], short_names: [], columns: [], actions: [], resource: res.ResourceRef { group: "", version: "v1", kind: name.clone(), plural: "${name.lower()}s", namespaced: true } } }
+
+fn at(name: str) -> front.Target { front.Target { kind: kind("v1/pods", "Pod").resource, ns: "a", name: name.clone() } }
+
+fn landed(d: desk.Desk) -> Win {
+    let w = Win.new(0, d, "")
+    w.show(d, "one", "v1/pods", false)
+    w.on(d, .Landed { cluster: "one", namespaces: .Some(.None), ns: "a" })
+    w.on(d, .Kinds { cluster: "one", list: [kind("v1/pods", "Pod"), kind("v1/services", "Service")] })
+    w.out = front.Out.new<Msg, Job>()
+    w
+}
+
+test "a view with edits asks before it is left" { provide { std.sys.Host } {
+    let d = desk.Desk.open("", .None)
+    defer d.close()
+    let w = landed(d)
+    assert w.c.view == "v1/pods" && w.c.selected == ["a"] && w.c.known == ["a"]
+    w.want(d, .Open { target: at("p"), tab: "yaml" })
+    w.want(d, .Unsaved { part: "yaml", on: true })
+    w.want(d, .Go { view: "v1/services" })
+    assert w.asking && w.c.view == "v1/pods"
+    w.on(d, .Discard { yes: false })
+    assert !w.asking && w.c.view == "v1/pods" && w.c.target.is_some()
+    w.want(d, .Go { view: "v1/services" })
+    w.on(d, .Discard { yes: true })
+    assert w.c.view == "v1/services" && w.c.target.is_none() && w.c.unsaved.len() == 0
+    w.want(d, .Unsaved { part: "yaml", on: true })
+    w.on(d, .CloseAsked)
+    assert !w.closed && w.asking
+    w.on(d, .Discard { yes: true })
+    assert w.closed
+    let _ = move w
+} }
+
+test "a change to a protected cluster waits for its name, and never reaches another cluster" { provide { std.sys.Host } {
+    let d = desk.Desk.open("", .None)
+    defer d.close()
+    let w = landed(d)
+    w.c.settings.contexts.insert("one", desk.ContextSettings { mode: .Protected })
+    w.job(front.Started { job: .Version, change: .Some("Delete pod p") })
+    w.job(front.Started { job: .Version })
+    assert w.pending.len() == 1 && w.out.jobs.len() == 1
+    w.on(d, .Confirm { yes: true })
+    assert w.pending.len() == 1
+    w.typed.set("one")
+    w.on(d, .Confirm { yes: true })
+    assert w.pending.is_empty() && w.out.jobs.len() == 2 && w.out.jobs[1].confirm == "one"
+    w.job(front.Started { job: .Version, change: .Some("Delete pod p"), refused: .Some(.Woke) })
+    w.show(d, "two", "", false)
+    w.out = front.Out.new<Msg, Job>()
+    w.typed.set("one")
+    w.on(d, .Confirm { yes: true })
+    assert w.pending.is_empty() && w.out.jobs.is_empty() && w.out.later.len() == 1
+    let _ = move w
+} }
+
+test "namespaces are trimmed, counted once and close a panel they hide" { provide { std.sys.Host } {
+    let d = desk.Desk.open("", .None)
+    defer d.close()
+    let w = landed(d)
+    w.want(d, .Open { target: at("p"), tab: "" })
+    w.want(d, .Namespaces { list: [" b ", "b", "", "a"] })
+    assert w.c.selected == ["b", "a"] && w.c.target.is_some()
+    assert d.settings().context("one").typed_namespaces.contains("b")
+    w.want(d, .Namespaces { list: ["b"] })
+    assert w.c.target.is_none()
+    // Back brings the object and its namespaces.
+    w.on(d, .Woke)
+    let _ = move w
+} }
+
+test "zoom goes in the original's steps" {
+    assert zoomed(100, true) == 110 && zoomed(100, false) == 90 && zoomed(200, true) == 200 && zoomed(50, false) == 50
+    assert panel_width(0.0, 1280.0) == 420.0 && panel_width(5000.0, 1000.0) == 750.0 && panel_width(10.0, 1000.0) == 320.0
+}
