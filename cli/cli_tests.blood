@@ -1,0 +1,91 @@
+/// What the parity cases cannot see: the values behind the arguments, and names longer than the test
+/// cluster has.
+namespace nauvi
+
+/// `line` parsed: the command, then `id=value` of each of `ids`.
+fn parsed(line: str, ids: [str]) -> str {
+    let argv: Vec<str> = []
+    for w in std.text.split_whitespace(line) { argv.push(w.clone()) }
+    match move (try parse_args(argv, false)) {
+        .Err(_) => "refused"
+        .Ok(m) => {
+            let out = m.cmd.clone()
+            for id in ids { out.push(" ${if m.has(id) { std.text.join(m.all(id), "+") } else { m.get(id) ?? "-" }}") }
+            out
+        }
+    }
+}
+
+test "arguments: the values of every kind of flag" {
+    let rows: Vec<(str, Vec<str>, str)> = [
+        ("problems -n demo -k pods,jobs --kind nodes", ["namespace", "kind", "limit"], "problems demo pods+jobs+nodes 50")
+        ("problems -A --limit 7", ["namespace", "limit"], "problems - 7")
+        ("problems -A -n x", [], "refused")
+        ("vulns nginx:1.27 -n shop --severity high -o json", ["image", "namespace", "severity", "output"], "vulns nginx:1.27 shop high json")
+        ("vulns -A", ["image", "severity", "output"], "vulns - - table")
+        ("vulns --severity bad", [], "refused")
+        ("--context a nodes", ["context"], "nodes a")
+        ("pods --context b --kubeconfig /tmp/kc", ["context", "kubeconfig"], "pods b /tmp/kc")
+        ("--context a pods --context b", ["context"], "pods b")
+        ("get pods -ndemo -oname -l app=web --field-selector status.phase=Running", ["kind", "name", "namespace", "output", "selector", "field-selector"], "get pods - demo name app=web status.phase=Running")
+        ("get deploy web -o=yaml", ["kind", "name", "output"], "get deploy web yaml")
+        ("apply -f - --context c", ["file", "context"], "apply - c")
+        ("port-forward web-1 80", ["target", "ports"], "port-forward web-1 80")
+        ("port-forward svc/api 8080:80 :http -n demo", ["target", "ports", "namespace"], "port-forward svc/api 8080:80+:http demo")
+        ("port-forward svc/api", [], "refused")
+        ("attach repl -n demo -c app", ["pod", "namespace", "container"], "attach repl demo app")
+        ("attach repl", ["container"], "attach -")
+        ("debug web-1 -n demo -c app", ["pod", "image", "container"], "debug web-1 busybox:1.37 app")
+        ("debug p --image nicolaka/netshoot", ["image"], "debug nicolaka/netshoot")
+        ("node-shell worker", ["node", "namespace", "image"], "node-shell worker kube-system ${shell.NODE_SHELL_IMAGE}")
+        ("describe pod hungry -n default", ["target", "name"], "describe pod hungry")
+        ("exec web -c app -- sh -c -x --help", ["name", "container", "command"], "exec web app sh+-c+-x+--help")
+        ("scale deploy/web --replicas -3", ["replicas"], "refused"), ("scale deploy/web --replicas=-3", ["replicas"], "scale -3")
+        ("helm ls -n x", ["namespace"], "helm list x")
+        ("top", ["resource"], "top pods")
+    ]
+    for r in rows { std.test.assert_eq(r.0, parsed(r.0, r.1), r.2) }
+}
+
+priv fn number_text(s: str, signed: bool) -> str { match try read_int(s, signed) { .Ok(n) => "${n.0} ${n.1}", .Err(_) => "no" } }
+
+test "numbers as Rust reads them" {
+    let rows: Vec<(str, bool, str)> = [("5", true, "false 5"), ("+5", false, "false 5"), ("-5", true, "true 5"), ("-5", false, "no"), ("", true, "no"), ("+", true, "no"), ("0x1", true, "no"), ("18446744073709551615", false, "false 18446744073709551615"), ("18446744073709551616", false, "no")]
+    for r in rows { std.test.assert_eq(r.0, number_text(r.0, r.1), r.2) }
+}
+
+priv fn pod_on(name: str, node: str) -> res.PodInfo {
+    res.PodInfo { created: 0, name: name.clone(), ns: "kube-system", phase: "Running", node: node.clone(), age: "2d" }
+}
+
+test "tables line up under long names" {
+    let long = "kube-controller-manager-nauvi-test-control-plane-with-more"
+    let node = "ip-10-0-1-23.eu-west-1.compute.internal"
+    let lines = std.text.lines(pods_table([pod_on("hungry", ""), pod_on(long, node)]))
+    std.test.assert_eq("lines", lines.len(), 3)
+    for w in [("NAMESPACE", "kube-system"), ("PHASE", "Running"), ("AGE", "2d")] {
+        for l in lines[1..] { std.test.assert_eq(w.0, l.find(w.1)?, lines[0].find(w.0)?) }
+    }
+    std.test.assert_eq("node", lines[2].find(node)?, lines[0].find("NODE")?)
+    for l in lines { std.test.assert_eq("no blanks at the end", l.trim_end(), l) }
+}
+
+priv fn pod_link(ns: str, name: str) -> str {
+    what_link(contexts.ObjectLink { context: "kind", group: "", version: "v1", kind: "Pod", ns: ns.clone(), name: name.clone() })
+}
+
+test "show says what it shows" {
+    std.test.assert_eq("object", pod_link("demo", "web"), "Pod demo/web")
+    std.test.assert_eq("cluster-scoped", pod_link("", "n1"), "Pod n1")
+    std.test.assert_eq("table", pod_link("demo", ""), "the Pod table in demo")
+    std.test.assert_eq("whole table", pod_link("", ""), "the Pod table")
+}
+
+test "every command is on a page of the CLI reference, and the pages are up to date" { provide { std.sys.Host } {
+    let all: Vec<str> = []
+    for g in doc_groups() { for c in g.commands { all.push(c.clone()) } }
+    for c in root().subs { std.test.assert_eq(c.name, all.contains(c.name), true) }
+    if std.sys.Env.var("NAUVI_CLI_DOCS") is .Some(dir) {
+        for g in doc_groups() { std.test.assert_eq(g.file, doc_page(g), std.sys.Fs.read_text("$dir/${g.file}")?) }
+    }
+} }
