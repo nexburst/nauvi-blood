@@ -666,7 +666,7 @@ fn Log.save(mut l: Log, c: front.Ctx, mut out: front.Out<LogMsg, LogJob>) {
             if line_time(x.line.text, own) is .Some(t) { range = .Some((if range is .Some(r) { r.0 } else { t }, t)) }
         }
         body.push(labels[x.line.tag.to_u64()])
-        body.push(if x.line.raw.is_empty() { x.line.text } else { x.line.raw })
+        body.push(x.line.sent())
         body.push("\n")
     }
     let head = log_header(LogHeader {
