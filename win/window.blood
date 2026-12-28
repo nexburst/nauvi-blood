@@ -28,6 +28,7 @@ pub enum Msg {
     Dark { on: bool }
     Tick
     Hover { id: ui.Id, at: ui.Rect, text: str }
+    Pressing { on: bool }
     TipDue { id: ui.Id }
     Resized { info: ui.WindowInfo }
     CloseAsked
@@ -96,6 +97,12 @@ pub struct Win {
     pending: Vec<Pending> = []
     typed: ui.TextField = ui.TextField {}
     tip: Tip = Tip {}
+    /// The node with the keyboard, whether it got it with the keyboard, and whether Enter and Space press it: a button that
+    /// was clicked leaves them to the table, as in the original's web view.
+    focused: ui.Id = ui.Id.none()
+    keyed: bool = false
+    presses: bool = false
+    given: ui.Id = ui.Id.none()
     cursor: ui.PointerCursor = .Default
     title: str = "nauvi"
     /// The cluster changed: the loop ends its streams.
@@ -744,6 +751,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             w.tip = Tip { id, at, text: move text, shown: false, since: if w.tip.shown { w.c.now_ms } else { w.tip.since } }
             if !id.is_none() { w.out.after(if warm { 60 } else { 300 }, .TipDue { id }) }
         }
+        .Pressing { on } => w.presses = on
         .TipDue { id } => if id == w.tip.id { w.tip.shown = true }
         .Resized { info } => {
             w.c.w = info.w

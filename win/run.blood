@@ -74,6 +74,7 @@ fn one(mut w: Win, d: desk.Desk, move m: Msg, mut c: ui.Cmds<Root>, now: i64) {
     if w.out.focus is .Some(f) {
         w.out.focus = .None
         c.focus(f)
+        w.given = f
     }
 }
 
@@ -273,7 +274,14 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
     let room = s.session.scene.rect_of(view_node())
     let laid: Vec<(ui.Id, ui.Rect)> = []
     for p in app.wins[w].watched { for x in p.1 { if s.session.scene.rect_of(x) is .Some(at) { laid.push((x, at)) } } }
+    let has = s.session.scene.focused()
+    if has != app.wins[w].focused {
+        app.wins[w].focused = has
+        app.wins[w].keyed = !s.session.scene.eph.pointer_focus || has == app.wins[w].given
+    }
+    let held = presses(s.session.scene, has, app.wins[w].keyed)
     r.restore_slot(slot, move s)
+    if held != app.wins[w].presses { let _ = r.send(mut app, id, .At { win: id, m: .Pressing { on: held } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     if laid != app.wins[w].c.laid { let _ = r.send(mut app, id, .At { win: id, m: .Laid { at: laid } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     if room is .Some(at) && at != app.wins[w].c.room { let _ = r.send(mut app, id, .At { win: id, m: .Room { at } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) }
     let cursor: ui.PointerCursor = if on_it == panel_edge() || text == look.WIDTH_GRIP { .ResizeEW } else if text == look.HEIGHT_GRIP { .ResizeNS } else { .Default }
@@ -285,6 +293,18 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
     let next = if text.is_empty() || cursor != .Default { ui.Id.none() } else { on_it }
     if next == app.wins[w].tip.id { return }
     let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: at ?? NOWHERE, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
+}
+
+/// Whether Enter and Space are for the node with the keyboard: a field, or a button reached with the keyboard. The rows of a table take
+/// them as shortcuts.
+fn presses(s: ui.Scene<Root>, id: ui.Id, keyed: bool) -> bool {
+    if id.is_none() || s.control(id).is_none() { return false }
+    let d = s.slab.v.decl
+    let node = d.find(id) ?? return false
+    if d.marks.any({ m => m.node == node && m.field_label.is_some() }) { return true }
+    let up = d.parent[node.to_u64()]
+    let rows = view_node().child("part").child("sheet").child("table").child("page").child("body").child("grid").child("rows")
+    keyed && !(up != ui.NO_NODE && d.id[up.to_u64()] == rows)
 }
 
 /// The edge of the detail panel, whose own value is its width.

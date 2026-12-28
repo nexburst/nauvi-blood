@@ -23,7 +23,7 @@ fn has_toolbar(view: str) -> bool { !(view == front.CATALOG || view == "overview
 fn frame(w: Win, mut v: ui.View<Msg>) {
     let t = w.c.theme
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg), ..ui.Style.plain() }) }) { mut v =>
-        front.bind_keys(mut v, w.c.settings.k9s_keys) { k, ix => .Key { k, ix } }
+        front.bind_keys(mut v, w.c.settings.k9s_keys, w.presses) { k, ix => .Key { k, ix } }
         v.col("page", ui.Box { h: .Fill }) { mut v =>
             part(mut v) { mut v => head_rail(w.parts, w.c, mut v) }
             v.row("main", ui.Box { h: .Fill }) { mut v =>
