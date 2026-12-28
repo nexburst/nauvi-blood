@@ -49,7 +49,7 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 |---|---|---|
 | Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 746 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
 | MCP server | `scripts/mcp.sh`: raw protocol lines, every tool, 30 calls at once, write tools under each mode | 609 comparisons and a burst of 30 calls, no difference |
-| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,085 pass |
+| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,088 pass |
 | Desktop app | every one of the original's 145 backend commands has its place here ([PARITY.md](PARITY.md)); its views next to the original's | [docs/compare](docs/compare/README.md) |
 
 [PARITY.md](PARITY.md) says where every module went and **lists what still differs**. The most visible: the app is a native window instead of a
@@ -62,34 +62,40 @@ original. `scripts/bugs.py target/kind.kubeconfig` shows six in both programs, i
 
 ## Which one is faster?
 
-This port, in nearly everything measured, on one Apple M2 Pro. Medians; Rust against itself stays within 5% of 1 on recorded answers, and
-moves up to 7% on the real cluster.
+This port, in nearly everything measured, on one Apple M2 Pro. In no row is the original ahead; a few are even. Medians.
 
 | | Rust | Blood | |
 |---|--:|--:|---|
-| Core: read 1,000 pods from JSON | 40.4 ms | 7.31 ms | 5.5× faster |
-| Core: the table of 1,000 pods | 71.5 ms | 13.9 ms | 5.1× faster |
-| `nauvi get pods`, 1,000 pods | 95.6 ms | 24.2 ms | 4.0× faster |
-| `nauvi get pods -o json`, 1,000 pods | 109 ms | 86.8 ms | 1.3× faster |
-| `nauvi get pods` on a real cluster of 18 pods | 25.5 ms | 17.8 ms | 1.4× faster |
+| Core: read 1,000 pods from JSON | 40.2 ms | 7.53 ms | 5.3× faster |
+| Core: the table of 1,000 pods | 72.2 ms | 14.0 ms | 5.2× faster |
+| `nauvi get pods`, 1,000 pods | 96.1 ms | 24.6 ms | 3.9× faster |
+| `nauvi get pods -o json`, 1,000 pods | 113 ms | 87.6 ms | 1.3× faster |
+| `nauvi get pods` on a real cluster of 18 pods | 26.1 ms | 17.4 ms | 1.5× faster |
 | Size of the command line | 19.7 MB | 5.1 MB | 3.9× smaller |
-| Backend: 20,000 changes among 1,000 pods | 1,311 ms | 457 ms | 2.9× faster |
-| App: start until its window shows | 308 ms | 240 ms | 1.3× faster |
-| App: 20,000 changes, until still again | 2,136 ms | 1,109 ms | 1.9× faster |
-| App: memory with 1,000 pods | 156 MB | 129 MB | a sixth less |
+| Backend: 20,000 changes among 1,000 pods | 1,404 ms | 457 ms | 3.1× faster |
+| Backend: memory after them | 12.5 MB | 10.5 MB | a sixth less |
+| App: start until its window shows | 330 ms | 253 ms | 1.3× faster |
+| App: start until nothing moves, 1,000 pods | 1,210 ms | 964 ms | 1.3× faster |
+| App: 20,000 changes, until still again | 2,160 ms | 1,095 ms | 2.0× faster |
+| App: memory with 1,000 pods | 162 MB | 111 MB | a third less |
+| 100 port-forwards, 200 KB each, a connection for each: memory | 74.5 MB | 13.5 MB | 5.5× less |
 | Size of the app | 76 MB | 18 MB | 4.2× smaller |
 
-Where it loses:
+Where it is even (the interval of the ratio holds 1):
 
-| | Rust | Blood | |
-|---|--:|--:|---|
-| App: start until nothing moves, 1,000 pods | 1,181 ms | 1,267 ms | 1.1× slower |
-| App: CPU per second at rest, 10,000 pods | 8.1 ms | 11.4 ms | 1.4× more |
-| Backend: memory after 20,000 changes, 1,000 pods | 11.9 MB | 26.3 MB | 2.2× more |
-| Core: memory to read a kubeconfig of 300 contexts | 6.8 MB | 8.2 MB | 1.2× more |
-| 100 port-forwards to a server without multiplexing | 41 MB | 191 MB | 4.7× more |
+| | Rust | Blood |
+|---|--:|--:|
+| 100 port-forwards of 2,000 bytes, a connection for each: time | 183 ms | 203 ms |
+| 100 port-forwards of 200 KB, a connection for each: time | 351 ms | 324 ms |
+| Backend: connect and discover, 10,000 pods | 5.95 ms | 6.61 ms |
+| `nauvi exec` on a real cluster | 24.8 ms | 24.3 ms |
+| App: CPU per second at rest, 1,000 pods | 6.4 ms | 2.2 ms |
 
-All numbers, losses included, with how they were taken: [bench/results](bench/results/README.md). To run them again: [bench](bench/README.md).
+The last one is even only because it is measured over 3 seconds and this app draws itself again every 15 or so: most samples are far below the
+original's, the one that catches a drawing is above. Rust against itself is within 7% of 1 in most rows; the port-forwards, the connecting
+and one row of the app are noisier, and the results say by how much.
+
+All numbers, with how they were taken: [bench/results](bench/results/README.md). To run them again: [bench](bench/README.md).
 
 Two things to know before you quote a number. The port reads JSON into one flat buffer while the original builds a tree of objects, and a good
 part of the lead comes from that choice, not from the language. And the original's backend also writes every row as JSON for its web view,

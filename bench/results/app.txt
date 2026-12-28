@@ -1,0 +1,19 @@
+app          rust 75.9 MB  blood 18.1 MB
+1000 pods: window on screen        rust     329.7  blood     252.9 ms  blood/rust 0.77 [0.70, 0.85]  rust/rust 1.040
+1000 pods: pods asked for          rust     383.1  blood     308.6 ms  blood/rust 0.81 [0.72, 0.89]  rust/rust 1.034
+1000 pods: start over              rust    1210.3  blood     964.0 ms  blood/rust 0.80 [0.76, 0.83]  rust/rust 1.026
+1000 pods: CPU until then          rust    1284.9  blood     731.9 ms  blood/rust 0.57 [0.54, 0.59]  rust/rust 1.002
+1000 pods: memory                  rust     161.9  blood     110.7 MB  blood/rust 0.68 [0.65, 0.72]  rust/rust 1.030
+1000 pods: idle CPU per second     rust       6.4  blood       2.1 ms  blood/rust 0.34 [0.23, 3.94]  rust/rust 1.013
+1000 pods: 20000 changes           rust    2159.9  blood    1094.7 ms  blood/rust 0.51 [0.49, 0.65]  rust/rust 0.882
+1000 pods: CPU for them            rust    1730.3  blood     688.1 ms  blood/rust 0.40 [0.39, 0.41]  rust/rust 0.973
+1000 pods: memory after them       rust     170.4  blood     112.2 MB  blood/rust 0.66 [0.62, 0.67]  rust/rust 1.027
+10000 pods: window on screen       rust     329.3  blood     250.6 ms  blood/rust 0.76 [0.67, 0.88]  rust/rust 0.974
+10000 pods: pods asked for         rust     382.1  blood     309.2 ms  blood/rust 0.81 [0.70, 0.95]  rust/rust 0.974
+10000 pods: start over             rust    2046.7  blood    1135.4 ms  blood/rust 0.55 [0.48, 0.60]  rust/rust 1.055
+10000 pods: CPU until then         rust    2078.7  blood     902.5 ms  blood/rust 0.43 [0.42, 0.46]  rust/rust 1.008
+10000 pods: memory                 rust     199.2  blood     138.5 MB  blood/rust 0.70 [0.63, 0.76]  rust/rust 0.962
+10000 pods: idle CPU per second    rust       6.2  blood       2.2 ms  blood/rust 0.35 [0.17, 5.07]  rust/rust 1.044
+10000 pods: 20000 changes          rust    2147.4  blood    1111.4 ms  blood/rust 0.52 [0.49, 0.70]  rust/rust 1.028
+10000 pods: CPU for them           rust    1788.7  blood     761.2 ms  blood/rust 0.43 [0.41, 0.45]  rust/rust 0.991
+10000 pods: memory after them      rust     199.6  blood     144.2 MB  blood/rust 0.72 [0.69, 0.76]  rust/rust 0.984

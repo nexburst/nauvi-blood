@@ -1,16 +1,16 @@
 binary       rust 19.71 MB  blood 5.09 MB
---version                wall      4.3 /      1.9 ms  blood/rust 0.44 [0.43, 0.46]  rust/rust 1.014  cpu     3.5 /     1.4 ms  memory    6.2 /    2.5 MB
---help                   wall      4.3 /      1.9 ms  blood/rust 0.45 [0.44, 0.45]  rust/rust 1.013  cpu     3.5 /     1.5 ms  memory    6.4 /    2.7 MB
-completions zsh          wall      4.9 /      1.9 ms  blood/rust 0.38 [0.38, 0.39]  rust/rust 0.986  cpu     4.5 /     1.4 ms  memory    7.7 /    2.6 MB
-get pods, 100            wall     17.1 /      6.7 ms  blood/rust 0.39 [0.39, 0.40]  rust/rust 1.004  cpu    17.0 /     4.5 ms  memory   21.7 /    9.1 MB
-get pods, 1000           wall     95.6 /     24.2 ms  blood/rust 0.25 [0.25, 0.26]  rust/rust 0.997  cpu    94.7 /    21.3 ms  memory  104.5 /   45.6 MB
-get pods, 10000          wall    901.5 /    215.0 ms  blood/rust 0.24 [0.24, 0.24]  rust/rust 1.000  cpu   896.0 /   206.8 ms  memory  935.0 /  489.7 MB
-get pods -o yaml, 1000   wall    185.5 /    115.6 ms  blood/rust 0.62 [0.62, 0.63]  rust/rust 1.001  cpu   183.1 /   112.1 ms  memory  230.2 /  103.4 MB
-get pods -o json, 1000   wall    108.6 /     86.8 ms  blood/rust 0.80 [0.79, 0.81]  rust/rust 1.006  cpu   107.0 /    82.9 ms  memory  177.3 /  120.3 MB
-problems, 1000           wall     91.6 /     17.5 ms  blood/rust 0.19 [0.18, 0.19]  rust/rust 0.994  cpu    89.2 /    15.1 ms  memory  102.8 /   36.4 MB
-kind: get pods           wall     25.5 /     17.8 ms  blood/rust 0.70 [0.64, 0.73]  rust/rust 1.069  cpu    22.2 /     5.8 ms  memory   15.1 /    6.3 MB
-kind: describe pod       wall     23.8 /     18.1 ms  blood/rust 0.76 [0.70, 0.79]  rust/rust 1.018  cpu    21.0 /     5.6 ms  memory   14.4 /    5.9 MB
-kind: yaml deployment    wall     22.5 /     16.3 ms  blood/rust 0.72 [0.69, 0.76]  rust/rust 1.006  cpu    20.6 /     5.5 ms  memory   13.4 /    5.8 MB
-kind: logs               wall     12.0 /      9.7 ms  blood/rust 0.81 [0.59, 0.92]  rust/rust 0.980  cpu     6.9 /     5.1 ms  memory   10.1 /    4.7 MB
-kind: top pods           wall     15.2 /     13.0 ms  blood/rust 0.85 [0.76, 0.93]  rust/rust 0.990  cpu     6.8 /     4.7 ms  memory   10.6 /    4.7 MB
-kind: exec               wall     25.2 /     23.4 ms  blood/rust 0.93 [0.83, 1.06]  rust/rust 0.950  cpu     6.7 /     4.9 ms  memory   10.4 /    4.7 MB
+--version                wall      4.4 /      1.9 ms  blood/rust 0.43 [0.41, 0.44]  rust/rust 1.049  cpu     3.5 /     1.4 ms  memory    6.2 /    2.5 MB
+--help                   wall      4.6 /      1.9 ms  blood/rust 0.41 [0.40, 0.44]  rust/rust 0.986  cpu     3.5 /     1.4 ms  memory    6.4 /    2.7 MB
+completions zsh          wall      5.0 /      1.9 ms  blood/rust 0.38 [0.36, 0.39]  rust/rust 1.027  cpu     4.5 /     1.4 ms  memory    7.7 /    2.6 MB
+get pods, 100            wall     17.0 /      6.7 ms  blood/rust 0.39 [0.38, 0.41]  rust/rust 1.000  cpu    16.8 /     4.5 ms  memory   21.7 /    9.1 MB
+get pods, 1000           wall     96.1 /     24.6 ms  blood/rust 0.26 [0.24, 0.27]  rust/rust 0.990  cpu    94.9 /    21.4 ms  memory  104.6 /   45.6 MB
+get pods, 10000          wall    904.6 /    215.8 ms  blood/rust 0.24 [0.24, 0.24]  rust/rust 0.985  cpu   902.7 /   208.0 ms  memory  934.9 /  489.8 MB
+get pods -o yaml, 1000   wall    188.1 /    117.6 ms  blood/rust 0.63 [0.62, 0.63]  rust/rust 0.998  cpu   186.0 /   114.3 ms  memory  230.2 /  103.3 MB
+get pods -o json, 1000   wall    113.2 /     87.6 ms  blood/rust 0.77 [0.75, 0.80]  rust/rust 0.995  cpu   110.7 /    83.9 ms  memory  176.9 /  120.3 MB
+problems, 1000           wall     90.2 /     17.0 ms  blood/rust 0.19 [0.18, 0.19]  rust/rust 1.005  cpu    88.3 /    15.0 ms  memory  102.5 /   36.4 MB
+kind: get pods           wall     26.1 /     17.4 ms  blood/rust 0.66 [0.63, 0.70]  rust/rust 0.976  cpu    22.5 /     4.9 ms  memory   15.1 /    6.3 MB
+kind: describe pod       wall     24.1 /     17.6 ms  blood/rust 0.73 [0.69, 0.76]  rust/rust 1.060  cpu    21.9 /     4.7 ms  memory   14.4 /    5.8 MB
+kind: yaml deployment    wall     23.2 /     15.3 ms  blood/rust 0.66 [0.63, 0.74]  rust/rust 0.966  cpu    20.1 /     4.5 ms  memory   13.4 /    5.7 MB
+kind: logs               wall     10.9 /      7.9 ms  blood/rust 0.72 [0.68, 0.76]  rust/rust 1.016  cpu     6.3 /     3.3 ms  memory   10.1 /    4.6 MB
+kind: top pods           wall     14.1 /     11.3 ms  blood/rust 0.80 [0.63, 1.14]  rust/rust 1.023  cpu     8.0 /     4.2 ms  memory   10.6 /    4.6 MB
+kind: exec               wall     24.8 /     24.3 ms  blood/rust 0.98 [0.85, 1.10]  rust/rust 1.058  cpu     7.0 /     3.6 ms  memory   10.4 /    4.7 MB

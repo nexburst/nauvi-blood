@@ -9,7 +9,6 @@ What still differs from the original on purpose or because Blood 0.0.25 cannot d
 - `delete` of many objects and the requests for Helm releases go one after the other.
 - `Conn.open` tries the addresses of a name in order; it has no quick fall back from IPv6 to IPv4.
 - An interactive session sees a new window size within 250 ms, and ending it drops output that had not arrived.
-- 100 port-forwards to a server without multiplexing take 191 MB; the original takes at most 41 MB.
 - An answer that is not a list, an object or JSON is refused in the original's words, but only what every object has is checked: `metadata`, its texts, labels, annotations and the year of its times. A `spec` or `status` of the wrong shape reads as empty where the original refuses the whole list of pods, nodes or namespaces.
 - An error answer without a `code` keeps its HTTP status, and one that is a list is shown as it came: ` (429)` and `[]` where the original says ` (0)` (bug 33 in `BUGS.md`).
 - A field given twice in an object: the original takes the last one, the port the first. An answer with `Transfer-Encoding: identity`: the original waits for ever, the port reads it. A damaged gzip answer has other words, a creation time after the year 2262 has no age instead of `0s`, and the column in an error about a broken text can differ.

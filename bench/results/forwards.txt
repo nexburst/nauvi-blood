@@ -1,0 +1,16 @@
+2000   off  wall  rust    182.7  blood    202.7 ms  blood/rust 1.11 [0.80, 1.85]  rust/rust 1.02
+2000   off  cpu   rust    150.7  blood    173.7 ms  blood/rust 1.15 [0.89, 1.38]  rust/rust 1.18
+2000   off  held  rust     28.4  blood      6.8 MB  blood/rust 0.24 [0.23, 0.25]  rust/rust 1.03
+2000   off  peak  rust     36.6  blood     10.1 MB  blood/rust 0.28 [0.27, 0.28]  rust/rust 1.03
+2000   auto wall  rust    111.8  blood     43.3 ms  blood/rust 0.39 [0.16, 0.69]  rust/rust 0.57
+2000   auto cpu   rust    150.9  blood     24.6 ms  blood/rust 0.16 [0.12, 0.35]  rust/rust 0.61
+2000   auto held  rust     16.4  blood      4.1 MB  blood/rust 0.25 [0.24, 0.29]  rust/rust 0.89
+2000   auto peak  rust     24.5  blood      7.4 MB  blood/rust 0.30 [0.30, 0.34]  rust/rust 0.93
+200000 off  wall  rust    351.4  blood    323.6 ms  blood/rust 0.92 [0.74, 1.07]  rust/rust 0.90
+200000 off  cpu   rust    238.5  blood    238.0 ms  blood/rust 1.00 [0.85, 1.11]  rust/rust 0.93
+200000 off  held  rust     74.5  blood     13.5 MB  blood/rust 0.18 [0.18, 0.19]  rust/rust 0.98
+200000 off  peak  rust     82.6  blood     16.8 MB  blood/rust 0.20 [0.20, 0.21]  rust/rust 0.99
+200000 auto wall  rust    162.9  blood    112.7 ms  blood/rust 0.69 [0.45, 0.95]  rust/rust 1.71
+200000 auto cpu   rust    202.7  blood     63.2 ms  blood/rust 0.31 [0.29, 0.35]  rust/rust 1.09
+200000 auto held  rust     55.1  blood      6.3 MB  blood/rust 0.11 [0.11, 0.13]  rust/rust 1.02
+200000 auto peak  rust     63.3  blood      9.6 MB  blood/rust 0.15 [0.15, 0.16]  rust/rust 1.02
