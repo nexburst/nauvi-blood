@@ -106,6 +106,8 @@ fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost, std.sys.Fs,
     r.font(look.MONO, "$dir/IBMPlexMono-Regular.ttf")
     r.font(look.MONO_MEDIUM, "$dir/IBMPlexMono-Medium.ttf")
     r.font(look.MONO_SEMIBOLD, "$dir/IBMPlexMono-SemiBold.ttf")
+    // The comments of the YAML editor.
+    r.font(look.CODE_ITALIC, if std.os.macos() { "/System/Library/Fonts/SFNSMonoItalic.ttf" } else { "$dir/IBMPlexMono-Regular.ttf" })
 }
 
 /// In the app's bundle, beside the program, or in the project's folder.

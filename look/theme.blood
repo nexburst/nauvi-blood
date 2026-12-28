@@ -132,6 +132,8 @@ pub const BOLD: u8 = ui.FACE_BOLD
 pub const MONO: u8 = ui.FACE_USER
 pub const MONO_MEDIUM: u8 = ui.FACE_USER + 1u8
 pub const MONO_SEMIBOLD: u8 = ui.FACE_USER + 2u8
+/// The italic of `ui.FACE_MONO`.
+pub const CODE_ITALIC: u8 = ui.FACE_USER + 3u8
 
 /// A text style: size, face and colour.
 pub fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style {
