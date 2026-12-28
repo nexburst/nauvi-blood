@@ -100,3 +100,19 @@ test "zoom goes in the original's steps" {
     assert zoomed(100, true) == 110 && zoomed(100, false) == 90 && zoomed(200, true) == 200 && zoomed(50, false) == 50
     assert panel_width(0.0, 1280.0) == 420.0 && panel_width(5000.0, 1000.0) == 750.0 && panel_width(10.0, 1000.0) == 320.0
 }
+
+test "a link names its kind at the version served, and says why it cannot be shown" {
+    let r = res.ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true }
+    let pod = res.ResourceKind { id: r.id(), resource: r, label: "Pods", category: .Other, crd: false, verbs: [], short_names: [], columns: [], actions: [] }
+    let l = contexts.ObjectLink { context: "a", group: "", version: "v0", kind: "Pod", ns: "demo", name: "web" }
+    let served = link_kind([pod], l)
+    std.test.assert_eq("fine", link_problem(l, "a", served), "")
+    std.test.assert_eq("elsewhere", link_problem(l, "b", served), "This link is for the context a, but this window shows b. Nothing was opened.")
+    std.test.assert_eq("not served", link_problem(l, "a", .None), "a does not serve Pod (v0). Nothing was opened.")
+    let bare = l.clone()
+    bare.ns = ""
+    std.test.assert_eq("no namespace", link_problem(bare, "a", served), "A Pod lives in a namespace, but the link says otherwise. Nothing was opened.")
+    bare.name = ""
+    std.test.assert_eq("a table of all", link_problem(bare, "a", served), "")
+    std.test.assert_eq("title", link_title(bare), "the Pod table")
+}

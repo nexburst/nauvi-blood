@@ -1,0 +1,80 @@
+/// `nauvi show`: an Ask AI session opens a view in its own window.
+///
+/// Off by default ("Let Ask AI open views", Settings, AI). With it on, an Ask AI terminal gets a grant: a
+/// random token that only this program's memory and that terminal's environment hold. It ends with the
+/// terminal. `nauvi show` puts the token in a private file and starts the app with [[contexts.SHOW_FLAG]],
+/// which hands it over ([[knock]]). An unknown token does nothing; a request that is refused says why in the
+/// session's terminal; else the session's window shows it, which only reads and never takes the focus.
+namespace desk
+
+/// At most one view per session in this time.
+const SHOW_GAP_MS: u64 = 3_000
+
+/// `at`: the session's window and cluster.
+struct Grant { token: str, at: Place, last: u64 = 0 }
+
+pub enum Shown {
+    Ignored
+    /// Said in the terminal that holds `token`.
+    Dropped { win: u64, token: str, line: str }
+    Show { win: u64, link: contexts.ObjectLink }
+}
+
+/// A token for an Ask AI terminal at `at`. Revoke it when its process ends.
+pub fn Desk.grant_show(d: Desk, at: Place) -> str needs { std.sys.Random } fails { kube.Error } {
+    let bytes = std.sys.Random.bytes(32) ?? fail kube.said("cannot make a session token")
+    let token = ""
+    for b in bytes { token.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    d.grants.with { mut all => all.push(Grant { token: token.clone(), at: at.clone() }) }
+    token
+}
+
+pub fn Desk.revoke_show(d: Desk, token: str) { d.grants.with { mut all => if all.find_index({ g => g.token == token }) is .Some(i) { let _ = try all.swap_remove(i) } } }
+
+/// What a request with this token may do now.
+fn Desk.decide_show(d: Desk, token: str, request: str, now: u64) -> Shown {
+    let on = d.settings().ask_ai_open_views
+    d.grants.with { mut all =>
+        let i = all.find_index({ g => g.token == token }) ?? return Shown.Ignored
+        let win = all[i].at.win
+        let line = ""
+        if !on { line = "nauvi show is off: turn on Settings, AI, \"Let Ask AI open views\". Nothing was opened." } else {
+            match try contexts.parse_show_link(request) {
+                .Err(_) => line = "nauvi show sent a request nauvi can't read. Nothing was opened."
+                .Ok(link) => if link.context != all[i].at.cluster { line = "nauvi show asked for another context than this terminal's. Nothing was opened." } else if all[i].last != 0 && now < all[i].last + SHOW_GAP_MS {
+                    line = "nauvi show was asked again within 3 seconds: this view was not opened."
+                } else {
+                    all[i].last = now
+                    return Shown.Show { win, link: link.clone() }
+                }
+            }
+        }
+        Shown.Dropped { win, token: token.clone(), line }
+    }
+}
+
+/// Takes a hand-over of `nauvi show`: the file with the token, and the request. Answers in that file.
+pub fn Desk.show_asked(d: Desk, file: str, request: str) -> Shown needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(f) = move contexts.open_token_file(file) else {
+        d.log(.Warn, "nauvi show without a live Ask AI session token: ignored")
+        return .Ignored
+    }
+    let what = d.decide_show(f.token, request, now_ms())
+    let answered = match what {
+        .Ignored => {
+            d.log(.Warn, "nauvi show without a live Ask AI session token: ignored")
+            f.close()
+            return .Ignored
+        }
+        .Dropped { line, .. } => {
+            d.log(.Info, "nauvi show: $line")
+            try f.answer(.Dropped { why: line.clone() })
+        }
+        .Show { .. } => {
+            d.log(.Info, "nauvi show: opening a view in its Ask AI window")
+            try f.answer(.Opened)
+        }
+    }
+    if answered is .Err(e) { d.log(.Warn, "nauvi show: cannot answer in its request file: ${kube.io_text(e)}") }
+    what
+}

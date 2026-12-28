@@ -114,6 +114,8 @@ pub struct Ctx {
     /// How the filter is read: as a regular expression, and with its case ([[Want.SearchHow]]).
     regex: bool = false
     match_case: bool = false
+    /// What `nauvi show` opened, while the panel shows it: the panel says "Opened by Ask AI".
+    ai_shown: Option<Target> = .None
 }
 
 /// Something changed around a part. The state it is about is in `Ctx` already.
@@ -144,6 +146,8 @@ pub enum Event {
     Discard
     /// The window closes; its streams end after this.
     Closing
+    /// `nauvi show` was refused: a line for the Ask AI terminal that holds this token ([[desk.Desk.grant_show]]).
+    AskAiSaid { token: str, line: str }
 }
 
 /// What a dock tab shows.

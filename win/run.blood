@@ -14,6 +14,8 @@ const EV_SAID: u64 = 0x4003
 pub enum Root {
     At { win: u64, m: Msg }
     All { m: Msg }
+    /// Another launch hands over its arguments.
+    Knock
 }
 
 pub struct App {
@@ -21,6 +23,9 @@ pub struct App {
     /// The number of the next window; 0 is the main one.
     next: u64 = 0
     zone: front.Zone = front.Zone {}
+    /// Where later launches knock, for the loop; -1 without it.
+    door: i32 = -1
+    knocked: bool = false
 }
 
 /// What a job said, and which one; `None`: it is over.
@@ -54,6 +59,7 @@ fn on(mut a: App, d: desk.Desk, move m: Root, mut c: ui.Cmds<Root>, now: i64) {
     match move m {
         .At { win, m } => for i in 0..a.wins.len() { if a.wins[i].id == win { return one(mut a.wins[i], d, move m, mut c, now) } }
         .All { m } => for i in 0..a.wins.len() { one(mut a.wins[i], d, m.clone(), mut c, now) }
+        .Knock => a.knocked = true
     }
 }
 
@@ -84,6 +90,7 @@ fn shell(a: App, mut sh: ui.app.Shell<u64, Root>) {
         sh.on_close(.At { win: id, m: .CloseAsked })
         sh.on_change({ info => .At { win: id, m: .Resized { info } } })
     }
+    if a.door >= 0 { sh.fd(a.door, .Knock) }
     sh.every("tick", std.time.seconds(1), .All { m: .Tick })
 }
 
@@ -110,7 +117,7 @@ struct Pool {
 }
 
 /// `script`: play it without a window ([[Player]]).
-pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { ui.WindowHost, kube.Online, std.tasks.Tasks, WakePost, std.sys.Stdio } {
+pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<desk.Door>) -> u8 needs { ui.WindowHost, kube.Online, std.sys.Unix, std.tasks.Tasks, WakePost, std.sys.Stdio } {
     let rc: u8 = 0
     let player = Player.new(script ?? "")
     let r = if script is .Some(_) { ui.app.Runner.open_headless<u64, Root>() } else { ui.app.Runner.open<u64, Root>() }
@@ -159,7 +166,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
                     match move msg {
                         .None => end_at(mut tasks, at, false)
                         .Some(m) => {
-                            let win = match m { .At { win, .. } => win, .All { .. } => first_open(app) }
+                            let win = match m { .At { win, .. } => win, _ => first_open(app) }
                             let _ = r.send(mut app, win, move m, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
                         }
                     }
@@ -173,6 +180,14 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>) -> u8 needs { u
             for w in 0..app.wins.len() {
                 outside(mut r, mut app.wins[w], script.is_some())
                 hover(mut r, mut app, w, d)
+            }
+            if app.knocked && door is .Some(at) {
+                app.knocked = false
+                if at.answer() is .Some(args) && app.launched(d, args) is .Some(win) {
+                    let host = r.window_handle(win)
+                    if host != 0 { let _ = ui.WindowHost.set_visible(host, 1) }
+                }
+                r.wake_now()
             }
             // Windows that opened or closed.
             let changed = false

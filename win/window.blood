@@ -105,6 +105,8 @@ pub struct Win {
     /// The cluster to show first, `""` for the remembered one.
     first: str = ""
     panel_w: f32 = 0.0
+    /// A link to open once the window is ready.
+    asked: Option<Asked> = .None
     /// The settings this window has seen.
     seen: u64 = 0
 }
@@ -536,6 +538,11 @@ fn Win.start(mut w: Win, d: desk.Desk) {
     let last = w.c.settings.last_context.clone()
     if w.c.main && !last.is_empty() && w.has(last) { id = last }
     if !w.first.is_empty() && w.has(w.first) { id = w.first.clone() }
+    if w.asked is .Some(a) && !w.has(a.link.context) {
+        let name = a.link.context.clone()
+        w.asked = .None
+        w.notice(.Error, unknown_context(name), [])
+    }
     let welcome = w.c.main && w.first.is_empty() && (w.c.contexts.is_empty() || !w.c.settings.welcomed)
     if id.is_empty() {
         w.c.view = front.WELCOME
@@ -554,6 +561,7 @@ fn Win.has_kinds(mut w: Win, d: desk.Desk, move list: Vec<res.ResourceKind>) {
     w.settle(d)
     w.check_access()
     w.tell(d, .Kinds)
+    w.take_link(d)
 }
 
 /// The view restored may be of a kind this cluster does not serve.
@@ -740,6 +748,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
     }
     let dark = match w.c.settings.theme { .Dark => true, .Light => false, .System => w.dark }
     if w.c.theme.dark != dark { w.c.theme = look.Theme.of(dark) }
+    if w.c.ai_shown is .Some(t) && !(w.c.target is .Some(now) && now.same(t)) { w.c.ai_shown = .None }
     if w.c.ready { w.history.record(Spot { view: w.c.view.clone(), namespaces: w.c.selected.clone(), target: w.c.target.clone() }, w.c.now_ms) }
     w.c.can_back = w.history.can_go(true)
     w.c.can_forward = w.history.can_go(false)

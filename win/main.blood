@@ -1,7 +1,8 @@
 /// The desktop app.
 ///
-///     nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context ID]
+///     nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context ID] [nauvi://LINK]
 ///
+/// One app runs per config directory: another launch hands its arguments over and exits.
 /// `--play FILE` runs a script without a window on screen (see play.blood).
 namespace win
 
@@ -12,10 +13,27 @@ pub fn main() -> u8 {
         let script = value(args, "--play").map({ move f => std.sys.Fs.read_text(f) ?? "" })
         let d = desk.Desk.open(dir, value(args, "--kubeconfig"))
         defer d.close()
-        let app = App { zone: front.Zone.read() }
+        let launch: Vec<str> = ["nauvi"]
+        for a in args { launch.push(a.clone()) }
+        // A played app never hands over to one that runs.
+        let place = desk.instance_dir(value(args, "--config-dir") ?? "")
+        let got = if script.is_some() && (std.sys.Fs.exists("$place/sock") ?? false) { desk.Instance.Alone { why: "played" } } else { desk.knock(place, "/", launch) }
+        let door: Option<desk.Door> = match move got {
+            .HandedOver => return 0
+            .First { door } => .Some(move door)
+            .Alone { why } => {
+                d.log(.Warn, "single-instance: $why; starting without it")
+                Option<desk.Door>.None
+            }
+        }
+        defer if move door is .Some(at) { at.close() }
+        // `nauvi show` found no app that runs. `--hand-over`: for tests, which never open a window.
+        if (launch.get(1) ?? "") == contexts.SHOW_FLAG || args.contains("--hand-over") { return 3 }
+        let app = App { zone: front.Zone.read(), door: if door is .Some(at) { at.raw() } else { -1 } }
         app.open(d, value(args, "--context") ?? "")
         for w in d.settings().windows { app.open(d, w) }
-        run_app(move app, d, script)
+        for a in args { if contexts.is_link(a) { let _ = app.open_link(d, a); break } }
+        run_app(move app, d, script, door)
     }
 }
 
