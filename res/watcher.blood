@@ -38,6 +38,8 @@ priv enum WatchPhase {
 pub struct Watcher {
     priv client: kube.Client
     priv query: WatchQuery
+    /// The API server's URL, for the log.
+    priv server: str
     priv phase: WatchPhase
     priv lines: Option<kube.Lines>
     /// The version of the newest event.
@@ -55,7 +57,7 @@ priv const LIST_PAGE: u32 = 500
 /// `prober` notices when the server stops answering.
 pub fn Watcher.open(c: kube.Client, prober: kube.Prober, q: WatchQuery) -> Watcher needs { std.sys.Clock, std.sys.Random } {
     Watcher {
-        client: c.guarded(prober, kube.Liveness {}), query: q.clone(), phase: .Empty, lines: .None, version: "", backoff: kube.RetryBackoff.new()
+        client: c.guarded(prober, kube.Liveness {}), query: q.clone(), server: prober.server(), phase: .Empty, lines: .None, version: "", backoff: kube.RetryBackoff.new()
         started: 0, resume: 0, lost: false
     }
 }
@@ -95,6 +97,14 @@ pub fn Watcher.next(mut w: Watcher, deadline: u64) -> WatchEvent needs { kube.On
             .Err(e) => {
                 w.hang_up()
                 if e is .Net { error: .Cancelled } { fail kube.NetError.Cancelled }
+                if e.code() != 403 {
+                    kube.log_failure(e, w.server, match w.phase {
+                        .Listing { .. } => "failed to perform initial object list: "
+                        .Start => "failed to start watching object: "
+                        .Watching => if e is .Api { .. } { "error returned by apiserver during watch: " } else { "watch stream failed: " }
+                        _ => ""
+                    })
+                }
                 w.phase = .Empty
                 w.lost = e is .Net { error: .Lost { .. } }
                 let ran = (std.sys.Clock.now() - w.started) / 1_000_000

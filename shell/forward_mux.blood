@@ -40,23 +40,27 @@ enum Opened {
     Ready { socket: kube.Socket, plain: bool }
     /// An upgrade hung. The other kind would most likely hang too, so it was not tried.
     TimedOut
-    /// Multiplexing does not work here.
-    Refused
+    /// Multiplexing does not work here: what each upgrade said.
+    Refused { why: str }
 }
 
 /// Opens the connection of a session to `pod`, each upgrade within `limit_ms`.
 fn open_session(mut c: kube.Client, ns: str, pod: str, plain_first: bool, limit_ms: u64) -> Opened needs { kube.Online } {
     let path = "${pod_path(ns, pod)}/portforward"
+    let why: Vec<str> = []
     for plain in [plain_first, !plain_first] {
         c.give_up_at = kube.deadline_in(limit_ms)
         let opened = if plain { try upgrade_plain(mut c, path) } else { try { Option.Some(c.open_socket(path, [WS_PROTOCOL])?) } }
         match move opened {
             .Ok(.Some(socket)) => return .Ready { socket, plain }
-            .Ok(.None) => ()
-            .Err(_) => if std.sys.Clock.now() >= c.give_up_at { return .TimedOut }
+            .Ok(.None) => why.push("${if plain { "SPDY" } else { "WebSocket-tunnelled SPDY" }}: the API server chose protocol \"\"")
+            .Err(e) => {
+                if std.sys.Clock.now() >= c.give_up_at { return .TimedOut }
+                why.push("${if plain { "SPDY" } else { "WebSocket-tunnelled SPDY" }}: ${e.message()}")
+            }
         }
     }
-    .Refused
+    .Refused { why: std.text.join(why, "; ") }
 }
 
 priv fn upgrade_plain(mut c: kube.Client, path: str) -> Option<kube.Socket> needs { kube.Online } fails { kube.Error } {

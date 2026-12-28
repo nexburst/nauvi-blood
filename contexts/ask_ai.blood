@@ -1,0 +1,180 @@
+/// "Ask AI" (#376): the user's own AI coding CLI (Claude Code, Codex, Gemini CLI, or a command of
+/// their own) started in a terminal whose kubeconfig points at one context.
+///
+/// nauvi never downloads or installs a CLI: it only runs a program found on `PATH`, or the command
+/// the user set. Nothing here builds a shell command line: the program and each argument are
+/// separate values, and the prompt (which holds names from the cluster) is one argument or a file.
+namespace contexts
+
+/// A CLI nauvi knows how to start with a prompt.
+@derive(Eq)
+pub struct KnownCli {
+    /// What the settings store, and the program looked up on `PATH`.
+    id: str
+    label: str
+    /// How its makers say to install it (shown, never run).
+    install: str
+}
+
+/// The known CLIs, in the order they are offered.
+pub fn known_clis() -> Vec<KnownCli> {
+    [
+        KnownCli { id: "claude", label: "Claude Code", install: "npm install -g @anthropic-ai/claude-code" }
+        KnownCli { id: "codex", label: "Codex", install: "npm install -g @openai/codex" }
+        KnownCli { id: "gemini", label: "Gemini CLI", install: "npm install -g @google/gemini-cli" }
+    ]
+}
+
+/// The id of the user's own command.
+pub const CUSTOM_CLI: str = "custom"
+/// At most this many characters of prompt are passed on.
+pub const MAX_PROMPT: u64 = 4000
+
+/// Which CLI to start.
+@derive(Eq)
+pub enum AiCli {
+    Claude
+    Codex
+    Gemini
+    /// The user's command: the arguments after its program.
+    Custom { args: Vec<str> }
+}
+
+/// A known CLI by its id.
+pub fn AiCli.known(id: str) -> Option<AiCli> { match id { "claude" => .Some(.Claude), "codex" => .Some(.Codex), "gemini" => .Some(.Gemini), _ => .None } }
+
+/// `name` in one of the directories of `path` (a `PATH` value), as an executable file. Relative
+/// directories are skipped: they would find a program in whatever folder the app runs in. On Windows
+/// only `NAME.exe` counts: a `.cmd` or `.bat` runs through `cmd.exe`, which parses its arguments again.
+pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") { return .None }
+    for dir in std.path.split_paths(path) {
+        let p = under(dir, if std.os.windows() { "$name.exe" } else { name.clone() })
+        if std.path.is_abs(dir) && is_executable(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Whether `path` is a file that may be run.
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    match try follow_stat(path) { .Ok(s) => s.kind == .File && (std.os.windows() || s.mode & 0o111 != 0), .Err(_) => false }
+}
+
+/// The program of a custom command: a path (`~/` allowed) to an executable file, or a name found on `path`.
+pub fn custom_program(word: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    if !word.contains("/") && !word.contains("\\") { return find_program(word, path) ?? fail kube.said("The AI command $word is not on PATH") }
+    let p = expand_home(word)
+    if !std.path.is_abs(p) { fail kube.said("The AI command $word is a relative path: use a full path or a name on PATH") }
+    if !is_executable(p) { fail kube.said("The AI command $word is not a program that can be run") }
+    p
+}
+
+/// Splits the user's command into words, as a POSIX shell would split plain text: spaces separate,
+/// quotes keep spaces, a backslash keeps the next quote, backslash or space. Nothing is expanded.
+pub fn split_command(text: str) -> Vec<str> fails { kube.Error } {
+    let cs: Vec<std.text.Char> = []
+    for c in text.chars() { cs.push(c) }
+    let words: Vec<str> = []
+    let word = ""
+    let in_word = false
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        let next: std.text.Char = if i + 1 < cs.len() { cs[i + 1] } else { 'x' }
+        i = i + 1
+        if c == '\'' || c == '"' {
+            in_word = true
+            while i < cs.len() && cs[i] != c {
+                if c == '"' && cs[i] == '\\' && i + 1 < cs.len() && (cs[i + 1] == '"' || cs[i + 1] == '\\') { i = i + 1 }
+                word.push_scalar(cs[i])
+                i = i + 1
+            }
+            if i >= cs.len() {
+                let quote = std.text.from_scalar(c)
+                fail kube.said("The AI command has a $quote without its closing $quote")
+            }
+            i = i + 1
+        } else if c == '\\' && (next == '"' || next == '\'' || next == '\\' || std.text.is_whitespace(next)) {
+            in_word = true
+            word.push_scalar(next)
+            i = i + 1
+        } else if std.text.is_whitespace(c) {
+            if in_word { words.push(word.clone()) }
+            word = ""
+            in_word = false
+        } else {
+            in_word = true
+            word.push_scalar(c)
+        }
+    }
+    if in_word { words.push(word) }
+    if words.is_empty() { fail kube.said("No AI command is set: set one in Settings, AI") }
+    words
+}
+
+/// The prompt as it is passed on: hidden characters dropped (but line breaks kept), tabs as spaces, at
+/// most [[MAX_PROMPT]] characters.
+pub fn clean_prompt(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        let c: u32 = if c == '\t' { ' ' } else { c }
+        if c != '\n' && base.is_hidden(c) { continue }
+        if n == MAX_PROMPT { break }
+        out.push_scalar(c)
+        n = n + 1
+    }
+    out.trim()
+}
+
+/// What to start: the program, its arguments and the environment set on top of the terminal's.
+@derive(Eq)
+pub struct AiLaunch { program: str, args: Vec<str>, env: Vec<(str, str)> }
+
+/// For a custom command: a file with the prompt.
+pub const CUSTOM_PROMPT_ENV: str = "NAUVI_PROMPT_FILE"
+
+/// `prompt` (already cleaned) after the skill's guidance, for a CLI that gets no skill.
+pub fn with_guidance(prompt: str) -> str { "${AI_GUIDANCE.trim_end()}\n---\n\n$prompt" }
+
+/// What the model is told when the `nauvi` on PATH cannot be used: there is none, or it is the
+/// desktop app itself (running it would open a window).
+pub const NO_NAUVI_NOTE: str = "In this terminal `nauvi` is not the nauvi CLI (it is missing, or it is the nauvi desktop app, which would open a window): don't run `nauvi`. Use kubectl only, and don't print Secret values unless I ask."
+
+/// `prompt` for a session: with [[NO_NAUVI_NOTE]] at its end unless `nauvi_usable`.
+pub fn session_prompt(prompt: str, nauvi_usable: bool) -> str {
+    if nauvi_usable { prompt.clone() } else if prompt.is_empty() { NO_NAUVI_NOTE.clone() } else { "$prompt\n$NO_NAUVI_NOTE" }
+}
+
+/// How to start `cli` (found at `program`) with `prompt` (`""`: none). `prompt_file` holds the prompt
+/// for a custom command, which gets it only that way. Every CLI gets `NAUVI_ASK_AI=1`.
+pub fn ai_launch(cli: AiCli, program: str, prompt: str, prompt_file: Option<str>) -> AiLaunch {
+    let args: Vec<str> = []
+    let env: Vec<(str, str)> = [(ASK_AI_ENV.clone(), "1")]
+    match cli {
+        // After `--`, a prompt that starts with `-` is not read as a flag.
+        .Claude | .Codex => if !prompt.is_empty() {
+            args.push("--")
+            args.push(prompt.clone())
+        }
+        .Gemini => if !prompt.is_empty() { args.push("--prompt-interactive=$prompt") }
+        .Custom { args: own } => {
+            args = own.clone()
+            if prompt_file is .Some(f) { env.push((CUSTOM_PROMPT_ENV.clone(), f.clone())) }
+        }
+    }
+    AiLaunch { program: program.clone(), args, env }
+}
+
+/// The script that runs the CLI, then the user's shell in its place, in the same terminal. It is a
+/// constant: the note, the shell, the program and every argument come as positional parameters, so
+/// nothing in them can become shell syntax. `trap :` keeps this script alive through a Ctrl-C meant
+/// for the CLI.
+pub const THEN_SHELL_SCRIPT: str = "trap : INT QUIT; note=$$1; shell=$$2; shift 2; \"$$@\"; printf '%s' \"$$note\"; exec \"$$shell\" -l"
+
+/// `launch`, then (when it exits) `shell -l` in the same terminal, after `note`. Unix only.
+pub fn then_shell(launch: AiLaunch, shell: str, note: str) -> AiLaunch {
+    let args: Vec<str> = ["-c", THEN_SHELL_SCRIPT.clone(), "nauvi-ask-ai", note.clone(), shell.clone(), launch.program.clone()]
+    for a in launch.args { args.push(a.clone()) }
+    AiLaunch { program: "/bin/sh", args, env: launch.env.clone() }
+}

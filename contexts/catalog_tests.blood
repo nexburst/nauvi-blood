@@ -18,7 +18,7 @@ fn text_of(path: str) -> str needs { std.sys.Fs } { match try read_text_file(pat
 
 fn error_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
 
-fn mode_of(path: str) -> u16 needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.mode & 0o777, .Err(_) => 0 } }
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } { match try follow_stat(path) { .Ok(s) => s.mode & 0o777, .Err(_) => 0 } }
 
 /// A kubeconfig with the contexts, each on its own cluster `c-NAME` at `https://NAME.example`.
 fn kubeconfig_of(current: str, names: Vec<str>) -> str {
@@ -90,6 +90,10 @@ test "catalog: folders read every kubeconfig and skip the rest" { provide { std.
         std.test.assert_eq("ids", ids(c), "a1|a2|b")
         let folder = c.sources[1].clone()
         assert folder.kind == .Folder && folder.files == 2 && folder.contexts == 3 && folder.error == ""
+        // A link to the folder, or to a file in one, counts as what it links to.
+        std.sys.Fs.symlink(under(dir, "kc"), under(dir, "linked"))?
+        std.sys.Fs.symlink(under(dir, "kc/sub/c.yaml"), under(dir, "kc/link.yaml"))?
+        std.test.assert_eq("linked", ids(load_catalog(CatalogInput { extra: [under(dir, "linked")] })), "a1|a2|b|c")
         // The missing default file is reported, not fatal.
         std.test.assert_eq("missing", c.sources[0].error, "the file does not exist")
         std.test.assert_eq("no current", error_of(try c.resolve("")), "the kubeconfig has no current context")

@@ -1,0 +1,57 @@
+/// The `list` tool's table: the kind's columns like `kubectl get`, pods with a LAST column (the
+/// newest termination), then only the `columns` asked for, or the `compact` set.
+namespace mcpd
+
+/// The table of the `items` of `list`, sorted like `kubectl get`.
+fn list_table(kind: res.ResourceKind, list: base.Json, columns: [str], compact: bool, one_namespace: bool) -> str needs { std.sys.Clock } fails { kube.Error } {
+    let is_pod = kind.resource.is("", "Pod")
+    let now = std.time.wall_ns() / 1_000_000_000
+    let header = res.table_header(kind)
+    // LAST goes after RESTARTS (or at the end).
+    let last_at = (header.find_index({ h => h == "RESTARTS" }) ?? (header.len() - 1)) + 1
+    if is_pod { insert_at(mut header, last_at, "LAST") }
+    let keep = shown_columns(header, columns, compact, one_namespace)?
+    let rows: Vec<(str, Vec<str>)> = []
+    for n in list.items(list.get(list.root(), "items")) {
+        let row = res.make_row(kind.resource, kind.columns, list, n)
+        let cells = res.table_cells(kind, row)
+        if is_pod { insert_at(mut cells, last_at, insight.last_termination_cell(list, n, now)) }
+        rows.push((row.key.clone(), cells))
+    }
+    rows.sort_by({ (a: (str, Vec<str>), b: (str, Vec<str>)) -> std.Ordering => a.0.cmp(b.0) })
+    let table: Vec<Vec<str>> = [picked(header, keep)]
+    for r in rows { table.push(picked(r.1, keep)) }
+    res.align_columns(table)
+}
+
+/// `s` before cell `i`, or at the end.
+fn insert_at(mut cells: Vec<str>, i: u64, s: str) { let _ = try cells.insert(std.num.min(i, cells.len()), s.clone()) }
+
+priv fn picked(cells: Vec<str>, keep: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in keep { out.push(if i < cells.len() { cells[i].clone() } else { "" }) }
+    out
+}
+
+/// The indexes of `header` to print: the `columns` named (any case, in their order), or all but NODE
+/// (and NAMESPACE for one namespace) when `compact`, else all.
+fn shown_columns(header: Vec<str>, columns: [str], compact: bool, one_namespace: bool) -> Vec<u64> fails { kube.Error } {
+    let out: Vec<u64> = []
+    for w in columns {
+        let name = std.text.upper(w.trim())
+        match header.find_index({ h => h == name }) {
+            .Some(i) => out.push(i)
+            .None => {
+                let names: Vec<str> = []
+                for h in header { names.push(std.text.lower(h)) }
+                fail kube.said("no column ${std.text.lower(name)}; this kind has ${base.join(names, ", ")}")
+            }
+        }
+    }
+    if columns.len() > 0 { return out }
+    for i in 0..header.len() {
+        if compact && (header[i] == "NODE" || (one_namespace && header[i] == "NAMESPACE")) { continue }
+        out.push(i)
+    }
+    out
+}

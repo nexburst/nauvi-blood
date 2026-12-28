@@ -31,14 +31,25 @@ pub fn discover(mut c: kube.Client) -> Vec<ResourceKind> needs { kube.Online } f
         let v = groups.text(g, ["preferredVersion", "groupVersion"])
         if v.is_empty() { v = groups.text(groups.item(groups.get(g, "versions"), 0), ["groupVersion"]) }
         if v.is_empty() || v.starts_with("events.k8s.io/") { continue }
-        if (try c.get("/apis/$v")) is .Ok(l) { lists.push(l.clone()) }
+        if part_of_discovery(mut c, "/apis/$v", v) is .Some(l) { lists.push(l) }
     }
-    if (try c.get("/api/v1")) is .Ok(l) { lists.push(l.clone()) }
+    if part_of_discovery(mut c, "/api/v1", "v1") is .Some(l) { lists.push(l) }
     let crds: Option<CrdColumns> = match try c.get("/apis/apiextensions.k8s.io/v1/customresourcedefinitions") {
         .Ok(j) => .Some(crd_columns(j))
         .Err(_) => .None
     }
     kinds_from(lists, crds)
+}
+
+/// One group's kinds. A group that does not answer (its server is down) is left out.
+priv fn part_of_discovery(mut c: kube.Client, path: str, gv: str) -> Option<base.Json> needs { kube.Online } {
+    match try c.get(path) {
+        .Ok(l) => .Some(l)
+        .Err(e) => {
+            kube.log_warn("nauvi::resources::discovery", "discovery of $gv failed: ${e.message()}", [])
+            .None
+        }
+    }
 }
 
 priv fn kinds_from(lists: [base.Json], crds: Option<CrdColumns>) -> Vec<ResourceKind> {

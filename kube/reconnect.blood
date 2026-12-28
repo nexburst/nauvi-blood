@@ -62,6 +62,11 @@ pub fn display_server(url: str) -> str {
     "${url[0..from]}${url[host..end]}"
 }
 
+/// The log line of a watch or list that failed; `doing` is what it was at (`failed to ..: `).
+pub fn log_failure(e: Error, server: str, doing: str) needs { std.sys.Stdio, std.sys.Clock } {
+    log_warn("nauvi::reconnect", "watch failed, retrying", [("server", debug_text(server)), ("error", "$doing${e.message()}")])
+}
+
 /// What a watch or list that failed says while it retries, for the status banner; `server` is the
 /// cluster's URL (`""`: unknown). Every text ends with "; retrying."
 pub fn failure_text(e: Error, server: str) -> str {

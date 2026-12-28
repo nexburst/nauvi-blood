@@ -1,0 +1,201 @@
+namespace insight
+
+/// Candidates of (namespace, name, labels, ports) as JSON.
+priv fn found_of(items: str) -> Vec<Candidate> {
+    let j = js(items)
+    let out: Vec<Candidate> = []
+    for s in j.items(j.root()) { if candidate(j, s) is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+priv fn svc(ns: str, name: str, app: str, ports: str) -> str { "{\"metadata\":{\"namespace\":\"$ns\",\"name\":\"$name\",\"labels\":{\"app.kubernetes.io/name\":\"$app\"}},\"spec\":{\"ports\":[$ports]}}" }
+
+priv fn picked(items: str) -> str { match pick_prometheus(found_of(items)) { .Some(t) => t.label(), .None => "" } }
+
+test "Prometheus: well-known names win over the label" {
+    let web = "{\"name\":\"web\",\"port\":9090}"
+    let mine = svc("obs", "my-prom", "prometheus", "{\"port\":9090}")
+    std.test.assert_eq("known", picked("[$mine,${svc("monitoring", "prometheus-operated", "", web)},${svc("monitoring", "prometheus-k8s", "", "$web,{\"name\":\"reloader-web\",\"port\":8080}")}]"), "monitoring/prometheus-k8s:web")
+    std.test.assert_eq("label", picked("[$mine]"), "obs/my-prom:9090")
+}
+
+test "Prometheus: monitoring comes first and ports are chosen sensibly" {
+    let http = "{\"name\":\"http-web\",\"port\":9090}"
+    let apps = svc("apps", "kube-prometheus-stack-prometheus", "", "{\"name\":\"reloader-web\",\"port\":8080},$http")
+    std.test.assert_eq("both", picked("[$apps,${svc("monitoring", "kube-prometheus-stack-prometheus", "", http)}]"), "monitoring/kube-prometheus-stack-prometheus:http-web")
+    std.test.assert_eq("one", picked("[$apps]"), "apps/kube-prometheus-stack-prometheus:http-web")
+    // Other names or labels are not Prometheus; a Service without ports cannot be used.
+    std.test.assert_eq("none", picked("[${svc("monitoring", "grafana", "grafana", "{\"port\":80}")},${svc("monitoring", "prometheus-k8s", "", "")}]"), "")
+}
+
+priv fn target_of(s: str) -> PrometheusTarget { PrometheusTarget.parse(s) ?? PrometheusTarget { ns: "", name: "", port: "" } }
+
+test "Prometheus: Settings targets parse" {
+    let t = target_of(" monitoring/prometheus-k8s:web ")
+    assert t == PrometheusTarget { ns: "monitoring", name: "prometheus-k8s", port: "web" }
+    assert target_of("obs/prom").port == "9090"
+    for bad in ["", "prom", "/prom:9090", "obs/:9090", "obs/prom:", "obs/prom:9090/x", "a b/c"] { std.test.assert_eq(bad, PrometheusTarget.parse(bad) == .None, true) }
+    std.test.assert_eq("path", query_range_path(t, "sum(x{a=\"b c\"})", 100, 200, 30)
+        "/api/v1/namespaces/monitoring/services/prometheus-k8s:web/proxy/api/v1/query_range?query=sum%28x%7Ba%3D%22b%20c%22%7D%29&start=100&end=200&step=30")
+    std.test.assert_eq("encoded", prom_percent("a-_.~!*'()/ñ"), "a-_.~%21%2A%27%28%29%2F%C3%B1")
+}
+
+test "Prometheus: queries select the object and quote values" {
+    let (cpu, memory) = pod_queries("demo", "web-1", 30)
+    std.test.assert_eq("cpu", cpu, "sum by (container) (rate(container_cpu_usage_seconds_total{namespace=\"demo\",pod=\"web-1\",container!=\"\",container!=\"POD\"}[120s]))")
+    assert memory.starts_with("sum by (container) (container_memory_working_set_bytes{")
+    let odd = pod_queries("demo", "we\"ird", 720).0
+    assert odd.contains("pod=\"we\\\"ird\"") && odd.contains("[1440s]")
+    let (cpu, memory) = node_queries("n1", 180)
+    std.test.assert_eq("node cpu", cpu, "sum(rate(container_cpu_usage_seconds_total{id=\"/\",node=\"n1\"}[360s])) or sum(rate(container_cpu_usage_seconds_total{id=\"/\",instance=\"n1\"}[360s]))")
+    std.test.assert_eq("node memory", memory, "sum(container_memory_working_set_bytes{id=\"/\",node=\"n1\"}) or sum(container_memory_working_set_bytes{id=\"/\",instance=\"n1\"})")
+    let (cpu, memory) = cluster_queries(30)
+    std.test.assert_eq("cluster cpu", cpu, "sum(max by (node, instance) (rate(container_cpu_usage_seconds_total{id=\"/\"}[120s])))")
+    std.test.assert_eq("cluster memory", memory, "sum(max by (node, instance) (container_memory_working_set_bytes{id=\"/\"}))")
+}
+
+test "Prometheus: ranges" {
+    assert UsageRange.Live.span() == .None
+    let all: Vec<UsageRange> = [.Hour, .SixHours, .Day]
+    for r in all { if r.span() is .Some((span, step)) { std.test.assert_eq(r.label(), span / step, 120) } }
+    let six: UsageRange = std.json.decode("\"6h\"")?
+    let live: UsageRange = .Live
+    assert six == .SixHours && std.json.encode(live) == "\"live\""
+}
+
+priv fn matrix(result: str) -> str { "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[$result]}}" }
+
+// Recorded from Prometheus 2.x for a pod with two containers, trimmed to three steps.
+priv const POD_CPU: str = "{\"metric\":{\"container\":\"app\"},\"values\":[[1700000000,\"0.08\"],[1700000030,\"0.091\"],[1700000060,\"0.1\"]]},{\"metric\":{\"container\":\"sidecar\"},\"values\":[[1700000030,\"0.005\"],[1700000060,\"NaN\"]]}"
+priv const POD_MEMORY: str = "{\"metric\":{\"container\":\"app\"},\"values\":[[1700000000,\"41943040\"],[1700000030,\"47185920\"],[1700000060,\"52428800\"]]},{\"metric\":{\"container\":\"sidecar\"},\"values\":[[1700000030,\"8388608\"],[1700000060,\"8388608\"]]}"
+
+test "Prometheus: pod results become a series per container" {
+    let cpu = parse_query_range(matrix(POD_CPU))?
+    let memory = parse_query_range(matrix(POD_MEMORY))?
+    // NaN is left out.
+    assert cpu.len() == 2 && cpu[1].points == [PromPoint { t: 1_700_000_030_000, v: 0.005 }]
+    let v = to_series_view(cpu, memory, true)
+    // At the last step the sidecar has memory but no CPU: the total adds up what there is.
+    assert v.since == 1_700_000_000_000 && v.samples.map({ s => (s.cpu_millicores, s.memory_bytes >> 20) }) == [(80, 40), (96, 53), (100, 58)]
+    assert v.containers.len() == 2 && v.containers[0].name == "app" && v.containers[0].samples.len() == 3 && v.containers[0].samples[1].cpu_millicores == 91
+    // A container's point needs both values.
+    assert v.containers[1].name == "sidecar" && v.containers[1].samples.len() == 1
+}
+
+test "Prometheus: node results are one total" {
+    let cpu = parse_query_range(matrix("{\"metric\":{},\"values\":[[1700000000.5,\"1.25\"],[1700000720.5,\"0.9\"]]}"))?
+    let memory = parse_query_range(matrix("{\"metric\":{},\"values\":[[1700000000.5,\"2147483648\"],[1700000720.5,\"2200000000\"]]}"))?
+    let v = to_series_view(cpu, memory, false)
+    assert v.containers.is_empty() && v.samples == [at(1_700_000_000_500, 1250, 2147483648), at(1_700_000_720_500, 900, 2_200_000_000)]
+}
+
+test "Prometheus: empty and failed results" {
+    let none = parse_query_range(matrix(""))?
+    assert to_series_view(none, none, true) == SeriesView {}
+    let bad = "Prometheus sent something that is not a query result"
+    let cases: Vec<(str, str)> = [
+        ("{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"parse error at char 5\"}", "Prometheus could not run the query (bad_data): parse error at char 5")
+        ("{\"status\":\"error\"}", "Prometheus could not run the query (error): ")
+        ("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}", "Prometheus sent a vector instead of a range (matrix)")
+        ("{\"status\":\"success\"}", "Prometheus sent a result without data")
+        ("{\"status\":\"success\",\"data\":{\"resultType\":\"scalar\",\"result\":[1,\"2\"]}}", bad.clone())
+        ("<html>nope</html>", bad.clone())
+        ("[]", bad.clone())
+    ]
+    for (body, want) in cases { std.test.assert_eq(body, error_of(try parse_query_range(body)), want) }
+}
+
+priv fn say(code: u16, message: str, body: str) -> str { proxy_error(target_of("monitoring/prometheus-k8s:web"), .Api { status: kube.Status { code, reason: "", message: message.clone(), body: body.clone() } }) }
+
+test "Prometheus: proxy errors say what happened" {
+    let at = "Prometheus at monitoring/prometheus-k8s:web"
+    std.test.assert_eq("403", say(403, "x is forbidden", ""), "Not allowed to reach $at through the API server's service proxy (needs get on services/proxy in monitoring).")
+    std.test.assert_eq("404", say(404, "not found", ""), "$at was not found: the Service, its port or the query API is missing.")
+    std.test.assert_eq("503", say(503, " no endpoints available\n", ""), "$at is not available: the Service is missing or has no ready pod (no endpoints available).")
+    let own = "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"bad step\"}"
+    std.test.assert_eq("its own", say(400, "", own), "$at rejected the query: bad step")
+    std.test.assert_eq("quoted", say(400, std.json.encode(own), ""), "$at rejected the query: bad step")
+    std.test.assert_eq("500", say(500, "\"boom\"", ""), "$at failed (HTTP 500): boom")
+    std.test.assert_eq("long", first_chars("ñandú", 2), "ña")
+}
+
+@timeout(ms: 20000)
+test "Prometheus: Settings values, the search and queries against a server" {
+    let web = "{\"name\":\"web\",\"port\":9090}"
+    let base = "/services/prometheus-k8s:web/proxy/api/v1/query_range?query="
+    let routes: Vec<Route> = [
+        Route { part: "metadata.name%3Dprometheus-k8s", body: "{\"items\":[${svc("monitoring", "prometheus-k8s", "", web)}]}" }
+        Route { part: "/api/v1/services?", body: "{\"items\":[]}" }
+        Route { part: "${base}sum%28max%20by%20%28node%2C%20instance%29%20%28rate", body: matrix("{\"metric\":{},\"values\":[[1800000000,\"1.25\"],[1800000030,\"1.25\"]]}") }
+        Route { part: "${base}sum%28max", body: matrix("{\"metric\":{},\"values\":[[1800000000,\"2147483648\"],[1800000030,\"2147483648\"]]}") }
+        Route { part: "${base}max%20by%20%28node%2C%20instance%2C%20mountpoint%29%20%28node_filesystem_size", body: matrix("{\"metric\":{\"instance\":\"n1:9100\",\"mountpoint\":\"/var\"},\"values\":[[1,\"100\"]]}") }
+        Route { part: "${base}max", body: matrix("{\"metric\":{\"instance\":\"n1:9100\",\"mountpoint\":\"/var\"},\"values\":[[1,\"40\"]]}") }
+        Route { part: "/services/prom:http/", code: 503, body: "no endpoints available" }
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } { with_server(routes) { mut c =>
+        let d = resolve_prometheus(mut c, "")
+        std.test.assert_eq("found", std.json.encode(d.status()), "{\"target\":\"monitoring/prometheus-k8s:web\",\"from_settings\":false,\"note\":\"\"}")
+        let t = d.target.clone() ?? target_of("a/b")
+        let v = prometheus_cluster_usage(mut c, t, 1_800_000_044) ?? SeriesView {}
+        assert v == SeriesView { since: 1_800_000_000_000, samples: [at(1_800_000_000_000, 1250, 2147483648), at(1_800_000_030_000, 1250, 2147483648)] }
+        assert (prometheus_node_disks(mut c, t, 1_800_000_000) ?? []) == [NodeDisk { name: "n1", mountpoint: "/var", used_bytes: 60, size_bytes: 100 }]
+        let down = target_of("obs/prom:http")
+        std.test.assert_eq("down", error_of(try prometheus_usage(mut c, down, .Some("demo"), "web", .Hour, 1_800_000_000)), "Prometheus at obs/prom:http is not available: the Service is missing or has no ready pod (no endpoints available).")
+        std.test.assert_eq("live", error_of(try prometheus_usage(mut c, down, .None, "n1", .Live, 1_800_000_000)), "The live range comes from metrics-server, not Prometheus")
+        assert resolve_prometheus(mut c, " OFF ").note == "Prometheus is turned off for this context in Settings."
+        let set = resolve_prometheus(mut c, "obs/prom:http")
+        assert set.from_settings && set.status().target == "obs/prom:http"
+        std.test.assert_eq("bad", resolve_prometheus(mut c, "prom").note, "The Prometheus Service in Settings, \"prom\", is not namespace/service:port.")
+    }? }
+}
+
+@timeout(ms: 20000)
+test "Prometheus: a user who may not list Services gets the usual namespaces" {
+    let forbidden = "{\"kind\":\"Status\",\"code\":403,\"message\":\"services is forbidden\"}"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server([Route { part: "/api/v1/services?", code: 403, body: forbidden.clone() }, Route { part: "/namespaces/prometheus/services/prometheus-server", body: svc("prometheus", "prometheus-server", "", "{\"name\":\"http\",\"port\":80}") }]) { mut c =>
+            std.test.assert_eq("found", detect_prometheus(mut c).status().target, "prometheus/prometheus-server:http")
+        }?
+        with_server([Route { part: "/api/v1/services?", code: 403, body: forbidden.clone() }]) { mut c =>
+            std.test.assert_eq("none", detect_prometheus(mut c).note, "Not allowed to list Services across the cluster, and no Prometheus in monitoring, prometheus, kube-prometheus-stack. Set its Service in Settings.")
+        }?
+        with_server([Route { part: "/api/v1/services?", body: "{\"items\":[]}" }]) { mut c =>
+            std.test.assert_eq("nothing", detect_prometheus(mut c).note, "No Prometheus Service found (looked for prometheus-k8s, kube-prometheus-stack-prometheus, prometheus-operated, prometheus-server and the label app.kubernetes.io/name=prometheus).")
+        }?
+    }
+}
+
+priv fn mount(label: str, node: str, mountpoint: str, v: f64) -> PromSeries {
+    let labels: Map<str, str> = []
+    labels.insert(label.clone(), node.clone())
+    if label == "node" { labels.insert("instance", "10.0.0.5:9100") }
+    labels.insert("mountpoint", mountpoint.clone())
+    PromSeries { labels, points: [PromPoint { t: 1000, v }] }
+}
+
+test "disk: pairs size and free space by node" {
+    let size: Vec<PromSeries> = [
+        // kind: `/` is overlay (left out by node-exporter), `/var` a volume.
+        mount("node", "kind-control-plane", "/var", 100.0)
+        mount("instance", "worker-1", "/", 50.0)
+        mount("instance", "worker-2:9100", "/", 0.0)
+        mount("instance", "lonely:9100", "/", 10.0)
+        // A separate /var/lib/kubelet wins over `/`.
+        mount("instance", "big", "/", 10.0)
+        mount("instance", "big", "/var/lib/kubelet", 200.0)
+    ]
+    let avail: Vec<PromSeries> = [
+        mount("node", "kind-control-plane", "/var", 40.0)
+        mount("instance", "worker-1", "/", 60.0)
+        mount("instance", "worker-2:9100", "/", 0.0)
+        mount("instance", "big", "/", 5.0)
+        mount("instance", "big", "/var/lib/kubelet", 50.0)
+    ]
+    std.test.assert_eq("disks", std.json.encode(to_node_disks(size, avail)), "[{\"name\":\"big\",\"mountpoint\":\"/var/lib/kubelet\",\"used_bytes\":150,\"size_bytes\":200},{\"name\":\"kind-control-plane\",\"mountpoint\":\"/var\",\"used_bytes\":60,\"size_bytes\":100},{\"name\":\"worker-1\",\"mountpoint\":\"/\",\"used_bytes\":0,\"size_bytes\":50}]")
+}
+
+test "disk: only mounts that hold the kubelet count" {
+    for m in ["/", "/var", "/var/lib", "/var/lib/kubelet"] { std.test.assert_eq(m, holds_kubelet(m), true) }
+    for m in ["/v", "/var/lib/kube", "/boot", "/var/lib/kubelet/pods/x", ""] { std.test.assert_eq(m, holds_kubelet(m), false) }
+    std.test.assert_eq("size", node_disk_queries().0, "max by (node, instance, mountpoint) (node_filesystem_size_bytes{mountpoint=~\"/|/var|/var/lib|/var/lib/kubelet\"})")
+}

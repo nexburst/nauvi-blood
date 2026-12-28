@@ -1,0 +1,449 @@
+/// The live views: the cluster overview, the Workloads overview and the applications. Each is a set of
+/// watches folded into small summaries per object, and summed up at most once a second, only when
+/// something changed.
+///
+/// What a user may not see is told per part: a part refused across the cluster (403) is watched in the
+/// fallback namespace instead; one refused there too, or in a namespace that was picked, or that has no
+/// namespaces, is left out with a note.
+namespace insight
+
+/// At most one summary per this long.
+pub const THROTTLE_MS: u64 = 1000
+/// Sums the overview up this often (in throttle ticks) without changes: whether a pending pod is
+/// overdue depends on the clock.
+priv const RECHECK_TICKS: u64 = 30
+/// How often the nodes' use is asked for; the metrics API cannot be watched.
+priv const USAGE_INTERVAL_MS: u64 = 30_000
+/// Warning events kept; older ones are dropped.
+const MAX_EVENTS_KEPT: u64 = 500
+
+/// What a live view tells: a new summary when it differs from the last one, and the state of its
+/// watches. The state is `Connecting` until every part has its first list, `Reconnecting` while a
+/// watch fails, and never `Forbidden`.
+pub enum OverviewUpdate { Summary { overview: Overview }, State { state: kube.WatchState } }
+pub enum WorkloadsUpdate { Summary { overview: WorkloadsOverview }, State { state: kube.WatchState } }
+pub enum ApplicationsUpdate { List { list: ApplicationsList }, State { state: kube.WatchState } }
+
+/// Watches the overview of the cluster until the task is cancelled or `on` answers false. Parts the
+/// user may not see across the cluster fall back to `ns` (`None`: the context's). Without `usage` the
+/// metrics API is not asked.
+pub fn watch_overview(c: kube.Client, prober: kube.Prober, ns: Option<str>, usage: bool, on: OverviewUpdate -> bool) needs { kube.Online, std.tasks.Tasks } {
+    let l = Live.new(.Overview, ns.clone() ?? c.target.ns.clone(), [])
+    live_run(c, prober, mut l, usage, { u => match u { .Sum { sum: .Overview { o } } => on(.Summary { overview: o.clone() }), .State { state } => on(.State { state: state.clone() }), _ => true } })
+}
+
+/// Watches the workloads of `namespaces` (empty: all).
+pub fn watch_workloads(c: kube.Client, prober: kube.Prober, namespaces: Vec<str>, on: WorkloadsUpdate -> bool) needs { kube.Online, std.tasks.Tasks } {
+    let l = Live.new(.Workloads, c.target.ns, namespaces)
+    live_run(c, prober, mut l, false, { u => match u { .Sum { sum: .Workloads { o } } => on(.Summary { overview: o.clone() }), .State { state } => on(.State { state: state.clone() }), _ => true } })
+}
+
+/// Watches the applications of `namespaces` (empty: all).
+pub fn watch_applications(c: kube.Client, prober: kube.Prober, namespaces: Vec<str>, on: ApplicationsUpdate -> bool) needs { kube.Online, std.tasks.Tasks } {
+    let l = Live.new(.Applications, c.target.ns, namespaces)
+    live_run(c, prober, mut l, false, { u => match u { .Sum { sum: .Applications { o } } => on(.List { list: o.clone() }), .State { state } => on(.State { state: state.clone() }), _ => true } })
+}
+
+/// The overview once: the first summary of [[watch_overview]].
+pub fn get_overview(c: kube.Client, ns: Option<str>) -> Overview needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let out: Option<Overview> = .None
+    let error = "the overview watch ended before its first summary"
+    let prober = kube.Prober.for_server(c.twin(), c.target.server)
+    watch_overview(c, prober, ns, true) { u =>
+        match u {
+            .Summary { overview } => out = .Some(overview.clone())
+            .State { state: .Reconnecting { error: e } } => error = e.clone()
+            _ => return true
+        }
+        false
+    }
+    prober.release()
+    out ?? fail kube.said(error)
+}
+
+/// The Workloads overview once.
+pub fn get_workloads_overview(c: kube.Client, namespaces: Vec<str>) -> WorkloadsOverview needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let out: Option<WorkloadsOverview> = .None
+    let error = "the workloads overview watch ended before its first summary"
+    let prober = kube.Prober.for_server(c.twin(), c.target.server)
+    watch_workloads(c, prober, namespaces) { u =>
+        match u {
+            .Summary { overview } => out = .Some(overview.clone())
+            .State { state: .Reconnecting { error: e } } => error = e.clone()
+            _ => return true
+        }
+        false
+    }
+    prober.release()
+    out ?? fail kube.said(error)
+}
+
+@derive(Eq, Copy)
+enum LiveView { Overview, Workloads, Applications }
+
+/// What a view shows.
+@derive(Eq)
+enum LiveSum { Overview { o: Overview }, Workloads { o: WorkloadsOverview }, Applications { o: ApplicationsList } }
+
+enum LiveUpdate { Sum { sum: LiveSum }, State { state: kube.WatchState } }
+
+/// What the objects of a part are turned into.
+@derive(Eq, Copy)
+enum LiveKind { Pod, Event, Namespace, Node, Workload { kind: u64 }, App { kind: u64 } }
+
+/// An object of a watch by `namespace/name`.
+struct LiveRow { key: str, item: LiveItem }
+
+impl kube.Keyed for LiveRow {
+    fn key(x: Self) -> str { x.key.clone() }
+    fn same(a: Self, b: Self) -> bool { a.item == b.item }
+}
+
+fn live_row(kind: LiveKind, j: base.Json, n: u32) -> LiveRow {
+    let ns = j.text(n, ["metadata", "namespace"])
+    let name = j.text(n, ["metadata", "name"])
+    LiveRow { key: "$ns/$name", item: match kind {
+        .Pod => .Pod { p: pod_summary(j, n) }
+        .Event => .Event { e: event_info(j, n) }
+        .Namespace => .Nothing
+        .Node => .Node { n: node_summary(j, n) }
+        .Workload { kind } => .Workload { w: workload_summary(kind, j, n) }
+        .App { kind } => match app_object(APP_KINDS[kind].0, APP_KINDS[kind].1, j, n) { .Some(a) => .App { a: a.clone() }, .None => .Nothing }
+    } }
+}
+
+/// One watch: a kind, in one namespace or in all.
+struct LivePart {
+    kind: LiveKind
+    /// Which of [[Live.stores]] its objects go to.
+    store: u64
+    /// The kind for notes: "Pods".
+    label: str
+    /// The namespace, `""` for the whole cluster.
+    scope: str
+    /// The first full list arrived.
+    synced: bool = false
+    /// Refused everywhere it was tried.
+    denied: bool = false
+    /// Why the watch is failing, or `""`.
+    error: str = ""
+}
+
+fn LivePart.namespaced(p: LivePart) -> bool { p.kind != .Node && p.kind != .Namespace }
+
+/// Why the part is narrowed or missing, or `""`.
+fn LivePart.note(p: LivePart, fallback: str) -> str {
+    if !p.denied { return if p.scope.is_empty() { "" } else { "${p.label}: showing namespace ${p.scope} only (not allowed across all namespaces)" } }
+    if p.namespaced() { "${p.label}: not allowed across all namespaces or in namespace $fallback" } else { "${p.label}: not allowed to list ${std.text.lower(p.label)}" }
+}
+
+struct Live {
+    view: LiveView
+    fallback: str
+    /// The namespaces picked; empty for all.
+    picked: Vec<str>
+    parts: Vec<LivePart> = []
+    /// The objects of each label, by `namespace/name`.
+    stores: Vec<Map<str, LiveItem>> = []
+    usage: Option<(u64, u64)> = .None
+    /// Something changed since the last summary.
+    dirty: bool = true
+    ticks: u64 = 0
+    last: Option<LiveSum> = .None
+    state: Option<kube.WatchState> = .None
+    out: Vec<LiveUpdate> = []
+}
+
+fn Live.new(view: LiveView, fallback: str, picked: Vec<str>) -> Live {
+    let l = Live { view, fallback: fallback.clone(), picked: picked.clone() }
+    let kinds: Vec<(str, LiveKind)> = match view {
+        .Overview => [("Pods", .Pod), ("Events", .Event), ("Namespaces", .Namespace), ("Nodes", .Node)]
+        .Workloads => []
+        .Applications => []
+    }
+    if view == .Workloads {
+        for i in 0..res.WORKLOAD_KINDS.len() { kinds.push(("${res.WORKLOAD_KINDS[i].1}s", .Workload { kind: i })) }
+        kinds.push(("Events", .Event))
+    }
+    if view == .Applications { for i in 0..APP_KINDS.len() { kinds.push(("${APP_KINDS[i].1}s", .App { kind: i })) } }
+    let scopes: Vec<str> = if picked.is_empty() { [""] } else { picked.clone() }
+    for (label, kind) in kinds {
+        for scope in scopes { l.parts.push(LivePart { kind, store: l.stores.len(), label: label.clone(), scope: scope.clone() }) }
+        l.stores.push([])
+    }
+    l
+}
+
+/// The watch of a part.
+fn LivePart.query(p: LivePart) -> res.WatchQuery {
+    let r = match p.kind {
+        .Workload { kind } => plain_ref(res.WORKLOAD_KINDS[kind].0, res.WORKLOAD_KINDS[kind].1, true)
+        .App { kind } => plain_ref(APP_KINDS[kind].0, APP_KINDS[kind].1, true)
+        .Pod => plain_ref("", "Pod", true)
+        .Event => plain_ref("", "Event", true)
+        .Node => plain_ref("", "Node", false)
+        .Namespace => plain_ref("", "Namespace", false)
+    }
+    res.WatchQuery { path: r.path(p.scope, ""), field_selector: if p.kind == .Event { "type=Warning" } else { "" } }
+}
+
+/// Forgets the objects of part `i`.
+priv fn Live.forget(mut l: Live, i: u64) {
+    let store = l.parts[i].store
+    let scope = "${l.parts[i].scope}/"
+    // Parts of several namespaces share a store.
+    l.stores[store] = if l.picked.is_empty() { [] } else { std.Map.filter(std.mem.replace<Map<str, LiveItem>>(mut l.stores[store], []), { k, v => !k.starts_with(scope) }) }
+}
+
+priv fn Live.keep(mut l: Live, store: u64, row: LiveRow) {
+    let wanted = match row.item { .Nothing => l.view == .Overview, .Event { e } => l.view == .Overview || about_a_workload(e), _ => true }
+    if wanted { l.stores[store].insert(row.key.clone(), row.item.clone()) } else { let _ = l.stores[store].remove(row.key) }
+}
+
+/// Folds in an update of part `i`. True when the part has to be watched again, in its new scope.
+fn Live.hear(mut l: Live, i: u64, u: kube.Update<LiveRow>) -> bool {
+    let store = l.parts[i].store
+    match u {
+        .Snapshot { items } => {
+            l.forget(i)
+            for r in items { l.keep(store, r) }
+            l.parts[i].synced = true
+            l.parts[i].error = ""
+        }
+        .Applied { item } => l.keep(store, item)
+        .Deleted { item } => { let _ = l.stores[store].remove(item.key) }
+        .State { state: .Forbidden { .. } } => {
+            l.forget(i)
+            l.dirty = true
+            l.parts[i].synced = false
+            l.parts[i].error = ""
+            if !l.parts[i].namespaced() || !l.parts[i].scope.is_empty() {
+                l.parts[i].denied = true
+                return false
+            }
+            l.parts[i].scope = l.fallback.clone()
+            return true
+        }
+        .State { state: .Reconnecting { error } } => {
+            l.parts[i].error = error.clone()
+            return false
+        }
+        .State { state: .Connecting } => return false
+        .State { .. } => {
+            l.parts[i].error = ""
+            return false
+        }
+    }
+    l.dirty = true
+    if l.parts[i].kind == .Event { trim_events(mut l.stores[store]) }
+    false
+}
+
+/// Drops the oldest events beyond [[MAX_EVENTS_KEPT]].
+fn trim_events(mut events: Map<str, LiveItem>) {
+    if events.len() <= MAX_EVENTS_KEPT { return }
+    let ages: Vec<(i64, str)> = []
+    for item in events.values_view() { if item is .Event { e } { ages.push((e.time, e.key.clone())) } }
+    ages.sort()
+    for i in 0..events.len() - MAX_EVENTS_KEPT { let _ = events.remove(ages[i].1) }
+}
+
+fn Live.ready(l: Live) -> bool { l.parts.all({ p => p.synced || p.denied }) }
+
+/// Once a second: tells the summary and the state if they are new.
+fn Live.flush(mut l: Live, now: i64) {
+    l.ticks = l.ticks + 1
+    if l.view == .Overview && l.ticks % RECHECK_TICKS == 0 { l.dirty = true }
+    let ready = l.ready()
+    if ready && l.dirty {
+        l.dirty = false
+        let sum = l.sum(now)
+        if l.last != .Some(sum.clone()) {
+            l.last = .Some(sum.clone())
+            l.out.push(.Sum { sum })
+        }
+    }
+    let state: kube.WatchState = if ready { .Live } else { .Connecting }
+    for p in l.parts {
+        if p.error.is_empty() { continue }
+        state = .Reconnecting { error: p.error.clone() }
+        break
+    }
+    if l.state != .Some(state.clone()) {
+        l.state = .Some(state.clone())
+        l.out.push(.State { state })
+    }
+}
+
+/// What is narrowed or missing, in the order of the parts.
+fn Live.notes(l: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    if l.picked.is_empty() {
+        for p in l.parts { out.push(p.note(l.fallback)) }
+        out.retain({ n => !n.is_empty() })
+        return out
+    }
+    for store in 0..l.stores.len() {
+        let denied: Vec<str> = []
+        let label = ""
+        for p in l.parts {
+            if p.store != store || !p.denied { continue }
+            label = p.label.clone()
+            denied.push(p.scope.clone())
+        }
+        if !denied.is_empty() { out.push("$label: not allowed in namespace${if denied.len() == 1 { "" } else { "s" }} ${base.join(denied, ", ")}") }
+    }
+    out
+}
+
+priv fn Live.sum(l: Live, now: i64) -> LiveSum {
+    match l.view {
+        .Overview => .Overview { o: l.overview(now) }
+        .Workloads => .Workloads { o: l.workloads() }
+        .Applications => {
+            let objects: Vec<AppObject> = []
+            for s in l.stores { for item in s.values_view() { if item is .App { a } { objects.push(a.clone()) } } }
+            .Applications { o: ApplicationsList { applications: group_applications(objects), notes: l.notes() } }
+        }
+    }
+}
+
+priv fn scope_of(p: LivePart) -> Option<str> { if p.scope.is_empty() { .None } else { .Some(p.scope.clone()) } }
+
+priv fn Live.overview(l: Live, now: i64) -> Overview {
+    let (pods_seen, events_seen, namespaces_seen, nodes_seen) = (!l.parts[0].denied, !l.parts[1].denied, !l.parts[2].denied, !l.parts[3].denied)
+    let groups: Vec<ProblemGroup> = []
+    let pods: Option<PodCounts> = .None
+    if pods_seen {
+        let c = pod_counts(scope_of(l.parts[0]), l.stores[0].values_view(), now)
+        if events_seen { attach_group_events(mut c.groups, l.stores[1].values_view()) }
+        groups = c.groups.clone()
+        pods = .Some(c)
+    }
+    Overview {
+        namespaces: if namespaces_seen { .Some(l.stores[2].len()) } else { .None }
+        nodes: if nodes_seen { .Some(node_counts(l.stores[3].values_view())) } else { .None }
+        pods
+        capacity: if pods_seen && nodes_seen && l.parts[0].scope.is_empty() { .Some(capacity(l.stores[0].values_view(), l.stores[3].values_view(), l.usage)) } else { .None }
+        // Enough for the UI to group them.
+        events: if events_seen { .Some(RecentEvents { ns: scope_of(l.parts[1]), items: warning_events(l.stores[1].values_view(), l.stores[0], groups, 100) }) } else { .None }
+        notes: l.notes()
+    }
+}
+
+priv fn Live.workloads(l: Live) -> WorkloadsOverview {
+    let count = res.WORKLOAD_KINDS.len()
+    let kinds: Vec<KindCounts> = []
+    let problems: Vec<ProblemWorkload> = []
+    let all: Vec<LiveItem> = []
+    for kind in 0..count {
+        if l.parts.any({ p => p.store == kind && !p.denied }) { kinds.push(kind_counts(kind, l.stores[kind].values_view())) }
+        for item in l.stores[kind].values_view() { if item is .Workload { w } { if !w.problem.is_empty() { all.push(item.clone()) } } }
+    }
+    problems = problem_workloads(all)
+    let problems_total = problems.len()
+    problems.truncate(MAX_PROBLEM_WORKLOADS)
+    let events = workload_warnings(l.stores[count].values_view(), l.stores[0], problems, 20)
+    WorkloadsOverview { kinds, problems, problems_total, events, notes: l.notes() }
+}
+
+/// What the watches say.
+enum LiveNews { Part { i: u64, u: kube.Update<LiveRow> }, Usage { usage: Option<(u64, u64)> } }
+
+/// A watch to run, or the poll of the nodes' use (`query` is `None`).
+struct LiveJob { i: u64, kind: LiveKind, query: Option<res.WatchQuery>, client: kube.Client, prober: kube.Prober }
+
+priv fn LiveJob.close(move j: LiveJob) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let LiveJob { client, prober, .. } = j
+    client.close()
+    prober.release()
+}
+
+priv fn hand_out(jobs: std.sync.Channel<LiveJob>, move job: LiveJob) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    match move jobs.send(job) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => item.close() }
+}
+
+/// Runs the watches of `l` until the task is cancelled or `on` answers false.
+fn live_run(c: kube.Client, prober: kube.Prober, mut l: Live, usage: bool, on: LiveUpdate -> bool) needs { kube.Online, std.tasks.Tasks } {
+    let news = std.sync.Channel.unbounded<LiveNews>()
+    let jobs = std.sync.Channel.unbounded<LiveJob>()
+    provide { std.sys.Env.Snapshot } { scope {
+        let token = std.tasks.scope_token()
+        // A refused watch has ended when its part is watched again, so there is a worker for it. The
+        // callback cannot be used in a function that forks in a loop.
+        let count = l.parts.len() + 1
+        let workers = fork { live_workers(count, jobs, news) }
+        for i in 0..l.parts.len() { hand_out(jobs, LiveJob { i, kind: l.parts[i].kind, query: .Some(l.parts[i].query()), client: c.twin(), prober: prober.share() }) }
+        if usage { hand_out(jobs, LiveJob { i: 0, kind: .Node, query: .None, client: c.twin(), prober: prober.share() }) }
+        let tick: u64 = 0
+        let over = false
+        while !over {
+            let now = std.sys.Clock.now()
+            if now >= tick {
+                l.flush(std.time.wall_ns() / 1_000_000_000)
+                tick = now + THROTTLE_MS * 1_000_000
+            }
+            for u in std.mem.replace<Vec<LiveUpdate>>(mut l.out, []) { if !over { over = !on(u) } }
+            if over { break }
+            let got = news.recv_timeout(tick - now)
+            if got is .Err(.Closed) { break }
+            if got is .Ok(.Usage { usage: u }) {
+                l.dirty = l.dirty || l.usage != u
+                l.usage = u
+            }
+            if got is .Ok(.Part { i, u }) {
+                if l.hear(i, u) { hand_out(jobs, LiveJob { i, kind: l.parts[i].kind, query: .Some(l.parts[i].query()), client: c.twin(), prober: prober.share() }) }
+                // The first summary goes out as soon as every part has its list.
+                if l.last == .None && l.ready() { l.flush(std.time.wall_ns() / 1_000_000_000) }
+            }
+        }
+        token.cancel()
+        workers.join_ok()
+    } }
+    jobs.close_drain({ move j => j.close() })
+    news.release()
+}
+
+priv fn live_workers(count: u64, jobs: std.sync.Channel<LiveJob>, news: std.sync.Channel<LiveNews>) needs { kube.Online, std.tasks.Tasks } {
+    provide { std.sys.Env.Snapshot } { scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..count { tasks.push(fork { live_jobs(jobs, news) }) }
+        for t in move tasks { t.join_ok() }
+    } }
+}
+
+priv fn live_jobs(jobs: std.sync.Channel<LiveJob>, news: std.sync.Channel<LiveNews>) needs { kube.Online } {
+    while !std.tasks.scope_cancelled() {
+        match move (try jobs.recv()) {
+            .Err(_) => return
+            .Ok(job) => live_job(job, news)
+        }
+    }
+}
+
+priv fn live_job(move job: LiveJob, news: std.sync.Channel<LiveNews>) needs { kube.Online } {
+    let LiveJob { i, kind, query, client: c, prober } = job
+    match query {
+        .Some(q) => {
+            let _ = try res.watch_updates(c, prober, q, { (j: base.Json, n: u32) -> LiveRow => live_row(kind, j, n) }) { u => let _ = news.send(.Part { i, u: u.clone() }) }
+        }
+        .None => poll_usage(mut c, news)
+    }
+    c.close()
+    prober.release()
+}
+
+/// The nodes' use now and then every [[USAGE_INTERVAL_MS]]; ends when it is refused.
+priv fn poll_usage(mut c: kube.Client, news: std.sync.Channel<LiveNews>) needs { kube.Online } {
+    while !std.tasks.scope_cancelled() {
+        let got = try get_node_usage_total(mut c)
+        match got {
+            .Ok(usage) => { let _ = news.send(.Usage { usage }) }
+            .Err(e) => {
+                if res.is_forbidden(e) { return }
+                let _ = news.send(.Usage { usage: .None })
+            }
+        }
+        if (try kube.nap(USAGE_INTERVAL_MS)) is .Err(_) { return }
+    }
+}

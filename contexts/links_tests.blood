@@ -1,0 +1,132 @@
+namespace contexts
+
+fn pod_link(context: str) -> ObjectLink { ObjectLink { context: context.clone(), group: "", version: "v1", kind: "Pod", ns: "demo", name: "web-7d9f-abcde" } }
+
+fn pods_ref() -> res.ResourceRef { res.ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true } }
+
+test "links: go round" {
+    let p = pod_link("kind-nauvi-test")
+    std.test.assert_eq("pod", p.to_url()?, "nauvi://kind-nauvi-test/core/v1/Pod/demo/web-7d9f-abcde")
+    assert parse_link(p.to_url()?)? == p
+    let role = ObjectLink { context: "arn:aws:eks:eu-west-1:123456789012:cluster/prod one", group: "rbac.authorization.k8s.io", version: "v1", kind: "ClusterRole", ns: "", name: "system:kube-scheduler" }
+    std.test.assert_eq("role", role.to_url()?, "nauvi://arn%3Aaws%3Aeks%3Aeu-west-1%3A123456789012%3Acluster%2Fprod%20one/rbac.authorization.k8s.io/v1/ClusterRole/_/system%3Akube-scheduler")
+    assert parse_link(role.to_url()?)? == role
+    // What a browser or shell hands over: the scheme in another case, lowercase escapes.
+    let q = parse_link("NaUvi://a%2fb/apps/v1/Deployment/demo/web")?
+    assert q.context == "a/b" && q.group == "apps"
+}
+
+test "links: malformed ones are refused" {
+    for (link, why) in [
+        ("", "it does not start with nauvi://"), ("https://kind/core/v1/Pod/demo/web", "it does not start with nauvi://"), ("nauvi:kind/core/v1/Pod/demo/web", "it does not start with nauvi://")
+        ("nauvi://kind/core/v1/Pod/demo", "it has 5 parts instead of 6 (context/group/version/kind/namespace/name)")
+        ("nauvi://kind/core/v1/Pod/demo/web/", "it has 7 parts instead of 6 (context/group/version/kind/namespace/name)")
+        ("nauvi://kind/core/v1/Pod/demo/web/extra", "it has 7 parts instead of 6 (context/group/version/kind/namespace/name)")
+        ("nauvi://kind/core/v1/Pod/demo/web?exec=sh", "it has a query or a fragment"), ("nauvi://kind/core/v1/Pod/demo/web#x", "it has a query or a fragment")
+        ("nauvi://kind/core/v1/Pod/demo/we b", "it has a space or a character that is not plain ASCII"), ("nauvi://kind/core/v1/Pod/demo/w\u{e9}b", "it has a space or a character that is not plain ASCII")
+        ("nauvi://kind//v1/Pod/demo/web", "its group (core for the core group) is empty"), ("nauvi://kind/core/v1/Pod//web", "its namespace (_ for a cluster-scoped object) is empty")
+        ("nauvi:///core/v1/Pod/demo/web", "its context is empty"), ("nauvi://kind/core/v1/Pod/demo/%", "it has a `%` that does not start an escape like %2F")
+        ("nauvi://kind/core/v1/Pod/demo/%zz", "it has a `%` that does not start an escape like %2F"), ("nauvi://kind/core/v1/Pod/demo/%ff", "it has an escape that is not text")
+        ("nauvi://kind/core/v1/Pod/demo/web;rm", "it has a `;` that is not percent-encoded"), ("nauvi://kind/core/v1/Pod/demo/web\n", "it has a space or a character that is not plain ASCII")
+    ] { std.test.assert_eq(link, error_of(try parse_link(link)), why) }
+}
+
+test "links: every part is checked by its rules" {
+    let a = "a"
+    for tail in [
+        "/Apps/v1/Deployment/demo/web", "/apps..x/v1/Deployment/demo/web", "/apps/V1/Deployment/demo/web", "/apps/v1/Deploy-ment/demo/web", "/apps/v1/1Deployment/demo/web"
+        // Namespace: a label, so no dots, upper case or `..`.
+        "/core/v1/Pod/a.b/web", "/core/v1/Pod/Demo/web", "/core/v1/Pod/../web", "/core/v1/Pod/-demo/web"
+        "/core/v1/Pod/demo/..", "/core/v1/Pod/demo/.web", "/core/v1/Pod/demo/Web", "/core/v1/Pod/demo/web%2Fx", "/core/v1/Pod/demo/web%00"
+        "/core/v1/Pod/${std.text.repeat(a, 64)}/web", "/core/v1/Pod/demo/${std.text.repeat(a, 254)}"
+    ] { ok(!error_of(try parse_link("nauvi://kind$tail")).is_empty(), tail) }
+    assert parse_link("nauvi://kind/core/v1/Pod/demo/${std.text.repeat(a, 253)}")?.name.len() == 253
+    assert !error_of(try parse_link("nauvi://${std.text.repeat("c", 254)}/core/v1/Pod/demo/web")).is_empty()
+    std.test.assert_eq("long", error_of(try parse_link("nauvi://${std.text.repeat("a/", 2000)}")), "the link is longer than 2048 characters")
+}
+
+test "links: context names stay printable" {
+    for c in ["%E2%80%AEevil", "a%0Ab", "a%09b", "%20lead", "trail%20", "a%7Fb"] { ok(!error_of(try parse_link("nauvi://$c/core/v1/Pod/demo/web")).is_empty(), c) }
+    assert !error_of(try pod_link("a\u{202e}b").to_url()).is_empty() && !error_of(try pod_link("").to_url()).is_empty()
+}
+
+test "links: a link argument" { assert is_link("nauvi://x") && is_link("NAUVI://x") && !is_link("--flag") && !is_link("/usr/bin/nauvi") }
+
+test "links: an object's link is the Copy link format" {
+    std.test.assert_eq("pod", object_link("kind-nauvi-test", pods_ref(), "demo", "web-7d9f-abcde")?, "nauvi://kind-nauvi-test/core/v1/Pod/demo/web-7d9f-abcde")
+    std.test.assert_eq("bad", error_of(try object_link("kind", pods_ref(), "demo", "Web")), "This object can't be linked to: `Web` is not an object name.")
+    // No table link: a link is always one object.
+    assert !error_of(try object_link("kind", pods_ref(), "demo", "")).is_empty()
+}
+
+test "links: show requests also name a kind's table" {
+    let table = object_ref("kind", pods_ref(), "demo", "")
+    std.test.assert_eq("table", table.to_show_url()?, "nauvi://kind/core/v1/Pod/demo/_")
+    let back = parse_show_link(table.to_show_url()?)?
+    assert back.is_table() && back == table
+    // A clicked link is never a table.
+    assert !error_of(try parse_link("nauvi://kind/core/v1/Pod/demo/_")).is_empty() && !error_of(try table.to_url()).is_empty()
+    std.test.assert_eq("every namespace", object_ref("kind", pods_ref(), "", "").to_show_url()?, "nauvi://kind/core/v1/Pod/_/_")
+    // An object goes through unchanged, with the same checks.
+    assert parse_show_link("nauvi://kind/core/v1/Pod/demo/web")?.name == "web"
+    for bad in ["web?x", "__"] { ok(!error_of(try parse_show_link("nauvi://kind/core/v1/Pod/demo/$bad")).is_empty(), bad) }
+}
+
+test "links: an Ask AI terminal links to the catalog id" { provide { std.sys.Env.Test } {
+    std.test.assert_eq("plain", link_context("prod"), "prod")
+    std.sys.Env.Test.set(LINK_KUBE_CONTEXT_ENV, "prod")
+    std.sys.Env.Test.set(LINK_CONTEXT_ENV, "prod (b.yaml)")
+    std.test.assert_eq("id", link_context("prod"), "prod (b.yaml)")
+    // The terminal's kubeconfig was switched to another context.
+    std.test.assert_eq("switched", link_context("dev"), "dev")
+} }
+
+test "show request: carries the token and the answer" { provide { std.sys.Host } {
+    let request = create_request("abc123")?
+    let path = request.path.clone()
+    let modes = "${mode_of(path)} ${mode_of(parent_dir(path))}"
+    let before = request.reply()
+    let token = ""
+    if open_token_file(path) is .Some(file) {
+        token = file.token.clone()
+        let _ = try file.answer(.Dropped { why: "too soon\nreally" })
+    }
+    let dropped = request.reply()
+    if open_token_file(path) is .Some(file) { let _ = try file.answer(.Opened) }
+    let opened = request.reply()
+    request.remove()
+    std.test.assert_eq("modes", modes, "${0o600u32} ${0o700u32}")
+    assert token == "abc123" && before == .None && dropped == .Some(.Dropped { why: "too soon really" }) && opened == .Some(.Opened)
+    assert !is_dir(parent_dir(path))
+} }
+
+/// The token of the file at `path`, when the app would read it.
+fn token_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    match move open_token_file(path) {
+        .Some(file) => {
+            let token = file.token.clone()
+            file.close()
+            .Some(token)
+        }
+        .None => .None
+    }
+}
+
+test "show request: reads only a short regular file, and answers only the file it read" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-show") { d =>
+        let long = put(d, "long", std.text.repeat("a", 200))
+        assert token_at(long) == .None && token_at(d) == .None && token_at(under(d, "missing")) == .None
+        let real = put(d, "dir/request", "tok")
+        std.sys.Fs.symlink(real, under(d, "link"))?
+        assert token_at(real) == .Some("tok") && token_at(under(d, "link")) == .None
+        // The path's folder is swapped for a link to another folder after the read.
+        let victim = put(d, "other/request", "keep me")
+        if open_token_file(real) is .Some(file) {
+            let _ = try std.sys.Fs.rename(under(d, "dir"), under(d, "moved"))
+            let _ = try std.sys.Fs.symlink(under(d, "other"), under(d, "dir"))
+            let _ = try file.answer(.Opened)
+        }
+        std.test.assert_eq("victim", text_of(victim), "keep me")
+        std.test.assert_eq("answer", text_of(under(d, "moved/request")), "opened\n")
+    }?
+} }

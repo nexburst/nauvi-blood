@@ -1,0 +1,145 @@
+/// CPU and memory use from the metrics API (metrics.k8s.io/v1beta1, served by metrics-server).
+/// `None` means that the cluster has no metrics API.
+namespace insight
+
+priv const METRICS_API: str = "/apis/metrics.k8s.io/v1beta1"
+
+@derive(Eq, std.Json)
+pub struct ContainerUsage { name: str, cpu_millicores: u64, memory_bytes: u64 }
+
+@derive(Eq, std.Json)
+pub struct PodUsage {
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    cpu_millicores: u64
+    memory_bytes: u64
+    /// The pod's numbers are their sum.
+    containers: Vec<ContainerUsage>
+}
+
+@derive(Eq, std.Json)
+pub struct NodeUsage {
+    name: str
+    cpu_millicores: u64
+    cpu_capacity_millicores: u64 = 0
+    memory_bytes: u64
+    memory_capacity_bytes: u64 = 0
+}
+
+/// The CPU (millicores) and memory (bytes) below `n`; 0 for what is not there.
+fn amounts(j: base.Json, n: u32) -> (u64, u64) { (base.parse_cpu(j.text(n, ["cpu"])) ?? 0, base.parse_memory(j.text(n, ["memory"])) ?? 0) }
+
+/// The answer to a GET, `None` for a 404.
+fn get_opt(mut c: kube.Client, path: str) -> Option<base.Json> needs { kube.Online } fails { kube.Error } {
+    match move (try c.get(path)) {
+        .Ok(j) => .Some(j)
+        .Err(e) => if e.code() == 404 { .None } else { fail e }
+    }
+}
+
+/// One PodMetrics object.
+fn pod_usage(j: base.Json, n: u32) -> PodUsage {
+    let out = PodUsage { ns: j.text(n, ["metadata", "namespace"]), name: j.text(n, ["metadata", "name"]), cpu_millicores: 0, memory_bytes: 0, containers: [] }
+    for c in j.items(j.get(n, "containers")) {
+        let (cpu, memory) = amounts(j, j.get(c, "usage"))
+        out.cpu_millicores = out.cpu_millicores + cpu
+        out.memory_bytes = out.memory_bytes + memory
+        out.containers.push(ContainerUsage { name: j.text(c, ["name"]), cpu_millicores: cpu, memory_bytes: memory })
+    }
+    out
+}
+
+/// One NodeMetrics object, without the capacity.
+priv fn node_usage(j: base.Json, n: u32) -> NodeUsage {
+    let (cpu, memory) = amounts(j, j.get(n, "usage"))
+    NodeUsage { name: j.text(n, ["metadata", "name"]), cpu_millicores: cpu, memory_bytes: memory }
+}
+
+/// The use of each pod of `ns` (`None`: all namespaces).
+pub fn get_pod_metrics(mut c: kube.Client, ns: Option<str>) -> Option<Vec<PodUsage>> needs { kube.Online } fails { kube.Error } {
+    let within = match ns { .Some(n) => "/namespaces/${kube.quote(n)}", .None => "" }
+    let j = get_opt(mut c, "$METRICS_API$within/pods")? ?? return .None
+    let out: Vec<PodUsage> = []
+    for n in j.items(j.get(j.root(), "items")) { out.push(pod_usage(j, n)) }
+    .Some(out)
+}
+
+/// The use of one pod; also `None` when there is no sample of it yet.
+pub fn get_one_pod_metrics(mut c: kube.Client, ns: str, name: str) -> Option<PodUsage> needs { kube.Online } fails { kube.Error } {
+    let j = get_opt(mut c, "$METRICS_API/namespaces/${kube.quote(ns)}/pods/${kube.quote(name)}")? ?? return .None
+    .Some(pod_usage(j, j.root()))
+}
+
+/// The use of one node with its capacity; also `None` when there is no sample of it.
+pub fn get_one_node_metrics(mut c: kube.Client, name: str) -> Option<NodeUsage> needs { kube.Online } fails { kube.Error } {
+    let j = get_opt(mut c, "$METRICS_API/nodes/${kube.quote(name)}")? ?? return .None
+    let out = node_usage(j, j.root())
+    out.name = name.clone()
+    if move (try c.get("/api/v1/nodes/${kube.quote(name)}")) is .Ok(node) {
+        let (cpu, memory) = amounts(node, node.at(node.root(), ["status", "capacity"]))
+        out.cpu_capacity_millicores = cpu
+        out.memory_capacity_bytes = memory
+    }
+    .Some(out)
+}
+
+priv fn list_node_usage(mut c: kube.Client) -> Option<Vec<NodeUsage>> needs { kube.Online } fails { kube.Error } {
+    let j = get_opt(mut c, "$METRICS_API/nodes")? ?? return .None
+    let out: Vec<NodeUsage> = []
+    for n in j.items(j.get(j.root(), "items")) { out.push(node_usage(j, n)) }
+    .Some(out)
+}
+
+/// CPU (millicores) and memory (bytes) of all nodes together.
+pub fn get_node_usage_total(mut c: kube.Client) -> Option<(u64, u64)> needs { kube.Online } fails { kube.Error } {
+    let nodes = list_node_usage(mut c)? ?? return .None
+    let total: (u64, u64) = (0, 0)
+    for n in nodes { total = (total.0 + n.cpu_millicores, total.1 + n.memory_bytes) }
+    .Some(total)
+}
+
+/// The use of each node with its capacity (0 when the nodes cannot be read).
+pub fn get_node_metrics(mut c: kube.Client) -> Option<Vec<NodeUsage>> needs { kube.Online } fails { kube.Error } {
+    let out = list_node_usage(mut c)? ?? return .None
+    if move (try c.get("/api/v1/nodes")) is .Ok(j) {
+        for n in j.items(j.get(j.root(), "items")) {
+            let i = out.find_index({ u => u.name == j.text(n, ["metadata", "name"]) }) ?? continue
+            let (cpu, memory) = amounts(j, j.at(n, ["status", "capacity"]))
+            out[i].cpu_capacity_millicores = cpu
+            out[i].memory_capacity_bytes = memory
+        }
+    }
+    .Some(out)
+}
+
+priv const NO_METRICS: str = "Metrics API not available on this cluster (is metrics-server installed?)"
+
+/// `nauvi top pods`, for one namespace or all.
+pub fn print_top_pods(mut c: kube.Client, ns: Option<str>) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let usages = get_pod_metrics(mut c, ns)? ?? fail kube.said(NO_METRICS)
+    let table: Vec<Vec<str>> = [["NAME", "NAMESPACE", "CPU", "MEMORY"]]
+    for u in usages { table.push([u.name.clone(), u.ns.clone(), base.format_cpu(u.cpu_millicores), base.format_memory(u.memory_bytes)]) }
+    put(res.align_columns(table))
+}
+
+/// `nauvi top nodes`.
+pub fn print_top_nodes(mut c: kube.Client) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let usages = get_node_metrics(mut c)? ?? fail kube.said(NO_METRICS)
+    put(top_nodes_table(usages))
+}
+
+/// Use, and `use/capacity` when the capacity is known.
+fn top_nodes_table(usages: Vec<NodeUsage>) -> str {
+    let table: Vec<Vec<str>> = [["NAME", "CPU", "MEMORY"]]
+    for u in usages {
+        let cpu = base.format_cpu(u.cpu_millicores)
+        let memory = base.format_memory(u.memory_bytes)
+        if u.cpu_capacity_millicores > 0 { cpu.push("/${base.format_cpu(u.cpu_capacity_millicores)}") }
+        if u.memory_capacity_bytes > 0 { memory.push("/${base.format_memory(u.memory_capacity_bytes)}") }
+        table.push([u.name.clone(), cpu, memory])
+    }
+    res.align_columns(table)
+}
+
+fn put(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }

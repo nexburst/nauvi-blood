@@ -15,3 +15,33 @@ test "numbers that do not fit and alias bombs are refused" {
     for i in 1..9 { bomb.push("a$i: &a$i [*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1}]\n") }
     assert (try yaml_to_json(bomb)).is_err()
 }
+
+test "brackets and quoted texts may go on at the margin, as in the original" {
+    let text = "data: {\n  a: \"x\ny\", # }\nb: [\n1, {\nc: it's \"x\" }\n], d: '}'\n}\nz: 2\n"
+    std.test.assert_eq(text, yaml_to_json(text)?.encode(), "{\"data\":{\"a\":\"x y\",\"b\":[1,{\"c\":\"it's \\\"x\\\"\"}],\"d\":\"}\"},\"z\":2}")
+}
+
+test "what is wrong with a YAML text, in libyaml's words" {
+    let rows: Vec<(str, str)> = [
+        ("a: [b, c\nd: e\n", "2:2 did not find expected ',' or ']' at line 2 column 2, while parsing a flow sequence")
+        ("{a: b", "2:1 did not find expected ',' or '}'")
+        ("a:\n  b: 1\n c: 2\n", "3:2 did not find expected key")
+        ("s:\n  c:\n  - n: x\n   i: y\n", "4:4 did not find expected key at line 4 column 4, while parsing a block mapping")
+        ("s:\n  c:\n    - n: x\n     i: y\n", "4:6 did not find expected '-' indicator at line 4 column 6, while parsing a block collection")
+        ("a: 1\n  b: 2\n", "2:4 mapping values are not allowed in this context")
+        ("a:\n\t- b\n", "2:1 found character that cannot start any token")
+        ("a: {{ x }}\n", "1:5 a: invalid type: map, expected a string key")
+        ("a: [1, *x]\n", "1:8 unknown anchor")
+        ("a: &a [*a]\n", "1:4 recursion limit exceeded")
+        ("a: [18446744073709551616]\n", "1:5 a[0]: JSON number out of range")
+    ]
+    for r in rows {
+        match move (try yaml_to_json(r.0)) {
+            .Ok(_) => std.test.assert_eq(r.0, "read", r.1)
+            .Err(e) => {
+                let e = yaml_error_as_libyaml(e, r.0)
+                std.test.assert_eq(r.0, "${e.line}:${e.col} ${e.msg}", r.1)
+            }
+        }
+    }
+}

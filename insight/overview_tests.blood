@@ -1,0 +1,361 @@
+/// Tests of the overview, the workloads and the applications.
+namespace insight
+
+const NOW: i64 = 1_800_000_000
+
+fn stamp(secs: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 }) }
+
+/// JSON written with single quotes.
+fn sj(text: str) -> base.Json { js(std.text.replace(text, "'", "\"")) }
+
+/// `b` laid over `a`, as text.
+fn merged(a: base.Json, x: u32, b: base.Json, y: u32) -> str {
+    if a.kind(x) != .Object || b.kind(y) != .Object { return b.value(y).encode() }
+    let out: Vec<str> = []
+    for v in a.items(x) {
+        let other = b.get(y, a.key(v))
+        out.push("${std.json.encode(a.key(v))}:${if other == base.NONE { a.value(v).encode() } else { merged(a, v, b, other) }}")
+    }
+    for v in b.items(y) { if a.get(x, b.key(v)) == base.NONE { out.push("${std.json.encode(b.key(v))}:${b.value(v).encode()}") } }
+    "{${base.join(out, ",")}}"
+}
+
+fn over(a: str, b: str) -> str {
+    let (x, y) = (sj(a), sj(b))
+    merged(x, x.root(), y, y.root())
+}
+
+fn demo_pod(name: str, phase: str, extra: str) -> str {
+    let ready = if phase == "Running" { "True" } else { "False" }
+    over("{'metadata':{'name':'$name','namespace':'demo','creationTimestamp':'${stamp(NOW - 3600)}'},'spec':{'nodeName':'node-1','containers':[{'name':'c','resources':{'requests':{'cpu':'100m','memory':'64Mi'}}}]},'status':{'phase':'$phase','conditions':[{'type':'Ready','status':'$ready'}]}}", extra)
+}
+
+priv const UNREADY: str = "'conditions':[{'type':'Ready','status':'False'}]"
+priv const WEB: str = "{'metadata':{'labels':{'pod-template-hash':'5d8f'},'ownerReferences':[{'apiVersion':'apps/v1','kind':'ReplicaSet','name':'web-5d8f','uid':'u','controller':true}]}}"
+priv const UNSCHEDULED: str = "{'spec':{'nodeName':null}}"
+
+fn crashing(name: str) -> str { demo_pod(name, "Running", "{'status':{$UNREADY,'containerStatuses':[{'name':'c','restartCount':7,'state':{'waiting':{'reason':'CrashLoopBackOff'}}}]}}") }
+
+fn summary_of(text: str) -> PodSummary {
+    let j = sj(text)
+    pod_summary(j, j.root())
+}
+
+fn live_pods(texts: Vec<str>) -> Vec<LiveItem> { texts.map({ t => .Pod { p: summary_of(t) } }) }
+
+fn by_key(pods: Vec<LiveItem>) -> Map<str, LiveItem> {
+    let out: Map<str, LiveItem> = []
+    for item in pods { if item is .Pod { p } { out.insert("${p.ns}/${p.name}", item.clone()) } }
+    out
+}
+
+fn warning(key: str, kind: str, name: str, time: i64) -> EventInfo {
+    EventInfo {
+        key: key.clone(), kind: "Warning", reason: "BackOff", message: "", object: "$kind/$name", object_api_version: "v1", object_kind: kind.clone()
+        object_namespace: "demo", object_name: name.clone(), time, count: 1
+    }
+}
+
+test "crash looping pods are not running, starting ones are not errors" {
+    let p = summary_of(crashing("crashed"))
+    assert p.status == "CrashLoopBackOff" && p.state == .Error && p.restarts == 7
+    let p = summary_of(demo_pod("new", "Pending", "{'status':{'containerStatuses':[{'name':'c','restartCount':0,'state':{'waiting':{'reason':'ContainerCreating'}}}]}}"))
+    assert p.state == .Pending && p.status == "ContainerCreating"
+}
+
+test "counts and problems" {
+    let pods = live_pods([
+        demo_pod("web-1", "Running", "{}")
+        crashing("crashed")
+        demo_pod("job", "Succeeded", "{}")
+        demo_pod("evicted", "Failed", "{'status':{'reason':'Evicted'}}")
+        // Pending for an hour, and one just created.
+        demo_pod("stuck", "Pending", UNSCHEDULED)
+        demo_pod("fresh", "Pending", "{'metadata':{'creationTimestamp':'${stamp(NOW - 30)}'},'spec':{'nodeName':null}}")
+        demo_pod("unready", "Running", "{'status':{$UNREADY}}")
+        // Running, one container exited with an error: "Error", as in the Pods table.
+        demo_pod("half-failed", "Running", "{'status':{$UNREADY,'containerStatuses':[{'name':'c','restartCount':0,'state':{'terminated':{'exitCode':1,'reason':'Error'}}}]}}")
+        demo_pod("going", "Running", "{'metadata':{'deletionTimestamp':'${stamp(NOW)}'},'status':{$UNREADY}}")
+    ])
+    let c = pod_counts(.None, pods, NOW)
+    // Running: web-1, unready, half-failed and going.
+    assert (c.total, c.running, c.waiting_errors, c.pending) == (9, 4, 1, 2) && (c.succeeded, c.failed) == (1, 1)
+    std.test.assert_eq("by namespace", std.json.encode(c.by_namespace), "[[\"demo\",9]]")
+    let shown = c.problems.map({ p => "${p.name}: ${p.reason}" })
+    std.test.assert_eq("problems", base.join(shown, "\n"), "crashed: CrashLoopBackOff\nevicted: Evicted\nhalf-failed: Error\nstuck: Pending for 1h\nunready: Not ready")
+    assert c.problems_total == 5 && c.problems[0].status == "CrashLoopBackOff"
+}
+
+test "problem pods of one workload and reason are one group" {
+    let pods = live_pods([
+        over(crashing("web-a"), WEB), over(crashing("web-b"), WEB), over(crashing("web-c"), WEB)
+        // Between two back-offs a crash-looping pod reads Error: the same group.
+        over(demo_pod("web-d", "Running", "{'status':{$UNREADY,'containerStatuses':[{'name':'c','restartCount':7,'state':{'terminated':{'reason':'Error','exitCode':1}}}]}}"), WEB)
+        over(demo_pod("web-ok", "Running", "{}"), WEB)
+        // Pending for different times: still one group.
+        over(demo_pod("web-p1", "Pending", UNSCHEDULED), WEB)
+        over(demo_pod("web-p2", "Pending", "{'metadata':{'creationTimestamp':'${stamp(NOW - 7200)}'},'spec':{'nodeName':null}}"), WEB)
+        // A pod without an owner is a group of its own.
+        crashing("crashed")
+        demo_pod("evicted", "Failed", "{'status':{'reason':'Evicted'}}")
+    ])
+    let c = pod_counts(.None, pods, NOW)
+    assert c.problems_total == 8 && c.problems[0].name == "crashed" && c.problems[0].owner_name == "" && c.problems[1].owner_name == "web" && c.groups_total == 4
+    let groups = c.groups.map({ g => "${g.owner_kind}/${g.owner_name} ${g.reason} ${g.count} ${g.owner_pods} ${g.restarts} ${g.error}: ${base.join(g.pods.map({ p => p.name.clone() }), " ")}" })
+    // Errors first, the most pods first; then the rest.
+    std.test.assert_eq("groups", base.join(groups, "\n"), "Deployment/web CrashLoopBackOff 4 7 28 true: web-a web-b web-c web-d\n/ CrashLoopBackOff 1 1 7 true: crashed\n/ Evicted 1 1 0 true: evicted\nDeployment/web Pending for 2h 2 7 0 false: web-p2 web-p1")
+}
+
+test "at most five groups are sent" {
+    let texts: Vec<str> = []
+    for i in 0..8 { texts.push(crashing("lone-$i")) }
+    let c = pod_counts(.None, live_pods(texts), NOW)
+    assert c.groups.len() == MAX_GROUPS && c.groups_total == 8
+}
+
+test "events of pods in a problem group are left out of warnings" {
+    let pods = live_pods([over(crashing("web-a"), WEB), over(demo_pod("web-ok", "Running", "{}"), WEB), crashing("crashed")])
+    let events: Vec<LiveItem> = [
+        .Event { e: warning("demo/1", "Pod", "web-a", NOW) }, .Event { e: warning("demo/2", "Pod", "web-ok", NOW) }, .Event { e: warning("demo/3", "Pod", "crashed", NOW) }
+        .Event { e: warning("demo/4", "Pod", "gone", NOW) }, .Event { e: warning("demo/5", "Deployment", "web", NOW) }
+    ]
+    let c = pod_counts(.None, pods, NOW)
+    let shown = warning_events(events, by_key(pods), c.groups, 10).map({ e => "${e.key} ${e.owner_name}" })
+    // web-a's belongs to its group; web-ok's names its owner.
+    std.test.assert_eq("warnings", base.join(shown, ","), "demo/5 ,demo/4 ,demo/3 ,demo/2 web")
+    attach_group_events(mut c.groups, events)
+    for g in c.groups { std.test.assert_eq("events of ${g.owner_name}", base.join(g.events.map({ e => e.key.clone() }), ","), if g.owner_name == "web" { "demo/1" } else { "" }) }
+}
+
+fn owned(app: str, name: str) -> str { over(crashing(name), "{'metadata':{'labels':{'pod-template-hash':'h'},'ownerReferences':[{'apiVersion':'apps/v1','kind':'ReplicaSet','name':'$app-h','uid':'u','controller':true}]}}") }
+
+test "events of groups or pods not shown stay in warnings" {
+    // A Deployment with more pods than a group lists, and six more than groups are sent.
+    let texts: Vec<str> = []
+    for i in 0..MAX_GROUP_PODS + 1 { texts.push(owned("big", "big-${100 + i}")) }
+    for i in 0..6 { texts.push(owned("app$i", "app$i-x")) }
+    let pods = live_pods(texts)
+    let c = pod_counts(.None, pods, NOW)
+    assert c.groups.len() == MAX_GROUPS && c.groups_total == 7
+    let events: Vec<LiveItem> = []
+    let hidden: Vec<str> = []
+    for item in pods {
+        if item is .Pod { p } {
+            events.push(.Event { e: warning("demo/${p.name}", "Pod", p.name, NOW) })
+            if !c.groups.any({ g => g.pods.any({ x => x.name == p.name }) }) { hidden.push("demo/${p.name}") }
+        }
+    }
+    let kept = warning_events(events, by_key(pods), c.groups, 100).map({ e => e.key.clone() })
+    kept.sort()
+    hidden.sort()
+    assert hidden.len() == 3 && kept == hidden
+}
+
+test "capacity counts requests of scheduled, unfinished pods" {
+    let pods = live_pods([
+        demo_pod("a", "Running", "{}"), crashing("b"), demo_pod("done", "Succeeded", "{}"), demo_pod("unscheduled", "Pending", UNSCHEDULED)
+        demo_pod("init", "Running", "{'spec':{'initContainers':[{'name':'i','resources':{'requests':{'cpu':'1','memory':'32Mi'}}}]}}")
+    ])
+    let j = sj("{'metadata':{'name':'node-1'},'status':{'allocatable':{'cpu':'4','memory':'8Gi','pods':'110'},'conditions':[{'type':'Ready','status':'True'}]}}")
+    let nodes: Vec<LiveItem> = [.Node { n: node_summary(j, j.root()) }, .Node { n: node_summary(j, j.root()) }]
+    // 100m + 100m + max(100m, 1 init core); no container has a limit.
+    assert capacity(pods, nodes, .Some((900, 1024 * MI))) == Capacity {
+        cpu_requests_millicores: 1200, cpu_unlimited_containers: 3, cpu_allocatable_millicores: 8000, cpu_usage_millicores: 900
+        memory_requests_bytes: 192 * MI, memory_unlimited_containers: 3, memory_allocatable_bytes: 16384 * MI, memory_usage_bytes: 1024 * MI, metrics: true, pods: 3, pods_allocatable: 220
+    }
+    assert node_counts(nodes) == NodeCounts { total: 2, ready: 2 } && !capacity(pods, nodes, .None).metrics
+}
+
+test "capacity sums the limits that are set" {
+    let limited = "{'spec':{'containers':[{'name':'a','resources':{'requests':{'cpu':'100m','memory':'64Mi'},'limits':{'cpu':'500m','memory':'128Mi'}}},{'name':'b','resources':{'requests':{'cpu':'50m'}}}]}}"
+    let pods = live_pods([
+        demo_pod("plain", "Running", limited)
+        // An init container with a larger limit wins, per resource; the overhead counts too.
+        over(demo_pod("init", "Running", limited), "{'spec':{'initContainers':[{'name':'i','resources':{'limits':{'cpu':'2','memory':'16Mi'}}}],'overhead':{'cpu':'10m','memory':'1Mi'}}}")
+        // Finished or unscheduled pods count for neither.
+        over(demo_pod("done", "Running", limited), "{'status':{'phase':'Succeeded'}}"), over(demo_pod("unscheduled", "Running", limited), UNSCHEDULED)
+    ])
+    if pods[1] is .Pod { p } { assert p.limits == (2010, 129 * MI) && p.unlimited == (1, 1) }
+    // Container b of each counted pod has no limit; the init container does not keep running.
+    assert capacity(pods, [], .None) == Capacity {
+        pods: 2, cpu_limits_millicores: 2510, memory_limits_bytes: 257 * MI, cpu_requests_millicores: 310, memory_requests_bytes: 129 * MI, cpu_unlimited_containers: 2, memory_unlimited_containers: 2
+    }
+}
+
+test "native sidecars add to the app containers like the scheduler" {
+    let app = "'containers':[{'name':'app','resources':{'requests':{'cpu':'100m','memory':'64Mi'},'limits':{'cpu':'200m','memory':'128Mi'}}}]"
+    let p = summary_of(demo_pod("meshed", "Running", "{'spec':{$app,'initContainers':[{'name':'setup','resources':{'requests':{'cpu':'1'},'limits':{'cpu':'2'}}},{'name':'proxy','restartPolicy':'Always','resources':{'requests':{'cpu':'50m','memory':'32Mi'},'limits':{'cpu':'100m','memory':'64Mi'}}},{'name':'late','resources':{'requests':{'cpu':'500m','memory':'512Mi'}}}]}}"))
+    // cpu: setup's 1 core wins over app + proxy; memory: late's 512Mi plus the proxy's 32Mi.
+    assert p.requests == (1000, 544 * MI) && p.limits == (2000, 192 * MI) && p.unlimited == (0, 0)
+    // Only a sidecar: it adds to the app container, and has no limit.
+    let p = summary_of(demo_pod("sidecar", "Running", "{'spec':{$app,'initContainers':[{'name':'log','restartPolicy':'Always','resources':{'requests':{'cpu':'50m','memory':'32Mi'}}}]}}"))
+    assert p.requests == (150, 96 * MI) && p.limits == (200, 128 * MI) && p.unlimited == (1, 1)
+}
+
+test "events link to their object and sort newest first" {
+    let infos: Vec<EventInfo> = []
+    for (name, time) in [("old", NOW - 600), ("new", NOW)] {
+        let j = sj("{'metadata':{'name':'$name','namespace':'demo'},'involvedObject':{'apiVersion':'apps/v1','kind':'Deployment','name':'web','namespace':'demo'},'reason':'FailedCreate','message':'quota','type':'Warning','lastTimestamp':'${stamp(time)}','count':3}")
+        infos.push(event_info(j, j.root()))
+    }
+    let e = warning("demo/new", "Deployment", "web", NOW)
+    e.reason = "FailedCreate"
+    e.message = "quota"
+    e.object_api_version = "apps/v1"
+    e.count = 3
+    assert newest_events(infos, 1) == [e]
+}
+
+/// A workload of `res.WORKLOAD_KINDS[kind]`.
+fn workload_of(kind: u64, text: str) -> LiveItem {
+    let j = sj(text)
+    .Workload { w: workload_summary(kind, j, j.root()) }
+}
+
+fn deployment(name: str, ready: i64, replicas: i64, created: str) -> LiveItem {
+    workload_of(1, "{'metadata':{'name':'$name','namespace':'demo','creationTimestamp':'$created'},'spec':{'replicas':$replicas},'status':{'readyReplicas':$ready}}")
+}
+
+test "counts every status of the kind" {
+    let day = "2024-01-01T00:00:00Z"
+    let c = kind_counts(1, [deployment("a", 1, 1, day), deployment("b", 0, 2, day), deployment("c", 3, 3, day)])
+    std.test.assert_eq("counts", std.json.encode(c), r#"{"group":"apps","kind":"Deployment","total":3,"problems":1,"statuses":[{"status":"Running","count":2},{"status":"Pending","count":1},{"status":"Failed","count":0}]}"#)
+    // Pods: Unknown only when there is one.
+    assert !kind_counts(0, []).statuses.any({ s => s.status == .Unknown })
+    let odd = kind_counts(0, [workload_of(0, "{'status':{'phase':'Gone'}}")])
+    assert odd.statuses[odd.statuses.len() - 1] == StatusCount { status: .Unknown, count: 1 }
+}
+
+test "problem workloads are listed once, failed first" {
+    let got = problem_workloads([
+        deployment("stuck", 0, 2, "2024-01-02T00:00:00Z"), deployment("fine", 2, 2, "2024-01-01T00:00:00Z")
+        workload_of(5, "{'metadata':{'name':'migrate','namespace':'demo','creationTimestamp':'2024-01-03T00:00:00Z'},'status':{'conditions':[{'type':'Failed','status':'True','reason':'BackoffLimitExceeded'}]}}")
+        workload_of(6, "{'metadata':{'name':'nightly','namespace':'demo'},'spec':{'suspend':true}}")
+        // The Deployment's ReplicaSet: its problem is the Deployment's.
+        workload_of(4, "{'metadata':{'name':'stuck-5d8f','namespace':'demo','ownerReferences':[{'kind':'Deployment','name':'stuck','controller':true}]},'spec':{'replicas':2}}")
+        workload_of(0, "{'status':{'phase':'Running','containerStatuses':[{'state':{'waiting':{'reason':'CrashLoopBackOff'}}}]}}")
+    ])
+    // The failed Job, then the Deployment with 2 pods not ready, then the suspended CronJob.
+    std.test.assert_eq("problems", base.join(got.map({ p => "${p.group} ${p.kind} ${p.name}: ${p.reason}" }), "\n"), "batch Job migrate: Failed (BackoffLimitExceeded)\napps Deployment stuck: 0 of 2 ready\nbatch CronJob nightly: Suspended")
+    assert got[1].created == 1_704_153_600
+}
+
+test "the workloads with the most pods affected come first, all are counted" {
+    let l = Live.new(.Workloads, "default", [])
+    let rows: Vec<LiveRow> = []
+    for i in 0..8 { rows.push(LiveRow { key: "demo/d$i", item: deployment("d$i", 0, i.to_i64() + 1, "2024-01-01T00:00:00Z") }) }
+    for i in 0..l.parts.len() { let _ = l.hear(i, .Snapshot { items: if i == 1 { rows.clone() } else { [] } }) }
+    l.flush(NOW)
+    assert l.out.len() == 2 && l.out[1] is .State { state: .Live }
+    if l.out[0] is .Sum { sum: .Workloads { o } } {
+        std.test.assert_eq("listed", base.join(o.problems.map({ p => p.name.clone() }), " "), "d7 d6 d5 d4 d3")
+        assert o.problems_total == 8 && o.kinds.len() == 7 && o.kinds[1].total == 8 && o.kinds[1].problems == 8 && o.notes.is_empty()
+    } else { std.test.assert_eq("got", "no summary", "") }
+}
+
+test "workload warnings leave out the listed problems' pods and name the owner" {
+    let pods: Map<str, LiveItem> = []
+    for (name, rs) in [("web-5d8f-a", "web-5d8f"), ("api-5d8f-b", "api-5d8f")] {
+        pods.insert("demo/$name", workload_of(0, "{'metadata':{'name':'$name','namespace':'demo','labels':{'pod-template-hash':'5d8f'},'ownerReferences':[{'apiVersion':'apps/v1','kind':'ReplicaSet','name':'$rs','uid':'u','controller':true}]},'status':{'phase':'Running'}}"))
+    }
+    let listed = problem_workloads([deployment("web", 0, 2, "2024-01-01T00:00:00Z")])
+    let events: Vec<LiveItem> = [.Event { e: warning("a", "Pod", "web-5d8f-a", 3) }, .Event { e: warning("b", "Pod", "api-5d8f-b", 2) }, .Event { e: warning("c", "Pod", "lone", 1) }]
+    let got = workload_warnings(events, pods, listed, 10).map({ e => "${e.object_name} ${e.owner_name}" })
+    std.test.assert_eq("warnings", base.join(got, ","), "api-5d8f-b api,lone ")
+}
+
+test "workload events are told apart" {
+    for (api, kind, want) in [("apps/v1", "Deployment", true), ("v1", "Pod", true), ("batch/v1", "CronJob", true), ("v1", "Node", false), ("v1", "Deployment", false)] {
+        let e = warning("k", kind, "x", 0)
+        e.object_api_version = api.clone()
+        assert about_a_workload(e) == want
+    }
+}
+
+fn app_of(name: str, meta: str, ready: i64, replicas: i64) -> AppObject {
+    let j = sj("{'metadata':{'name':'$name','namespace':'shop','creationTimestamp':'2024-01-01T00:00:00Z',$meta},'spec':{'replicas':$replicas},'status':{'readyReplicas':$ready,'replicas':$replicas}}")
+    app_object("apps", "Deployment", j, j.root()) ?? fail_app()
+}
+
+priv fn fail_app() -> AppObject { AppObject { ns: "", name: "", source: .Name, workload: AppWorkload { group: "", kind: "", ns: "", name: "", status: .Unknown, problem: "" }, app_name: "", version: "", managed_by: "", created: 0 } }
+
+fn id_of(meta: str) -> Option<(str, str, AppSource)> {
+    let j = sj("{'metadata':{$meta}}")
+    app_id(j, j.root(), "x")
+}
+
+test "the identity prefers Helm, then instance, then name" {
+    let k = "app.kubernetes.io"
+    assert id_of("'labels':{'$k/instance':'other','$k/managed-by':'Helm'},'annotations':{'meta.helm.sh/release-name':'shop','meta.helm.sh/release-namespace':'prod'}") == .Some(("prod", "shop", .Helm))
+    assert id_of("'labels':{'$k/instance':'db','$k/managed-by':'Helm'}") == .Some(("x", "db", .Helm))
+    assert id_of("'labels':{'$k/instance':'db','$k/name':'postgres'}") == .Some(("x", "db", .Instance))
+    assert id_of("'labels':{'$k/name':'redis'}") == .Some(("x", "redis", .Name))
+    assert id_of("'labels':{'app':'web'}") == .None && id_of("'labels':{'$k/instance':' '}") == .None
+}
+
+test "jobs of cron jobs are left out" {
+    let j = sj("{'metadata':{'name':'nightly-1','namespace':'shop','labels':{'app.kubernetes.io/instance':'shop'},'ownerReferences':[{'kind':'CronJob','name':'nightly','controller':true}]}}")
+    assert app_object("batch", "Job", j, j.root()) == .None
+    let own = sj("{'metadata':{'name':'migrate','namespace':'shop','labels':{'app.kubernetes.io/instance':'shop'}}}")
+    assert app_object("batch", "Job", own, own.root()) is .Some(_)
+}
+
+test "workloads are grouped with their status rolled up" {
+    let k = "app.kubernetes.io"
+    let labels: fn(str) -> str = { name => "'labels':{'app.kubernetes.io/instance':'shop','app.kubernetes.io/name':'$name','app.kubernetes.io/version':'1.2','app.kubernetes.io/managed-by':'kustomize'}" }
+    let apps = group_applications([app_of("web", labels("web"), 2, 2), app_of("api", labels("api"), 0, 3), app_of("cache", "'labels':{'$k/name':'redis'}", 1, 1)])
+    std.test.assert_eq("keys", base.join(apps.map({ a => a.key.clone() }), " "), "shop/redis shop/shop")
+    std.test.assert_eq("shop", std.json.encode(apps[1]), r#"{"key":"shop/shop","namespace":"shop","name":"shop","source":"Instance","components":["api","web"],"versions":["1.2"],"managed_by":["kustomize"],"health":"Progressing","reason":"Deployment api: 0 of 3 ready","workloads":[{"group":"apps","kind":"Deployment","namespace":"shop","name":"api","status":"Pending","problem":"0 of 3 ready"},{"group":"apps","kind":"Deployment","namespace":"shop","name":"web","status":"Running","problem":""}],"created":1704067200}"#)
+    assert apps[0].health == .Healthy && apps[0].reason == ""
+}
+
+test "a Helm release and its labels are one application" {
+    let helm = app_of("shop-app", "'labels':{'app.kubernetes.io/managed-by':'Helm'},'annotations':{'meta.helm.sh/release-name':'shop','meta.helm.sh/release-namespace':'shop'}", 1, 1)
+    let apps = group_applications([app_of("extra", "'labels':{'app.kubernetes.io/instance':'shop'}", 1, 1), helm])
+    assert apps.len() == 1 && apps[0].source == .Helm && apps[0].workloads.len() == 2
+}
+
+test "health is the worst, and suspended only when all are" {
+    let cases: Vec<(Vec<res.WorkloadStatus>, AppHealth)> = [
+        ([.Running, .Failed, .Pending], .Degraded), ([.Running, .Error], .Degraded), ([.Succeeded, .Pending], .Progressing)
+        ([.Scheduled, .Suspended], .Healthy), ([.Suspended, .Suspended], .Suspended), ([], .Healthy)
+    ]
+    for (statuses, want) in cases { assert roll_up(statuses.map({ s => AppWorkload { group: "apps", kind: "Deployment", ns: "n", name: "w", status: s, problem: "" } })) == want }
+}
+
+test "a part folds updates and says when it is refused" {
+    let l = Live.new(.Overview, "team-a", [])
+    let row: fn(str) -> LiveRow = { name => LiveRow { key: "demo/$name", item: .Pod { p: summary_of(demo_pod(name, "Running", "{}")) } } }
+    assert !l.parts[0].synced && !l.hear(0, .Snapshot { items: [row("a"), row("b")] }) && l.parts[0].synced
+    assert !l.hear(0, .Deleted { item: row("a") }) && !l.hear(0, .Applied { item: row("c") })
+    let keys = l.stores[0].keys()
+    keys.sort()
+    assert keys == ["demo/b", "demo/c"]
+    // Refused across the cluster: once more in the fallback namespace, then left out.
+    let refused: kube.Update<LiveRow> = .State { state: .Forbidden { error: "no" } }
+    assert l.hear(0, refused) && l.parts[0].scope == "team-a" && !l.parts[0].synced && l.stores[0].is_empty()
+    std.test.assert_eq("narrowed", l.parts[0].note("team-a"), "Pods: showing namespace team-a only (not allowed across all namespaces)")
+    assert !l.hear(0, refused) && l.parts[0].denied
+    std.test.assert_eq("refused", l.parts[0].note("team-a"), "Pods: not allowed across all namespaces or in namespace team-a")
+    assert !l.hear(3, refused)
+    std.test.assert_eq("nodes", l.parts[3].note("x"), "Nodes: not allowed to list nodes")
+}
+
+test "picked namespaces share a store and are told together" {
+    let l = Live.new(.Applications, "default", ["a", "b", "c"])
+    let row: fn(str) -> LiveRow = { ns => LiveRow { key: "$ns/web", item: .App { a: app_of("web", "'labels':{'app.kubernetes.io/name':'web'}", 1, 1) } } }
+    let _ = l.hear(0, .Snapshot { items: [row("a")] })
+    let _ = l.hear(1, .Snapshot { items: [row("b")] })
+    let _ = l.hear(0, .Snapshot { items: [] })
+    assert l.stores[0].len() == 1 && l.stores[0].contains("b/web")
+    for i in 0..2 { let _ = l.hear(i, .State { state: .Forbidden { error: "no" } }) }
+    let _ = l.hear(3, .State { state: .Forbidden { error: "no" } })
+    std.test.assert_eq("notes", base.join(l.notes(), "\n"), "Deployments: not allowed in namespaces a, b\nStatefulSets: not allowed in namespace a")
+}
+
+test "only the newest events are kept" {
+    let events: Map<str, LiveItem> = []
+    for i in 0..MAX_EVENTS_KEPT.to_i64() + 10 { events.insert("demo/e$i", .Event { e: warning("demo/e$i", "Pod", "x", i) }) }
+    trim_events(mut events)
+    assert events.len() == MAX_EVENTS_KEPT && !events.contains("demo/e9") && events.contains("demo/e10")
+}

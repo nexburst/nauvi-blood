@@ -1,0 +1,232 @@
+/// Following many containers at once: carries out what the [[LogTracker]] decides.
+namespace logs
+
+/// A log line and where it came from.
+@derive(Eq, std.Json)
+pub struct TaggedLine { pod: str, container: str, line: str }
+
+/// Why the stream of a container ended.
+@derive(Eq)
+pub enum StopReason {
+    /// The pod is gone, or is not the workload's any more.
+    Deleted
+    /// The container exited and its log ended.
+    Ended
+    Failed { error: str }
+}
+
+/// What a merged stream says.
+@derive(Eq)
+pub enum WorkloadEvent {
+    /// At most 500 lines, or what came in 50 ms.
+    Lines { lines: Vec<TaggedLine> }
+    Started { pod: str, container: str }
+    Stopped { pod: str, container: str, reason: StopReason }
+    /// More containers match than `limit`; `skipped` of them wait for a free slot (0 once all are
+    /// followed).
+    Truncated { limit: u64, skipped: u64 }
+}
+
+/// What the tasks of a merged stream tell its loop.
+priv enum FollowNews {
+    Pods { pods: Vec<PodView> }
+    Pod { pod: PodView }
+    Gone { pod: str }
+    Line { line: TaggedLine }
+    /// The stream of job `id` ended.
+    End { id: u64, error: str }
+    /// The watch of the pods ended.
+    Over
+}
+
+/// A container to follow, and the client to do it with. Job 0 watches the pods.
+priv struct FollowJob { id: u64, key: StreamKey, options: LogOptions, client: kube.Client }
+
+/// A container that is followed.
+priv struct Following { id: u64, key: StreamKey, uid: str }
+
+/// Follows the logs of every pod behind a workload until the task's scope is cancelled or the user
+/// may not watch the pods. Streams start when pods appear (and their containers run) and stop when
+/// pods go, so a rollout is followed from the old pods to the new ones. The tail and since of `o`
+/// are for the pods present at the start. At most [[MAX_WORKLOAD_STREAMS]] containers are followed
+/// at once.
+pub fn stream_workload_logs(mut c: kube.Client, kind: WorkloadKind, ns: str, name: str, o: LogOptions, on_event: WorkloadEvent -> ())
+    needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    stream_workload_logs_limited(mut c, kind, ns, name, o, MAX_WORKLOAD_STREAMS, on_event)?
+}
+
+pub fn stream_workload_logs_limited(mut c: kube.Client, kind: WorkloadKind, ns: str, name: str, o: LogOptions, limit: u64, on_event: WorkloadEvent -> ())
+    needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    if o.previous { fail kube.said("previous logs are not available for workload streams") }
+    let selector = workload_selector(mut c, kind, ns, name)?
+    follow_pods(c, ns, res.WatchQuery { path: res.pod_ref().path(ns, ""), selector }, o, limit, on_event)
+}
+
+/// Follows every container of one pod (or only `o.container`), merged like a workload's logs. The
+/// pod is watched by name, so it may be made again (a StatefulSet's pod).
+pub fn stream_pod_containers_logs(mut c: kube.Client, ns: str, pod: str, o: LogOptions, on_event: WorkloadEvent -> ())
+    needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    if o.previous { fail kube.said("previous logs are only available for one container at a time") }
+    follow_pods(c, ns, res.WatchQuery { path: res.pod_ref().path(ns, ""), field_selector: "metadata.name=$pod" }, o, MAX_WORKLOAD_STREAMS, on_event)
+}
+
+/// What the loop of a merged stream keeps.
+priv struct Follower {
+    tracker: LogTracker
+    following: Vec<Following> = []
+    /// Containers followed so far.
+    count: u64 = 0
+    /// Lines to hand on, at `due`.
+    batch: Vec<TaggedLine> = []
+    due: u64 = 0
+    /// What to tell the caller.
+    out: Vec<WorkloadEvent> = []
+}
+
+priv fn Follower.flush(mut f: Follower) {
+    f.due = 0
+    if !f.batch.is_empty() { f.out.push(.Lines { lines: std.mem.replace<Vec<TaggedLine>>(mut f.batch, []) }) }
+}
+
+priv fn Follower.events(mut f: Follower) -> Vec<WorkloadEvent> { std.mem.replace<Vec<WorkloadEvent>>(mut f.out, []) }
+
+/// Takes in what a task told: what to do about it.
+priv fn Follower.hear(mut f: Follower, told: FollowNews, wanted: std.sync.Shared<std.sync.Mutex<Set<u64>>>) -> Vec<LogAction> needs { std.sys.Clock } {
+    match told {
+        .Line { line } => {
+            if f.batch.is_empty() { f.due = kube.deadline_in(BATCH_MS) }
+            f.batch.push(line.clone())
+            []
+        }
+        .Pods { pods } => f.tracker.snapshot(pods)
+        .Pod { pod } => f.tracker.applied(pod)
+        .Gone { pod } => f.tracker.deleted(pod)
+        .End { id, error } => {
+            // Not followed any more: it was stopped, which was told already.
+            let i = f.following.find_index({ x => x.id == id }) ?? return []
+            let (key, uid) = (f.following[i].key.clone(), f.following[i].uid.clone())
+            let _ = try f.following.swap_remove(i)
+            let _ = drop_id(wanted, id)
+            // Its last lines come before its end.
+            f.flush()
+            f.out.push(.Stopped { pod: key.pod.clone(), container: key.container.clone(), reason: if error.is_empty() { .Ended } else { .Failed { error: error.clone() } } })
+            f.tracker.ended(key, uid)
+        }
+        .Over => []
+    }
+}
+
+priv fn Follower.stop(mut f: Follower, key: StreamKey, wanted: std.sync.Shared<std.sync.Mutex<Set<u64>>>) {
+    let i = f.following.find_index({ x => x.key == key }) ?? return
+    let _ = drop_id(wanted, f.following[i].id)
+    let _ = try f.following.swap_remove(i)
+    f.out.push(.Stopped { pod: key.pod.clone(), container: key.container.clone(), reason: .Deleted })
+}
+
+priv fn follow_pods(c: kube.Client, ns: str, q: res.WatchQuery, o: LogOptions, limit: u64, on_event: WorkloadEvent -> ()) needs { kube.Online, std.tasks.Tasks } {
+    let news = std.sync.Channel.unbounded<FollowNews>()
+    let jobs = std.sync.Channel.unbounded<FollowJob>()
+    // The streams that go on; one whose id is not in here ends.
+    let wanted = std.sync.Shared.new_mutex<Set<u64>>([])
+    let f = Follower { tracker: LogTracker.new(limit) }
+    provide { std.sys.Env.Snapshot } { scope {
+        let token = std.tasks.scope_token()
+        // The callback cannot be used in a function that forks in a loop.
+        let workers = fork { follow_workers(limit + 1, jobs, ns, q, wanted, news) }
+        lend(jobs, FollowJob { id: 0, key: StreamKey { pod: "", container: "" }, options: o.clone(), client: c.twin() })
+        let over = false
+        while true {
+            let now = std.sys.Clock.now()
+            if over || f.batch.len() >= BATCH_LINES || (f.due != 0 && now >= f.due) { f.flush() }
+            for e in f.events() { on_event(e) }
+            if over { break }
+            let got = news.recv_timeout(if f.due == 0 { 3_600_000_000_000 } else { f.due - now })
+            over = got is .Err(.Closed) || got is .Ok(.Over)
+            let actions: Vec<LogAction> = []
+            if got is .Ok(told) { actions = f.hear(told, wanted) }
+            for a in actions {
+                match a {
+                    .Start { key, uid, from_start } => {
+                        f.count = f.count + 1
+                        let id = f.count
+                        let options = LogOptions { container: key.container.clone(), ..o.clone() }
+                        if from_start {
+                            options.tail_lines = .None
+                            options.since_seconds = .None
+                        }
+                        std.sync.Shared.with_mutex(wanted) { mut w => { let _ = w.insert(id) } }
+                        f.following.push(Following { id, key: key.clone(), uid: uid.clone() })
+                        f.out.push(.Started { pod: key.pod.clone(), container: key.container.clone() })
+                        lend(jobs, FollowJob { id, key: key.clone(), options, client: c.twin() })
+                    }
+                    .Stop { key } => f.stop(key, wanted)
+                    .Truncated { limit, skipped } => f.out.push(.Truncated { limit, skipped })
+                }
+            }
+        }
+        token.cancel()
+        workers.join_ok()
+    } }
+    jobs.close_drain({ move j => j.close() })
+    news.release()
+    std.sync.Shared.release_mutex(move wanted)
+}
+
+priv fn follow_workers(count: u64, jobs: std.sync.Channel<FollowJob>, ns: str, q: res.WatchQuery, wanted: std.sync.Shared<std.sync.Mutex<Set<u64>>>, news: std.sync.Channel<FollowNews>) needs { kube.Online, std.tasks.Tasks } {
+    provide { std.sys.Env.Snapshot } { scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..count { tasks.push(fork { follow_jobs(jobs, ns, q, wanted, news) }) }
+        for t in move tasks { t.join_ok() }
+    } }
+}
+
+/// Does jobs until the scope is cancelled.
+priv fn follow_jobs(jobs: std.sync.Channel<FollowJob>, ns: str, q: res.WatchQuery, wanted: std.sync.Shared<std.sync.Mutex<Set<u64>>>, news: std.sync.Channel<FollowNews>) needs { kube.Online } {
+    while !std.tasks.scope_cancelled() {
+        match move (try jobs.recv()) {
+            .Err(_) => return
+            .Ok(job) => if job.id == 0 { watch_followed(job, q, news) } else { follow_one(job, ns, wanted, news) }
+        }
+    }
+}
+
+/// True when `id` was wanted until now.
+priv fn drop_id(wanted: std.sync.Shared<std.sync.Mutex<Set<u64>>>, id: u64) -> bool { std.sync.Shared.with_mutex(wanted) { mut w => w.remove(id) } }
+
+priv fn lend(jobs: std.sync.Channel<FollowJob>, move job: FollowJob) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    match move jobs.send(job) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => item.close() }
+}
+
+priv fn FollowJob.close(move j: FollowJob) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let FollowJob { client, .. } = j
+    client.close()
+}
+
+priv fn watch_followed(move job: FollowJob, q: res.WatchQuery, news: std.sync.Channel<FollowNews>) needs { kube.Online } {
+    let FollowJob { options, client: c, .. } = job
+    let prober = kube.Prober.for_server(c.twin(), c.target.server)
+    let _ = try res.watch_updates(c, prober, q, { (j: base.Json, n: u32) -> PodView => PodView.of(j, n, options.container) }) { u =>
+        match u {
+            .Snapshot { items } => follow_tell(news, .Pods { pods: items.clone() })
+            .Applied { item } => follow_tell(news, .Pod { pod: item.clone() })
+            .Deleted { item } => follow_tell(news, .Gone { pod: item.name.clone() })
+            .State { .. } => ()
+        }
+    }
+    prober.release()
+    c.close()
+    follow_tell(news, .Over)
+}
+
+priv fn follow_tell(news: std.sync.Channel<FollowNews>, move n: FollowNews) { let _ = news.send(n) }
+
+/// Follows a container until its log ends or its id is not wanted any more.
+priv fn follow_one(move job: FollowJob, ns: str, wanted: std.sync.Shared<std.sync.Mutex<Set<u64>>>, news: std.sync.Channel<FollowNews>) needs { kube.Online } {
+    let FollowJob { id, key, options, client: c } = job
+    let r = try read_log(mut c, ns, key.pod, options, true, { => !std.sync.Shared.with_mutex(wanted, { mut w => w.contains(id) }) }) { line =>
+        follow_tell(news, .Line { line: TaggedLine { pod: key.pod.clone(), container: key.container.clone(), line: line.clone() } })
+        true
+    }
+    c.close()
+    follow_tell(news, .End { id, error: match r { .Ok(_) => "", .Err(e) => e.message() } })
+}

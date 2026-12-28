@@ -1,0 +1,366 @@
+/// `nauvi problems` and the MCP tool of that name: the unhealthy objects of a namespace or of the
+/// cluster in one call, each with the "why" a person would describe it for.
+///
+/// Which objects are problems is decided by the app's own rule ([[res.row_problem]]), so the badges of
+/// the tables, the overview and this agree. On top of it, a pod that restarted lately is listed, and
+/// one whose restarts are older is listed apart, as history. It never reads Secrets.
+namespace insight
+
+/// A restart newer than this counts as a problem.
+pub const RECENT_RESTART_SECS: i64 = 86_400
+/// Rows per call without a `limit`.
+pub const DEFAULT_PROBLEMS: u64 = 50
+/// Most rows of one call.
+pub const MAX_PROBLEMS: u64 = 200
+/// Most objects of one kind a call reads.
+pub const MAX_READ_PER_KIND: u64 = 2000
+/// Most characters of one row's detail.
+pub const MAX_DETAIL: u64 = 300
+/// Most characters of a message quoted in a detail, and of a reason.
+priv const MAX_MESSAGE: u64 = 160
+priv const MAX_REASON: u64 = 60
+
+/// (group, kind, short name) of what is checked. Only nodes have no namespace.
+priv const PROBLEM_KINDS: [(str, str, str); 8] = [
+    ("", "Pod", "po"), ("apps", "Deployment", "deploy"), ("apps", "StatefulSet", "sts"), ("apps", "DaemonSet", "ds")
+    ("apps", "ReplicaSet", "rs"), ("batch", "Job", "job"), ("", "Node", "no"), ("", "PersistentVolumeClaim", "pvc")
+]
+
+/// The resource of a built-in kind whose plural is its name and an s.
+fn plain_ref(group: str, kind: str, namespaced: bool) -> res.ResourceRef {
+    res.ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: "${std.text.lower(kind)}s", namespaced }
+}
+
+priv fn problem_ref(i: u64) -> res.ResourceRef { plain_ref(PROBLEM_KINDS[i].0, PROBLEM_KINDS[i].1, PROBLEM_KINDS[i].1 != "Node") }
+
+/// The places in [[PROBLEM_KINDS]] that `names` ask for: all without names, nodes only for the whole
+/// cluster then.
+fn parse_problem_kinds(names: Vec<str>, ns: str) -> Vec<u64> fails { kube.Error } {
+    let out: Vec<u64> = []
+    if names.is_empty() {
+        for i in 0..PROBLEM_KINDS.len() { if ns.is_empty() || PROBLEM_KINDS[i].1 != "Node" { out.push(i) } }
+        return out
+    }
+    for name in names {
+        let want = std.text.lower(name.trim())
+        let at = PROBLEM_KINDS.len()
+        let known: Vec<str> = []
+        for i in 0..PROBLEM_KINDS.len() {
+            let plural = problem_ref(i).plural
+            if want == plural || "${want}s" == plural || want == PROBLEM_KINDS[i].2 { at = i }
+            known.push(plural)
+        }
+        if at == PROBLEM_KINDS.len() { fail kube.said("problems covers ${base.join(known, ", ")}, not $name; use list or describe for other kinds") }
+        if !out.contains(at) { out.push(at) }
+    }
+    out
+}
+
+/// One row of the result.
+@derive(Eq)
+pub struct Finding {
+    kind: str
+    ns: str
+    name: str
+    problem: str
+    detail: str
+    /// When it started or last happened (Unix seconds), for the order; 0 if unknown.
+    when: i64
+}
+
+/// `45s`, `12m`, `5h`, `27d`.
+fn span_text(secs: i64) -> str {
+    if secs < 60 { "${std.num.max(secs, 0)}s" } else if secs < 3600 { "${secs / 60}m" } else if secs < 86_400 { "${secs / 3600}h" } else { "${secs / 86_400}d" }
+}
+
+/// The newest condition change (Unix seconds), 0 if none.
+priv fn latest_transition(j: base.Json, n: u32) -> i64 {
+    let out: i64 = 0
+    for c in j.items(j.at(n, ["status", "conditions"])) { out = std.num.max(out, base.created_secs(j.text(c, ["lastTransitionTime"]))) }
+    out
+}
+
+/// Adds the message of the first condition of `wanted` (type, bad status) that has that status.
+priv fn why_condition(mut detail: Vec<str>, j: base.Json, n: u32, wanted: [(str, str)]) {
+    for (kind, bad) in wanted {
+        for c in j.items(j.at(n, ["status", "conditions"])) {
+            if !j.is(j.get(c, "type"), kind) || !j.is(j.get(c, "status"), bad) { continue }
+            let message = j.text(c, ["message"])
+            let reason = j.text(c, ["reason"])
+            detail.push(if !message.is_empty() { base.one_line(message, MAX_MESSAGE) } else if !reason.is_empty() { base.one_line(reason, MAX_REASON) } else { "$kind $bad" })
+            return
+        }
+    }
+}
+
+/// How a container last ended: now if it is terminated, else before.
+priv struct Termination { container: str, reason: str, exit: Option<i64>, finished: i64 }
+
+priv fn newest_termination(j: base.Json, pod: u32) -> Option<Termination> {
+    let out: Option<Termination> = .None
+    let newest: i64 = 0
+    for list in ["initContainerStatuses", "containerStatuses"] {
+        for c in j.items(j.at(pod, ["status", list.clone()])) {
+            let t = j.at(c, ["state", "terminated"])
+            if !j.has(t) || j.is(j.get(t, "reason"), "Completed") { t = j.at(c, ["lastState", "terminated"]) }
+            if !j.has(t) { continue }
+            let finished = base.created_secs(j.text(t, ["finishedAt"]))
+            if out is .Some(_) && finished < newest { continue }
+            newest = finished
+            out = .Some(Termination { container: j.text(c, ["name"]), reason: base.one_line(j.text(t, ["reason"]), MAX_REASON), exit: j.int(t, ["exitCode"]), finished })
+        }
+    }
+    out
+}
+
+/// The LAST cell of a pod in the MCP `list` tool: its newest termination and its age (`Error 2h`).
+pub fn last_termination_cell(j: base.Json, pod: u32, now: i64) -> str {
+    let t = newest_termination(j, pod) ?? return ""
+    let reason = if t.reason.is_empty() { "Terminated" } else { t.reason.clone() }
+    if t.finished > 0 { "$reason ${span_text(now - t.finished)}" } else { reason }
+}
+
+/// "last: OOMKilled (exit 137) 27d ago; limit memory 8Gi". An `Error` with exit code 137 (SIGKILL) is
+/// most often the kernel's OOM killer too.
+priv fn termination_text(j: base.Json, pod: u32, t: Termination, now: i64) -> str {
+    let out = "last: ${if t.reason.is_empty() { "terminated" } else { t.reason.clone() }}"
+    let likely_oom = t.exit == .Some(137) && (t.reason == "Error" || t.reason.is_empty())
+    if likely_oom { out.push(", exit 137 (likely OOM-killed)") } else if t.exit is .Some(code) { out.push(" (exit $code)") }
+    let containers = j.items(j.at(pod, ["spec", "initContainers"]))
+    containers.append_move(j.items(j.at(pod, ["spec", "containers"])))
+    if containers.len() > 1 && !t.container.is_empty() { out.push(" in ${t.container}") }
+    if t.finished > 0 { out.push(" ${span_text(now - t.finished)} ago") }
+    if likely_oom || t.reason == "OOMKilled" {
+        let limit = ""
+        for c in containers {
+            if !j.is(j.get(c, "name"), t.container) { continue }
+            limit = j.text(c, ["resources", "limits", "memory"])
+            break
+        }
+        out.push(if limit.is_empty() { "; no memory limit" } else { "; limit memory ${base.one_line(limit, MAX_REASON)}" })
+    }
+    out
+}
+
+/// What the details say of a ReplicaSet or Deployment.
+struct OwnerState { replicas: i64, ready: i64, deployment: str }
+
+fn owner_state(j: base.Json, n: u32) -> OwnerState {
+    OwnerState { replicas: j.int_or(n, ["spec", "replicas"], 1), ready: j.int_or(n, ["status", "readyReplicas"], 0), deployment: owner_named(j, n, "Deployment") }
+}
+
+/// The name of the owner of this kind, `""` for none.
+priv fn owner_named(j: base.Json, n: u32, kind: str) -> str { j.text(j.find(j.at(n, ["metadata", "ownerReferences"]), "kind", kind), ["name"]) }
+
+/// `owners`: the ReplicaSets and Deployments of the same call, by `kind/namespace/name`. "old ReplicaSet api-5f6b; Deployment api is 4/4 ready", for a failed pod whose ReplicaSet has since
+/// been scaled down; else `""`.
+priv fn replaced_owner(j: base.Json, pod: u32, owners: Map<str, OwnerState>) -> str {
+    let ns = j.text(pod, ["metadata", "namespace"])
+    let name = owner_named(j, pod, "ReplicaSet")
+    let rs = owners.lookup("ReplicaSet/$ns/$name") ?? return ""
+    if rs.replicas > 0 { return "" }
+    match owners.lookup("Deployment/$ns/${rs.deployment}") {
+        .Some(d) => "old ReplicaSet $name; Deployment ${rs.deployment} is ${d.ready}/${d.replicas} ready"
+        .None => "old ReplicaSet $name"
+    }
+}
+
+/// What a pod's row says. `History`: it restarted, but not lately.
+@derive(Eq)
+enum PodVerdict { Problem { f: Finding }, History { f: Finding }, Fine }
+
+priv fn finding(j: base.Json, n: u32, kind: str, problem: str, detail: Vec<str>, when: i64) -> Finding {
+    let said = detail.clone()
+    said.retain({ d => !d.is_empty() })
+    Finding {
+        kind: kind.clone(), ns: j.text(n, ["metadata", "namespace"]), name: j.text(n, ["metadata", "name"]), problem: problem.clone()
+        detail: base.shorten(base.join(said, "; "), MAX_DETAIL), when: if when > 0 { when } else { base.created_secs(j.text(n, ["metadata", "creationTimestamp"])) }
+    }
+}
+
+/// A pod's problem by the app's rule, else a recent restart, else its restart history; with the why.
+fn pod_verdict(j: base.Json, pod: u32, owners: Map<str, OwnerState>, now: i64) -> PodVerdict {
+    let created = base.created_secs(j.text(pod, ["metadata", "creationTimestamp"]))
+    let problem = res.row_problem(problem_ref(0), j, pod, created, now)
+    let restarts: i64 = 0
+    for c in j.items(j.at(pod, ["status", "containerStatuses"])) { restarts = restarts + j.int_or(c, ["restartCount"], 0) }
+    let restarted = "estarted $restarts time${if restarts == 1 { "" } else { "s" }}"
+    let last = newest_termination(j, pod)
+    let last_when = match last { .Some(t) => t.finished, .None => 0 }
+    let last_text = match last { .Some(t) => termination_text(j, pod, t, now), .None => "" }
+    if problem.is_empty() {
+        if restarts == 0 || j.at(pod, ["metadata", "deletionTimestamp"]) != base.NONE { return .Fine }
+        if last_when > 0 && now - last_when <= RECENT_RESTART_SECS { return .Problem { f: finding(j, pod, "Pod", "R$restarted", [last_text], last_when) } }
+        let stable = if last_when > 0 { "stable since ${span_text(now - last_when)} ago" } else { "" }
+        return .History { f: finding(j, pod, "Pod", "R$restarted", [last_text, stable], last_when) }
+    }
+    let detail: Vec<str> = []
+    if restarts > 0 { detail.push("r$restarted") }
+    let when = std.num.max(last_when, latest_transition(j, pod))
+    if j.is(j.at(pod, ["status", "phase"]), "Failed") {
+        detail.push(base.one_line(j.text(pod, ["status", "message"]), MAX_MESSAGE))
+        detail.push(replaced_owner(j, pod, owners))
+    }
+    // A waiting reason's message says more than the reason (image pull, config errors); a crash
+    // loop's says less than the last termination.
+    if problem != "CrashLoopBackOff" { detail.push(base.one_line(waiting_message(j, pod, problem), MAX_MESSAGE)) }
+    detail.push(last_text)
+    if problem.starts_with("Pending") {
+        why_condition(mut detail, j, pod, [("PodScheduled", "False")])
+        when = std.num.max(when, created)
+    }
+    // "containers with unready status: [c]"
+    if problem == "Not ready" { why_condition(mut detail, j, pod, [("ContainersReady", "False")]) }
+    .Problem { f: finding(j, pod, "Pod", problem, detail, when) }
+}
+
+/// The message of the first container that waits for `reason`.
+priv fn waiting_message(j: base.Json, pod: u32, reason: str) -> str {
+    for list in ["initContainerStatuses", "containerStatuses"] {
+        for c in j.items(j.at(pod, ["status", list.clone()])) {
+            let w = j.at(c, ["state", "waiting"])
+            if j.is(j.get(w, "reason"), reason) { return j.text(w, ["message"]) }
+        }
+    }
+    ""
+}
+
+/// The problem of an object of another kind, with the why.
+fn object_finding(r: res.ResourceRef, j: base.Json, n: u32, now: i64) -> Option<Finding> {
+    let problem = res.row_problem(r, j, n, base.created_secs(j.text(n, ["metadata", "creationTimestamp"])), now)
+    if problem.is_empty() { return .None }
+    let detail: Vec<str> = []
+    match r.kind {
+        "Deployment" | "StatefulSet" | "ReplicaSet" => {
+            why_condition(mut detail, j, n, [("ReplicaFailure", "True"), ("Progressing", "False"), ("Available", "False")])
+            if j.int(n, ["status", "unavailableReplicas"]) is .Some(u) { detail.push("$u unavailable") }
+        }
+        "DaemonSet" => {
+            if j.int(n, ["status", "numberUnavailable"]) is .Some(u) { detail.push("$u unavailable") }
+            let missed = j.int_or(n, ["status", "numberMisscheduled"], 0)
+            if missed > 0 { detail.push("$missed misscheduled") }
+        }
+        "Job" => {
+            why_condition(mut detail, j, n, [("Failed", "True")])
+            if j.int(n, ["status", "failed"]) is .Some(f) { detail.push("$f failed pod${if f == 1 { "" } else { "s" }}") }
+        }
+        "Node" => {
+            why_condition(mut detail, j, n, [("Ready", "False"), ("Ready", "Unknown")])
+            for p in ["MemoryPressure", "DiskPressure", "PIDPressure"] {
+                for c in j.items(j.at(n, ["status", "conditions"])) {
+                    if !j.is(j.get(c, "type"), p) || !j.is(j.get(c, "status"), "True") { continue }
+                    detail.push(p.clone())
+                    break
+                }
+            }
+            if j.flag(n, ["spec", "unschedulable"]) { detail.push("cordoned") }
+        }
+        _ => ()
+    }
+    .Some(finding(j, n, r.kind, problem, detail, latest_transition(j, n)))
+}
+
+/// The table of the findings, newest first, at most `limit` rows.
+priv fn findings_table(findings: Vec<Finding>, limit: u64) -> str {
+    let sorted = findings.clone()
+    sorted.sort_by_key({ f => (-f.when, f.kind.clone(), f.ns.clone(), f.name.clone()) })
+    let table: Vec<Vec<str>> = [["KIND", "NAMESPACE", "NAME", "PROBLEM", "DETAIL"]]
+    for i in 0..std.num.min(sorted.len(), limit) {
+        let f = sorted[i]
+        // Every cell is cluster text: on one line, without control, bidi or zero-width characters.
+        table.push([base.single_line(f.kind), if f.ns.is_empty() { "-" } else { base.single_line(f.ns) }, base.single_line(f.name), base.single_line(f.problem), base.single_line(f.detail)])
+    }
+    res.align_columns(table)
+}
+
+/// What one call found: problems, restart history and notes.
+fn render_problems(found: Vec<Finding>, history: Vec<Finding>, notes: Vec<str>, limit: u64) -> str {
+    let out = "No problems found.\n"
+    if !found.is_empty() {
+        out = findings_table(found, limit)
+        if found.len() > limit { out.push("[showing the newest $limit of ${found.len()} problems; narrow them with namespace or kinds]\n") }
+    }
+    let room = limit.saturating_sub(found.len())
+    if !history.is_empty() && room > 0 {
+        out.push("\nRestarted earlier, running fine since:\n${findings_table(history, room)}")
+        if history.len() > room { out.push("[showing $room of ${history.len()}]\n") }
+    }
+    for n in notes { out.push("${base.single_line(n)}\n") }
+    out
+}
+
+pub struct ProblemsArgs {
+    ns: str = ""
+    /// All of them when empty.
+    kinds: Vec<str> = []
+    limit: u64 = DEFAULT_PROBLEMS
+}
+
+/// The objects of one kind that were read.
+priv struct ReadKind { kind: u64, pages: Vec<base.Json> = [] }
+
+/// The unhealthy objects of a namespace, or of every namespace.
+pub fn problems(mut c: kube.Client, a: ProblemsArgs) -> str needs { kube.Online } fails { kube.Error } {
+    let kinds = parse_problem_kinds(a.kinds, a.ns)?
+    let now = std.time.wall_ns() / 1_000_000_000
+    let notes: Vec<str> = []
+    let read: Vec<ReadKind> = []
+    for i in kinds {
+        let r = problem_ref(i)
+        let k = ReadKind { kind: i }
+        match move (try read_pages(mut c, r.path(a.ns, ""), mut k.pages)) {
+            .Ok(more) => {
+                if more { notes.push("[more than $MAX_READ_PER_KIND ${r.plural} exist: only the first $MAX_READ_PER_KIND were checked; narrow with namespace]") }
+                read.push(k)
+            }
+            .Err(e) => notes.push("[cannot read ${r.plural}: ${e.message()}]")
+        }
+    }
+    let owners: Map<str, OwnerState> = []
+    for k in read {
+        let kind = PROBLEM_KINDS[k.kind].1
+        if kind != "ReplicaSet" && kind != "Deployment" { continue }
+        for j in k.pages { for n in page_items(j) { owners.insert("$kind/${j.text(n, ["metadata", "namespace"])}/${j.text(n, ["metadata", "name"])}", owner_state(j, n)) } }
+    }
+    let (found, history): (Vec<Finding>, Vec<Finding>) = ([], [])
+    let checked: Vec<str> = []
+    for k in read {
+        let r = problem_ref(k.kind)
+        checked.push(r.plural.clone())
+        for j in k.pages {
+            for n in page_items(j) {
+                if r.kind != "Pod" {
+                    if object_finding(r, j, n, now) is .Some(f) { found.push(f.clone()) }
+                    continue
+                }
+                match pod_verdict(j, n, owners, now) { .Problem { f } => found.push(f.clone()), .History { f } => history.push(f.clone()), .Fine => () }
+            }
+        }
+    }
+    let limit = std.num.clamp(a.limit, 1, MAX_PROBLEMS)
+    "${render_problems(found, history, notes, limit)}(checked ${base.join(checked, ", ")} in ${if a.ns.is_empty() { "all namespaces" } else { a.ns.clone() }})\n"
+}
+
+priv fn page_items(j: base.Json) -> Vec<u32> { j.items(j.get(j.root(), "items")) }
+
+/// Reads at most [[MAX_READ_PER_KIND]] objects in pages of 500. True when there are more; a list too
+/// old to go on with (410) ends it too.
+priv fn read_pages(mut c: kube.Client, path: str, mut pages: Vec<base.Json>) -> bool needs { kube.Online } fails { kube.Error } {
+    let left = MAX_READ_PER_KIND
+    let token = ""
+    while true {
+        let next = if token.is_empty() { "" } else { "&continue=${kube.quote(token)}" }
+        let page = match move (try c.get("$path?limit=${std.num.min(left, 500)}$next")) {
+            .Ok(p) => p
+            .Err(e) => {
+                if !token.is_empty() && e.code() == 410 { return true }
+                fail e
+            }
+        }
+        token = page.text(page.root(), ["metadata", "continue"])
+        left = left.saturating_sub(page_items(page).len())
+        pages.push(page)
+        if token.is_empty() || left == 0 { break }
+    }
+    !token.is_empty()
+}

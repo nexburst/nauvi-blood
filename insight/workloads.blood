@@ -1,0 +1,150 @@
+/// The Workloads overview's parts: what it keeps per object, the counts per kind and status, and the
+/// problem workloads.
+namespace insight
+
+/// At most this many problem workloads are listed (all are counted).
+const MAX_PROBLEM_WORKLOADS: u64 = 5
+
+@derive(Eq, std.Json)
+pub struct StatusCount { status: res.WorkloadStatus, count: u64 }
+
+@derive(Eq, std.Json)
+pub struct KindCounts {
+    /// `""` for pods.
+    group: str
+    kind: str
+    total: u64 = 0
+    /// How many of them are problems, listed or not.
+    problems: u64 = 0
+    /// Every status the kind uses, zeros included (except an `Unknown` with no pods).
+    statuses: Vec<StatusCount> = []
+}
+
+/// Not all replicas ready, a failed job, a suspended cron job.
+@derive(Eq, std.Json)
+pub struct ProblemWorkload {
+    group: str
+    kind: str
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    status: res.WorkloadStatus
+    /// "1 of 3 ready", "Suspended".
+    reason: str
+    created: i64
+}
+
+@derive(Eq, std.Json)
+pub struct WorkloadsOverview {
+    /// In sidebar order, without the kinds the user may not list anywhere in the scope.
+    kinds: Vec<KindCounts>
+    /// Errors first, then the most pods affected, then the oldest.
+    problems: Vec<ProblemWorkload>
+    problems_total: u64
+    /// Warnings about workloads, newest first, without those of the listed problems' pods.
+    events: Vec<EventInfo>
+    /// What is missing or narrowed, and why.
+    notes: Vec<str>
+}
+
+/// The part of a workload object the overview keeps.
+@derive(Eq)
+struct WorkloadSummary {
+    /// Its place in [[res.WORKLOAD_KINDS]].
+    kind: u64
+    ns: str
+    name: str
+    status: res.WorkloadStatus
+    /// Why it is a problem worth listing, or `""`.
+    problem: str
+    created: i64
+    /// How many of its pods are not ready (failed, for a Job).
+    affected: i64
+    /// The workload that owns a pod.
+    owner_kind: str = ""
+    owner_name: str = ""
+}
+
+priv fn affected_pods(kind: str, j: base.Json, n: u32) -> i64 {
+    match kind {
+        "Deployment" | "StatefulSet" | "ReplicaSet" => std.num.max(j.int_or(n, ["spec", "replicas"], 1) - j.int_or(n, ["status", "readyReplicas"], 0), 0)
+        "DaemonSet" => std.num.max(j.int_or(n, ["status", "desiredNumberScheduled"], 0) - j.int_or(n, ["status", "numberReady"], 0), 0)
+        "Job" => j.int_or(n, ["status", "failed"], 0)
+        _ => 0
+    }
+}
+
+/// Whether the controller of the object is of this kind.
+fn controlled_by(j: base.Json, n: u32, kind: str) -> bool {
+    for o in j.items(j.at(n, ["metadata", "ownerReferences"])) { if j.flag(o, ["controller"]) && j.is(j.get(o, "kind"), kind) { return true } }
+    false
+}
+
+/// The summary of an object of `res.WORKLOAD_KINDS[kind]`. Pods are counted, not listed as problems
+/// (the cluster overview does that), and a ReplicaSet's problems are its Deployment's.
+fn workload_summary(kind: u64, j: base.Json, n: u32) -> WorkloadSummary {
+    let (group, k) = res.WORKLOAD_KINDS[kind].clone()
+    let status = res.classify(group, k, j, n) ?? .Unknown
+    let problem = ""
+    if k != "Pod" && !(k == "ReplicaSet" && controlled_by(j, n, "Deployment")) {
+        problem = res.row_problem(plain_ref(group, k, true), j, n, 0, 0)
+        if problem.is_empty() && k == "CronJob" && status == .Suspended { problem = "Suspended" }
+    }
+    let (owner_kind, owner_name) = if k == "Pod" { res.pod_workload(j, n) ?? ("", "") } else { ("", "") }
+    WorkloadSummary {
+        kind, ns: j.text(n, ["metadata", "namespace"]), name: j.text(n, ["metadata", "name"]), status, problem
+        created: base.created_secs(j.text(n, ["metadata", "creationTimestamp"])), affected: affected_pods(k, j, n), owner_kind, owner_name
+    }
+}
+
+fn kind_counts(kind: u64, items: [LiveItem]) -> KindCounts {
+    let (group, k) = res.WORKLOAD_KINDS[kind].clone()
+    let out = KindCounts { group: group.clone(), kind: k.clone() }
+    for s in res.statuses_of(group, k) { out.statuses.push(StatusCount { status: s, count: 0 }) }
+    for item in items {
+        if item is .Workload { w } {
+            out.total = out.total + 1
+            if !w.problem.is_empty() { out.problems = out.problems + 1 }
+            for i in 0..out.statuses.len() { if out.statuses[i].status == w.status { out.statuses[i].count = out.statuses[i].count + 1 } }
+        }
+    }
+    out.statuses.retain({ s => s.status != .Unknown || s.count > 0 })
+    out
+}
+
+/// The problem workloads: failed ones first, then the most pods affected, then the oldest.
+fn problem_workloads(items: [LiveItem]) -> Vec<ProblemWorkload> {
+    let found: Vec<WorkloadSummary> = []
+    for item in items { if item is .Workload { w } { if !w.problem.is_empty() { found.push(w.clone()) } } }
+    found.sort_by_key({ w => (w.status != .Failed && w.status != .Error, -w.affected, w.created, (w.kind, w.ns.clone(), w.name.clone())) })
+    found.map({ w =>
+        let (group, kind) = res.WORKLOAD_KINDS[w.kind].clone()
+        ProblemWorkload { group, kind, ns: w.ns.clone(), name: w.name.clone(), status: w.status, reason: w.problem.clone(), created: w.created }
+    })
+}
+
+/// The `n` newest events, without those of the pods of a listed problem: its row already says that it
+/// needs a look. An event about a pod in `pods` names the pod's workload.
+fn workload_warnings(events: [LiveItem], pods: Map<str, LiveItem>, listed: Vec<ProblemWorkload>, n: u64) -> Vec<EventInfo> {
+    let out: Vec<EventInfo> = []
+    for item in events {
+        let e = match item { .Event { e } => e.clone(), _ => continue }
+        if e.object_kind == "Pod" {
+            if pods.get_view("${e.object_namespace}/${e.object_name}") is .Some(.Workload { w }) {
+                if !w.owner_kind.is_empty() && listed.any({ p => p.ns == e.object_namespace && p.kind == w.owner_kind && p.name == w.owner_name }) { continue }
+                if !w.owner_kind.is_empty() {
+                    e.owner_kind = w.owner_kind.clone()
+                    e.owner_name = w.owner_name.clone()
+                }
+            }
+        }
+        out.push(e)
+    }
+    newest_events(out, n)
+}
+
+fn about_a_workload(e: EventInfo) -> bool {
+    let group = e.object_api_version[0..e.object_api_version.find("/") ?? 0]
+    for (g, k) in res.WORKLOAD_KINDS { if g == group && k == e.object_kind { return true } }
+    false
+}

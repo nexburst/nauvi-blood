@@ -1,0 +1,222 @@
+/// Usage history from metrics-server: a bounded ring of samples per pod and per node, fed by whatever
+/// polls the metrics API. metrics-server only knows the current value, so history starts when
+/// something first records it.
+namespace insight
+
+/// How far back history goes.
+pub const HISTORY_WINDOW_MS: u64 = 1_800_000
+/// Samples closer together than this are dropped, so several polls of the same pod add one.
+pub const MIN_SPACING_MS: u64 = 10_000
+pub const MAX_SAMPLES: u64 = 180
+/// Points of a sparkline in a table cell.
+pub const SPARK_POINTS: u64 = 30
+
+/// Epoch milliseconds, millicores and bytes.
+@derive(Eq, Copy, std.Json)
+pub struct UsageSample { t: u64, cpu_millicores: u64, memory_bytes: u64 }
+
+@derive(Eq, std.Json)
+pub struct Spark { cpu: Vec<u64>, memory: Vec<u64> }
+
+@derive(Eq, std.Json)
+pub struct ContainerSeries { name: str, samples: Vec<UsageSample> }
+
+/// The history of one pod or node, oldest sample first.
+@derive(Eq, std.Json)
+pub struct SeriesView {
+    /// Epoch ms of the oldest sample still kept (0: none yet).
+    since: u64 = 0
+    samples: Vec<UsageSample> = []
+    containers: Vec<ContainerSeries> = []
+}
+
+/// Adds a sample unless the last one is too recent.
+fn add_sample(mut ring: Vec<UsageSample>, s: UsageSample) -> bool {
+    if !ring.is_empty() && s.t < ring[ring.len() - 1].t + MIN_SPACING_MS { return false }
+    ring.push(s)
+    if ring.len() > MAX_SAMPLES { let _ = try ring.remove(0) }
+    true
+}
+
+priv fn prune_ring(mut ring: Vec<UsageSample>, oldest: u64) {
+    let gone = std.slice.partition_point(ring.view_of(), { s => s.t < oldest })
+    if gone > 0 { ring = ring[gone..].to_vec() }
+}
+
+priv struct Series { total: Vec<UsageSample> = [], containers: Vec<ContainerSeries> = [] }
+
+/// The history of one context. Pods are keyed `namespace/name` like the table rows, nodes by name.
+pub struct UsageHistory { priv pods: Map<str, Series> = [], priv nodes: Map<str, Series> = [] }
+
+pub fn pod_key(ns: str, name: str) -> str { "$ns/$name" }
+
+pub fn UsageHistory.new() -> UsageHistory { UsageHistory {} }
+
+pub fn UsageHistory.clear(mut h: UsageHistory) {
+    h.pods.clear()
+    h.nodes.clear()
+}
+
+/// The pods and nodes with history.
+pub fn UsageHistory.len(h: UsageHistory) -> u64 { h.pods.len() + h.nodes.len() }
+
+/// Records the use of pods at `now` (epoch ms).
+pub fn UsageHistory.record_pods(mut h: UsageHistory, now: u64, pods: Vec<PodUsage>) {
+    for p in pods {
+        let key = pod_key(p.ns, p.name)
+        if !h.pods.contains(key) { h.pods.insert(key.clone(), Series {}) }
+        let _ = h.pods.update_or_insert(key, { => Series {} }) { mut s =>
+            if add_sample(mut s.total, UsageSample { t: now, cpu_millicores: p.cpu_millicores, memory_bytes: p.memory_bytes }) {
+                for c in p.containers {
+                    let i = match s.containers.find_index({ x => x.name == c.name }) {
+                        .Some(i) => i
+                        .None => {
+                            s.containers.push(ContainerSeries { name: c.name.clone(), samples: [] })
+                            s.containers.len() - 1
+                        }
+                    }
+                    let _ = add_sample(mut s.containers[i].samples, UsageSample { t: now, cpu_millicores: c.cpu_millicores, memory_bytes: c.memory_bytes })
+                }
+            }
+        }
+    }
+    h.prune(now)
+}
+
+/// Records the use of nodes at `now` (epoch ms).
+pub fn UsageHistory.record_nodes(mut h: UsageHistory, now: u64, nodes: Vec<NodeUsage>) {
+    for n in nodes {
+        if !h.nodes.contains(n.name) { h.nodes.insert(n.name.clone(), Series {}) }
+        let _ = h.nodes.update_or_insert(n.name.clone(), { => Series {} }) { mut s =>
+            let _ = add_sample(mut s.total, UsageSample { t: now, cpu_millicores: n.cpu_millicores, memory_bytes: n.memory_bytes })
+        }
+    }
+    h.prune(now)
+}
+
+/// Drops samples older than the window, and pods and nodes left with none.
+priv fn UsageHistory.prune(mut h: UsageHistory, now: u64) {
+    let oldest = now.saturating_sub(HISTORY_WINDOW_MS)
+    h.pods = prune_all(std.mem.replace<Map<str, Series>>(mut h.pods, []), oldest)
+    h.nodes = prune_all(std.mem.replace<Map<str, Series>>(mut h.nodes, []), oldest)
+}
+
+priv fn prune_all(move all: Map<str, Series>, oldest: u64) -> Map<str, Series> {
+    let kept = std.Map.map_values(all) { move s =>
+        let s: Series = s
+        prune_ring(mut s.total, oldest)
+        for i in 0..s.containers.len() { prune_ring(mut s.containers[i].samples, oldest) }
+        s.containers.retain({ c => !c.samples.is_empty() })
+        s
+    }
+    std.Map.filter(kept, { k, s => !s.total.is_empty() })
+}
+
+priv fn UsageHistory.of(h: UsageHistory, pod: bool, key: str) -> Option<view Series> from { h } { if pod { h.pods.get_view(key) } else { h.nodes.get_view(key) } }
+
+/// Epoch ms of the newest sample of a pod (`namespace/name`) or node.
+pub fn UsageHistory.last_sample(h: UsageHistory, pod: bool, key: str) -> Option<u64> {
+    match h.of(pod, key) { .Some(s) => .Some(s.total[s.total.len() - 1].t), .None => .None }
+}
+
+pub fn UsageHistory.view(h: UsageHistory, pod: bool, key: str) -> SeriesView {
+    match h.of(pod, key) {
+        .Some(s) => {
+            let containers = s.containers.clone()
+            containers.sort_by_key({ c => c.name.clone() })
+            SeriesView { since: s.total[0].t, samples: s.total.clone(), containers }
+        }
+        .None => SeriesView {}
+    }
+}
+
+priv fn UsageHistory.sparks(h: UsageHistory, pod: bool, keys: Vec<str>) -> Map<str, Spark> {
+    let out: Map<str, Spark> = []
+    for k in keys {
+        if h.of(pod, k) is .Some(s) {
+            let spark = Spark { cpu: [], memory: [] }
+            for p in downsample(s.total, SPARK_POINTS) {
+                spark.cpu.push(p.cpu_millicores)
+                spark.memory.push(p.memory_bytes)
+            }
+            out.insert(k.clone(), spark)
+        }
+    }
+    out
+}
+
+/// Sparklines of the given pods, keyed `namespace/name`.
+pub fn UsageHistory.pod_sparks(h: UsageHistory, pods: Vec<PodUsage>) -> Map<str, Spark> { h.sparks(true, pods.map({ p => pod_key(p.ns, p.name) })) }
+
+/// Sparklines of the given nodes, keyed by name.
+pub fn UsageHistory.node_sparks(h: UsageHistory, nodes: Vec<NodeUsage>) -> Map<str, Spark> { h.sparks(false, nodes.map({ n => n.name.clone() })) }
+
+/// Epoch ms of the oldest sample of any of the keys (0: none).
+pub fn UsageHistory.since(h: UsageHistory, pod: bool, keys: Vec<str>) -> u64 {
+    let out: u64 = 0
+    for k in keys { if h.of(pod, k) is .Some(s) { if out == 0 || s.total[0].t < out { out = s.total[0].t } } }
+    out
+}
+
+/// At most `points` samples, each the average of an equal share, at the time of its last one.
+pub fn downsample(samples: Vec<UsageSample>, points: u64) -> Vec<UsageSample> {
+    if points == 0 { return [] }
+    if samples.len() <= points { return samples.clone() }
+    let out: Vec<UsageSample> = []
+    for i in 0..points {
+        let start = i * samples.len() / points
+        let end = (i + 1) * samples.len() / points
+        let sum = UsageSample { t: samples[end - 1].t, cpu_millicores: 0, memory_bytes: 0 }
+        for k in start..end {
+            sum.cpu_millicores = sum.cpu_millicores + samples[k].cpu_millicores
+            sum.memory_bytes = sum.memory_bytes + samples[k].memory_bytes
+        }
+        out.push(UsageSample { t: sum.t, cpu_millicores: sum.cpu_millicores / (end - start), memory_bytes: sum.memory_bytes / (end - start) })
+    }
+    out
+}
+
+/// What use is compared against; 0 when not set.
+@derive(Eq, Copy, std.Json)
+pub struct UsageReference {
+    cpu_request: u64 = 0
+    cpu_limit: u64 = 0
+    memory_request: u64 = 0
+    memory_limit: u64 = 0
+    cpu_allocatable: u64 = 0
+    memory_allocatable: u64 = 0
+}
+
+/// A pod's requests and limits, summed over the containers that run alongside each other: the
+/// regular ones and sidecars. One container without a limit leaves the pod without one.
+pub fn pod_reference(j: base.Json, pod: u32) -> UsageReference {
+    let out = UsageReference {}
+    let (cpu_bound, memory_bound) = (true, true)
+    for list in ["containers", "initContainers"] {
+        for c in j.items(j.at(pod, ["spec", list.clone()])) {
+            if list == "initContainers" && j.text(c, ["restartPolicy"]) != "Always" { continue }
+            let (cpu, memory) = amounts(j, j.at(c, ["resources", "requests"]))
+            out.cpu_request = out.cpu_request + cpu
+            out.memory_request = out.memory_request + memory
+            let limits = j.at(c, ["resources", "limits"])
+            match base.parse_cpu(j.text(limits, ["cpu"])) { .Some(v) => out.cpu_limit = out.cpu_limit + v, .None => cpu_bound = false }
+            match base.parse_memory(j.text(limits, ["memory"])) { .Some(v) => out.memory_limit = out.memory_limit + v, .None => memory_bound = false }
+        }
+    }
+    if !cpu_bound { out.cpu_limit = 0 }
+    if !memory_bound { out.memory_limit = 0 }
+    out
+}
+
+/// A node's allocatable CPU and memory.
+pub fn node_reference(j: base.Json, node: u32) -> UsageReference {
+    let (cpu, memory) = amounts(j, j.at(node, ["status", "allocatable"]))
+    UsageReference { cpu_allocatable: cpu, memory_allocatable: memory }
+}
+
+/// The reference lines of a pod (`ns` set) or a node; none for one that is gone.
+pub fn get_usage_reference(mut c: kube.Client, ns: Option<str>, name: str) -> UsageReference needs { kube.Online } fails { kube.Error } {
+    let path = match ns { .Some(n) => "/api/v1/namespaces/${kube.quote(n)}/pods/${kube.quote(name)}", .None => "/api/v1/nodes/${kube.quote(name)}" }
+    let j = get_opt(mut c, path)? ?? return UsageReference {}
+    if ns is .Some(_) { pod_reference(j, j.root()) } else { node_reference(j, j.root()) }
+}

@@ -56,6 +56,11 @@ priv fn command(m: Matches) -> u8 needs { Here } fails { kube.Error } {
         print_text(if m.has("json") { "${std.json.encode_pretty(report)}\n" } else { tags.report_text(report) })
         return 0
     }
+    if m.cmd == "mcp" {
+        // Connects on the first tool call, never interactively: stdin is the protocol.
+        mcpd.serve_stdio(mcpd.McpOptions { allow_writes: m.has("allow-writes"), kubeconfig: m.get("kubeconfig"), context: m.get("context"), mode_file: m.get("mode-file") })?
+        return 0
+    }
     let logins = kube.Logins.new()
     // Exec credential plugins may prompt only when we have a terminal.
     let how = kube.ConnectOptions { kubeconfig: m.get("kubeconfig"), context: m.get("context"), interactive: std.sys.Stdio.is_tty(0) }
@@ -89,6 +94,18 @@ priv fn on_cluster(m: Matches, mut c: kube.Client) -> u8 needs { Here } fails { 
             (kind, .Some(name)) => res.print_describe(mut c, kind, name, ns)?
             (_, .None) => fail kube.said("describe needs <kind>/<name> or <kind> <name>")
         }
+        "logs" => print_logs(mut c, ns, m)?
+        "top" => match m.text("resource") {
+            "nodes" => {
+                if ns.is_some() { fail kube.said("nodes are not namespaced: drop -n") }
+                insight.print_top_nodes(mut c)?
+            }
+            "pods" => insight.print_top_pods(mut c, ns)?
+            x => fail kube.said("unknown resource for top: $x (use pods or nodes)")
+        }
+        "problems" => print_text(insight.problems(mut c, insight.ProblemsArgs { ns: ns.clone() ?? "", kinds: m.all("kind"), limit: m.number("limit") })?)
+        "link" => print_link(mut c, m)?
+        "show" => return show(mut c, m)?
         "watch" => watch_and_print(mut c, m.text("resource"), ns.clone() ?? "")?
         "vulns" => {
             let severity = m.get("severity").map { move s => images.Severity.parse(s) }
@@ -134,7 +151,7 @@ priv fn on_cluster(m: Matches, mut c: kube.Client) -> u8 needs { Here } fails { 
                 ns: ns.clone() ?? c.target.ns.clone(), revision, section, all_values: m.has("all"), reveal: m.has("reveal")
             })?)
         }
-        _ => fail kube.said("not wired: ${m.cmd}")
+        cmd => fail kube.said("no such command: $cmd")
     }
     0
 }

@@ -1,0 +1,99 @@
+/// `nauvi link` and `nauvi show` (#548).
+///
+/// `link` prints the object's `nauvi://` link, the same as the app's "Copy link". `show` asks the
+/// running app to open the view itself, only from inside an Ask AI terminal whose session was started
+/// with "Let Ask AI open views" on: that terminal's environment holds the session's token and the
+/// app's own program. The token goes into a private file (never an argument, which every local user
+/// can see), and that program is started with the file and the request; it hands them to the running
+/// app and exits. The app writes its answer into the file. Anywhere else `show` prints the link.
+namespace nauvi
+
+/// How long the hand-over to the running app may take.
+priv const HAND_OVER_NS: u64 = 20_000_000_000
+/// How long to wait for the app's answer after the hand-over (macOS hands over without waiting).
+priv const ANSWER_MS: u64 = 3000
+/// The exit code of `nauvi show` when it opened nothing.
+priv const NOT_SHOWN: u8 = 2
+
+/// What the arguments point at: one object, or (`table`, no name) a kind's table with `-n` or no
+/// namespace.
+priv fn link_target(mut c: kube.Client, m: Matches, table: bool) -> contexts.ObjectLink needs { kube.Online } fails { kube.Error } {
+    let (kind, name) = res.split_target(m.text("target"), m.get("name"))?
+    if name.is_none() && !table { fail kube.said("link needs <kind>/<name> or <kind> <name>") }
+    let r = res.resolve_kind_named(mut c, kind)?.resource
+    // Outside an Ask AI terminal nothing in the environment is about links.
+    let context = if m.has("kubeconfig") { c.target.context.clone() } else { contexts.link_context(c.target.context) }
+    let ns = m.get("namespace")
+    let at = if name.is_some() { res.object_namespace(c, r, ns) } else if r.namespaced { ns ?? "" } else { "" }
+    contexts.object_ref(context, r, at, name ?? "")
+}
+
+priv fn link_error(e: kube.Error) -> kube.Error { kube.said("This object can't be linked to: ${e.message()}.") }
+
+priv fn link_url(l: contexts.ObjectLink) -> str fails { kube.Error } { try { l.to_url()? } catch { e => fail link_error(e) } }
+
+/// `nauvi link`: the object's link.
+priv fn print_link(mut c: kube.Client, m: Matches) needs { Here } fails { kube.Error } { print_text("${link_url(link_target(mut c, m, false)?)?}\n") }
+
+/// What it is, for a sentence: `Pod demo/web`, `the Pod table in demo`.
+fn what_link(l: contexts.ObjectLink) -> str {
+    match (l.is_table(), l.ns.is_empty()) {
+        (false, true) => "${l.kind} ${l.name}"
+        (false, false) => "${l.kind} ${l.ns}/${l.name}"
+        (true, true) => "the ${l.kind} table"
+        (true, false) => "the ${l.kind} table in ${l.ns}"
+    }
+}
+
+/// `nauvi show`: asks the app to open the view, or prints its link. The exit code is
+/// [[NOT_SHOWN]] (after printing why, and the link) when nothing was opened.
+priv fn show(mut c: kube.Client, m: Matches) -> u8 needs { Here } fails { kube.Error } {
+    let link = link_target(mut c, m, true)?
+    let request = try { link.to_show_url()? } catch { e => fail link_error(e) }
+    let url = if link.is_table() { "" } else { "${link_url(link)?}\n" }
+    let token = std.sys.Env.var(contexts.SHOW_SESSION_ENV) ?? ""
+    let app = std.sys.Env.var(contexts.SHOW_APP_ENV) ?? ""
+    let why = if token.is_empty() || app.is_empty() {
+        "nauvi show opens views only from the Ask AI terminal of the nauvi app, with Settings, AI, \"Let Ask AI open views\" on (then start Ask AI again). Nothing was opened; give the user the link instead:"
+    } else {
+        match try hand_over(app, token, request) {
+            .Ok(.Opened) => {
+                print_text("The nauvi app shows ${what_link(link)}.\n$url")
+                return 0
+            }
+            .Ok(.Dropped { why }) => "$why Give the user the link instead:"
+            .Err(e) => "Could not reach the nauvi app (${e.message()}). Nothing was opened; give the user the link instead:"
+        }
+    }
+    print_text("$why\n$url")
+    NOT_SHOWN
+}
+
+/// Starts the app's program with the request and the file holding the token: it hands them to the
+/// running app and exits (with an error if no app runs). Then the app's answer, from the file.
+priv fn hand_over(app: str, token: str, request: str) -> contexts.ShowReply needs { Here } fails { kube.Error } {
+    let file = try { contexts.create_request(token)? } catch { e => fail kube.said("cannot write the request file: ${kube.io_text(e)}") }
+    let r = try wait_for_reply(app, file, request)
+    file.remove()
+    r?
+}
+
+priv fn wait_for_reply(app: str, file: contexts.RequestFile, request: str) -> contexts.ShowReply needs { Here } fails { kube.Error } {
+    let cmd = std.sys.command(app)
+    cmd.args = [contexts.SHOW_FLAG, file.path.clone(), request.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = HAND_OVER_NS
+    let ran = try { std.sys.Process.run_status(cmd)? } catch { e => fail kube.said("cannot start $app: ${kube.io_text(e)}") }
+    if ran.timed_out { fail kube.said("it did not answer in time: deadline has elapsed") }
+    if ran.status != (std.sys.Exit.Code { code: 0 }) { fail kube.said("the nauvi app is not running") }
+    let until = std.sys.Clock.now() + ANSWER_MS * 1_000_000
+    loop {
+        if file.reply() is .Some(r) { return r }
+        // The app answers only a live session's token.
+        if std.sys.Clock.now() >= until {
+            return .Dropped { why: "The nauvi app did not take the request: this is not a live Ask AI session (it was closed, or started before \"Let Ask AI open views\" was on). Nothing was opened." }
+        }
+        try { kube.nap(50)? } catch { _ => () }
+    }
+}

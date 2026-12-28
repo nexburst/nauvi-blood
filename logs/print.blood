@@ -1,0 +1,110 @@
+/// `nauvi logs <kind>/<name>`: the logs of a workload's pods on a terminal.
+namespace logs
+
+/// 256-colour codes that read well on dark and light terminals.
+priv const PALETTE: [u8; 12] = [39, 208, 41, 170, 220, 75, 203, 114, 141, 215, 81, 177]
+
+/// A place in a palette for `pod`, the same in every run (FNV-1a).
+pub fn pod_color_index(pod: str, palette_len: u64) -> u64 {
+    let h: u64 = 0x811c9dc5
+    for i in 0..pod.len() { h = ((h ^ pod.byte(i).to_u64()) * 0x01000193) & 0xffff_ffff }
+    h % palette_len
+}
+
+/// `[pod] ` or `[pod/container] `, in the pod's colour when `color` is set.
+pub fn format_prefix(pod: str, container: str, with_container: bool, color: bool) -> str {
+    let label = if with_container { "[$pod/$container]" } else { "[$pod]" }
+    if color { "\x1b[38;5;${PALETTE[pod_color_index(pod, PALETTE.len())]}m$label\x1b[0m " } else { "$label " }
+}
+
+/// Prints the last `o.tail_lines` of each pod of a workload, one pod after another; with `follow`
+/// keeps streaming, and following pods through restarts, until interrupted.
+pub fn print_workload_logs(mut c: kube.Client, ns: Option<str>, kind: WorkloadKind, name: str, o: LogOptions, follow: bool)
+    needs { kube.Online, std.sys.Stdio, std.tasks.Tasks } fails { kube.Error } {
+    let at = ns.clone() ?? "default"
+    let color = std.sys.Stdio.is_tty(1)
+    if !follow { return print_workload_tail(mut c, at, kind, name, o, color)? }
+    if o.previous { fail kube.said("--follow cannot be combined with --previous") }
+    // The container is named once a pod had more than one stream.
+    let per_pod: Map<str, u64> = []
+    stream_workload_logs(mut c, kind, at, name, o, { ev =>
+        match ev {
+            .Lines { lines } => {
+                let out = ""
+                for l in lines {
+                    out.push(format_prefix(l.pod, l.container, (per_pod.lookup(l.pod) ?? 0) > 1, color))
+                    out.push(l.line)
+                    out.push("\n")
+                }
+                put(out)
+            }
+            .Started { pod, .. } => {
+                let n = (per_pod.lookup(pod) ?? 0) + 1
+                per_pod.insert(pod.clone(), n)
+            }
+            .Stopped { pod, container, reason } => {
+                let why = match reason { .Deleted => "pod deleted", .Ended => "log ended", .Failed { error } => "error: $error" }
+                std.sys.Stdio.eprintln("nauvi: [$pod/$container] $why")
+            }
+            .Truncated { limit, skipped } => if skipped > 0 { std.sys.Stdio.eprintln("nauvi: following $limit containers, $skipped more waiting") }
+        }
+    })?
+}
+
+priv fn print_workload_tail(mut c: kube.Client, ns: str, kind: WorkloadKind, name: str, o: LogOptions, color: bool) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let selector = workload_selector(mut c, kind, ns, name)?
+    // At most one pod per stream is read; every pod has a container.
+    let (views, more) = workload_pods(mut c, ns, selector, o.container)?
+    if more { std.sys.Stdio.eprintln("nauvi: ${kind.name()}/$name has more than $MAX_WORKLOAD_STREAMS pods: reading the first $MAX_WORKLOAD_STREAMS") }
+    if views.is_empty() { std.sys.Stdio.eprintln("nauvi: no pods match ${kind.name()}/$name") }
+    let left = MAX_WORKLOAD_STREAMS
+    for pod in views {
+        for k in pod.containers {
+            if !k.has_logs { continue }
+            if left == 0 {
+                std.sys.Stdio.eprintln("nauvi: showing the first $MAX_WORKLOAD_STREAMS containers only")
+                return
+            }
+            left = left - 1
+            match move (try get_pod_logs(mut c, ns, pod.name, LogOptions { container: k.name.clone(), ..o.clone() })) {
+                .Ok(text) => {
+                    let prefix = format_prefix(pod.name, k.name, pod.containers.len() > 1, color)
+                    let out = ""
+                    for line in text.lines_views() { out.push("$prefix$line\n") }
+                    put(out)
+                }
+                .Err(e) => std.sys.Stdio.eprintln("nauvi: [${pod.name}/${k.name}] ${e.message()}")
+            }
+        }
+    }
+}
+
+/// The first pods of a workload by name, and whether there are more.
+priv fn workload_pods(mut c: kube.Client, ns: str, selector: str, container: str) -> (Vec<PodView>, bool) needs { kube.Online } fails { kube.Error } {
+    let out: Vec<PodView> = []
+    let token = ""
+    let more = false
+    while true {
+        let next = if token.is_empty() { "" } else { "&continue=${kube.quote(token)}" }
+        let page = match move (try c.get("${res.pod_ref().path(ns, "")}?labelSelector=${kube.quote(selector)}&limit=${MAX_WORKLOAD_STREAMS - out.len()}$next")) {
+            .Ok(p) => p
+            .Err(e) => {
+                // The list is too old to go on with: what was read has to do.
+                if !token.is_empty() && e.code() == 410 {
+                    more = true
+                    break
+                }
+                fail e
+            }
+        }
+        for p in page.items(page.get(page.root(), "items")) { if out.len() < MAX_WORKLOAD_STREAMS { out.push(PodView.of(page, p, container)) } else { more = true } }
+        token = page.text(page.root(), ["metadata", "continue"])
+        if token.is_empty() { break }
+        if out.len() >= MAX_WORKLOAD_STREAMS {
+            more = true
+            break
+        }
+    }
+    out.sort_by_key({ p => p.name.clone() })
+    (out, more)
+}

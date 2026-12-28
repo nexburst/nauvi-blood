@@ -1,0 +1,226 @@
+/// Reading and streaming pod logs, and batching log lines.
+namespace logs
+
+/// How a pod's log is read, by the CLI and the app.
+pub struct LogOptions {
+    /// `""`: the API server picks the default container.
+    container: str = ""
+    /// The log of the previous (crashed, restarted) run of the container.
+    previous: bool = false
+    /// Lines from the end; `None` for everything.
+    tail_lines: Option<i64> = .None
+    /// Only what is newer than this many seconds.
+    since_seconds: Option<i64> = .None
+    /// Each line starts with its RFC 3339 time.
+    timestamps: bool = false
+}
+
+fn pod_path(ns: str, pod: str) -> str { "/api/v1/namespaces/${kube.quote(ns)}/pods/${kube.quote(pod)}" }
+
+fn log_path(ns: str, pod: str, o: LogOptions, follow: bool) -> str {
+    let query = ""
+    if !o.container.is_empty() { query.push("&container=${kube.quote(o.container)}") }
+    if follow { query.push("&follow=true") }
+    if o.previous { query.push("&previous=true") }
+    if o.since_seconds is .Some(n) { query.push("&sinceSeconds=$n") }
+    if o.tail_lines is .Some(n) { query.push("&tailLines=$n") }
+    if o.timestamps { query.push("&timestamps=true") }
+    "${pod_path(ns, pod)}/log?${if query.is_empty() { "" } else { query[1..].clone() }}"
+}
+
+/// How the kubelet starts the body it answers (with a 200) when the runtime no longer has a log file.
+priv const RUNTIME_LOG_GONE: str = "unable to retrieve container logs for "
+priv const PREVIOUS_GONE: str = "The logs of the previous run are no longer on the node: Kubernetes keeps only the last finished run, and the container runtime may already have removed it."
+priv const RUN_GONE: str = "The logs of this run are no longer on the node: the container runtime has removed them."
+priv const NO_PREVIOUS: str = "This container has no previous run: it has not restarted since the pod started."
+priv const NOT_STARTED: str = "The container has not started yet ("
+
+/// Plain words for the API server's answer to a log request when it says that the log is not there,
+/// `None` for any other error.
+pub fn log_unavailable_text(message: str, previous: bool) -> Option<str> {
+    if message.contains(RUNTIME_LOG_GONE.trim_end()) { return .Some(if previous { PREVIOUS_GONE } else { RUN_GONE }) }
+    if message.contains("previous terminated container") && message.contains("not found") { return .Some(NO_PREVIOUS) }
+    if (try message.split_once("is waiting to start: ")) is .Ok(p) {
+        // The whole reason: "ContainerCreating", or a phrase such as "trying and failing to pull image".
+        let reason = p.after.trim()
+        while reason.ends_with(".") { reason = reason[0..reason.len() - 1].clone() }
+        return .Some("$NOT_STARTED$reason), so it has no logs yet.")
+    }
+    .None
+}
+
+/// Whether `e` says that the log is not there: show such a text as it is.
+pub fn log_unavailable(e: kube.Error) -> bool {
+    e is .Said { text } && (text == PREVIOUS_GONE || text == RUN_GONE || text == NO_PREVIOUS || text.starts_with(NOT_STARTED))
+}
+
+fn log_error(e: kube.Error, previous: bool) -> kube.Error {
+    match log_unavailable_text(e.message(), previous) { .Some(text) => kube.said(text), .None => e.clone() }
+}
+
+/// The container id in `line` when it is the kubelet's answer for a log that is gone and nothing else.
+fn gone_id(line: str) -> Option<str> {
+    let t = line.trim_end()
+    if !t.starts_with(RUNTIME_LOG_GONE) { return .None }
+    let id = t[RUNTIME_LOG_GONE.len()..].clone()
+    if id.contains("://") && std.text.split_whitespace(id).len() == 1 && id.trim() == id { .Some(id) } else { .None }
+}
+
+/// Whether `id` is a run (the current or the last finished one) of a container (`""`: any) in the
+/// pod's status. The workload writes its log but not its status, so it cannot pass a line of its own
+/// for the kubelet's answer by naming a made-up id.
+fn status_has_container_id(j: base.Json, pod: u32, container: str, id: str) -> bool {
+    for list in ["containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses"] {
+        for c in j.items(j.at(pod, ["status", list.clone()])) {
+            if !container.is_empty() && !j.is(j.get(c, "name"), container) { continue }
+            if j.is(j.get(c, "containerID"), id) || j.is(j.at(c, ["state", "terminated", "containerID"]), id)
+                || j.is(j.at(c, ["lastState", "terminated", "containerID"]), id) { return true }
+        }
+    }
+    false
+}
+
+fn id_in_status(mut c: kube.Client, ns: str, pod: str, container: str, id: str) -> bool needs { kube.Online } {
+    match move (try c.get(pod_path(ns, pod))) { .Ok(j) => status_has_container_id(j, j.root(), container, id), .Err(_) => false }
+}
+
+/// When `line` is a whole log: what to say if it is the kubelet's answer for a log that is gone, with
+/// an id that `confirm` knows.
+@inline
+fn gone_line(line: str, previous: bool, confirm: str -> bool) -> Option<str> {
+    if gone_id(line) is .Some(id) { if confirm(id) { return log_unavailable_text(line, previous) } }
+    .None
+}
+
+/// A pod's log in one go.
+pub fn get_pod_logs(mut c: kube.Client, ns: str, name: str, o: LogOptions) -> str needs { kube.Online } fails { kube.Error } {
+    let reply = try { c.ask(kube.Request { path: log_path(ns, name, o, false) })? } catch { e => fail log_error(e, o.previous) }
+    let text = match try std.bytes.to_str(reply.body.view_of()) {
+        .Ok(t) => t.clone()
+        .Err(_) => fail kube.said("UTF-8 Error: ${utf8_fault(reply.body.view_of())}")
+    }
+    let lines = text.lines_views()
+    if lines.len() == 1 {
+        if gone_line(lines[0], o.previous, { id => id_in_status(mut c, ns, name, o.container, id) }) is .Some(gone) { fail kube.said(gone) }
+    }
+    text
+}
+
+/// What is wrong with bytes that are not UTF-8, in the words of Rust's `Utf8Error`.
+fn utf8_fault(b: [u8]) -> str {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        // How long the character is, and what its second byte may be.
+        let (n, low, high): (u64, u8, u8) = if c < 0x80 { (1, 0, 0) } else if c >= 0xc2 && c <= 0xdf { (2, 0x80, 0xbf) }
+            else if c == 0xe0 { (3, 0xa0, 0xbf) } else if c == 0xed { (3, 0x80, 0x9f) } else if c >= 0xe1 && c <= 0xef { (3, 0x80, 0xbf) }
+            else if c == 0xf0 { (4, 0x90, 0xbf) } else if c == 0xf4 { (4, 0x80, 0x8f) } else if c >= 0xf1 && c <= 0xf3 { (4, 0x80, 0xbf) }
+            else { return "invalid utf-8 sequence of 1 bytes from index $i" }
+        for k in 1..n {
+            if i + k >= b.len() { return "incomplete utf-8 byte sequence from index $i" }
+            let x = b[i + k]
+            if (k == 1 && (x < low || x > high)) || x < 0x80 || x > 0xbf { return "invalid utf-8 sequence of $k bytes from index $i" }
+        }
+        i = i + n
+    }
+    ""
+}
+
+/// How often a followed log looks at `stopped` while nothing comes.
+priv const LOOK_MS: u64 = 250
+
+/// Reads a log line by line and hands each to `on_line`, until the log ends, `on_line` answers false
+/// or `stopped` answers true. A first line that looks like the kubelet's answer for a log that is
+/// gone is held until the next line (then it was a log line) or the end: the kubelet ends the stream
+/// after its answer. When reading fails, the held line is handed on before the error.
+fn read_log(mut c: kube.Client, ns: str, name: str, o: LogOptions, follow: bool, stopped: () -> bool, on_line: str -> bool)
+    needs { kube.Online } fails { kube.Error } {
+    let lines = try { c.open_lines(kube.Request { path: log_path(ns, name, o, follow) })? } catch { e => fail log_error(e, o.previous) }
+    let held: Option<str> = .None
+    let first = true
+    // The client's patience counts from the last line, not from the last look.
+    let hard = kube.deadline_in(c.read_timeout_ms)
+    let r: Result<(), kube.Error> = loop () {
+        if stopped() { break .Ok(()) }
+        match move (try c.next_line(mut lines, kube.deadline_in(LOOK_MS))) {
+            .Ok(.Quiet) => if std.sys.Clock.now() >= hard { break .Err(kube.Error.Net { error: .Service { phase: .Body, detail: "timed out", timed_out: true } }) }
+            .Ok(.End) => {
+                if held is .Some(line) {
+                    match gone_line(line, o.previous, { id => id_in_status(mut c, ns, name, o.container, id) }) {
+                        .Some(gone) => break .Err(kube.said(gone))
+                        .None => { let _ = on_line(line) }
+                    }
+                }
+                break .Ok(())
+            }
+            .Ok(.Text { bytes }) => {
+                hard = kube.deadline_in(c.read_timeout_ms)
+                let line = match move (try bytes.into_str()) {
+                    .Ok(line) => line
+                    .Err(_) => {
+                        if held is .Some(line) { let _ = on_line(line) }
+                        break .Err(kube.said("stream did not contain valid UTF-8"))
+                    }
+                }
+                if first && gone_id(line).is_some() { held = .Some(line) } else {
+                    if held is .Some(before) { if !on_line(before) { break .Ok(()) } }
+                    held = .None
+                    if !on_line(line) { break .Ok(()) }
+                }
+                first = false
+            }
+            .Err(e) => {
+                if held is .Some(line) { let _ = on_line(line) }
+                break .Err(e)
+            }
+        }
+        continue()
+    }
+    lines.close()
+    r?
+}
+
+/// Streams a pod's log: `on_line` gets each line and answers whether to go on. Runs until the log
+/// ends or the task's scope is cancelled ([[kube.NetError.Cancelled]]). A previous run is over, so
+/// its log is only read. A slow `on_line` slows down the reading: what waits stays at the server.
+pub fn stream_pod_logs(mut c: kube.Client, ns: str, name: str, o: LogOptions, on_line: str -> bool) needs { kube.Online } fails { kube.Error } {
+    read_log(mut c, ns, name, o, !o.previous, { => false }, on_line)?
+}
+
+/// Collects what `rx` brings and hands it to `emit` in batches of at most `max`, each `interval_ms`
+/// after its first item at the latest. Ends, after the rest, when `rx` is closed.
+pub fn batch_lines<T: std.Portable + std.Storable>(rx: std.sync.Channel<T>, max: u64, interval_ms: u64, emit: (move Vec<T>) -> ()) needs { std.sys.Clock } {
+    let batch: Vec<T> = []
+    let due: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        if due != 0 && (now >= due || batch.len() >= max) {
+            due = 0
+            emit(std.mem.replace<Vec<T>>(mut batch, []))
+        }
+        // Nothing to hand on: waits as long as it takes.
+        let got = rx.recv_timeout(if due == 0 { 3_600_000_000_000 } else { due - now })
+        if got is .Err(.Closed) { break }
+        if move got is .Ok(item) {
+            if batch.is_empty() { due = kube.deadline_in(interval_ms) }
+            batch.push(item)
+        }
+    }
+    if !batch.is_empty() { emit(batch) }
+}
+
+/// `nauvi logs <pod>`: the log, or with `follow` every line as it comes, until interrupted.
+pub fn print_pod_logs(mut c: kube.Client, ns: Option<str>, name: str, o: LogOptions, follow: bool) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let at = ns.clone() ?? "default"
+    if !follow {
+        put(get_pod_logs(mut c, at, name, o)?)
+        return
+    }
+    if o.previous { fail kube.said("--follow cannot be combined with --previous") }
+    stream_pod_logs(mut c, at, name, o, { line =>
+        put("$line\n")
+        true
+    })?
+}
+
+fn put(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }

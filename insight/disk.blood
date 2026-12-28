@@ -1,0 +1,66 @@
+/// Disk use of each node from Prometheus: the node-exporter metrics of the filesystem that holds the
+/// kubelet's data (`/` on most nodes, `/var` where it is a volume of its own, as on kind). Without
+/// node-exporter there is nothing.
+namespace insight
+
+priv const KUBELET_DIR: str = "/var/lib/kubelet"
+
+@derive(Eq, std.Json)
+pub struct NodeDisk {
+    name: str
+    /// Where it is mounted (`/`, `/var`, ..).
+    mountpoint: str
+    used_bytes: u64
+    size_bytes: u64
+}
+
+/// Size and free space of the mounts that can hold the kubelet's data. The fstype is not filtered:
+/// node-exporter leaves out pseudo filesystems.
+pub fn node_disk_queries() -> (str, str) {
+    let sel = "{mountpoint=~\"/|/var|/var/lib|/var/lib/kubelet\"}"
+    ("max by (node, instance, mountpoint) (node_filesystem_size_bytes$sel)", "max by (node, instance, mountpoint) (node_filesystem_avail_bytes$sel)")
+}
+
+/// The node a series is about: its `node` label, else `instance` without a port. `""` for none.
+fn node_of(labels: Map<str, str>) -> str {
+    let node = labels.lookup("node") ?? ""
+    if !node.is_empty() { return node }
+    let inst = labels.lookup("instance") ?? ""
+    let colon = inst.rfind(":") ?? return inst
+    for i in colon + 1..inst.len() { if inst.byte(i) < '0' || inst.byte(i) > '9' { return inst } }
+    inst[0..colon].clone()
+}
+
+fn holds_kubelet(mountpoint: str) -> bool { mountpoint == "/" || mountpoint == KUBELET_DIR || (!mountpoint.is_empty() && KUBELET_DIR.starts_with("$mountpoint/")) }
+
+/// The latest value per node and mountpoint.
+priv fn latest(series: Vec<PromSeries>) -> std.BTreeMap<(str, str), f64> {
+    let out: std.BTreeMap<(str, str), f64> = std.BTreeMap.new()
+    for s in series {
+        let node = node_of(s.labels)
+        if !node.is_empty() && !s.points.is_empty() { out.insert((node, s.labels.lookup("mountpoint") ?? ""), s.points[s.points.len() - 1].v) }
+    }
+    out
+}
+
+/// Pairs size and free space, and keeps per node the deepest mount that holds the kubelet's data.
+pub fn to_node_disks(size: Vec<PromSeries>, avail: Vec<PromSeries>) -> Vec<NodeDisk> {
+    let frees = latest(avail)
+    let out: Vec<NodeDisk> = []
+    for (at, bytes) in latest(size).entries_cloned() {
+        if bytes <= 0.0 || !holds_kubelet(at.1) { continue }
+        let left = frees.get_cloned(at) ?? continue
+        let disk = NodeDisk { name: at.0.clone(), mountpoint: at.1.clone(), used_bytes: std.f64.max(bytes - left, 0.0).to_u64(), size_bytes: bytes.to_u64() }
+        // Sorted by node, then by mount: a deeper one comes later.
+        if !out.is_empty() && out[out.len() - 1].name == disk.name { let _ = try out.pop() }
+        out.push(disk)
+    }
+    out
+}
+
+/// The disk use of every node node-exporter reports, as of `now_secs`.
+pub fn prometheus_node_disks(mut c: kube.Client, target: PrometheusTarget, now_secs: u64) -> Vec<NodeDisk> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let (size, avail) = node_disk_queries()
+    let (a, b) = query_both(mut c, target, size, avail, now_secs, now_secs, 60, "")?
+    to_node_disks(a, b)
+}

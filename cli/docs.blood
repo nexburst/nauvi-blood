@@ -1,0 +1,88 @@
+/// The CLI reference of the docs site (`docs/user/src/reference/cli/`), from the command table in
+/// `spec.blood`. Only the tests call it: they compare it with the pages in `NAUVI_CLI_DOCS`.
+namespace nauvi
+
+/// One page: file name, title, intro, the top-level commands on it.
+struct Group { file: str, title: str, intro: str, commands: Vec<str> }
+
+fn doc_groups() -> Vec<Group> {
+    [
+        Group {
+            file: "inspect.md", title: "Look at resources", intro: "Commands that read the cluster and print what is there. None of them change anything."
+            commands: ["problems", "get", "describe", "yaml", "pods", "namespaces", "nodes", "watch", "tags", "top", "vulns", "link", "show"]
+        }
+        Group { file: "logs.md", title: "Logs", intro: "Read or follow the logs of one pod, or of every pod of a workload.", commands: ["logs"] }
+        Group {
+            file: "shells.md", title: "Shells, debugging and port forwards"
+            intro: "Commands that run something in a pod or on a node, or connect a local port to the cluster."
+            commands: ["exec", "attach", "debug", "node-shell", "port-forward"]
+        }
+        Group {
+            file: "actions.md", title: "Actions"
+            intro: "Commands that change the cluster. Errors say plainly what blocked them: not allowed, already gone, refused by a PodDisruptionBudget."
+            commands: ["scale", "restart", "cordon", "uncordon", "drain", "evict", "trigger", "suspend", "resume", "delete", "apply"]
+        }
+        Group { file: "helm.md", title: "Helm", intro: "Read Helm releases straight from the cluster. No `helm` binary is needed.", commands: ["helm"] }
+        Group {
+            file: "mcp.md", title: "nauvi mcp"
+            intro: "The MCP server for AI assistants. See [Use nauvi from an AI assistant](../../how-to/mcp.md) for how to set it up."
+            commands: ["mcp"]
+        }
+        Group { file: "completions.md", title: "Shell completions", intro: "Tab completion for bash, zsh, fish, PowerShell and elvish.", commands: ["completions"] }
+    ]
+}
+
+fn doc_page(g: Group) -> str {
+    let names: Vec<str> = []
+    for a in globals() { names.push("`--${a.id}`") }
+    let out = "<!-- Generated from src/args.rs by src/cli_docs.rs. Do not edit: run\n     NAUVI_WRITE_CLI_DOCS=1 cargo test --bin nauvi cli_reference -->\n\n# ${g.title}\n\n${g.intro}\n\nEvery command also takes the [global options](index.md#global-options) (${std.text.join(names, ", ")}).\n"
+    for name in g.commands { for c in root().subs { if c.name == name { doc_command(mut out, "nauvi", c, "##") } } }
+    out
+}
+
+priv fn doc_command(mut out: str, parent: str, c: Cmd, level: str) {
+    let full = "$parent ${c.name}"
+    // With more text the first paragraph is a sentence of its own.
+    let about = if c.more.is_empty() { doc_sentence(c.about) } else { doc_sentence("${doc_sentence(c.about)}\n\n${c.more}") }
+    out.push("\n$level `$full`\n\n$about\n\n")
+    let args: Vec<Arg> = []
+    for a in c.args { if !a.hidden && !a.global { args.push(a.clone()) } }
+    let usage = full.clone()
+    if !c.subs.is_empty() { usage.push(" <COMMAND>") }
+    if args.any({ a => !a.positional }) { usage.push(" [OPTIONS]") }
+    for a in args {
+        if !a.positional { continue }
+        let body = "${if a.last { "-- " } else { "" }}<${a.value}>${if a.many { "..." } else { "" }}"
+        usage.push(if a.required { " $body" } else { " [$body]" })
+    }
+    out.push("```text\n$usage\n```\n")
+    if !args.is_empty() {
+        out.push("\n| Argument | What it does |\n| --- | --- |\n")
+        for a in args { out.push("| ${doc_name(a)} | ${doc_help(a).replace("|", "\\|")} |\n") }
+    }
+    for s in c.subs { doc_command(mut out, full, s, "$level#") }
+}
+
+/// Ends a paragraph with a full stop, as help texts don't.
+priv fn doc_sentence(s: str) -> str {
+    for end in [".", ")", ":", "!", "?"] { if s.ends_with(end) { return s.clone() } }
+    "$s."
+}
+
+priv fn doc_name(a: Arg) -> str {
+    if a.positional { return "`<${a.value}>`" }
+    "`${if a.short != 0 { "-${std.text.from_scalar(a.short.to_u32())}, " } else { "" }}--${a.id}${if a.takes == .Flag { "" } else { " <${a.value}>" }}`"
+}
+
+priv fn doc_help(a: Arg) -> str {
+    let parts: Vec<str> = []
+    if !a.help.is_empty() { parts.push(a.help.clone()) }
+    if !a.choices.is_empty() {
+        let names: Vec<str> = []
+        for c in a.choices { names.push("`${c.0}`") }
+        parts.push("One of ${std.text.join(names, ", ")}")
+    }
+    if !a.default.is_empty() { parts.push("Default: `${a.default}`") }
+    if a.required && !a.positional { parts.push("Required") }
+    std.text.join(parts, ". ")
+}

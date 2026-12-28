@@ -1,0 +1,91 @@
+/// The server: the cluster client, made on the first tool call, and the app's per-context mode.
+namespace mcpd
+
+/// How `nauvi mcp` was started.
+pub struct McpOptions {
+    /// Offer the tools that change the cluster.
+    allow_writes: bool = false
+    /// The kubeconfig file; `None` for `KUBECONFIG`, `~/.kube/config`, then the in-cluster config.
+    kubeconfig: Option<str> = .None
+    context: Option<str> = .None
+    /// The app's settings file, for the context's read-only or protected mode; `None` for where the
+    /// app keeps it.
+    app_settings: Option<str> = .None
+    /// The kubeconfig file the context comes from in the app (`--mode-file`): the mode is looked up for
+    /// the context of this file too, because an Ask AI terminal's own file is not in the app's catalog.
+    mode_file: Option<str> = .None
+}
+
+/// `main` is the client the others are twins of, once connected; `spare` are those no call uses, with their open
+/// connections.
+priv struct Clients { main: Vec<kube.Client>, spare: Vec<kube.Client> }
+
+/// The client is made on the first tool call, so `initialize` and `tools/list` work without a
+/// cluster, and a failed connection is tried again on the next call.
+pub struct NauviMcp { opts: McpOptions, priv clients: std.sync.Shared<std.sync.Mutex<Clients>> }
+
+pub fn NauviMcp.new(opts: McpOptions) -> NauviMcp {
+    NauviMcp { opts: opts.clone(), clients: std.sync.Shared.new_mutex(Clients { main: [], spare: [] }) }
+}
+
+pub fn NauviMcp.close(move s: NauviMcp) needs { kube.Online } {
+    let NauviMcp { clients, .. } = s
+    std.sync.Shared.release_mutex_with(move clients) { move all =>
+        let Clients { main, spare } = move all
+        for c in move main { c.close() }
+        for c in move spare { c.close() }
+    }
+}
+
+/// A client of its own for one call. Calls that come while the first connects wait for it.
+priv fn NauviMcp.take_client(s: NauviMcp) -> kube.Client needs { kube.Online } fails { kube.Error } {
+    let c: Result<kube.Client, kube.Error> = std.sync.Shared.with_mutex(s.clients, { mut all => try all.client(s.opts) })
+    (move c)?
+}
+
+priv fn Clients.client(mut all: Clients, opts: McpOptions) -> kube.Client needs { kube.Online } fails { kube.Error } {
+    if (try all.spare.pop()) is .Ok(c) { return c }
+    if all.main.is_empty() {
+        // Never interactive: stdin carries the protocol, so a login plugin must not read from it. One that
+        // waits for a login nobody will do must not hang a tool call.
+        let logins = kube.Logins.with_timeout(kube.MCP_PLUGIN_TIMEOUT_MS)
+        let made = try kube.connect(kube.ConnectOptions { kubeconfig: opts.kubeconfig.clone(), context: opts.context.clone() }, logins)
+        logins.release()
+        all.main.push((move made)?)
+    }
+    all.main[0].twin()
+}
+
+/// Runs the tool `name` with the JSON object `arguments` (`""` for none): its text.
+pub fn NauviMcp.run(s: NauviMcp, name: str, arguments: str) -> str needs { kube.Online } fails { kube.Error } {
+    check_tool(name, s.opts.allow_writes)?
+    if tool_writes(name) { s.check_mode()? }
+    let c = s.take_client()?
+    let answer = try call_tool(mut c, name, arguments)
+    std.sync.Shared.with_mutex(s.clients) { mut all => all.spare.push(c) }
+    (move answer)?
+}
+
+/// Refuses a write tool on a context the app marks read-only or protected: the server cannot ask the
+/// person to type the context name, so protected refuses too.
+fn NauviMcp.check_mode(s: NauviMcp) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let context = s.context_name() ?? return
+    let settings = s.opts.app_settings.clone() ?? shell.app_settings_path() ?? return
+    match shell.mode_for_mcp(settings, s.opts.kubeconfig, s.opts.mode_file, context, { files => contexts.catalog_entries(files) }) {
+        .Known { mode: .Normal } => ()
+        .Known { mode: .ReadOnly } => fail kube.said("${shell.read_only_reason(context)}; nauvi mcp follows the app's setting")
+        .Known { mode: .Protected } => fail kube.said("$context is protected: changes need the context name typed in the app, so nauvi mcp does not change it")
+        .Unknown { why } => fail kube.said("$why; nauvi mcp does not change it. Add the kubeconfig in the app's catalog first")
+    }
+}
+
+/// The context the server talks to: `--context`, else the kubeconfig's current one (`None`: none, for
+/// example with the in-cluster config).
+priv fn NauviMcp.context_name(s: NauviMcp) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if s.opts.context is .Some(c) { if !c.is_empty() { return .Some(c.clone()) } }
+    let kc = match s.opts.kubeconfig {
+        .Some(path) => kube.Kubeconfig.read(path) ?? return .None
+        .None => kube.Kubeconfig.read_default() ?? return .None
+    }
+    if kc.current_context.is_empty() { .None } else { .Some(kc.current_context.clone()) }
+}

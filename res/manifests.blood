@@ -24,7 +24,7 @@ priv fn split_manifests(yaml: str) -> Vec<Manifest> {
         if !content { continue }
         document = document + 1
         match try kube.yaml_to_json(text) {
-            .Err(e) => out.push(Manifest { document, line, problem: manifest_yaml_error(e, line) })
+            .Err(e) => out.push(Manifest { document, line, problem: manifest_yaml_error(kube.yaml_error_as_libyaml(e, text), line) })
             .Ok(v) => {
                 if v.is_null() {
                     document = document - 1
@@ -51,7 +51,8 @@ priv fn split_manifests(yaml: str) -> Vec<Manifest> {
 }
 
 fn manifest_yaml_error(e: yaml.Error, line: u32) -> str {
-    "invalid YAML at line ${line.to_u64() + std.num.max(e.line, 1) - 1} column ${e.col}: ${e.msg}"
+    if e.line == 0 { return "invalid YAML: ${e.msg}" }
+    "invalid YAML at line ${line.to_u64() + e.line - 1} column ${e.col}: ${e.msg}"
 }
 
 /// (first line, text) of the documents between `---` lines. Text after the dashes belongs to the

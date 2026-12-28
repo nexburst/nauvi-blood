@@ -203,7 +203,7 @@ priv fn Done.close(move d: Done) needs { std.sys.Net, std.sys.Poll, std.sys.Proc
     let Done { client, found, .. } = d
     if move client is .Some(c) { c.close() }
     match move found {
-        .Session { opened, .. } => match move opened { .Ready { socket, .. } => socket.close(), .TimedOut | .Refused => () }
+        .Session { opened, .. } => match move opened { .Ready { socket, .. } => socket.close(), .TimedOut | .Refused { .. } => () }
         .Tunnel { socket, .. } => match move socket { .Ok(s) => s.close(), .Err(_) => () }
         .List { .. } | .Warmed | .Seen { .. } => ()
     }

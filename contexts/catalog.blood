@@ -152,7 +152,7 @@ fn add_default_files(mut catalog: Catalog, mut seen: CatalogSeen, paths: Vec<str
     for path in paths {
         let _ = seen.files.insert(canonical_path(path))
         let info = SourceInfo { path: path.clone(), kind: .Kubeconfig }
-        if (try std.sys.Fs.stat(path)) is .Err(_) {
+        if (try follow_stat(path)) is .Err(_) {
             info.error = "the file does not exist"
             catalog.sources.push(info)
             continue

@@ -1,0 +1,145 @@
+namespace contexts
+
+const SCRIPT: str = "#!/bin/sh\necho kubectl\n"
+
+fn linux_amd64() -> Platform { Platform { os: "linux", arch: "amd64" } }
+
+test "kubectl: server versions, without vendor suffixes" {
+    for (text, want) in [("v1.31.2", "v1.31.2"), ("v1.31.2+k3s1", "v1.31.2"), ("v1.30.5-eks-ce1d5eb", "v1.30.5"), (" v1.29.0 ", "v1.29.0"), ("v1.32.0-alpha.1", "v1.32.0")] {
+        std.test.assert_eq(text, KubeVersion.parse(text)?.tag(), want)
+    }
+}
+
+test "kubectl: versions that could leave the URL or path are refused" {
+    for bad in [
+        "", "1.31.2", "v1.31", "v1.31.2.4", "v1..2", "v1.31.x", "v1.31.2/../../evil", "v1.31.2/bin", "v1.31.2%2f..", "v1.31.2\\..\\x", "v1.31.2?x=1"
+        "v1.31.2#x", "../v1.31.2", "v1.031.2", "v1.31.2222", "v99999999999.1.1", "v2.0.0", "v0.1.0", "v1.31.2 extra"
+    ] { ok(!error_of(try KubeVersion.parse(bad)).is_empty(), bad) }
+    std.test.assert_eq("major", error_of(try KubeVersion.parse("v2.0.0")), "Kubernetes v2.0.0 is not a 1.x release; there is no kubectl to download for it.")
+    // The error does not echo an endless string.
+    assert error_of(try KubeVersion.parse("v${std.text.repeat("9", 10_000)}")).len() < 200
+}
+
+test "kubectl: skew is more than one minor version" {
+    let server = KubeVersion.parse("v1.31.0")?
+    for (client, far) in [("v1.31.9", false), ("v1.30.0", false), ("v1.32.1", false), ("v1.29.3", true), ("v1.33.0", true)] {
+        std.test.assert_eq(client, skew_too_large(.Some(KubeVersion.parse(client)?), server), far)
+    }
+    assert skew_too_large(.None, server)
+}
+
+test "kubectl: nothing older than the floor is downloadable" {
+    for good in ["v1.27.0", "v1.31.2+k3s1"] { std.test.assert_eq(good, error_of(try check_downloadable(KubeVersion.parse(good)?)), "") }
+    for old in ["v1.10.0", "v1.15.3", "v1.26.15", "v1.26.99"] {
+        std.test.assert_eq(old, error_of(try check_downloadable(KubeVersion.parse(old)?)), "the cluster reports $old; nauvi only downloads kubectl 1.27 or newer (older ones have known security bugs). Your own kubectl is used.")
+    }
+}
+
+test "kubectl: its own version" {
+    assert parse_client_version("{\"clientVersion\":{\"major\":\"1\",\"minor\":\"30\",\"gitVersion\":\"v1.30.4\",\"platform\":\"linux/amd64\"},\"kustomizeVersion\":\"v5.0.4\"}") == .Some(KubeVersion { major: 1, minor: 30, patch: 4 })
+    assert parse_client_version("not json") == .None && parse_client_version("{\"clientVersion\":{}}") == .None
+}
+
+test "kubectl: asks the program for its version" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-kubectl") { d =>
+        write_new_file(under(d, "kubectl"), std.bytes.of_str("#!/bin/sh\necho '{\"clientVersion\":{\"gitVersion\":\"v1.30.4\"}}'\n").view_of(), 0o700)?
+        assert kubectl_version(under(d, "kubectl")) == .Some(KubeVersion { major: 1, minor: 30, patch: 4 }) && kubectl_version(under(d, "none")) == .None
+    }?
+} }
+
+test "kubectl: dl.k8s.io URLs" {
+    let base = DownloadBase {}
+    std.test.assert_eq("linux", base.binary_url(KubeVersion.parse("v1.31.2")?, Platform.of("linux", "x86_64")?), "https://dl.k8s.io/release/v1.31.2/bin/linux/amd64/kubectl")
+    std.test.assert_eq("sum", base.checksum_url(KubeVersion.parse("v1.31.2+k3s1")?, Platform.of("linux", "x86_64")?), "https://dl.k8s.io/release/v1.31.2/bin/linux/amd64/kubectl.sha256")
+    std.test.assert_eq("mac", base.binary_url(KubeVersion.parse("v1.29.0")?, Platform.of("macos", "aarch64")?), "https://dl.k8s.io/release/v1.29.0/bin/darwin/arm64/kubectl")
+    std.test.assert_eq("windows", base.binary_url(KubeVersion.parse("v1.29.0")?, Platform.of("windows", "x86_64")?), "https://dl.k8s.io/release/v1.29.0/bin/windows/amd64/kubectl.exe")
+    std.test.assert_eq("bsd", error_of(try Platform.of("freebsd", "x86_64")), "kubectl is not released for freebsd.")
+    std.test.assert_eq("riscv", error_of(try Platform.of("linux", "riscv64")), "kubectl downloads are not offered for riscv64 CPUs.")
+    assert base.is_official() && DownloadBase.parse("https://dl.k8s.io/")? == base
+}
+
+test "kubectl: a download address is https and only an origin" {
+    let b = DownloadBase.parse("https://127.0.0.1:8443/")?
+    assert b.host == "127.0.0.1" && !b.is_official()
+    std.test.assert_eq("url", b.binary_url(KubeVersion.parse("v1.31.2")?, Platform.of("linux", "aarch64")?), "https://127.0.0.1:8443/release/v1.31.2/bin/linux/arm64/kubectl")
+    for bad in ["http://dl.k8s.io", "dl.k8s.io", "ftp://dl.k8s.io", "https://", "https://dl.k8s.io/release", "https://me:pw@dl.k8s.io", "https://dl.k8s.io?x", "https://dl .k8s.io"] {
+        ok(!error_of(try DownloadBase.parse(bad)).is_empty(), bad)
+    }
+}
+
+test "kubectl: the published SHA-256" {
+    let body = std.bytes.of_str("kubectl")
+    let sum = sha256_hex(body.view_of())
+    std.test.assert_eq("plain", parse_sha256("$sum\n")?, sum)
+    std.test.assert_eq("named", parse_sha256("${std.text.ascii_upper_str(sum)}  kubectl\n")?, sum)
+    std.test.assert_eq("same", error_of(try verify_sha256(body.view_of(), sum)), "")
+    assert error_of(try verify_sha256(std.bytes.of_str("kubectl, tampered").view_of(), sum)).contains("does not match")
+    for bad in ["", "abc", std.text.repeat("g", 64), "<html>404</html>", std.text.repeat("a", 65)] { std.test.assert_eq(bad, error_of(try parse_sha256(bad)), "dl.k8s.io did not send a valid SHA-256 for kubectl.") }
+}
+
+test "kubectl: the folder comes first on PATH" {
+    std.test.assert_eq("path", path_with_first("/data/kubectl/v1.31.2", "/usr/bin:/bin"), "/data/kubectl/v1.31.2:/usr/bin:/bin")
+    std.test.assert_eq("alone", path_with_first("/d", ""), "/d")
+}
+
+/// Downloads `v` where dl.k8s.io has only v1.31.2, `binary`, with the checksum file `published`:
+/// the path or the error.
+fn downloaded(data: str, v: str, binary: str, published: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let served = "https://dl.k8s.io/release/v1.31.2/bin/linux/amd64/kubectl"
+    let version = KubeVersion.parse(v) ?? return "bad version"
+    match try download_kubectl({ (url: str, max: u64) -> Result<Vec<u8>, kube.Error> =>
+        if url == served { .Ok(std.bytes.of_str(binary)) } else if url == "$served.sha256" && published.len() <= max { .Ok(std.bytes.of_str(published)) } else { .Err(kube.said("404 $url")) }
+    }, DownloadBase {}, version, linux_amd64(), data) { .Ok(p) => p.clone(), .Err(e) => e.message() }
+}
+
+test "kubectl: downloads, verifies and saves privately" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-kubectl") { d =>
+        let data = under(d, "data")
+        let v = KubeVersion.parse("v1.31.2+k3s1")?
+        let sum = sha256_of(SCRIPT)
+        assert installed_kubectl(data, v, linux_amd64()) == .None
+        let path = downloaded(data, "v1.31.2+k3s1", SCRIPT, "$sum\n")
+        std.test.assert_eq("path", path, "$data/kubectl/v1.31.2/kubectl")
+        std.test.assert_eq("text", text_of(path), SCRIPT)
+        assert installed_kubectl(data, v, linux_amd64()) == .Some(path.clone())
+        assert mode_of(path) == 0o500 && mode_of("$path.sha256") == 0o400 && mode_of("$data/kubectl") == 0o700 && mode_of("$data/kubectl/v1.31.2") == 0o700
+        assert std.sys.Fs.list("$data/kubectl/v1.31.2")?.len() == 2
+        // A second download replaces the read-only files, and a folder others could open is closed.
+        assert edit_tool("chmod", ["755", "$data/kubectl"]).0 == 0
+        std.test.assert_eq("again", downloaded(data, "v1.31.2", SCRIPT, sum), path)
+        assert installed_kubectl(data, v, linux_amd64()) == .Some(path.clone()) && mode_of("$data/kubectl") == 0o700
+
+        // A binary changed since is deleted and offered again.
+        assert edit_tool("chmod", ["700", path.clone()]).0 == 0
+        let _ = put(d, "data/kubectl/v1.31.2/kubectl", "#!/bin/sh\necho changed\n")
+        assert installed_kubectl(data, v, linux_amd64()) == .None && !std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.sha256")?
+        // Without its saved checksum it is not used either.
+        let _ = downloaded(data, "v1.31.2", SCRIPT, sum)
+        std.sys.Fs.remove("$path.sha256")?
+        assert installed_kubectl(data, v, linux_amd64()) == .None && !std.sys.Fs.exists(path)?
+        // Nor a link in its place.
+        std.sys.Fs.symlink("/bin/sh", path)?
+        assert installed_kubectl(data, v, linux_amd64()) == .None
+    }?
+} }
+
+test "kubectl: a failed download saves nothing" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-kubectl") { d =>
+        let data = under(d, "data")
+        let sum = sha256_of(SCRIPT)
+        for (v, binary, published, why) in [
+            ("v1.31.2", "tampered", sum.clone(), "does not match"), ("v1.31.2", SCRIPT.clone(), "<html>Not found</html>", "valid SHA-256")
+            // Not served; and an old one, which is not even fetched.
+            ("v1.30.0", SCRIPT.clone(), sum.clone(), "404 https://dl.k8s.io/release/v1.30.0/"), ("v1.10.0", SCRIPT.clone(), sum.clone(), "or newer")
+        ] {
+            let got = downloaded(data, v, binary, published)
+            ok(got.contains(why), got)
+            assert !std.sys.Fs.exists(data)?
+        }
+        // An old one saved by hand is not used either.
+        let old = KubeVersion.parse("v1.10.0")?
+        let _ = install_file(kubectl_dir(data, old), "kubectl.sha256", std.bytes.of_str(sum).view_of(), 0o400)?
+        let _ = install_file(kubectl_dir(data, old), "kubectl", std.bytes.of_str(SCRIPT).view_of(), 0o500)?
+        assert installed_kubectl(data, old, linux_amd64()) == .None
+    }?
+} }

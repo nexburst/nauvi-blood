@@ -1,0 +1,265 @@
+/// The read-only tools: list, get, describe, logs, events and top. Each returns text, which
+/// [[call_tool]] caps.
+namespace mcpd
+
+/// Bytes the API server sends for one pod's log at most: a memory guard; the result is cut to
+/// [[MAX_BYTES]] afterwards.
+priv const LOG_FETCH_BYTES: u64 = 2_097_152
+
+/// The object a call names: `kind` alone may be `<kind>/<name>`.
+priv struct Target { kind: res.ResourceKind, ns: str, name: str }
+
+fn split_name(kind: str, name: Option<str>) -> (str, str) fails { kube.Error } {
+    let (kind, name) = res.split_target(kind, name)?
+    (kind, name ?? fail kube.said("give the object's name (`name`, or `kind` as <kind>/<name>)"))
+}
+
+fn call_target(mut c: kube.Client, a: Args) -> Target needs { kube.Online } fails { kube.Error } {
+    let (kind, name) = split_name(a.text("kind"), a.opt("name"))?
+    let kind = res.resolve_kind_named(mut c, kind)?
+    let ns = res.object_namespace(c, kind.resource, a.opt("namespace"))
+    Target { kind, ns, name }
+}
+
+/// A `kubectl get`-style table of one kind, at most `limit` objects.
+fn tool_list(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let kind = res.resolve_kind_named(mut c, a.text("kind"))?
+    let limit = clamp(a.int("limit"), DEFAULT_LIST, MAX_LIST)
+    let ns = a.text("namespace")
+    let list = c.get("${kind.resource.path(ns, "")}?limit=$limit${selected(a.text("label_selector"), a.text("field_selector"))}")?
+    if list.len(list.get(list.root(), "items")) == 0 {
+        return if !ns.is_empty() && kind.resource.namespaced { "No ${kind.label} found in $ns." } else { "No ${kind.label} found." }
+    }
+    let text = list_table(kind, list, a.texts("columns"), a.flag("compact"), !ns.is_empty())?
+    if !list.text(list.root(), ["metadata", "continue"]).is_empty() {
+        text.push("[more objects exist: showing the first $limit. Narrow the list with namespace, label_selector or field_selector (limit is at most $MAX_LIST).]\n")
+    }
+    text
+}
+
+/// `&labelSelector=..&fieldSelector=..` of the ones given.
+priv fn selected(labels: str, fields: str) -> str {
+    let q = res.list_query(labels, fields)
+    if q.is_empty() { q } else { "&${q[1..]}" }
+}
+
+/// One object as YAML, Secret values and last-applied redacted.
+fn tool_get(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let t = call_target(mut c, a)?
+    let j = res.get_resource(mut c, t.kind.resource, t.ns, t.name)?
+    res.to_yaml(safe_value(t.kind.resource, j))
+}
+
+/// `kubectl describe`: metadata, related objects, conditions, events.
+fn tool_describe(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let t = call_target(mut c, a)?
+    let detail = res.get_resource_detail(mut c, t.kind.resource, t.ns, t.name)?
+    redact_annotations(mut detail.annotations)
+    // Best effort, as in the CLI: the object was readable, its relations may not be.
+    let related = match move (try res.get_related(mut c, t.kind.resource, t.ns, t.name)) { .Ok(r) => r, .Err(_) => res.Related {} }
+    res.render_describe(detail, related)
+}
+
+/// At most `cap` objects at `path`, in pages of 500, each given to `each`. True when more exist: a
+/// continue token that expired (410) ends the read too.
+priv fn list_some(mut c: kube.Client, path: str, query: str, cap: u64, each: (base.Json, u32) -> ()) -> bool needs { kube.Online } fails { kube.Error } {
+    let read: u64 = 0
+    let token = ""
+    while true {
+        let next = if token.is_empty() { "" } else { "&continue=${kube.quote(token)}" }
+        let page = match move (try c.get("$path?limit=${std.num.min(std.num.max(cap - read, 1), 500)}$query$next")) {
+            .Ok(p) => p
+            .Err(e) => {
+                if !token.is_empty() && e.code() == 410 { return true }
+                fail e
+            }
+        }
+        for x in page.items(page.get(page.root(), "items")) {
+            if read == cap { return true }
+            each(page, x)
+            read = read + 1
+        }
+        token = page.text(page.root(), ["metadata", "continue"])
+        if token.is_empty() { return false }
+        if read >= cap { return true }
+    }
+    false
+}
+
+/// The container `kubectl logs` reads without `-c`: the `kubectl.kubernetes.io/default-container`
+/// annotation, else the first; `""` without containers.
+fn default_container(j: base.Json, pod: u32) -> str {
+    let asked = j.at(pod, ["metadata", "annotations", "kubectl.kubernetes.io/default-container"])
+    if j.kind(asked) == .Text { j.str_of(asked) } else { j.text(j.item(j.at(pod, ["spec", "containers"]), 0), ["name"]) }
+}
+
+/// The last lines of `text` that fit in `max_lines` and `max_bytes` (logs keep their newest lines),
+/// with a note when lines were dropped.
+fn tail_text(text: str, max_lines: u64, max_bytes: u64) -> str {
+    let lines = text.lines_views()
+    let start = lines.len()
+    let bytes: u64 = 0
+    while start > 0 && lines.len() - start < max_lines {
+        bytes = bytes + lines[start - 1].len() + 1
+        if bytes > max_bytes { break }
+        start = start - 1
+    }
+    let out = if start == 0 { "" } else { "[truncated: $start older lines left out; the limit is $max_lines lines and ${max_bytes / 1024} KiB per call]\n" }
+    for i in start..lines.len() {
+        out.push(lines[i])
+        out.push("\n")
+    }
+    out
+}
+
+/// The last `tail` lines of a pod, or of each pod of a workload (at most [[MAX_LOG_PODS]]), newest
+/// lines kept when over the caps.
+fn tool_logs(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let ns = a.text("namespace")
+    if ns.is_empty() { ns = c.target.ns.clone() }
+    let query = "&tailLines=${clamp(a.int("tail"), DEFAULT_TAIL, MAX_TAIL)}&limitBytes=$LOG_FETCH_BYTES"
+    if a.flag("previous") { query.push("&previous=true") }
+    if a.int("since_seconds") is .Some(secs) { query.push("&sinceSeconds=$secs") }
+    let pods_path = "/api/v1/namespaces/${kube.quote(ns)}/pods"
+    // Name and container of each pod.
+    let pods: Vec<(str, str)> = []
+    let label = ""
+    let more = false
+    match logs.parse_log_target(a.text("target"))? {
+        .Pod { name } => {
+            let j = c.get("$pods_path/${kube.quote(name)}")?
+            pods.push((name.clone(), default_container(j, j.root())))
+        }
+        .Workload { kind, name } => {
+            let selector = logs.workload_selector(mut c, kind, ns, name)?
+            label = "${kind.name()}/$name"
+            // The API server lists a namespace's pods by name: the first listed are the first by name.
+            more = list_some(mut c, pods_path, selected(selector, ""), MAX_LOG_PODS, { j, n => pods.push((j.text(n, ["metadata", "name"]), default_container(j, n))) })?
+            pods.sort_by_key({ p => p.0.clone() })
+            if pods.is_empty() { fail kube.said("$label in $ns has no pods") }
+        }
+    }
+    // Each pod gets an equal share of the caps.
+    let shown = pods.len()
+    let out = if more { "[$label has more than $shown pods: showing the logs of the first $shown]\n" } else { "" }
+    for p in pods {
+        let container = a.opt("container") ?? p.1.clone()
+        let which = if container.is_empty() && a.opt("container").is_none() { "" } else { "&container=${kube.quote(container)}" }
+        let text = match move (try log_of(mut c, "$pods_path/${kube.quote(p.0)}/log?${query[1..]}$which")) {
+            .Ok(t) => tail_text(t, MAX_LINES / shown, MAX_BYTES / shown)
+            .Err(e) => if label.is_empty() { fail e } else { "[cannot read the logs: ${e.message()}]\n" }
+        }
+        if label.is_empty() { out.push(text) } else { for line in text.lines_views() { out.push("[${p.0}] $line\n") } }
+    }
+    if out.is_empty() { "(no log lines)\n" } else { out }
+}
+
+priv fn log_of(mut c: kube.Client, path: str) -> str needs { kube.Online } fails { kube.Error } {
+    let reply = c.ask(kube.Request { path: path.clone() })?
+    match try std.bytes.to_str(reply.body.view_of()) {
+        .Ok(t) => t.clone()
+        .Err(_) => fail kube.said("UTF-8 Error: ${logs.utf8_fault(reply.body.view_of())}")
+    }
+}
+
+/// When an event last happened (seconds since the epoch).
+priv fn event_time(j: base.Json, e: u32) -> i64 {
+    let paths: Vec<Vec<str>> = [["series", "lastObservedTime"], ["lastTimestamp"], ["eventTime"], ["metadata", "creationTimestamp"]]
+    for path in paths {
+        let t = j.text(e, path)
+        if !t.is_empty() { return base.created_secs(t) }
+    }
+    0
+}
+
+/// Under an empty events list: an empty list does not mean nothing happened.
+const EVENTS_EXPIRE: str = "Events are kept for about 1 hour by default (the API server's --event-ttl), so older problems are not here: see the problems tool, or describe (last state, conditions)."
+
+/// Most characters of an event's type or reason.
+priv const MAX_EVENT_FIELD: u64 = 60
+
+/// An event's time and its cells, all cluster text on one line without control, bidi or zero-width
+/// characters.
+struct EventRow { at: i64, ns: str, cells: Vec<str> }
+
+fn event_row(j: base.Json, e: u32) -> EventRow needs { std.sys.Clock } {
+    let at = event_time(j, e)
+    let object = "${std.text.lower(j.text(e, ["involvedObject", "kind"]))}/${j.text(e, ["involvedObject", "name"])}"
+    let count = j.int(e, ["series", "count"]) ?? j.int(e, ["count"]) ?? 1
+    EventRow { at, ns: j.text(e, ["metadata", "namespace"]), cells: [
+        base.age_of_secs(at), base.one_line(j.text(e, ["type"]), MAX_EVENT_FIELD), base.one_line(j.text(e, ["reason"]), MAX_EVENT_FIELD)
+        base.one_line(object, MAX_EVENT_MESSAGE), "$count", base.one_line(j.text(e, ["message"]), MAX_EVENT_MESSAGE)
+    ] }
+}
+
+/// Events as a table, newest first, at most `limit`.
+fn events_table(rows: Vec<EventRow>, limit: u64, with_namespace: bool) -> str {
+    if rows.is_empty() { return "No events found.\n$EVENTS_EXPIRE\n" }
+    let sorted = rows.clone()
+    sorted.sort_by({ (a: EventRow, b: EventRow) -> std.Ordering => b.at.cmp(a.at) })
+    let table: Vec<Vec<str>> = [["LAST SEEN", "TYPE", "REASON", "OBJECT", "COUNT", "MESSAGE"]]
+    if with_namespace { insert_at(mut table[0], 0, "NAMESPACE") }
+    for i in 0..std.num.min(limit, sorted.len()) {
+        let cells = sorted[i].cells.clone()
+        if with_namespace { insert_at(mut cells, 0, sorted[i].ns) }
+        table.push(cells)
+    }
+    let out = res.align_columns(table)
+    if sorted.len() > limit { out.push("[showing the newest $limit of ${sorted.len()} events]\n") }
+    out
+}
+
+/// The events of a namespace (or all of them), or of one object.
+fn tool_events(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let fields: Vec<str> = []
+    let ns = a.text("namespace")
+    if a.opt("kind").is_some() != a.opt("name").is_some() { fail kube.said("give both kind and name to see the events of one object") }
+    if a.opt("kind") is .Some(kind) {
+        let r = res.resolve_kind_named(mut c, kind)?.resource
+        fields.push("involvedObject.kind=${r.kind}")
+        fields.push("involvedObject.name=${a.text("name")}")
+        if r.namespaced && ns.is_empty() { ns = c.target.ns.clone() }
+    }
+    if a.flag("warnings_only") { fields.push("type=Warning") }
+    let path = if ns.is_empty() { "/api/v1/events" } else { "/api/v1/namespaces/${kube.quote(ns)}/events" }
+    // The newest come from sorting, so more than `limit` are read, but never a whole cluster's.
+    let rows: Vec<EventRow> = []
+    let more = list_some(mut c, path, selected("", base.join(fields, ",")), MAX_EVENTS_READ, { j, n => rows.push(event_row(j, n)) })?
+    let out = events_table(rows, clamp(a.int("limit"), DEFAULT_EVENTS, MAX_EVENTS).to_u64(), ns.is_empty())
+    if more { out.push("[more than $MAX_EVENTS_READ events match: these are the newest of the first $MAX_EVENTS_READ the API server listed. Narrow them with namespace, kind and name, or warnings_only.]\n") }
+    out
+}
+
+priv const NO_METRICS: str = "Metrics API not available on this cluster (is metrics-server installed?)"
+
+/// CPU and memory usage of pods or nodes, the heaviest first.
+fn tool_top(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let sort_by = a.opt("sort_by") ?? "cpu"
+    if sort_by != "cpu" && sort_by != "memory" { fail kube.said("sort_by is cpu or memory, not $sort_by") }
+    let by_memory = sort_by == "memory"
+    let limit = clamp(a.int("limit"), DEFAULT_LIST, MAX_LIST).to_u64()
+    let total: u64 = 0
+    let text = match a.opt("resource") ?? "pods" {
+        "pods" | "pod" => {
+            let ns = a.text("namespace")
+            let usages = insight.get_pod_metrics(mut c, if ns.is_empty() { .None } else { .Some(ns) })? ?? fail kube.said(NO_METRICS)
+            usages.sort_by({ (x: insight.PodUsage, y: insight.PodUsage) -> std.Ordering => if by_memory { y.memory_bytes.cmp(x.memory_bytes) } else { y.cpu_millicores.cmp(x.cpu_millicores) } })
+            total = usages.len()
+            usages.truncate(limit)
+            let table: Vec<Vec<str>> = [["NAME", "NAMESPACE", "CPU", "MEMORY"]]
+            for u in usages { table.push([u.name.clone(), u.ns.clone(), base.format_cpu(u.cpu_millicores), base.format_memory(u.memory_bytes)]) }
+            res.align_columns(table)
+        }
+        "nodes" | "node" => {
+            let usages = insight.get_node_metrics(mut c)? ?? fail kube.said(NO_METRICS)
+            usages.sort_by({ (x: insight.NodeUsage, y: insight.NodeUsage) -> std.Ordering => if by_memory { y.memory_bytes.cmp(x.memory_bytes) } else { y.cpu_millicores.cmp(x.cpu_millicores) } })
+            total = usages.len()
+            usages.truncate(limit)
+            insight.top_nodes_table(usages)
+        }
+        other => fail kube.said("resource is pods or nodes, not $other")
+    }
+    if total == 0 { return "No metrics yet.\n" }
+    if total > limit { text.push("[showing the top $limit of $total]\n") }
+    text
+}

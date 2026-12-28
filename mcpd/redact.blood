@@ -1,0 +1,58 @@
+/// What the MCP server never hands to a model: Secret values (it shows their keys only) and the
+/// `last-applied-configuration` annotation, which repeats the whole object as `kubectl apply` saw it,
+/// and on a Secret any other annotation that copies it. There is no `reveal` here: the server cannot
+/// ask the person at the keyboard.
+namespace mcpd
+
+/// What a redacted value is replaced with.
+const REDACTED: str = "<redacted>"
+const LAST_APPLIED: str = "kubectl.kubernetes.io/last-applied-configuration"
+
+/// The object as JSON for a model: without `managedFields`, with `apiVersion` and `kind`, redacted.
+fn safe_value(r: res.ResourceRef, j: base.Json) -> std.json.Value {
+    let v = base.Json.of(res.object_value(r, j, j.root(), false))
+    redacted(v, v.root())
+}
+
+/// `n` without Secret values (by `kind`, so also for a Secret inside a `List`) and without the
+/// last-applied annotation of any object.
+fn redacted(j: base.Json, n: u32) -> std.json.Value {
+    if j.kind(n) != .Object { return j.value(n) }
+    let secret = j.is(j.get(n, "kind"), "Secret")
+    let hidden = if secret { res.secret_copy_keys(j, n) } else { [] }
+    hidden.push(LAST_APPLIED.clone())
+    let o = std.json.object()
+    for x in j.items(n) {
+        let k = j.key(x)
+        o.push(k, if k == "items" && j.kind(x) == .List { .List { items: redacted_items(j, x) } }
+            else if k == "metadata" && j.kind(x) == .Object { redacted_metadata(j, x, hidden) }
+            else if secret && (k == "data" || k == "stringData") && j.kind(x) == .Object { redacted_fields(j, x, { _ => true }) }
+            else { j.value(x) })
+    }
+    o.finish()
+}
+
+priv fn redacted_items(j: base.Json, list: u32) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new()
+    for x in j.items(list) { out.push(redacted(j, x)) }
+    out
+}
+
+priv fn redacted_metadata(j: base.Json, meta: u32, hidden: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for x in j.items(meta) {
+        o.push(j.key(x), if j.key(x) == "annotations" && j.kind(x) == .Object { redacted_fields(j, x, { k => hidden.contains(k) }) } else { j.value(x) })
+    }
+    o.finish()
+}
+
+priv fn redacted_fields(j: base.Json, n: u32, hide: str -> bool) -> std.json.Value {
+    let o = std.json.object()
+    for x in j.items(n) { o.push(j.key(x), if hide(j.key(x)) { .Str { value: REDACTED } } else { j.value(x) }) }
+    o.finish()
+}
+
+/// Annotations of a describe with the last-applied one redacted.
+fn redact_annotations(mut p: res.Pairs) {
+    for i in 0..p.items.len() { if p.items[i].0 == LAST_APPLIED { p.items[i].1 = REDACTED } }
+}

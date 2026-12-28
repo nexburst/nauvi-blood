@@ -1,0 +1,150 @@
+/// Applications: workloads grouped by the recommended labels and by Helm release, with a status rolled
+/// up from their workloads.
+///
+/// What makes an application, first match wins: a Helm release (its annotations, or `managed-by: Helm`
+/// with an `instance` label), the `app.kubernetes.io/instance` label, the `app.kubernetes.io/name`
+/// label. Objects without any of these are in none. A Job created by a CronJob is the CronJob's.
+/// Applications are per namespace.
+namespace insight
+
+/// (group, kind) of the workloads grouped into applications.
+pub const APP_KINDS: [(str, str); 5] = [("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "DaemonSet"), ("batch", "CronJob"), ("batch", "Job")]
+
+/// Where the grouping comes from, the strongest first.
+@derive(Eq, Copy, std.Json)
+pub enum AppSource { Helm, Instance, Name }
+
+/// The rolled-up status, the worst first. `Suspended`: every workload is.
+@derive(Eq, Copy, std.Json)
+pub enum AppHealth { Degraded, Progressing, Healthy, Suspended }
+
+@derive(Eq, std.Json)
+pub struct AppWorkload {
+    group: str
+    kind: str
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    status: res.WorkloadStatus
+    /// Why it is not fine ("0 of 2 ready"), or `""`.
+    problem: str
+}
+
+/// A workload object: its application and what that shows of it.
+@derive(Eq)
+struct AppObject { ns: str, name: str, source: AppSource, workload: AppWorkload, app_name: str, version: str, managed_by: str, created: i64 }
+
+@derive(Eq, std.Json)
+pub struct Application {
+    /// `namespace/name`, unique in a list.
+    key: str
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    source: AppSource
+    /// The distinct `name`, `version` and `managed-by` labels of its workloads, sorted.
+    components: Vec<str> = []
+    versions: Vec<str> = []
+    managed_by: Vec<str> = []
+    health: AppHealth = .Healthy
+    /// The first problem ("Deployment web: 0 of 2 ready"), or `""`.
+    reason: str = ""
+    /// Problems first, then by kind and name.
+    workloads: Vec<AppWorkload> = []
+    /// Of the oldest workload (Unix seconds).
+    created: i64
+}
+
+@derive(Eq, std.Json)
+pub struct ApplicationsList {
+    /// Sorted by namespace and name.
+    applications: Vec<Application>
+    /// What is missing or narrowed, and why.
+    notes: Vec<str>
+}
+
+/// A label or an annotation (`what`), trimmed.
+priv fn meta(j: base.Json, n: u32, what: str, key: str) -> str { j.text(n, ["metadata", what.clone(), key.clone()]).trim().clone() }
+
+/// (namespace, name, source) of an object's application.
+fn app_id(j: base.Json, n: u32, ns: str) -> Option<(str, str, AppSource)> {
+    let release = meta(j, n, "annotations", "meta.helm.sh/release-name")
+    if !release.is_empty() {
+        let at = meta(j, n, "annotations", "meta.helm.sh/release-namespace")
+        return .Some((if at.is_empty() { ns.clone() } else { at }, release, .Helm))
+    }
+    let instance = meta(j, n, "labels", "app.kubernetes.io/instance")
+    if !instance.is_empty() { return .Some((ns.clone(), instance, if std.text.lower(meta(j, n, "labels", "app.kubernetes.io/managed-by")) == "helm" { .Helm } else { .Instance })) }
+    let name = meta(j, n, "labels", "app.kubernetes.io/name")
+    if name.is_empty() { .None } else { .Some((ns.clone(), name, .Name)) }
+}
+
+/// A workload object as part of its application; `None` when it is in none.
+fn app_object(group: str, kind: str, j: base.Json, n: u32) -> Option<AppObject> {
+    if kind == "Job" && controlled_by(j, n, "CronJob") { return .None }
+    let at = j.text(n, ["metadata", "namespace"])
+    let (ns, name, source) = app_id(j, n, at) ?? return .None
+    let status = res.classify(group, kind, j, n) ?? return .None
+    let problem = res.row_problem(plain_ref(group, kind, true), j, n, 0, 0)
+    if problem.is_empty() && status == .Suspended { problem = "Suspended" }
+    .Some(AppObject {
+        ns, name, source, workload: AppWorkload { group: group.clone(), kind: kind.clone(), ns: at, name: j.text(n, ["metadata", "name"]), status, problem }
+        app_name: meta(j, n, "labels", "app.kubernetes.io/name"), version: meta(j, n, "labels", "app.kubernetes.io/version"), managed_by: meta(j, n, "labels", "app.kubernetes.io/managed-by"), created: base.created_secs(j.text(n, ["metadata", "creationTimestamp"]))
+    })
+}
+
+priv fn health_of(w: AppWorkload) -> AppHealth {
+    match w.status { .Failed | .Error => .Degraded, .Pending => .Progressing, .Suspended => .Suspended, _ => .Healthy }
+}
+
+/// The worst workload's health; suspended ones count only when all are.
+fn roll_up(workloads: Vec<AppWorkload>) -> AppHealth {
+    let out: AppHealth = if workloads.is_empty() { .Healthy } else { .Suspended }
+    for w in workloads { if health_rank(health_of(w)) < health_rank(out) { out = health_of(w) } }
+    out
+}
+
+priv fn health_rank(h: AppHealth) -> u64 { match h { .Degraded => 0, .Progressing => 1, .Healthy => 2, .Suspended => 3 } }
+priv fn source_rank(s: AppSource) -> u64 { match s { .Helm => 0, .Instance => 1, .Name => 2 } }
+
+priv fn app_kind_rank(w: AppWorkload) -> u64 {
+    for i in 0..APP_KINDS.len() { if APP_KINDS[i].1 == w.kind { return i } }
+    APP_KINDS.len()
+}
+
+/// Puts `s` in its place unless it is empty or there already.
+priv fn add_distinct(mut out: Vec<str>, s: str) {
+    if s.is_empty() || out.contains(s) { return }
+    out.push(s.clone())
+    out.sort()
+}
+
+/// The applications of the objects, sorted by namespace and name. One found both as a Helm release and
+/// by its labels is one application.
+fn group_applications(objects: Vec<AppObject>) -> Vec<Application> {
+    let by: std.BTreeMap<(str, str), Application> = std.BTreeMap.new()
+    for o in objects {
+        let at = (o.ns.clone(), o.name.clone())
+        let a = by.remove(at) ?? Application { key: "${o.ns}/${o.name}", ns: o.ns.clone(), name: o.name.clone(), source: o.source, created: o.created }
+        if source_rank(o.source) < source_rank(a.source) { a.source = o.source }
+        a.created = std.num.min(a.created, o.created)
+        add_distinct(mut a.components, o.app_name)
+        add_distinct(mut a.versions, o.version)
+        add_distinct(mut a.managed_by, o.managed_by)
+        a.workloads.push(o.workload.clone())
+        by.insert(at, a)
+    }
+    let out: Vec<Application> = []
+    for (_, a) in by.entries_cloned() {
+        let app = a.clone()
+        app.workloads.sort_by_key({ w => (health_rank(health_of(w)), app_kind_rank(w), w.ns.clone(), w.name.clone()) })
+        app.health = roll_up(app.workloads)
+        for w in app.workloads {
+            if w.problem.is_empty() || health_of(w) != app.health { continue }
+            app.reason = "${w.kind} ${w.name}: ${w.problem}"
+            break
+        }
+        out.push(app)
+    }
+    out
+}

@@ -14,7 +14,7 @@ fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { ReadFault } {
 /// The regular file `file` is, or links to.
 fn edit_real_file(file: str) -> str needs { std.sys.Fs } fails { kube.Error } {
     let real = real_path(file) ?? fail kube.said("cannot find $file: No such file or directory (os error 2)")
-    let stat = try { std.sys.Fs.stat(real)? } catch { e => fail kube.said("cannot read $file: ${kube.io_text(e)}") }
+    let stat = try { follow_stat(real)? } catch { e => fail kube.said("cannot read $file: ${kube.io_text(e)}") }
     if stat.kind != .File { fail kube.said("$file is not a regular file") }
     real
 }

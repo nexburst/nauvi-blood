@@ -1,0 +1,97 @@
+/// The file a `nauvi show` hand-over carries its token in (#548).
+///
+/// Arguments are in the process list for every local user, so the token is not one: `nauvi show`
+/// writes it to a file only its user can read (a new folder, 0700, in the temp folder; the file 0600)
+/// and passes the file's path. The app opens that path once, only as a regular file and never
+/// through a link, reads at most [[MAX_TOKEN_LEN]] bytes, and only for a live token writes its answer
+/// on that same open file: swapping the path meanwhile cannot send the answer anywhere else.
+namespace contexts
+
+/// The longest token the app reads (its tokens are 64 hex characters).
+pub const MAX_TOKEN_LEN: u64 = 128
+
+/// What the app answered.
+@derive(Eq)
+pub enum ShowReply {
+    /// The view was opened.
+    Opened
+    /// Nothing was opened, for this reason.
+    Dropped { why: str }
+}
+
+fn ShowReply.to_text(r: ShowReply) -> str { match r { .Opened => "opened\n", .Dropped { why } => "dropped\n${why.replace("\n", " ")}\n" } }
+
+/// `None` while the file still holds the token (no answer yet).
+fn read_reply(text: str) -> Option<ShowReply> {
+    let lines = std.text.lines(text)
+    match lines.get(0) ?? "" {
+        "opened" => .Some(.Opened)
+        "dropped" => .Some(.Dropped { why: lines.get(1) ?? "" })
+        _ => .None
+    }
+}
+
+/// The token file of one `nauvi show`, in a folder of its own: end it with [[RequestFile.remove]].
+pub linear struct RequestFile { dir: str, path: str }
+
+/// A new private folder in the temp folder, with the token in it.
+pub fn create_request(token: str) -> RequestFile needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let attempt: u64 = 0
+    loop {
+        let dir = under(base, "nauvi-show-${std.sys.Process.pid()}-${std.text.fmt_hex_u64(std.sys.Clock.now() % 1_000_000_000, 1)}-$attempt")
+        match try std.sys.Fs.create_dir_mode(dir, 0o700) {
+            .Ok(_) => {
+                let path = under(dir, "request")
+                if (try write_new_file(path, std.bytes.of_str(token).view_of(), 0o600)) is .Err(e) {
+                    let _ = try std.sys.Fs.remove_tree(dir)
+                    fail e.clone()
+                }
+                return RequestFile { dir, path }
+            }
+            .Err(e) => if e.kind != .Exists || attempt == 15 { fail e.clone() }
+        }
+        attempt = attempt + 1
+    }
+}
+
+/// The app's answer, once it wrote one.
+pub fn RequestFile.reply(r: RequestFile) -> Option<ShowReply> needs { std.sys.Fs } { match try read_text_file(r.path) { .Ok(t) => read_reply(t), .Err(_) => .None } }
+
+pub fn RequestFile.remove(move r: RequestFile) needs { std.sys.Fs } {
+    let RequestFile { dir, path: _ } = move r
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+/// A request file the app opened, with the token it held.
+pub linear struct TokenFile { fd: std.os.Fd, token: str }
+
+/// Opens the regular file at `path` (never a link, FIFO or device) and reads its token.
+pub fn open_token_file(path: str) -> Option<TokenFile> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) ?? return .None
+    match try std.sys.Fs.read_regular_bounded_fd(fd, MAX_TOKEN_LEN) {
+        .Ok(bytes) => if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) { return .Some(TokenFile { fd: move fd, token: text.trim() }) }
+        .Err(_) => ()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+/// Writes the app's answer over the token, in the file opened, and closes it.
+pub fn TokenFile.answer(move t: TokenFile, reply: ShowReply) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let TokenFile { fd, token: _ } = move t
+    let wrote = try {
+        std.sys.Fs.truncate(fd, 0)?
+        let bytes = std.bytes.of_str(reply.to_text())
+        let at: u64 = 0
+        while at < bytes.len() { at = at + std.sys.Fs.write_at(fd, at, bytes.view_of()[at..])? }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail e.clone() }
+}
+
+/// Leaves the file as it is (its token is not a live one).
+pub fn TokenFile.close(move t: TokenFile) needs { std.sys.Fs } {
+    let TokenFile { fd, token: _ } = move t
+    std.sys.Fs.close_quiet(move fd)
+}
