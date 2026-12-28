@@ -5,7 +5,7 @@
 ///     wait 250                  wait that many ms
 ///     window 1                  the steps after it are for the second window
 ///     size 1280 800
-///     move X Y | click X Y | right X Y | double X Y | drag X Y X2 Y2 | wheel X Y DY
+///     move X Y | click X Y | right X Y | double X Y | drag X Y X2 Y2 | wheel X Y DY [DX]
 ///     tap root/sheet/head       click the middle of a node, by its path of keys
 ///     key cmd+k                 cmd, shift, opt, ctrl; a letter or enter, escape, tab, up, down, left, right, ...
 ///     text hello
@@ -63,7 +63,7 @@ fn Player.turn(mut p: Player, mut r: ui.app.Runner<u64, Root>, busy: bool) -> Op
         }
         "wheel" => {
             post(host, ui.engine.EV_MOVE, 0, num(w, 1), num(w, 2))
-            post(host, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0.0, num(w, 3))
+            post(host, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, num(w, 4), num(w, 3))
         }
         "tap" => {
             let keys = words(w[1], "/")
