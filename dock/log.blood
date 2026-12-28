@@ -149,6 +149,8 @@ pub struct Log {
     pulls: u64 = 0
     /// Go one match on or back once the search is done.
     going: Option<bool> = .None
+    /// Save once the search is done.
+    saving: bool = false
     // Its menus.
     options: bool = false
     pick: Option<Pick> = .None
@@ -293,6 +295,7 @@ fn Log.clear(mut l: Log) {
     l.drag = .None
     l.gen += 1
     l.busy = false
+    l.saving = false
     l.redo = false
     l.y = 0.0
     l.x = 0.0
@@ -481,10 +484,11 @@ pub fn on_log(mut l: Log, move m: LogMsg, c: front.Ctx, mut out: front.Out<LogMs
         .Found { gen, from, fresh, hits, hidden, slow } => {
             if gen != l.gen { return }
             l.busy = false
-            if slow is .No { l.show(from, from + hits.len(), fresh, hits, hidden); l.go(mut out); l.update(mut out) }
+            if slow is .No { l.show(from, from + hits.len(), fresh, hits, hidden); l.go(mut out); if l.saving { l.save(c, mut out) }; l.update(mut out) }
             else {
                 if slow is .Query { l.error = bits.SLOW; l.query = .All } else { l.except_error = "Exclude: ${bits.SLOW}"; l.except = .All }
                 l.going = .None
+                l.saving = false
                 l.rebuild(mut out)
             }
         }
@@ -518,7 +522,11 @@ pub fn on_log(mut l: Log, move m: LogMsg, c: front.Ctx, mut out: front.Out<LogMs
         .WarnOnly => { l.warn_only = !l.warn_only; l.rebuild(mut out) }
         .JumpGo => l.jump_to(c)
         .Clear => l.clear()
-        .Download => l.save(c, mut out)
+        .Download => {
+            // What was typed a moment ago counts.
+            if l.filter.value != l.used.text || l.exclude.value != l.except_used { l.apply(false, mut out) }
+            if l.busy { l.saving = true } else { l.save(c, mut out) }
+        }
         .Options => { l.options = !l.options; l.pick = .None }
         .Open { pick } => { l.pick = if l.pick == .Some(pick) { .None } else { .Some(pick) }; l.lit = l.picked(pick) }
         .Lit { down } => {
@@ -639,10 +647,10 @@ fn Log.jump_to(mut l: Log, c: front.Ctx) {
 
 /// Saves the lines, as the cluster sent them: those that show if something narrows them, else all.
 fn Log.save(mut l: Log, c: front.Ctx, mut out: front.Out<LogMsg, LogJob>) {
+    l.saving = false
     let what = l.workload.clone() ?? l.pod.clone() ?? return
     let named = if l.all() { "all" } else if !l.container.is_empty() { l.container.clone() } else if l.workload.is_some() { "all" } else { "pod" }
     let stamp = iso(c.now_ms).replace(":", "-").replace(".", "-")
-    if l.filter.value != l.used.text || l.exclude.value != l.except_used { l.apply(false, mut out) }
     let narrowed = l.searching() && !l.highlight || !none(l.except) || l.warn_only || !l.pod_filter.is_empty()
     let body = ""
     let n: u64 = 0

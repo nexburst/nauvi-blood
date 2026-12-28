@@ -1,0 +1,191 @@
+/// A terminal from its first size to its end: terminal-*.spec.ts, shell part of dock.spec.ts and local-shell.spec.ts of the original.
+namespace dock
+
+fn a_shell() -> front.Pane { .Shell { pod: a_pod("web-1"), container: "app" } }
+
+fn t_out() -> front.Out<TermMsg, TermJob> { front.Out.new<TermMsg, TermJob>() }
+
+/// One of 80 by 20 that runs.
+fn a_term(pane: front.Pane) -> Term {
+    let t = Term.open("term/1/1", pane, 1)
+    let o = t_out()
+    t.fit(80.5 * 7.224609 + 38.0, 20.0 * 14.0 + 16.0, 12, mut o)
+    assert t.grid.cols == 80 && t.grid.rows == 20 && o.jobs.any({ j => j.stream == "shell" && j.change.is_some() })
+    let _ = on_term(mut t, .Opened { kubectl: .None, token: "" }, front.Ctx {}, mut o)
+    t
+}
+
+fn hear(mut t: Term, s: str) -> front.Out<TermMsg, TermJob> { let o = t_out(); let _ = on_term(mut t, .Data { b: std.bytes.of_str(s) }, front.Ctx {}, mut o); o }
+
+fn send(mut t: Term, move m: TermMsg) -> front.Out<TermMsg, TermJob> { let o = t_out(); let _ = on_term(mut t, move m, front.Ctx {}, mut o); o }
+
+fn event(move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods) -> TermMsg { .In { e: ui.InputEvent { kind: move kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 }, mods, time_ns: 0 } } }
+
+fn press(mut t: Term, key: ui.KeyIn, mods: ui.Mods) -> front.Out<TermMsg, TermJob> { send(mut t, event(.Key { key, repeat: false }, 0.0, 0.0, mods)) }
+
+/// What went to the program.
+fn typed(o: front.Out<TermMsg, TermJob>) -> str {
+    let all: Vec<u8> = []
+    for f in o.feeds { if f.1 is .Bytes { b } { all.append_cloned(b) } }
+    std.text.from_utf8_lossy(all)
+}
+
+fn row(t: Term, i: u64) -> str { t.vt.row_text(i).trim() }
+
+/// The left edge of a column.
+fn col(i: u64) -> f32 { PAD_X + i.to_f32() * 7.224609 + 0.5 }
+
+const NO: ui.Mods = ui.Mods {}
+const CTRL: ui.Mods = ui.Mods { ctrl: true }
+
+test "a character cut between two pieces is drawn whole" {
+    let t = a_term(a_shell())
+    let b = std.bytes.of_str("grüße €5 😀\r\n$$ ")
+    let from: u64 = 0
+    for to in [3u64, 9, 14, b.len()] { let _ = send(mut t, .Data { b: std.slice.to_vec(b[from..to]) }); from = to }
+    assert row(t, 0) == "grüße €5 😀" && row(t, 1) == "$$"
+}
+
+test "what is taken is said once, with all of it" {
+    let t = a_term(a_shell())
+    assert hear(mut t, "hello").later.len() == 1 && hear(mut t, "more").later.is_empty()
+    let o = send(mut t, .Took)
+    assert o.feeds.len() == 1 && o.feeds[0].1 is .Took { n } && n == 9 && t.taken == 0
+}
+
+test "keys, as the program gets them" {
+    let t = a_term(a_shell())
+    let table: [(ui.KeyIn, ui.Mods, str); 9] = [
+        (.Enter, NO, "\r"), (.Backspace, NO, "\x7f"), (.Tab, NO, "\t"), (.Escape, NO, "\x1b"), (.Up, NO, "\x1b[A"), (.Space, NO, " ")
+        (.Char { ch: 'c' }, CTRL, "\x03"), (.Char { ch: 'f' }, CTRL, "\x06"), (.Char { ch: 't' }, CTRL, "\x14")
+    ]
+    for (k, m, want) in table { std.test.assert_eq(want, typed(press(mut t, k, m)), want) }
+    let _ = hear(mut t, "\x1b[?1h")
+    assert typed(press(mut t, .Up, NO)) == "\x1bOA"
+    assert typed(send(mut t, event(.Text { text: "é日" }, 0.0, 0.0, NO))) == "é日"
+    // Text of an input method goes only once it is chosen.
+    assert typed(send(mut t, event(.Composing { text: "に", caret: 3 }, 0.0, 0.0, NO))).is_empty() && t.marked == "に"
+    assert typed(send(mut t, event(.Text { text: "日" }, 0.0, 0.0, NO))) == "日" && t.marked.is_empty()
+}
+
+test "the keys the app keeps, on a Mac and elsewhere" {
+    let (cmd, both) = (ui.Mods { cmd: true }, ui.Mods { ctrl: true, shift: true })
+    let c: ui.KeyIn = .Char { ch: 'c' }
+    let v: ui.KeyIn = .Char { ch: 'v' }
+    assert own_key(c, cmd, true, true) is .Some(.Copy) && own_key(c, cmd, true, false).is_none() && own_key(v, cmd, true, false) is .Some(.Paste)
+    // Ctrl-C and Ctrl-V are the shell's.
+    for mac in [true, false] { assert own_key(c, CTRL, mac, true).is_none() && own_key(v, CTRL, mac, true).is_none() }
+    assert own_key(c, both, false, true) is .Some(.Copy) && own_key(v, both, false, false) is .Some(.Paste) && own_key(v, both, true, false).is_none()
+    assert own_key(.PageUp, ui.Mods { shift: true }, false, false) is .Some(.Up) && own_key(.PageUp, NO, false, false).is_none()
+    assert vt_key(.Char { ch: 't' }, cmd, true).is_none() && vt_key(.Char { ch: 't' }, CTRL, true).is_some()
+}
+
+test "a paste" {
+    let t = a_term(.LocalShell { ns: "demo" })
+    let o = t_out()
+    t.pasted("\necho one\necho two\n", mut o)
+    assert typed(o) == "\recho one\recho two\r"
+    // The end mark in the text would end the paste early.
+    let _ = hear(mut t, "\x1b[?2004h")
+    let o = t_out()
+    t.pasted("a\x1b[201~rm -rf x\n", mut o)
+    let s = typed(o)
+    assert s.starts_with("\x1b[200~") && s.ends_with("\x1b[201~") && !s.contains("a\x1b[201~")
+}
+
+test "what is said when it ends, and which tabs go" {
+    let t = a_term(a_shell())
+    let _ = hear(mut t, "bye\r\n")
+    let o = t_out()
+    assert on_term(mut t, .Over { exited: true }, front.Ctx {}, mut o)
+    assert !on_term(mut t, .Over { exited: false }, front.Ctx {}, mut o) && row(t, 0) == "bye" && row(t, 2) == "[session closed]"
+    // Nothing is sent to a session that is over.
+    assert typed(press(mut t, .Enter, NO)).is_empty()
+    let t = a_term(a_shell())
+    let _ = hear(mut t, "Adding\r\n")
+    let _ = send(mut t, .Failed { text: "denied\x1b[2J\x1b[H\nno" })
+    assert row(t, 0) == "Adding" && row(t, 2) == "Could not open terminal: denied[2J[H" && row(t, 3) == "no"
+}
+
+test "links of a pod lead only to the web, those of an AI program into the app too" {
+    let t = a_term(a_shell())
+    let into = "nauvi://kind/core/v1/Pod/demo/web"
+    for bad in ["javascript:alert(1)", "file:///etc/passwd", "vscode://file/x", into.clone()] { assert send(mut t, .Link { uri: bad.clone() }).wants.is_empty() }
+    assert send(mut t, .Link { uri: "https://example.com/x" }).wants[0] is .Browse { url } && url == "https://example.com/x"
+    let ai = a_term(.AskAi { ns: "demo", cli: "custom", prompt: "", title: "AI: demo" })
+    assert send(mut ai, .Link { uri: into.clone() }).wants[0] is .Browse { url } && url == into
+    assert send(mut ai, .Link { uri: "file:///etc/passwd" }).wants.is_empty()
+}
+
+test "what nauvi show is refused is said in the terminal of its session" {
+    let t = a_term(.AskAi { ns: "demo", cli: "custom", prompt: "", title: "AI: demo" })
+    let _ = send(mut t, .Opened { kubectl: .Some(""), token: "secret-1" })
+    let o = t_out()
+    t.refused("another", "no", mut o)
+    assert row(t, 0).is_empty() && row(t, 1).is_empty()
+    t.refused("secret-1", "nauvi show: not now", mut o)
+    assert row(t, 1) == "nauvi show: not now"
+    let _ = send(mut t, .Over { exited: true })
+    assert t.token.is_empty()
+}
+
+test "the search counts, steps round, and starts from the selection" {
+    let t = a_term(a_shell())
+    let _ = hear(mut t, "needle one\r\nhay\r\nneedle two\r\nNeedle three\r\n$$ ")
+    t.find_open(mut t_out())
+    t.find.query = ui.TextField { value: "needle" }
+    t.find_first(mut t_out())
+    assert t.find.hits.len() == 3 && t.find.at == .Some(0)
+    let _ = send(mut t, .Step { ahead: false })
+    assert t.find.at == .Some(2) && t.vt.selected_text() == "Needle"
+    let _ = send(mut t, .Step { ahead: true })
+    assert t.find.at == .Some(0)
+    let _ = send(mut t, .Case)
+    assert t.find.hits.len() == 2
+    t.find.query = ui.TextField { value: "nothing-here" }
+    t.find_first(mut t_out())
+    assert t.find.hits.is_empty() && t.find.at.is_none()
+    let o = send(mut t, .Shut)
+    assert !t.find.open && o.focus == .Some(t.id) && typed(o).is_empty()
+    // Opened again it still has its text.
+    t.find_open(mut t_out())
+    assert t.find.query.value == "nothing-here"
+}
+
+test "the pointer selects cells, words and lines" {
+    let t = a_term(a_shell())
+    let _ = hear(mut t, "one two(three) 日本\r\nnext")
+    let at = PAD_Y + 3.0
+    let _ = send(mut t, event(.Down { button: .Left, clicks: 1 }, col(0), at, NO))
+    let _ = send(mut t, event(.Move, col(3), at, NO))
+    assert t.vt.selected_text() == "one"
+    let _ = send(mut t, event(.Up { button: .Left }, col(3), at, NO))
+    let _ = send(mut t, event(.Down { button: .Left, clicks: 2 }, col(9), at, NO))
+    assert t.vt.selected_text() == "three"
+    let _ = send(mut t, event(.Up { button: .Left }, col(9), at, NO))
+    // The second half of a wide sign too.
+    let _ = send(mut t, event(.Down { button: .Left, clicks: 2 }, col(16), at, NO))
+    assert t.vt.selected_text() == "日本"
+    let _ = send(mut t, event(.Up { button: .Left }, col(16), at, NO))
+    let _ = send(mut t, event(.Down { button: .Left, clicks: 3 }, col(9), at, NO))
+    assert t.vt.selected_text().trim() == "one two(three) 日本"
+    // Typing drops it.
+    let _ = press(mut t, .Enter, NO)
+    assert t.vt.selection().is_none()
+}
+
+test "the wheel goes to the program that wants it, else to the output" {
+    let t = a_term(a_shell())
+    for i in 0..60u64 { let _ = hear(mut t, "line $i\r\n") }
+    let up = event(.Wheel { dx: 0.0, dy: -42.0, precise: true }, 20.0, 20.0, NO)
+    assert typed(send(mut t, move up)).is_empty() && t.vt.viewport_offset() == 3
+    // Typing goes back to the end.
+    let _ = press(mut t, .Enter, NO)
+    assert t.vt.viewport_offset() == 0
+    let _ = hear(mut t, "\x1b[?1049h")
+    let o = send(mut t, event(.Wheel { dx: 0.0, dy: 28.0, precise: true }, 20.0, 20.0, NO))
+    assert typed(o) == "\x1b[B\x1b[B"
+    let _ = hear(mut t, "\x1b[?1000h\x1b[?1006h")
+    let o = send(mut t, event(.Wheel { dx: 0.0, dy: 14.0, precise: true }, col(2), PAD_Y + 15.0, NO))
+    assert typed(o) == "\x1b[<65;3;2M"
+}

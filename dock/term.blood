@@ -382,6 +382,17 @@ fn Term.pick(mut t: Term, r0: u64, c0: f32, r1: u64, c1: f32) {
     t.vt.set_selection(vt.Selection { anchor: first, focus: last, kind: .Char })
 }
 
+/// What stands in a cell of the screen; the second half of a wide sign is that sign.
+fn Term.sign(t: Term, row: u64, col: u64) -> str {
+    let c = t.vt.cell(row, col)
+    if c.width() is .WideTail && col > 0 { return t.sign(row, col - 1) }
+    let many = t.vt.grapheme_at(row, col)
+    if !many.is_empty() || c.codepoint() == 0 { return many }
+    let one = ""
+    one.push_scalar(c.codepoint())
+    one
+}
+
 /// The word or the line at a place on screen, as a range of columns over rows.
 fn Term.unit(t: Term, row: u64, col: f32, clicks: u32) -> ((u64, f32), (u64, f32)) {
     if clicks == 1 { return ((row, col), (row, col)) }
@@ -391,7 +402,7 @@ fn Term.unit(t: Term, row: u64, col: f32, clicks: u32) -> ((u64, f32), (u64, f32
         return ((screen.0, 0.0), (screen.1, t.grid.cols.to_f32()))
     }
     let cells: Vec<str> = []
-    for i in 0..t.grid.cols { cells.push(t.vt.grapheme_at(row - t.top(), i)) }
+    for i in 0..t.grid.cols { cells.push(t.sign(row - t.top(), i)) }
     let (a, b) = word_at(cells, col.to_u64())
     ((row, a.to_f32()), (row, b.to_f32()))
 }
