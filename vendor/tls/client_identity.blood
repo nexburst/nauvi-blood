@@ -22,7 +22,11 @@ impl std.Show for ClientIdentity {
 pub fn ClientIdentity.from_pem(chain_pem: [u8], key_pem: [u8]) -> ClientIdentity fails { ServerConfigError } {
     let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
     let leaf: Cert = cfg_cert(chain[0].view_of(), 0)?
-    let key = ServerKey.from_pem(key_pem)?
+    // An RSA key gets every size and congruence check, but not the 80 Miller-Rabin rounds a server's
+    // key gets (34 ms, on every connection): BoringSSL and aws-lc do not test a loaded key's factors
+    // for primality either, a composite one can only hurt its owner, and a signature that does not
+    // verify is never sent.
+    let key = server_key_from_pem(key_pem, false)?
     if !key.matches(leaf.key, chain[0].view_of()) {
         key.wipe()
         fail ServerConfigError.KeyMismatch

@@ -236,7 +236,7 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
 /// RFC 5958 OneAsymmetricKey (v1 or v2) holding id-Ed25519, id-ecPublicKey/P-256/P-384 or an
 /// rsaEncryption PKCS#1 private key. Other algorithms fail; when v2 carries `[1] publicKey`,
 /// it must match the private key.
-priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
+priv fn cfg_pkcs8(der: [u8], primes: bool) -> ServerKey fails { ServerConfigError } {
     let parsed: CfgPkcs8 = cfg_pkcs8_parse(der)?
     let key: ServerKey = match parsed.kind {
         ServerKeyKind.Ed25519 => {
@@ -247,7 +247,7 @@ priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
             defer std.mem.volatile_zero(mut scalar)
             ServerKey.ed25519(scalar)
         }
-        ServerKeyKind.Rsa => cfg_rsa_private(span_bytes(der, parsed.private))?
+        ServerKeyKind.Rsa => cfg_rsa_private(span_bytes(der, parsed.private), primes)?
         ServerKeyKind.P256 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P256))?
         ServerKeyKind.P384 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P384))?
     }
@@ -263,7 +263,7 @@ priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
 }
 
 /// RFC 8017 §A.1.2 RSAPrivateKey (PKCS#1), unencrypted two-prime form.
-priv fn cfg_rsa_private(der: [u8]) -> ServerKey fails { ServerConfigError } {
+priv fn cfg_rsa_private(der: [u8], primes: bool) -> ServerKey fails { ServerConfigError } {
     try {
         let top: DerReader = DerReader.new(der)
         let seq: DerItem = top.expect(der, DER_SEQUENCE)?
@@ -280,9 +280,9 @@ priv fn cfg_rsa_private(der: [u8]) -> ServerKey fails { ServerConfigError } {
         let dQ: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
         let qInv: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
         fields.finish()?
-        ServerKey.rsa(
+        server_key_rsa(
             span_bytes(der, n), span_bytes(der, e), span_bytes(der, d), span_bytes(der, p),
-            span_bytes(der, q), span_bytes(der, dP), span_bytes(der, dQ), span_bytes(der, qInv),
+            span_bytes(der, q), span_bytes(der, dP), span_bytes(der, dQ), span_bytes(der, qInv), primes,
         )?
     } catch {
         BadDer { .. } => fail cfg_bad_pem()
@@ -383,13 +383,16 @@ priv fn cfg_sec1_params(der: [u8], require_parameters: bool, expected: Option<Cu
     }
 }
 
-pub fn ServerKey.from_pem(pem: [u8]) -> ServerKey fails { ServerConfigError } {
+pub fn ServerKey.from_pem(pem: [u8]) -> ServerKey fails { ServerConfigError } { server_key_from_pem(pem, true)? }
+
+/// nauvi patch: `primes` as in `server_key_rsa`.
+priv fn server_key_from_pem(pem: [u8], primes: bool) -> ServerKey fails { ServerConfigError } {
     let parsed = cfg_key_pem(pem)?
     defer std.crypto.Wipe.wipe_in_place(mut parsed.0)
     match parsed.1 {
         CfgKeyFormat.Sec1 => cfg_sec1_params(parsed.0.view_of(), true, Option.None)?
-        CfgKeyFormat.Pkcs8 => cfg_pkcs8(parsed.0.view_of())?
-        CfgKeyFormat.Pkcs1 => cfg_rsa_private(parsed.0.view_of())?
+        CfgKeyFormat.Pkcs8 => cfg_pkcs8(parsed.0.view_of(), primes)?
+        CfgKeyFormat.Pkcs1 => cfg_rsa_private(parsed.0.view_of(), primes)?
     }
 }
 

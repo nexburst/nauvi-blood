@@ -586,9 +586,14 @@ priv fn rsa_push_slot(mut out: std.bytes.Bytes, value: [u8], k: u64) {
 /// Builds an RSA private key from its two-prime CRT components after validating every size and
 /// congruence. The components live concatenated in `secret`, which `wipe` zeroes in one pass.
 pub fn ServerKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> ServerKey fails { ServerConfigError } {
+    server_key_rsa(n, e, d, p, q, dp, dq, q_inv, true)?
+}
+
+/// nauvi patch: [[ServerKey.rsa]], whose primality test (the bulk of its time) runs only with `primes`.
+priv fn server_key_rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8], primes: bool) -> ServerKey fails { ServerConfigError } {
     let mont_cache = std.bytes.Bytes.new()
     defer mont_cache.zeroize()
-    if !rsa_private_validate(n, e, d, p, q, dp, dq, q_inv, mut mont_cache) { fail ServerConfigError.UnsupportedKey }
+    if !rsa_private_validate(n, e, d, p, q, dp, dq, q_inv, mut mont_cache, primes) { fail ServerConfigError.UnsupportedKey }
     let k: u64 = n.len
     let secret = std.bytes.Bytes.with_capacity(rsa_secret_len(k))
     secret.push_byte(((k >> 8) & 0xff).to_u8())
