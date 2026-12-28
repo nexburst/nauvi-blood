@@ -38,6 +38,35 @@ pub fn Desk.fed(d: Desk, id: str) -> Vec<Feed> {
     d.wires.with { mut all => if all.find_index({ w => w.id == id }) is .Some(i) { std.mem.replace<Vec<Feed>>(mut all[i].queue, []) } else { [] } }
 }
 
+/// Takes a name that only one job of the app may have at a time, whatever its window: `false` while another one has it. Give it
+/// back with [[Desk.close_wire]].
+pub fn Desk.claim(d: Desk, id: str) -> bool {
+    d.wires.with { mut all =>
+        let free = !all.any({ w => w.id == id })
+        if free { all.push(Wire { id: id.clone() }) }
+        free
+    }
+}
+
+/// The names taken that start with `prefix`, without it.
+pub fn Desk.claimed(d: Desk, prefix: str) -> Vec<str> {
+    d.wires.with { mut all =>
+        let out: Vec<str> = []
+        for w in all { if w.id.starts_with(prefix) { out.push(w.id[prefix.len()..].clone()) } }
+        out
+    }
+}
+
+test "a name is claimed once until it is given back" { provide { std.sys.Host } {
+    let d = Desk.open("", .None)
+    defer d.close()
+    assert d.claim("forward/a") && !d.claim("forward/a") && d.claim("forward/b")
+    d.open_wire("shell/1", .None)
+    assert d.claimed("forward/") == ["a", "b"]
+    d.close_wire("forward/a")
+    assert d.claimed("forward/") == ["b"] && d.claim("forward/a")
+} }
+
 test "a wire hands on what is sent, in order, to its own job only" { provide { std.sys.Host } {
     let d = Desk.open("", .None)
     defer d.close()
