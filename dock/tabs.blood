@@ -1,0 +1,111 @@
+/// The tabs of the dock: which there are, what they are called and what they are attached to.
+namespace dock
+
+pub const MIN_HEIGHT: f32 = 120.0
+pub const DEFAULT_HEIGHT: f32 = 240.0
+/// Room kept for the header and the tables above the dock.
+pub const KEEP_ABOVE: f32 = 160.0
+/// The share of the window a log tab opens the dock to while the user has not sized it.
+const LOG_SHARE: f32 = 0.45
+/// The container picked in a log: all of them.
+pub const ALL_CONTAINERS: str = "*"
+
+/// What a tab is about: a [[front.Pane]], with what tells several terminals of this computer apart.
+@derive(Eq)
+pub struct Spec {
+    pane: front.Pane
+    /// Counts the terminals of this computer.
+    seq: u64 = 0
+    /// Their context.
+    context: str = ""
+}
+
+/// The same for the same object: opening it again shows its tab.
+pub fn Spec.id(s: Spec) -> str {
+    match s.pane {
+        .PodLogs { pod, .. } => "logs:${pod.ns}/${pod.name}"
+        .WorkloadLogs { target } => "wlogs:${target.kind.kind}:${target.ns}/${target.name}"
+        .Shell { pod, .. } => "shell:${pod.ns}/${pod.name}"
+        .Attach { pod, container } => "attach:${pod.ns}/${pod.name}/$container"
+        .Debug { pod, container, .. } => "debug:${pod.ns}/${pod.name}/$container"
+        .NodeShell { node, .. } => "node:$node"
+        .LocalShell { .. } => "local:${s.seq}"
+        .AskAi { .. } => "ai:${s.seq}"
+    }
+}
+
+/// The namespace of its pod or workload, `""` for nodes and the terminals of this computer.
+pub fn Spec.ns(s: Spec) -> str {
+    match s.pane {
+        .PodLogs { pod, .. } => pod.ns.clone()
+        .WorkloadLogs { target } => target.ns.clone()
+        .Shell { pod, .. } => pod.ns.clone()
+        .Attach { pod, .. } => pod.ns.clone()
+        .Debug { pod, .. } => pod.ns.clone()
+        _ => ""
+    }
+}
+
+pub fn Spec.title(s: Spec) -> str {
+    base.single_line(match s.pane {
+        .PodLogs { pod, .. } => "Logs: ${pod.name}"
+        .WorkloadLogs { target } => "Logs: ${target.kind.kind.lower()}/${target.name}"
+        .Shell { pod, .. } => "Shell: ${pod.name}"
+        .Attach { pod, container } => if container.is_empty() { "Attach: ${pod.name}" } else { "Attach: ${pod.name}/$container" }
+        .Debug { pod, .. } => "Debug: ${pod.name}"
+        .NodeShell { node, .. } => "Node: $node"
+        .LocalShell { ns } => if s.context.is_empty() { "Terminal" } else { "Terminal · ${s.context}/$ns" }
+        .AskAi { title, .. } => title.clone()
+    })
+}
+
+pub fn Spec.is_log(s: Spec) -> bool { s.pane is .PodLogs { .. } | .WorkloadLogs { .. } }
+
+/// A terminal of this computer: it works without the cluster.
+pub fn Spec.is_local(s: Spec) -> bool { s.pane is .LocalShell { .. } | .AskAi { .. } }
+
+/// The "since" option in words.
+pub fn since_label(since: u64) -> str {
+    if since == 0 { return "all time" }
+    if since % 3600 == 0 { return "the last ${since / 3600}h" }
+    if since % 60 == 0 { return "the last ${since / 60}m" }
+    "the last ${since}s"
+}
+
+fn in_container(container: str, fallback: str) -> str { if container.is_empty() || container == ALL_CONTAINERS { ", $fallback" } else { ", container $container" } }
+
+fn kubectl_at(context: str, ns: str) -> str { if context.is_empty() { "namespace $ns" } else { "context $context, namespace $ns" } }
+
+/// What a tab is attached to, in a sentence. `container` and `since` are the options picked in a log; for a shell, `container` is the
+/// one it runs in.
+pub fn Spec.about(s: Spec, container: str, since: u64) -> str {
+    base.single_line(match s.pane {
+        .PodLogs { pod, .. } => "Logs of pod ${pod.name} in namespace ${pod.ns}${in_container(container, "all containers")}, from ${since_label(since)}"
+        .WorkloadLogs { target } => "Logs of ${target.kind.kind.lower()} ${target.name} in namespace ${target.ns}, all pods${in_container(container, "all containers")}, from ${since_label(since)}"
+        .Shell { pod, .. } => "Shell into pod ${pod.name}${in_container(container, "default container")}, in namespace ${pod.ns}"
+        .Attach { pod, container: c } => "Attached to pod ${pod.name}${in_container(c, "default container")}, in namespace ${pod.ns}"
+        .Debug { pod, container: c, image } => "Debug container $image in pod ${pod.name}, sharing the processes of $c, in namespace ${pod.ns}"
+        .NodeShell { node, ns } => "Root shell on node $node, through a pod in namespace $ns"
+        .LocalShell { ns } => "Shell on this machine, kubectl pointed at ${kubectl_at(s.context, ns)}. Changing the app's namespace does not change it."
+        .AskAi { ns, .. } => "AI CLI on this machine (then your shell), kubectl pointed at ${kubectl_at(s.context, ns)}"
+    })
+}
+
+/// The namespace of a new local shell: the first selected one, else the context's own, else `default`, as kubectl would.
+pub fn shell_ns(selected: Vec<str>, own: str) -> str { if !selected.is_empty() && !selected[0].is_empty() { selected[0].clone() } else if !own.is_empty() { own.clone() } else { "default" } }
+
+/// The strip names each tab's cluster: they run on several, or on another than the one shown.
+pub fn label_clusters(clusters: Vec<str>, shown: str) -> bool { clusters.any({ c => c != clusters[0] || c != shown }) }
+
+/// The tab to show once the one at `i` of `n` is closed: the same if it was another, else its right neighbour or the left one.
+pub fn after_close(n: u64, active: u64, i: u64) -> u64 {
+    if i < active { return active - 1 }
+    if i == active && active + 1 == n && active > 0 { return active - 1 }
+    active
+}
+
+/// A dragged height, between the least and `most`.
+pub fn clamp_height(h: f32, most: f32) -> f32 { std.f32.round(std.num.max(MIN_HEIGHT, std.num.min(h, std.num.max(MIN_HEIGHT, most)))) }
+
+/// The height a log tab opens a dock nobody sized to: never lower than now.
+pub fn log_height(now: f32, window: f32) -> f32 { clamp_height(std.num.max(now, window * LOG_SHARE), window - KEEP_ABOVE) }
