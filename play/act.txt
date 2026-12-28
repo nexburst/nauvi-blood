@@ -1,0 +1,124 @@
+# The dialogs that change something, on the kind cluster, in the namespace demo of scripts/test-cluster/demo.yaml. Every one is
+# cancelled: it changes nothing in the cluster.
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/act.txt
+size 1280 800
+quiet
+wait 1500
+quiet
+key cmd+k
+text ns demo
+quiet
+key enter
+quiet
+key cmd+k
+text pods
+quiet
+key enter
+wait 1500
+quiet
+# Delete the pod crashed, which nothing owns, then two at once.
+key j
+key cmd+backspace
+wait 700
+quiet
+shot target/play/act-01-delete.png
+key escape
+quiet
+key space
+key j
+key space
+key cmd+backspace
+wait 700
+quiet
+shot target/play/act-02-delete-two.png
+key escape
+key ctrl+\
+quiet
+# Force delete, evict and debug, from the end of the row's menu.
+key shift+f10
+wait 500
+key up
+key enter
+wait 700
+quiet
+shot target/play/act-03-force.png
+key escape
+quiet
+key shift+f10
+wait 500
+key up
+key up
+key up
+key enter
+wait 700
+quiet
+shot target/play/act-04-evict.png
+key escape
+quiet
+key shift+f10
+wait 500
+key down
+key down
+key down
+key enter
+wait 1200
+quiet
+shot target/play/act-05-debug.png
+key escape
+quiet
+# Scale and restart a Deployment.
+key cmd+k
+text deploy
+quiet
+key enter
+wait 1200
+quiet
+key j
+key s
+wait 900
+quiet
+key cmd+a
+text 0
+quiet
+shot target/play/act-06-scale-to-zero.png
+key escape
+quiet
+key shift+r
+wait 700
+quiet
+shot target/play/act-07-restart.png
+key escape
+quiet
+# Drain a node.
+key cmd+k
+text nodes
+quiet
+key enter
+wait 1200
+quiet
+key j
+key shift+f10
+wait 500
+key up
+key up
+key enter
+wait 700
+quiet
+shot target/play/act-08-drain.png
+key escape
+quiet
+# Create: the example of the kind shown, a broken one, tested by the server, and the question before it is thrown away.
+tap root/page/main/sheet/part/sheet/bar/create/in/create
+wait 700
+quiet
+shot target/play/act-09-create.png
+key cmd+a
+text {apiVersion: v1, kind: Nope, metadata: {name: x}}
+quiet
+tap root/part/act/create/place/dialog/foot/check
+wait 1500
+quiet
+shot target/play/act-10-checked.png
+key escape
+quiet
+shot target/play/act-11-discard.png

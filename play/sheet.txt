@@ -1,0 +1,96 @@
+# The resource table on the kind cluster, in the namespace demo of scripts/test-cluster/demo.yaml. It changes nothing in the cluster.
+#   mkdir -p target/play; HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/sheet.txt
+size 1280 800
+quiet
+wait 1500
+quiet
+key cmd+k
+text ns demo
+quiet
+key enter
+quiet
+key cmd+k
+text pods
+quiet
+key enter
+wait 1500
+quiet
+# Rows crashed, logger, multi and two of web: what is wrong first in colour, the containers as squares, CPU and memory.
+shot target/play/sheet-01-pods.png
+# The keys: down, down, select, up, select, and the bar of what is selected.
+key j
+key j
+key space
+key k
+key space
+quiet
+shot target/play/sheet-02-selected.png
+key ctrl+\
+quiet
+# The row's menu from the keyboard.
+key shift+f10
+wait 500
+quiet
+shot target/play/sheet-03-row-menu.png
+key escape
+quiet
+# The filter: words, a label, what none has, and its history.
+key /
+text web
+quiet
+shot target/play/sheet-04-filter.png
+key cmd+a
+text nothing-is-called-this
+quiet
+shot target/play/sheet-05-no-match.png
+key cmd+a
+key backspace
+key escape
+key escape
+quiet
+# Sorted by a key, by age and by name.
+key shift+a
+quiet
+shot target/play/sheet-06-sorted-by-age.png
+key shift+n
+quiet
+# The columns: the chooser, and the draft of an own one.
+tap root/page/main/sheet/part/sheet/bar/columns/in/columns
+quiet
+shot target/play/sheet-07-columns.png
+key escape
+quiet
+# The namespaces.
+tap root/page/main/sheet/part/sheet/bar/spaces/in/pick
+quiet
+shot target/play/sheet-08-namespaces.png
+key escape
+quiet
+# Only what needs attention.
+key z
+wait 300
+quiet
+shot target/play/sheet-09-problems.png
+key z
+quiet
+# Narrow: the toolbar shows icons, columns go.
+size 900 700
+quiet
+shot target/play/sheet-10-narrow.png
+size 1280 800
+quiet
+# A kind of the cluster has no namespaces; one with nothing says so.
+key cmd+k
+text nodes
+quiet
+key enter
+wait 1000
+quiet
+shot target/play/sheet-11-nodes.png
+key cmd+k
+text hpas
+quiet
+key enter
+wait 1000
+quiet
+shot target/play/sheet-12-empty.png
