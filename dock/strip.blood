@@ -75,15 +75,24 @@ fn State.strip(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     // The tab shown is in sight after it was picked; the wheel moves the others.
     let most = std.num.max(all - room, 0.0f32)
     let x = std.num.min(s.slide, most)
+    if s.reveal && !s.tabs.is_empty() {
+        let from: f32 = 0.0
+        for i in 0..s.active { from += widths[i] }
+        x = std.num.min(x, from)
+        x = std.num.min(std.num.max(x, from + widths[s.active] + if s.active + 1 == s.tabs.len() { 23.0 } else { 0.0 } - room), most)
+    }
     v.row("strip", ui.Box { h: .Fixed { pt: STRIP } }) { mut v =>
         v.stack("tabs", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
-            v.row("row", ui.Box { h: .Fill, pad: ui.Insets { left: -x } }) { mut v =>
-                for i in 0..s.tabs.len() { s.tab(i, widths[i], named, c, mut v) }
-                v.row("new", ui.Box { w: .Fixed { pt: 23.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    v.on_click(.New)
-                    v.describe_click_label("New local terminal")
-                    look.tip(mut v, "New local terminal (${front.hint(.NewLocalShell, front.on_mac(), c.settings.k9s_keys)})")
-                    v.text("plus", "+", v.style(ui.Style { hover_color: .Some(t.text), ..look.ink(look.SM, look.REGULAR, t.muted) }))
+            // The row ends at the right edge: one so much wider than the room starts so far to the left.
+            v.row("slid", ui.Box { h: .Fill, justify: if x > 0.0 { .End } else { .Start } }) { mut v =>
+                v.row("row", ui.Box { w: .Fixed { pt: room + x }, h: .Fill }) { mut v =>
+                    for i in 0..s.tabs.len() { s.tab(i, widths[i], named, c, mut v) }
+                    v.row("new", ui.Box { w: .Fixed { pt: 23.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.New)
+                        v.describe_click_label("New local terminal")
+                        look.tip(mut v, "New local terminal (${front.hint(.NewLocalShell, front.on_mac(), c.settings.k9s_keys)})")
+                        v.text("plus", "+", v.style(ui.Style { hover_color: .Some(t.text), ..look.ink(look.SM, look.REGULAR, t.muted) }))
+                    }
                 }
             }
             if most > 0.0 {

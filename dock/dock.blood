@@ -24,6 +24,8 @@ pub struct State {
     dragged: Option<f32> = .None
     /// The tabs are scrolled so far to the right.
     slide: f32 = 0.0
+    /// The tab shown is in sight, until the wheel moves them.
+    reveal: bool = true
     count: u64 = 0
 }
 
@@ -114,6 +116,7 @@ fn State.settle(mut s: State, i: u64, mut o: front.Out<LogMsg, LogJob>) {
 fn State.sight(mut s: State, mut out: front.Out<Msg, Job>) {
     out.want(.DockOpen { on: s.expanded() })
     out.want(.DockFull { on: s.maximized })
+    s.reveal = true
     let on = s.expanded()
     for i in 0..s.tabs.len() {
         if s.tabs[i].log.is_empty() { continue }
@@ -157,7 +160,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
             s.height = clamp_height(was - dy, c.h - KEEP_ABOVE)
             if done && s.height != was { out.want(.Settings { patch: desk.SettingsPatch { dock_height: .Some(s.height.to_u32()) } }) }
         }
-        .Slide { x } => s.slide = std.num.max(x, 0.0f32)
+        .Slide { x } => { s.slide = std.num.max(x, 0.0f32); s.reveal = false }
         .Log { n, m: x } => if s.at(n) is .Some(i) { s.tell_log(i, move x, c, mut out) }
         .Term { n, m: x } => if s.at(n) is .Some(i) { s.tell_term(i, move x, c, mut out) }
     }
