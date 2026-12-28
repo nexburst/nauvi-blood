@@ -6,7 +6,7 @@ fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .F
 /// The height of a line of `size`, as a browser gives it to the fonts here.
 fn line_of(size: f32) -> f32 { (size * 1.21).round() }
 
-fn font(size: f32, face: u8) -> ui.Font { ui.Font { tabular_digits: true, line_height: line_of(size), ..ui.Font.sized(size, face) } }
+fn font(size: f32, face: u8) -> ui.Font { ui.Font { tabular_digits: true, line_height: line_of(size), trim_line_height: false, ..ui.Font.sized(size, face) } }
 
 fn inked(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(color), ..ui.Style.plain() } }
 
@@ -19,6 +19,9 @@ fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Co
 fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(inked(size, face, color))) }
 
 fn muted(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str) { para(mut v, key, s, look.SM, look.REGULAR, t.muted) }
+
+/// [[muted]] in a card, `w` wide: a wrapped text there keeps the font's own pitch, so its lines are set one by one.
+fn lines(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, w: f32) { bits.code_text(mut v, key, s.replace("`", "'"), w, look.SM, t.muted, 15.0, false) }
 
 /// Text that is pressed, underlined under the pointer. `name`: what a screen reader says when the label does not say it.
 fn link(mut v: ui.View<Msg>, key: str, label: str, name: str, tip: str, size: f32, face: u8, color: ui.Color, w: f32, move msg: Msg) {
@@ -110,7 +113,7 @@ fn deck(mut v: ui.View<Msg>, c: front.Ctx, over: str, title: str, calm: bool, wa
         v.row("mark", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: v.style(mark) }) { mut v =>
             look.icon(mut v, "icon", if waiting { .Refresh } else if calm { .Ok } else { .Warning }, 22.0, tone)
         }
-        v.col("words", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.col("words", ui.Box { h: .Hug, gap: 0.5, pad: ui.Insets { bottom: 1.5 } }) { mut v =>
             line(mut v, "over", over, look.SM, look.MEDIUM, t.muted, w - 58.0)
             line(mut v, "title", title, look.XXL, look.SEMIBOLD, t.text, w - 58.0)
             v.describe_heading()

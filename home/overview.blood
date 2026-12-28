@@ -137,9 +137,9 @@ fn capacity(s: State, k: insight.Capacity, c: front.Ctx, mut v: ui.View<Msg>, w:
     let own = s.used.lookup(c.cluster) ?? []
     let (samples, source, note) = bits.cluster_chart(c, s.usage, own, c.now_ms.to_u64())
     if !samples.is_empty() || k.metrics {
-        v.col("usage", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 12.0 } }) { mut v =>
-            muted(mut v, t, "source", source)
-            if !note.is_empty() { muted(mut v, t, "note", note) }
+        v.col("usage", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 12.0, bottom: if samples.len() < 3 { 6.0 } else { 0.0 } } }) { mut v =>
+            lines(mut v, t, "source", source, w)
+            if !note.is_empty() { lines(mut v, t, "note", note, w) }
             // Two points draw no trend.
             if samples.len() < 3 { muted(mut v, t, "collecting", "Collecting usage, first points in about a minute."); return }
             v.row("switch", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
@@ -152,25 +152,26 @@ fn capacity(s: State, k: insight.Capacity, c: front.Ctx, mut v: ui.View<Msg>, w:
     }
     if k.metrics { return }
     gap(mut v, "no-usage-gap", 12.0)
-    muted(mut v, t, "no-usage", "No usage: the metrics API (metrics-server) is not available.")
+    lines(mut v, t, "no-usage", "No usage: the metrics API (metrics-server) is not available.", w)
     gap(mut v, "offer-gap", 12.0)
     let text = "Install it with helm: a dry run first, nothing changes until you confirm."
-    muted(mut v, t, "offer", text)
+    lines(mut v, t, "offer", text, w)
     gap(mut v, "offer-gap2", 6.0)
     v.row("offer-row", ui.Box { h: .Hug }) { mut v =>
         look.button(mut v, t, "install", "Install metrics-server…", "", look.ButtonSpec { h: 24.0, disabled: !s.offer_denied.is_empty() }, .Want { w: .InstallMetrics { addon: "metrics-server" } })
         look.tip(mut v, s.offer_denied)
     }
-    if !s.offer_denied.is_empty() { gap(mut v, "denied-gap", 6.0); muted(mut v, t, "denied", s.offer_denied) }
+    if !s.offer_denied.is_empty() { gap(mut v, "denied-gap", 6.0); lines(mut v, t, "denied", s.offer_denied, w) }
 }
 
-fn bar_top(b: Bar, t: look.Theme, mut v: ui.View<Msg>) {
+fn bar_top(b: Bar, one: bool, t: look.Theme, mut v: ui.View<Msg>) {
     let icon: look.Icon = match b.label { "CPU" => .Cpu, "Memory" => .Memory, _ => .Pod }
     v.row("label", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
         look.icon(mut v, "icon", icon, 15.0, t.muted)
         v.text("t", b.label, v.style(inked(look.BASE, look.SEMIBOLD, t.text)))
     }
-    v.text("text", b.text, v.style(inked(look.BASE, look.REGULAR, t.text)))
+    // Its line stands a little lower than the label's.
+    v.row("value", ui.Box { w: if one { .Fill } else { .Hug }, h: .Hug, justify: .End, pad: ui.Insets { top: if one { 2.5 } else { 0.0 } } }) { mut v => v.text("text", b.text, v.style(inked(look.BASE, look.REGULAR, t.text))) }
 }
 
 fn bar_foot(b: Bar, use: str, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
@@ -184,7 +185,7 @@ fn capacity_bar(b: Bar, hidden: bool, t: look.Theme, mut v: ui.View<Msg>, w: f32
     let label_w = 22.0 + v.measure_text(b.label, ui.Font.sized(look.BASE, look.SEMIBOLD))
     let one = label_w + 16.0 + v.measure_text(b.text, ui.Font.sized(look.BASE, look.REGULAR)) <= w
     v.col("bar-${b.label}", ui.Box { h: .Hug }) { mut v =>
-        if one { v.row("top", ui.Box { h: .Hug, align: .End, justify: .SpaceBetween }) { mut v => bar_top(b, t, mut v) } } else { v.col("top", ui.Box { h: .Hug, gap: 2.0 }) { mut v => bar_top(b, t, mut v) } }
+        if one { v.stack("top", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v => bar_top(b, true, t, mut v) } } else { v.col("top", ui.Box { h: .Hug, gap: 2.0 }) { mut v => bar_top(b, false, t, mut v) } }
         gap(mut v, "g1", 6.0)
         v.stack("bar", ui.Box { h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
             v.describe_range(b.percent.to_f32(), 0.0, 100.0)

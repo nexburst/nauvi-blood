@@ -60,6 +60,12 @@ fn to_pick(all: Vec<contexts.ContextInfo>, s: desk.Settings, shown: str) -> Vec<
     few
 }
 
+/// Where the form that adds a kubeconfig starts to be filled in.
+fn field_id(paste: bool) -> ui.Id {
+    let form = front.root().child("page").child("main").child("sheet").child("view").child("part").child("home").child("welcome").child("column").child("add-card").child("in").child("form").child("add")
+    if paste { form.child("yaml").child("ed").child("ed").child("text") } else { form.child("path-field") }
+}
+
 fn Welcome.tell(mut w: Welcome, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     let here = c.view == front.WELCOME
     if w.on && !here {
@@ -68,6 +74,7 @@ fn Welcome.tell(mut w: Welcome, e: front.Event, c: front.Ctx, mut out: front.Out
         return
     }
     if !here { return }
+    if !w.on && c.contexts.is_empty() { out.focus = .Some(field_id(false)) }
     w.on = true
     code.tell(mut w.form.yaml, e, c)
     if !(e is .Contexts | .View | .Cluster) { return }
@@ -90,7 +97,9 @@ fn Welcome.on(mut w: Welcome, move m: HelloMsg, c: front.Ctx, mut out: front.Out
         }
         .Source { m } => {
             let o = front.Out.new<SourceMsg, SourceJob>()
+            let was = w.form.paste
             w.form.on(move m, c, mut o)
+            if w.form.paste != was { out.focus = .Some(field_id(w.form.paste)) }
             out.adopt("source", move o, { move m => .Hello { m: .Source { m: move m } } }, { move j => .Source { j: move j } })
         }
     }
@@ -111,8 +120,9 @@ fn draw_welcome(h: Welcome, c: front.Ctx, mut v: ui.View<Msg>) {
     let none = c.contexts.is_empty()
     let now = c.info(c.cluster)
     let others = to_pick(c.contexts, c.settings, c.cluster)
-    v.scroll("welcome", ui.Box { h: .Fill, align: .Center }) { mut v =>
-        v.col("column", ui.Box { w: .Fixed { pt: w + 64.0 }, h: .Hug, gap: 16.0, pad: ui.Insets { left: 32.0, right: 32.0, top: 36.0, bottom: 40.0 } }) { mut v =>
+    let side = std.num.max(32.0f32, (c.room.w - w) / 2.0)
+    v.scroll("welcome", ui.Box { h: .Fill }) { mut v =>
+        v.col("column", ui.Box { h: .Hug, gap: 16.0, pad: ui.Insets { left: side, right: side, top: 36.0, bottom: 40.0 } }) { mut v =>
             v.col("intro", ui.Box { h: .Hug }) { mut v => intro(now, others.len() > 0, c, mut v, w) }
             hello_card(mut v, t, "looked", "Where nauvi looked") { mut v => looked_at(c, mut v, w - 34.0) }
             if none { hello_card(mut v, t, "add-card", "Add a kubeconfig") { mut v => add_card(h.form, c, mut v, w - 34.0) } }
@@ -160,7 +170,7 @@ fn intro(now: Option<contexts.ContextInfo>, others: bool, c: front.Ctx, mut v: u
     if !lead.is_empty() { gap(mut v, "g2", 6.0); bits.code_text(mut v, "lead", lead, std.num.min(640.0f32, w), look.MD, t.muted, 21.7, false) }
     if now.is_some() {
         gap(mut v, "g3", 14.0)
-        v.row("go", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "overview", "Open the Overview", "", look.ButtonSpec { kind: if c.status.ok is .Some(true) { .Primary } else { .Plain }, h: 28.0 }, .Want { w: .Go { view: "overview" } }) }
+        v.row("go", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "overview", "Open the Overview", "", look.ButtonSpec { kind: if c.status.ok is .Some(true) { .Primary } else { .Plain }, h: 28.0, wide: c.status.ok is .Some(true) }, .Want { w: .Go { view: "overview" } }) }
     }
 }
 
@@ -248,6 +258,6 @@ fn step(i: u64, s: (str, str, str), t: look.Theme, mut v: ui.View<Msg>, w: f32) 
             }
         }
         gap(mut v, "g", 6.0)
-        v.text_box("how", s.2, .Fill, .Hug, v.style(ui.Style { font: ui.Font { line_height: 17.4, ..ui.Font.sized(look.SM, look.REGULAR) }, color: .Some(t.muted), ..ui.Style.plain() }))
+        bits.code_text(mut v, "how", s.2, w - 34.0, look.SM, t.muted, 17.4, false)
     } }
 }

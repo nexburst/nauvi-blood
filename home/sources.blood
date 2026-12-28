@@ -115,8 +115,9 @@ fn draw_form(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
             radio(mut v, t, "paste", "Paste a kubeconfig", f.paste, .Paste { on: true })
         }
         if f.paste {
-            v.col("yaml", ui.Box { h: .Fixed { pt: 154.0 }, style: v.style(ui.Style { bg: .Some(t.code_bg), border_w: 1.0, border: .Some(t.border), radius: 7.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            v.stack("yaml", ui.Box { h: .Fixed { pt: 154.0 }, style: v.style(ui.Style { bg: .Some(t.code_bg), border_w: 1.0, border: .Some(t.border), radius: 7.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
                 v.scope("ed", { move m => .Yaml { m: move m } }) { mut v => code.draw(f.yaml, c, mut v, "ed", "Kubeconfig YAML", inner - 2.0, 152.0) }
+                if f.yaml.text().is_empty() { v.col("hint", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 6.0) }) { mut v => v.text_box("t", "apiVersion: v1\nkind: Config\nclusters: …", .Fill, .Hug, v.style(ui.Style { opacity: look.faded(t, 0.6), ..inked(look.SM, look.MONO, t.muted) })) } }
             }
             form_field(mut v, t, "name", "Name (optional)", "Name (optional)", f.name, .Fill, { move change => .Name { change } })
             wrapped(mut v, "hint", "Saved in nauvi's config folder, readable only by you. Removing it from the catalog deletes that copy.", look.SM, t.muted)

@@ -50,7 +50,7 @@ fn kind_row(k: insight.KindCounts, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
     let widths: Vec<f32> = []
     for s in k.statuses { widths.push(v.measure_text(s.status.name(), font).ceil() + v.measure_text("${s.count}", mono).ceil() + 28.0) }
     v.stack("row", ui.Box { h: .Hug }) { mut v =>
-        v.row("cells", ui.Box { h: .Hug, min_h: 34.0, align: .Center, gap: 20.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("cells", ui.Box { h: .Hug, min_h: 33.0, align: .Center, gap: 20.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             v.row("head", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, align: .Baseline, justify: .SpaceBetween, pad: ui.Insets { left: 8.0 } }) { mut v =>
                 if kind is .Some(x) { link(mut v, "name", title, "", "Open ${x.label}", look.BASE, look.SEMIBOLD, t.accent, 150.0, .Want { w: .Go { view: x.id.clone() } }) } else { line(mut v, "name", title, look.BASE, look.SEMIBOLD, t.text, 150.0) }
                 v.text("total", "${k.total}", v.style(inked(look.LG, look.MONO_SEMIBOLD, t.text)))
@@ -125,7 +125,7 @@ fn problem_workload(p: insight.ProblemWorkload, c: front.Ctx, mut v: ui.View<Msg
     let room = std.num.max(40.0f32, w - 146.0 - reason_w - acts_w)
     let target = workload_target(c, p.group, p.kind, p.ns, p.name)
     let full = "${p.ns}/${p.name}"
-    v.row("problem-${p.kind}/$full", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+    v.row("problem-${p.kind}/$full", ui.Box { h: .Fixed { pt: 31.5 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
         v.row("kind", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug }) { mut v => line(mut v, "t", p.kind, look.SM, look.REGULAR, t.muted, 96.0) }
         v.row("name", ui.Box { w: .Fixed { pt: room }, h: .Hug, align: .Center }) { mut v =>
             if target is .Some(x) { v.on_click(open_want(x)); look.tip(mut v, "Open ${p.kind} $full") } else { look.tip(mut v, full) }
@@ -138,6 +138,6 @@ fn problem_workload(p: insight.ProblemWorkload, c: front.Ctx, mut v: ui.View<Msg
             v.text("nm", name, v.style(ui.Style { hover_color: over, inherit_hover: true, ..inked(look.BASE, look.SEMIBOLD, t.text) }))
         }
         v.row("reason", ui.Box { w: .Fixed { pt: reason_w }, h: .Hug }) { mut v => look.tip(mut v, p.reason); line(mut v, "t", p.reason, look.BASE, look.SEMIBOLD, tone, reason_w) }
-        v.row("actions", ui.Box { w: .Fixed { pt: acts_w }, h: .Hug, gap: 6.0 }) { mut v => if c.ai_offered() { ask_buttons(mut v, c, workload_ai(c, p), "${p.kind} $full") } }
+        v.row("actions", ui.Box { w: .Fixed { pt: acts_w }, h: .Hug, gap: 6.0, justify: .End }) { mut v => if c.ai_offered() { ask_buttons(mut v, c, workload_ai(c, p), "${p.kind} $full") } }
     }
 }
