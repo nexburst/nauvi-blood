@@ -1,0 +1,288 @@
+/// The catalog, drawn: the clusters in a table, what may be asked about them, and the files they come from.
+namespace fleet
+
+/// Text of a browser's line height, wrapped.
+fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, ink: ui.Color) {
+    v.text_box(key, s, .Fill, .Hug, v.style(ui.Style { font: ui.Font { line_height: (size * 1.21).round(), trim_line_height: false, ..ui.Font.sized(size, face) }, color: .Some(ink), ..ui.Style.plain() }))
+}
+
+/// One line, cut at `w`, with the whole text as its tip.
+fn clip(mut v: ui.View<Msg>, key: str, s: str, w: f32, size: f32, face: u8, ink: ui.Color, h: f32) {
+    let one = base.single_line(s)
+    v.row(key, ui.Box { h: .Fixed { pt: h }, align: .Center }) { mut v => v.text("t", look.cut(mut v, one, w, ui.Font.sized(size, face)), v.style(look.ink(size, face, ink))) }
+    look.tip(mut v, one)
+}
+
+fn room(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
+
+fn badge(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, tip: str) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(5.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+        v.text("t", s.upper(), v.style(ui.Style { font: ui.Font { letter_spacing: 0.4, ..ui.Font.sized(10.0, look.REGULAR) }, color: .Some(t.muted), ..ui.Style.plain() }))
+    }
+    look.tip(mut v, tip)
+}
+
+/// The widths of the columns: pin, name, status, server, source, last used, actions.
+fn columns(w: f32) -> [f32; 7] {
+    let fixed = std.num.max(143.9f32, w * 0.14)
+    let k = (w - fixed) / 0.86
+    [fixed * 0.2286, k * 0.16, k * 0.18, k * 0.2, k * 0.22, k * 0.1, fixed * 0.7714]
+}
+
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = c.room.w - 32.0
+    v.scroll("catalog", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            head(s, c, mut v)
+            room(mut v, "g0", 12.0)
+            if s.adding {
+                v.scope("form", { move m => .Form { m: move m } }) { mut v => home.draw_form(s.form, c, mut v, w, true) }
+                room(mut v, "g1", 12.0)
+            }
+            if s.prompt is .Some(p) {
+                v.scope("prompt", { move m => .Form { m: move m } }) { mut v => home.draw_ask(p.form, c, mut v, w) }
+                room(mut v, "g2", 12.0)
+            }
+            if !s.error.is_empty() {
+                bits.code_text(mut v, "error", base.multi_line(s.error), w, look.BASE, t.error_text, 16.0, false)
+                v.describe_live_polite()
+                room(mut v, "g3", 12.0)
+            }
+            if s.removing is .Some(x) { confirm(x, c, mut v); room(mut v, "g4", 12.0) }
+            let rows = listed(c, s.find.value, s.with_hidden)
+            if c.contexts.is_empty() {
+                para(mut v, "none", "No contexts yet. Add a kubeconfig file or folder, or paste a kubeconfig, to connect to a cluster.", look.BASE, look.REGULAR, t.muted)
+                room(mut v, "g5", 12.0)
+            } else { table(s, c, rows, w, mut v) }
+            if !c.contexts.is_empty() && rows.is_empty() && s.find.value.is_empty() && !s.with_hidden {
+                para(mut v, "hidden", "Every cluster is hidden. Check Show hidden to list them and unhide one.", look.BASE, look.REGULAR, t.muted)
+                room(mut v, "g6", 12.0)
+            }
+            room(mut v, "g7", 24.0)
+            sources(c, w, mut v)
+        }
+    }
+}
+
+fn head(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let hidden = hidden_count(c)
+    v.row("head", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("title", "Clusters", v.style(look.ink(look.LG, look.BOLD, t.text)))
+        v.describe_heading()
+        v.space()
+        v.stack("search", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 29.0 } }) { mut v =>
+            look.input(mut v, t, "find", "Filter by name, server or file", s.find, .Fill, 29.0, { move change => .Find { change: move change } })
+            v.describe_pane_title("Filter clusters")
+            if !s.find.value.is_empty() { look.search_clear(mut v, t, 29.0, .FindNone) }
+        }
+        if hidden > 0 || s.with_hidden {
+            v.row("with-hidden", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, pad: ui.Insets { left: 3.0 } }) { mut v =>
+                look.check(mut v, t, "box", "Show hidden ($hidden)", s.with_hidden, false, .WithHidden)
+                v.row("say", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    v.on_click(.WithHidden)
+                    v.decorative()
+                    v.text("t", "Show hidden ($hidden)", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                }
+            }
+            look.tip(mut v, "Hidden clusters are left out of the tree, the context selector and the palette")
+        }
+        look.button(mut v, t, "check", "Check all", "", look.ButtonSpec { h: 24.0 }, .CheckAll)
+        look.button(mut v, t, "add", "Add kubeconfig…", "", look.ButtonSpec { kind: .Accent, h: 24.0 }, .Add)
+    }
+}
+
+fn set_name(c: front.Ctx, x: contexts.SourceInfo) -> str { named(c, if x.kind is .Kubeconfig { "" } else { x.path }) }
+
+/// The name the user gave a source; `""`: none.
+fn named(c: front.Ctx, path: str) -> str { base.single_line(c.settings.source_names.lookup(path) ?? "") }
+
+fn confirm(x: contexts.SourceInfo, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let name = set_name(c, x)
+    let path = base.single_line(x.path)
+    v.row("confirm", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.xy(11.0, 9.0), ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title("Remove source")
+        para(mut v, "what", "Remove ${if name.is_empty() { path } else { "$name ($path)" }}? Its ${if x.contexts == 1 { "context leaves" } else { "${x.contexts} contexts leave" }} the catalog. ${if x.kind is .Pasted { "The pasted kubeconfig saved by nauvi is deleted." } else { "The file itself is not changed." }}", look.BASE, look.REGULAR, t.text)
+        look.button(mut v, t, "yes", "Remove", "", look.ButtonSpec { kind: .DangerFill, h: 24.0 }, .Remove)
+        look.button(mut v, t, "no", "Cancel", "", look.ButtonSpec { h: 24.0 }, .Keep)
+    }
+}
+
+fn cell(mut v: ui.View<Msg>, key: str, w: f32, body: (mut ui.View<Msg>, f32) -> ()) { v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }) { mut v => body(mut v, w - 20.0) } }
+
+fn table(s: State, c: front.Ctx, rows: Vec<contexts.ContextInfo>, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let cols = columns(w)
+    v.row("titles", ui.Box { h: .Fixed { pt: 30.5 }, align: .Center }) { mut v =>
+        let names = ["", "Name", "Status", "Server · user", "Source", "Last used", ""]
+        for i in 0..7u64 { v.row_ix(i, ui.Box { w: .Fixed { pt: cols[i] }, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => if !names[i].is_empty() { v.text("t", names[i], v.style(look.ink(look.SM, look.MEDIUM, t.muted))) } } }
+    }
+    look.rule(mut v, "under", t.border, true)
+    for i in 0..rows.len() { line(s, c, rows[i], i, cols, mut v) }
+}
+
+fn line(s: State, c: front.Ctx, x: contexts.ContextInfo, i: u64, cols: [f32; 7], mut v: ui.View<Msg>) {
+    let t = c.theme
+    let id = x.name.clone()
+    let own = c.settings.context(id)
+    let here = id == c.cluster
+    let hidden = c.settings.hidden_contexts.contains(id)
+    let name = display_name(id, own.display_name)
+    let whole = base.single_line(id)
+    let bg = if here { t.bg_hover } else { t.bg }
+    v.row("r$i", ui.Box { h: .Hug, align: .Start, style: v.style(ui.Style { bg: if here { .Some(bg) } else { .None }, ..ui.Style.plain() }) }) { mut v =>
+        v.row("about", ui.Box { w: .Hug, h: .Hug, align: .Start, style: v.style(ui.Style { opacity: if hidden { look.faded(t, 0.7) } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+            cell(mut v, "pin", cols[0]) { mut v, _w =>
+                let pinned = c.settings.favourites.contains(id)
+                v.row("star", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 23.0 }, align: .Center }) { mut v =>
+                    v.on_click(.Pin { id: id.clone() })
+                    v.describe_switch(pinned)
+                    v.describe_click_label(if pinned { "Unpin $name" } else { "Pin $name" })
+                    look.tip(mut v, if pinned { "Unpin" } else { "Pin to the top of the context selector and the palette" })
+                    v.text("t", "★", v.style(look.ink(look.LG, look.REGULAR, if pinned { t.amber } else { look.mix(t.muted, 0.4, bg) })))
+                }
+            }
+            cell(mut v, "name", cols[1]) { mut v, _w =>
+                v.row("name", ui.Box { h: .Hug, align: .Start, gap: 6.0 }) { mut v =>
+                    v.col("swatch", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 13.0 }, justify: .End }) { mut v => v.rect("c", ui.Box { h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { bg: bits.css_color(own.color), radius: 3.0, ..ui.Style.plain() }) }) }
+                    para(mut v, "label", name, look.BASE, look.REGULAR, t.text)
+                }
+                if here || hidden || own.mode != .Normal {
+                    v.col("under", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: 16.0, top: 2.0 } }) { mut v =>
+                        if here { badge(mut v, t, "here", "this window", "") }
+                        if hidden { badge(mut v, t, "hidden", "hidden", "Hidden in nauvi only: the kubeconfig is not changed") }
+                        let _ = rail.mode_badge(c, id, mut v)
+                    }
+                }
+                if name != whole { para(mut v, "id", whole, look.XS, look.REGULAR, t.muted) }
+            }
+            cell(mut v, "status", cols[2]) { mut v, w => status(s, c, x, name, w, mut v) }
+            cell(mut v, "server", cols[3]) { mut v, w =>
+                clip(mut v, "server", if x.server.is_empty() { "—" } else { x.server }, w, look.SM, look.MONO, t.text, 14.0)
+                room(mut v, "g", 2.0)
+                clip(mut v, "user", if x.user.is_empty() { "—" } else { x.user }, w, look.XS, look.MONO, t.muted, 13.0)
+            }
+            cell(mut v, "source", cols[4]) { mut v, w =>
+                let one = v.measure_text("0000000000", ui.Font.sized(look.SM, look.MONO)) / 10.0
+                let lines = path_lines(base.single_line(x.file), (w / one).to_u64())
+                v.col("file", ui.Box { h: .Hug }) { mut v => for n in 0..lines.len() { v.row_ix(n, ui.Box { h: .Fixed { pt: 14.0 }, align: .Center }) { mut v => v.text("t", lines[n], v.style(look.ink(look.SM, look.MONO, t.text))) } } }
+                look.tip(mut v, base.single_line(x.file))
+                let words: Vec<str> = []
+                let given = named(c, x.source)
+                if !given.is_empty() { words.push(given) }
+                if !x.source.is_empty() { words.push(source_label(if c.sources.find({ k => k.path == x.source }) is .Some(k) { k.kind } else { .File })) }
+                if !words.is_empty() { para(mut v, "kind", base.join(words, " · "), look.XS, look.MONO, t.muted) }
+            }
+            cell(mut v, "used", cols[5]) { mut v, _w => para(mut v, "t", last_used_text(own.last_used, c.now_ms), look.BASE, look.REGULAR, t.muted) }
+        }
+        v.row("acts", ui.Box { w: .Fixed { pt: cols[6] }, h: .Hug, gap: 4.0, pad: ui.Insets { left: 10.0, top: 8.0, bottom: 8.0 } }) { mut v =>
+            if hidden { look.button(mut v, t, "unhide", "Unhide", "Unhide $name", look.ButtonSpec { h: 27.0 }, .Unhide { id: id.clone() }) } else {
+                look.button(mut v, t, "open", "Open", "Open $name", look.ButtonSpec { h: 27.0, disabled: here }, .Open { id: id.clone() })
+                look.tip(mut v, if here { "Shown in this window" } else { "Show $name in this window (⋯ → New window opens it in its own)" })
+            }
+            more(mut v, t, name, s.menu is .Some(m) && m.from == more_id(i), .More { id: id.clone(), from: more_id(i) })
+        }
+    }
+    look.rule(mut v, "e$i", t.border, true)
+}
+
+fn more_id(i: u64) -> ui.Id { catalog_id().child("r$i").child("acts").child("more") }
+
+fn more(mut v: ui.View<Msg>, t: look.Theme, name: str, open: bool, move msg: Msg) {
+    let st = ui.Style { bg: if open { .Some(t.bg_hover) } else { .None }, hover_bg: .Some(t.bg_hover), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, ..ui.Style.plain() }
+    v.row("more", ui.Box { w: .Fixed { pt: 30.3 }, h: .Fixed { pt: 27.0 }, align: .Center, justify: .Center, style: v.style(st) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label("More actions for $name")
+        look.tip(mut v, "New window, check, settings, hide, remove")
+        v.text("t", "⋯", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+    }
+}
+
+fn status(s: State, c: front.Ctx, x: contexts.ContextInfo, name: str, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let id = x.name.clone()
+    let small = look.ButtonSpec { h: 18.0 }
+    let why = ""
+    match s.checks.lookup(id) {
+        .Some(.None) => para(mut v, "now", "Checking…", look.BASE, look.REGULAR, t.muted)
+        .Some(.Some(k)) => if k.state is .LocalFiles { ask_check(x, name, mut v, t); why = k.message.clone() } else {
+            let good = k.state is .Connected
+            para(mut v, "state", state_label(k.state), look.BASE, look.REGULAR, if good { t.green } else { t.red })
+            look.tip(mut v, base.multi_line(if k.message.is_empty() { k.version } else { k.message }))
+            if !good { two_lines(mut v, t, "why", row_message(k.message, id), k.message, w) }
+            if k.state is .NotAllowed { room(mut v, "g", 2.0); look.button(mut v, t, "check", "Check", "Check $name", small, .Check { id: id.clone() }) }
+        }
+        .None => if checked_when_asked(x) { ask_check(x, name, mut v, t) } else { para(mut v, "never", "Not checked", look.BASE, look.REGULAR, t.muted) }
+    }
+    // What logging in sends is said whole.
+    if !x.local_files.is_empty() {
+        let list = base.single_line(base.join(x.local_files, ", "))
+        para(mut v, "files", "Sends local files: $list", look.XS, look.REGULAR, t.muted)
+        look.tip(mut v, "Logging in sends $list")
+    } else if !why.is_empty() { two_lines(mut v, t, "files", why, why, w) }
+}
+
+/// Checking it runs the login plugin or sends local files: only when asked.
+fn ask_check(x: contexts.ContextInfo, name: str, mut v: ui.View<Msg>, t: look.Theme) {
+    room(mut v, "g", 2.0)
+    look.button(mut v, t, "check", "Check", "Check $name", look.ButtonSpec { h: 18.0 }, .Check { id: x.name.clone() })
+    look.tip(mut v, base.multi_line(if !x.login_command.is_empty() { "Logs in by running ${x.login_command}" } else if x.login_plugin { "Logs in through an auth provider" } else { "Logging in sends ${base.join(x.local_files, ", ")}" }))
+}
+
+/// Two lines at most; the whole text is the tip.
+fn two_lines(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, tip: str, w: f32) {
+    let font = ui.Font.sized(look.XS, look.REGULAR)
+    let (first, rest) = first_line(mut v, base.single_line(s), w, font)
+    v.col(key, ui.Box { h: .Hug }) { mut v =>
+        para(mut v, "a", first, look.XS, look.REGULAR, t.muted)
+        if !rest.is_empty() { para(mut v, "b", look.cut(mut v, rest, w, font), look.XS, look.REGULAR, t.muted) }
+    }
+    look.tip(mut v, base.multi_line(tip))
+}
+
+/// The words that fit on a line `w` wide, and the others.
+fn first_line(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> (str, str) {
+    let at: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && s.byte(i) != ' ' { continue }
+        if v.measure_text(s[0..i], font) > w { break }
+        at = i
+    }
+    if at == 0 { return ("", s.clone()) }
+    (s[0..at].clone(), s[at..].trim().clone())
+}
+
+fn sources(c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    para(mut v, "sources", "Kubeconfig sources", look.BASE, look.BOLD, t.text)
+    v.describe_heading()
+    room(mut v, "s1", 4.0)
+    para(mut v, "sources-note", "nauvi reads these files and never changes them. Files and folders are checked for changes every few seconds.", look.BASE, look.REGULAR, t.muted)
+    room(mut v, "s2", 12.0)
+    for i in 0..c.sources.len() {
+        let x = c.sources[i].clone()
+        let name = set_name(c, x)
+        let path = base.single_line(x.path)
+        v.row("s$i", ui.Box { h: .Hug, min_h: 28.0, align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+            badge(mut v, t, "kind", source_label(x.kind), "")
+            let bold = ui.Font.sized(look.BASE, look.SEMIBOLD)
+            let free = w - 110.0
+            if !name.is_empty() {
+                v.text("name", name, v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
+                free = free - v.measure_text(name, bold) - 8.0
+            }
+            let files = if x.files == 1 { "1 file" } else { "${x.files} files" }
+            let say = if !x.error.is_empty() { base.single_line(x.error) } else { "${if x.contexts == 1 { "1 context" } else { "${x.contexts} contexts" }}${if x.kind is .Folder { " in $files" } else { "" }}" }
+            let plain = ui.Font.sized(look.BASE, look.REGULAR)
+            free = free - std.num.min(v.measure_text(say, plain), w * 0.5) - if x.kind is .Kubeconfig { 0.0 } else { 80.0 }
+            v.row("path", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t", look.cut(mut v, path, free, ui.Font.sized(look.SM, look.MONO)), v.style(look.ink(look.SM, look.MONO, t.text))) }
+            look.tip(mut v, path)
+            v.text("say", look.cut(mut v, say, w * 0.5, plain), v.style(look.ink(look.BASE, look.REGULAR, if x.error.is_empty() { t.muted } else { t.error_text })))
+            look.tip(mut v, base.multi_line(x.error))
+            if !(x.kind is .Kubeconfig) { look.button(mut v, t, "remove", "Remove", "Remove source ${if name.is_empty() { path } else { name }}", look.ButtonSpec { h: 24.0 }, .AskRemove { path: x.path.clone() }) }
+        }
+        look.rule(mut v, "se$i", t.border, true)
+    }
+}

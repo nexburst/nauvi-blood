@@ -1,0 +1,144 @@
+/// The rules of the catalog: which clusters it lists and in what order, what it checks by itself, and the words of a row.
+namespace fleet
+
+/// Colours offered for marking a cluster; `""`: none.
+pub const CLUSTER_COLORS: [str; 8] = ["", "#3b82f6", "#22c55e", "#eab308", "#f97316", "#ef4444", "#a855f7", "#14b8a6"]
+
+/// The modes of a cluster, as its settings offer them.
+fn modes() -> Vec<(shell.ContextMode, str, str)> {
+    [
+        (.Normal, "Normal", "Changes go ahead after the usual confirmations.")
+        (.Protected, "Protected", "Every change (actions, deletes, edits, Helm, terminals) and every new port-forward asks you to type the context name first.")
+        (.ReadOnly, "Read-only", "Every change is refused, terminals included; open terminals are closed. Logs and port-forwards still work.")
+    ]
+}
+
+/// The name set in the catalog, else the context's id, whole.
+pub fn display_name(id: str, own: str) -> str {
+    let set = own.trim()
+    base.single_line(if set.is_empty() { id.clone() } else { set })
+}
+
+/// `favourites` with `id` pinned at the end, or taken off. Pins of contexts that are gone for now stay.
+pub fn toggle_favourite(favourites: Vec<str>, id: str) -> Vec<str> { rail.set_hidden(favourites, id, !favourites.contains(id)) }
+
+pub fn state_label(s: contexts.ContextState) -> str {
+    match s {
+        .Connected => "Connected"
+        .AuthError => "Login failed"
+        .CertificateError => "Certificate problem"
+        .Unreachable => "Unreachable"
+        .Invalid => "Invalid"
+        .NotAllowed => "Not allowed"
+        .LocalFiles => "Not checked"
+    }
+}
+
+/// Checked only when the user asks: logging in runs a plugin, or sends local files from outside its added kubeconfig's folder.
+pub fn checked_when_asked(x: contexts.ContextInfo) -> bool { x.login_plugin || !x.local_files.is_empty() }
+
+/// What opening the catalog checks by itself.
+pub fn checked_on_open(all: Vec<contexts.ContextInfo>) -> Vec<str> { all.filter({ x => !checked_when_asked(x) }).map({ x => x.name.clone() }) }
+
+/// The commands still to allow before one of `ids` can log in; none: before any can.
+pub fn commands_to_ask(list: Vec<desk.ExecCommand>, ids: Vec<str>) -> Vec<desk.ExecCommand> { list.filter({ e => e.answer != .Allowed && (ids.is_empty() || e.contexts.any({ x => ids.contains(x) })) }) }
+
+pub fn source_label(k: contexts.SourceKind) -> str { match k { .Kubeconfig => "Kubeconfig", .File => "Added file", .Folder => "Added folder", .Pasted => "Pasted" } }
+
+pub fn last_used_text(at: u64, now: i64) -> str {
+    if at == 0 { return "never" }
+    let s = std.num.max(0i64, (now - at.to_i64()) / 1000)
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60}m ago" } else if s < 86400 { "${s / 3600}h ago" } else { "${s / 86400}d ago" }
+}
+
+/// Namespaces typed as a list: separated by commas or spaces, no repeats.
+pub fn parse_namespaces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in text.replace(",", " ").replace("\n", " ").replace("\t", " ").split(" ") { if !x.is_empty() && !out.contains(x) { out.push(x.clone()) } }
+    out
+}
+
+/// What is wrong with a namespace typed in the settings; `""`: nothing.
+pub fn namespace_error(ns: str) -> str {
+    if ns.is_empty() { return "" }
+    let good = ns.len() <= 63 && ns.byte(0) != '-' && ns.byte(ns.len() - 1) != '-'
+    for i in 0..ns.len() { let ch = ns.byte(i); if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') { good = false } }
+    if good { "" } else { "$ns is not a valid namespace name (lowercase letters, digits and -)." }
+}
+
+/// The contexts whose id, name, server, user, cluster or file has `query` in it.
+pub fn filter_contexts(all: Vec<contexts.ContextInfo>, query: str, s: desk.Settings) -> Vec<contexts.ContextInfo> {
+    let q = query.trim().lower()
+    if q.is_empty() { return all.clone() }
+    all.filter({ x => "${x.name}\n${display_name(x.name, s.context(x.name).display_name)}\n${x.server}\n${x.user}\n${x.cluster}\n${x.file}".lower().contains(q) })
+}
+
+/// A path cut after each `/` or `\`.
+pub fn path_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            out.push(path[at..i + 1].clone())
+            at = i + 1
+        }
+    }
+    if at < path.len() || out.is_empty() { out.push(path[at..].clone()) }
+    out
+}
+
+fn width(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n = n + 1 }; n }
+
+/// A path in lines of at most `cols` signs: it breaks between folders. A folder too long for a line of its own has lines of its own,
+/// broken after a `-` where it has one.
+pub fn path_lines(path: str, cols: u64) -> Vec<str> {
+    let most = std.num.max(cols, 1u64)
+    let out: Vec<str> = []
+    let line = ""
+    for part in path_parts(path) {
+        if width(line) + width(part) <= most { line = "$line$part"; continue }
+        if !line.is_empty() { out.push(std.mem.replace(mut line, "")) }
+        if width(part) <= most { line = part.clone(); continue }
+        let piece = ""
+        let n: u64 = 0
+        // Up to where the piece may break.
+        let cut: u64 = 0
+        for ch in part.chars() {
+            if n == most {
+                let to = if cut > 0 { cut } else { piece.len() }
+                out.push(piece[0..to].clone())
+                piece = piece[to..].clone()
+                n = width(piece)
+                cut = 0
+            }
+            piece.push_scalar(ch)
+            n = n + 1
+            if ch == '-' { cut = piece.len() }
+        }
+        out.push(piece)
+    }
+    if !line.is_empty() { out.push(line) }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+/// A check's message for its row, which names the context and says "Login failed" already.
+pub fn row_message(message: str, id: str) -> str {
+    let start = "Login to `$id` failed: "
+    if message.starts_with(start) { message[start.len()..].clone() } else { message.clone() }
+}
+
+/// What the footer counts.
+pub fn count_text(all: u64, hidden: u64) -> str {
+    let total = if all == 1 { "1 cluster" } else { "$all clusters" }
+    if hidden == 0 { total } else { "$total, $hidden hidden" }
+}
+
+/// The clusters listed: the pinned ones first, in the order they were pinned.
+fn listed(c: front.Ctx, query: str, with_hidden: bool) -> Vec<contexts.ContextInfo> {
+    let (all, others) = rail.pinned_first(c.contexts.filter({ x => with_hidden || !c.settings.hidden_contexts.contains(x.name) }), c.settings.favourites)
+    for x in others { all.push(x.clone()) }
+    filter_contexts(all, query, c.settings)
+}
+
+fn hidden_count(c: front.Ctx) -> u64 { c.contexts.filter({ x => c.settings.hidden_contexts.contains(x.name) }).len() }

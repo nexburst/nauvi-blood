@@ -1,0 +1,370 @@
+/// The settings of one cluster: its name and colour in nauvi, what may be changed there, namespaces, metrics, image security, the
+/// folder of its terminals, and its proxy. A field is saved when it is left or with Enter, if it is valid.
+namespace fleet
+
+pub struct Page {
+    id: str
+    fields: std.Map<str, ui.TextField> = std.Map.new()
+    /// The proxy as the backend shows it: the user and password are masked, so the field for a new one starts empty.
+    proxy: Option<desk.ProxyInfo> = .None
+    /// The proxy is for a cluster on this machine too.
+    local: bool = false
+    saving: bool = false
+    /// The proxy was changed here: it is used from the next connection.
+    changed: bool = false
+    error: str = ""
+}
+
+pub enum PageMsg {
+    Close
+    Type { key: str, change: ui.FieldChange }
+    Save { key: str }
+    Color { color: str }
+    Pin
+    Mode { mode: shell.ContextMode }
+    HideMetrics
+    Images
+    ImageMode { mode: desk.ImageSecurityMode }
+    Local
+    SaveProxy
+    RemoveCa
+    RemoveProxy
+    Reconnect
+    Proxy { id: str, info: desk.ProxyInfo, saved: bool }
+    ProxyFailed { id: str, error: str }
+}
+
+fn page_id() -> ui.Id { front.root().child("part").child("fleet").child("page").child("place").child("dialog") }
+
+/// Open the settings of a cluster.
+pub fn settings(mut s: State, id: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if id.is_empty() { return }
+    let own = c.settings.context(id)
+    let p = Page { id: id.clone() }
+    for (key, value) in [("name", own.display_name), ("namespace", own.default_namespace), ("known", base.join(own.typed_namespaces, ", ")), ("prometheus", own.prometheus), ("folder", own.shell_cwd), ("proxy", ""), ("ca", "")] {
+        let f = ui.TextField {}
+        f.set(value)
+        p.fields.insert(key.clone(), f)
+    }
+    s.page = .Some(p)
+    s.menu = .None
+    go(mut out, .Proxy { id: id.clone() })
+    out.focus = .Some(page_id().child("all").child("head").child("close"))
+    out.want(.Watch { part: "fleet", ids: [page_id().child("all").child("images").child("line").child("mode")] })
+}
+
+fn Page.text(p: Page, key: str) -> str { if p.fields.lookup(key) is .Some(f) { f.value.trim().clone() } else { "" } }
+
+/// What is wrong with a field; `""`: nothing.
+fn Page.fault(p: Page, key: str) -> str {
+    match key {
+        "namespace" => namespace_error(p.text(key))
+        "known" => { for x in parse_namespaces(p.text(key)) { let e = namespace_error(x); if !e.is_empty() { return e } }; "" }
+        "prometheus" => prefs.prometheus_error(p.text(key))
+        _ => ""
+    }
+}
+
+/// The app's proxy is the one used, not the kubeconfig's.
+fn applies(i: desk.ProxyInfo) -> bool { !i.url.is_empty() && (i.local || !i.server_local) }
+
+/// The proxy typed, or else the saved one, is `https://`: it may have a CA file.
+fn Page.https(p: Page) -> bool {
+    let typed = p.text("proxy")
+    (if !typed.is_empty() { typed } else if p.proxy is .Some(i) { i.url.clone() } else { "" }).lower().starts_with("https://")
+}
+
+fn Page.can_save(p: Page) -> bool { !p.saving && (!p.text("proxy").is_empty() || p.https() && !p.text("ca").is_empty()) }
+
+/// The settings with this field as it is now; `None`: not valid, or nothing changed.
+fn Page.with(p: Page, key: str, c: front.Ctx) -> Option<desk.ContextSettings> {
+    if !p.fault(key).is_empty() { return .None }
+    let own = c.settings.context(p.id)
+    let was = own.clone()
+    let now = p.text(key)
+    match key {
+        "name" => own.display_name = now
+        "namespace" => own.default_namespace = now
+        "known" => own.typed_namespaces = parse_namespaces(now)
+        "prometheus" => own.prometheus = now
+        "folder" => own.shell_cwd = now
+        _ => return .None
+    }
+    if own == was { .None } else { .Some(own) }
+}
+
+fn keep(id: str, move own: desk.ContextSettings, mut out: front.Out<Msg, Job>) { out.want(.Settings { patch: desk.SettingsPatch { contexts: [(id.clone(), move own)], ..desk.SettingsPatch {} } }) }
+
+fn State.on_page(mut s: State, move m: PageMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(p) = std.mem.replace(mut s.page, .None) else { return }
+    let own = c.settings.context(p.id)
+    match move m {
+        .Close => {
+            // What was typed last may not have been left yet.
+            let all = own.clone()
+            for key in ["name", "namespace", "known", "prometheus", "folder"] {
+                if p.with(key, c) is .Some(k) {
+                    match key { "name" => all.display_name = k.display_name.clone(), "namespace" => all.default_namespace = k.default_namespace.clone(), "known" => all.typed_namespaces = k.typed_namespaces.clone(), "prometheus" => all.prometheus = k.prometheus.clone(), _ => all.shell_cwd = k.shell_cwd.clone() }
+                }
+            }
+            if all != own { keep(p.id, all, mut out) }
+            s.menu = .None
+            return
+        }
+        .Type { key, change } => if p.fields.lookup(key) is .Some(f) {
+            let g = f.clone()
+            let _ = g.apply_change(change)
+            p.fields.insert(key, g)
+        }
+        .Save { key } => if p.with(key, c) is .Some(k) { keep(p.id, k, mut out) }
+        .Color { color } => { own.color = color; keep(p.id, own, mut out) }
+        .Pin => on(mut s, .Pin { id: p.id.clone() }, c, mut out)
+        .Mode { mode } => out.want(.Mode { id: p.id.clone(), mode })
+        .HideMetrics => { own.hide_metrics = !own.hide_metrics; keep(p.id, own, mut out) }
+        .Images => {
+            let items: Vec<Choice> = []
+            for (mode, label) in image_modes(c) { items.push(Choice { label: label.clone(), on: own.image_security == mode, act: .Page { m: .ImageMode { mode: mode.clone() } } }) }
+            s.menu = .Some(Menu { lit: items.find_index({ x => x.on }) ?? 0, items, from: page_id().child("all").child("images").child("line").child("mode") })
+        }
+        .ImageMode { mode } => { own.image_security = mode; keep(p.id, own, mut out) }
+        .Local => {
+            p.local = !p.local
+            // At once when a proxy is set, else with its URL.
+            if p.proxy is .Some(i) && !i.url.is_empty() { p.set(.None, .None, mut out) }
+        }
+        .SaveProxy => if p.can_save() {
+            let (url, ca) = (p.text("proxy"), p.text("ca"))
+            p.set(if url.is_empty() { .None } else { .Some(url) }, if p.https() && !ca.is_empty() { .Some(ca) } else { .None }, mut out)
+        }
+        .RemoveCa => p.set(.None, .Some(""), mut out)
+        .RemoveProxy => p.set(.Some(""), .None, mut out)
+        .Reconnect => {
+            s.menu = .None
+            out.want(.Reconnect { id: p.id.clone() })
+            return
+        }
+        .Proxy { id, info, saved } => if id == p.id {
+            p.local = info.local
+            p.proxy = .Some(info)
+            if saved {
+                p.saving = false
+                p.changed = true
+                p.error = ""
+                for key in ["proxy", "ca"] { p.fields.insert(key.clone(), ui.TextField {}) }
+                // The button pressed may be gone: the keyboard stays in the dialog.
+                out.focus = .Some(page_id().child("all").child("network").child("proxy").child("field"))
+            }
+        }
+        .ProxyFailed { id, error } => if id == p.id { p.saving = false; p.error = error }
+    }
+    s.page = .Some(p)
+}
+
+/// `None` keeps what is saved.
+fn Page.set(mut p: Page, url: Option<str>, ca: Option<str>, mut out: front.Out<Msg, Job>) {
+    p.saving = true
+    go(mut out, .SetProxy { id: p.id.clone(), url: url.clone(), local: p.local, ca: ca.clone() })
+}
+
+fn image_modes(c: front.Ctx) -> Vec<(desk.ImageSecurityMode, str)> { [(.Default, "As in Settings (${if c.settings.image_security.enabled { "on" } else { "off" }})"), (.On, "On"), (.Off, "Off")] }
+
+fn page(move m: PageMsg) -> Msg { .Page { m: move m } }
+
+fn draw_page(p: Page, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(560.0f32, c.w - 32.0)
+    let inner = w - 42.0
+    let own = c.settings.context(p.id)
+    v.stack("page", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if t.dark { 0.78 } else { 0.5 })), ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, page(.Close))
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(page(.Close))
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let frame = ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, clip_children: true, ..ui.Style.plain() }
+            v.scroll("dialog", ui.Box { w: .Fixed { pt: w }, h: .Hug, max_h: c.h - 64.0, style: v.style(frame) }) { mut v =>
+                v.describe_dialog()
+                v.describe_pane_title("Cluster settings")
+                v.col("all", ui.Box { h: .Hug, gap: 16.0, pad: ui.Insets.xy(21.0, 17.0) }) { mut v =>
+                    v.row("head", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        let font = ui.Font.sized(look.MD, look.BOLD)
+                        v.text("title", look.cut(mut v, display_name(p.id, p.text("name")), inner - 70.0, font), v.style(look.ink(look.MD, look.BOLD, t.text)))
+                        v.describe_heading()
+                        look.button(mut v, t, "close", "Close", "", look.ButtonSpec { h: 24.0 }, page(.Close))
+                    }
+                    if c.info(p.id) is .Some(x) {
+                        // The gap to the head is 6 there, not 16.
+                        v.col("about", ui.Box { h: .Hug }) { mut v =>
+                            let one = v.measure_text("0000000000", ui.Font.sized(look.XS, look.MONO)) / 10.0
+                            for l in path_lines(base.single_line("Context ${x.context} · ${if x.server.is_empty() { "no server" } else { x.server }} · ${x.file}"), (inner / one).to_u64()) { para(mut v, l, l, look.XS, look.MONO, t.muted) }
+                        }
+                    }
+                    set(mut v, t, "nauvi", "In nauvi") { mut v =>
+                        field(mut v, t, p, "name", "Display name", base.single_line(p.id))
+                        v.row("colour", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("label", "Colour", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+                            v.row("list", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 } }) { mut v => for i in 0..CLUSTER_COLORS.len() { swatch(mut v, t, i, CLUSTER_COLORS[i], own.color == CLUSTER_COLORS[i]) } }
+                        }
+                        choice(mut v, t, "pin", "Pinned (first in the context selector and the palette)", "", c.settings.favourites.contains(p.id), false, page(.Pin))
+                    }
+                    set(mut v, t, "changes", "Changes") { mut v =>
+                        v.col("modes", ui.Box { h: .Hug }) { mut v => for (mode, label, hint) in modes() { mode_choice(mut v, t, label, hint, own.mode == mode, inner - 29.0, page(.Mode { mode })) } }
+                    }
+                    set(mut v, t, "namespaces", "Namespaces") { mut v =>
+                        field(mut v, t, p, "namespace", "Default namespace", "All namespaces if allowed")
+                        field(mut v, t, p, "known", "Accessible namespaces", "team-a, team-b")
+                        hint(mut v, t, "hint", "The default namespace is where the cluster opens when no namespaces are remembered. Accessible namespaces are offered in the namespace control when you may not list namespaces.")
+                    }
+                    set(mut v, t, "metrics", "Metrics") { mut v =>
+                        field(mut v, t, p, "prometheus", "Prometheus Service", "Detect automatically")
+                        choice(mut v, t, "hide", "Hide metrics", "", own.hide_metrics, false, page(.HideMetrics))
+                        hint(mut v, t, "hint", "Hides CPU and memory usage for this cluster (table columns, usage charts, the overview's usage) and stops asking its metrics API.")
+                    }
+                    v.col("images", ui.Box { h: .Hug, gap: 8.0 }) { mut v => images_set(own, c, mut v) }
+                    set(mut v, t, "terminal", "Local terminal") { mut v =>
+                        field(mut v, t, p, "folder", "Working directory", "Home directory")
+                        hint(mut v, t, "hint", "Where new local terminals for this cluster start. ~ is your home directory.")
+                    }
+                    v.col("network", ui.Box { h: .Hug, gap: 8.0 }) { mut v => network(p, c, inner, mut v) }
+                }
+            }
+        }
+    }
+}
+
+fn legend(mut v: ui.View<Msg>, t: look.Theme, title: str) { para(mut v, "legend", title, look.LG, look.SEMIBOLD, t.text); v.describe_heading() }
+
+fn set(mut v: ui.View<Msg>, t: look.Theme, key: str, title: str, body: (mut ui.View<Msg>) -> ()) { v.col(key, ui.Box { h: .Hug, gap: 8.0 }) { mut v => legend(mut v, t, title); body(mut v) } }
+
+fn hint(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str) { para(mut v, key, s, look.SM, look.REGULAR, t.muted) }
+
+/// A label and its field; what is wrong with it is said below.
+fn field(mut v: ui.View<Msg>, t: look.Theme, p: Page, key: str, label: str, hint_text: str) {
+    let (k, left) = (key.clone(), key.clone())
+    let proxy = key == "proxy" || key == "ca"
+    v.row(key, ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("label", label, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        look.input(mut v, t, "field", hint_text, p.fields.lookup(key) ?? ui.TextField {}, .Fixed { pt: 280.0 }, 29.0, { move change => page(.Type { key: k.clone(), change: move change }) })
+        v.describe_pane_title(label)
+        v.on_key(.Enter, ui.Mods {}, if proxy { page(.SaveProxy) } else { page(.Save { key: key.clone() }) })
+        v.on_input({ move e => match e.kind { .Blur => .Send(page(.Save { key: left.clone() })), _ => .Pass } })
+    }
+    let bad = p.fault(key)
+    if !bad.is_empty() { para(mut v, "$key-bad", bad, look.SM, look.REGULAR, t.error_text) }
+}
+
+/// A colour to pick, with a ring around the one it has; `""` is none.
+fn swatch(mut v: ui.View<Msg>, t: look.Theme, i: u64, color: str, on: bool) {
+    v.row_ix(i, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { border_w: 2.0, border: .Some(if on { t.accent } else { ui.Color.clear() }), radius: 7.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(page(.Color { color: color.clone() }))
+        v.describe_radio(on)
+        v.describe_pane_title(if color.is_empty() { "No colour" } else { "Colour $color" })
+        v.stack("c", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { bg: bits.css_color(color), border_w: 1.0, border: .Some(t.border), radius: 4.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            if color.is_empty() {
+                v.canvas_static("none", ui.Size { w: 20.0, h: 20.0 }) { mut g =>
+                    let st = ui.canvas.StrokeStyle { width: 1.0, ink: t.border }
+                    for n in 0..5u64 {
+                        let k = n.to_f32() * 7.07 - 14.14
+                        let (a, b) = (std.num.max(0.0f32, k), std.num.max(0.0f32, -k))
+                        g.line(ui.canvas.Pt.new(a, b), ui.canvas.Pt.new(20.0 - b, 20.0 - a), st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A checkbox with its label, which works it too. `name`: what a screen reader says when the label does not say it.
+fn choice(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, name: str, on: bool, off: bool, msg: Msg) {
+    v.row(key, ui.Box { h: .Hug, min_h: 19.0, align: .Center, gap: 11.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+        look.check(mut v, t, "box", if name.is_empty() { label } else { name }, on, false, msg.clone())
+        v.row("say", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            if !off { v.on_click(msg.clone()) }
+            v.decorative()
+            para(mut v, "t", label, look.BASE, look.REGULAR, t.text)
+        }
+    }
+}
+
+/// A radio button: a bold word, and what it means right after it.
+fn mode_choice(mut v: ui.View<Msg>, t: look.Theme, label: str, about: str, on: bool, w: f32, msg: Msg) {
+    v.row(label, ui.Box { h: .Hug, align: .Start, gap: 11.0, pad: ui.Insets { left: 5.0 } }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_radio(on)
+        v.describe_pane_title("$label $about")
+        v.col("at", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 16.0 }, justify: .End }) { mut v =>
+            v.row("mark", ui.Box { h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { t.accent } else { t.bg_raised }), border_w: 1.0, border: .Some(if on { t.accent } else { t.border_strong }), radius: 6.5, ..ui.Style.plain() }) }) { mut v =>
+                if on { v.rect("in", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(t.on_accent), radius: 2.5, ..ui.Style.plain() }) }) }
+            }
+        }
+        let bold = v.measure_text(label, ui.Font.sized(look.BASE, look.BOLD)).ceil()
+        let (first, rest) = first_line(mut v, about, w - bold - 5.0, ui.Font.sized(look.SM, look.REGULAR))
+        v.col("say", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.row("first", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center, gap: 3.6 }) { mut v =>
+                v.text("label", label, v.style(look.ink(look.BASE, look.BOLD, t.text)))
+                v.text("about", first, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            }
+            if !rest.is_empty() { v.row("rest", ui.Box { h: .Hug, min_h: 16.0, align: .Center }) { mut v => para(mut v, "t", rest, look.SM, look.REGULAR, t.muted) } }
+        }
+    }
+}
+
+fn images_set(own: desk.ContextSettings, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    legend(mut v, t, "Image security")
+    let all = image_modes(c)
+    let now = ""
+    let wide: f32 = 0.0
+    for (mode, label) in all {
+        if mode == own.image_security { now = label.clone() }
+        wide = std.num.max(wide, v.measure_text(label, ui.Font.sized(look.BASE, look.REGULAR)))
+    }
+    v.row("line", ui.Box { h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("label", "Image vulnerabilities", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        v.row("mode", ui.Box { w: .Fixed { pt: wide.ceil() + 40.0 }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+            v.on_click(page(.Images))
+            v.describe_click_label("Image security for this cluster: $now")
+            v.text("t", now, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            look.icon(mut v, "down", .ChevronDown, 14.0, t.muted)
+        }
+    }
+    hint(mut v, t, "hint", "On: the Image security view reads this cluster's Trivy Operator VulnerabilityReports while it is open.")
+}
+
+/// A value on the right of its label, broken where it is too long.
+fn value(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, s: str, w: f32) {
+    let font = ui.Font.sized(look.SM, look.MONO)
+    let free = w - v.measure_text(label, ui.Font.sized(look.BASE, look.REGULAR)) - 8.0
+    let one = v.measure_text("0000000000", font) / 10.0
+    v.row(key, ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.text("label", label, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        v.col("value", ui.Box { w: .Hug, h: .Hug, align: .End }) { mut v => for l in path_lines(base.single_line(s), (free / one).to_u64()) { v.text(l, l, v.style(look.ink(look.SM, look.MONO, t.text))) } }
+    }
+}
+
+fn network(p: Page, c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    v.text("legend", "NETWORK", v.style(ui.Style { font: ui.Font { letter_spacing: 0.66, ..ui.Font.sized(look.XS, look.SEMIBOLD) }, color: .Some(t.muted), ..ui.Style.plain() }))
+    v.describe_heading()
+    let i = p.proxy ?? desk.ProxyInfo {}
+    if p.proxy.is_some() {
+        para(mut v, "route", base.single_line(i.route), look.SM, look.REGULAR, t.text)
+        if !i.url.is_empty() { value(mut v, t, "now", "Proxy ${if applies(i) { "(in effect)" } else { "(not used)" }}", i.url, w) }
+        if !i.url.is_empty() && !i.ca_file.is_empty() { value(mut v, t, "ca-now", "Proxy CA file", i.ca_file, w) }
+        if !i.kubeconfig_proxy.is_empty() { value(mut v, t, "own", "Kubeconfig proxy ${if applies(i) { "(replaced)" } else { "(in effect)" }}", i.kubeconfig_proxy, w) }
+    }
+    field(mut v, t, p, "proxy", if i.url.is_empty() { "Proxy URL" } else { "New proxy URL" }, "http://proxy.example:3128")
+    if p.https() { field(mut v, t, p, "ca", if i.ca_file.is_empty() { "Proxy CA file (optional)" } else { "New proxy CA file" }, "/path/to/proxy-ca.pem") }
+    choice(mut v, t, "local", "Also for a cluster on this machine (localhost, 127.0.0.1)", "Use the proxy for a cluster on this machine", p.local, false, page(.Local))
+    if !p.error.is_empty() { para(mut v, "error", base.multi_line(p.error), look.SM, look.REGULAR, t.error_text); v.describe_live_polite() }
+    v.row("acts", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+        look.button(mut v, t, "save", "Save proxy", "", look.ButtonSpec { h: 24.0, disabled: !p.can_save() }, page(.SaveProxy))
+        if !i.url.is_empty() && !i.ca_file.is_empty() { look.button(mut v, t, "no-ca", "Remove CA file", "", look.ButtonSpec { h: 24.0, disabled: p.saving }, page(.RemoveCa)) }
+        if !i.url.is_empty() { look.button(mut v, t, "none", "Remove proxy", "", look.ButtonSpec { h: 24.0, disabled: p.saving }, page(.RemoveProxy)) }
+    }
+    if p.changed {
+        let said = "Used from the next time a window connects to this cluster."
+        if p.id == c.cluster { bits.code_text_link(mut v, "applies", said, w, look.SM, t.text, 15.0, false, "Reconnect now", { v => bits.inline_link(mut v, "Reconnect now", look.SM, t.accent, page(.Reconnect)) }) } else { para(mut v, "applies", said, look.SM, look.REGULAR, t.text) }
+    }
+    hint(mut v, t, "hint", "An http://, https:// or socks5:// proxy for every request, watch, terminal and port-forward of this cluster, instead of the kubeconfig's proxy-url. A user name and password go in the URL (http://user:password@host:port); nauvi keeps them in its own config folder, never in the kubeconfig, and shows them masked. An https:// proxy's certificate is checked against the system's trust store and the CA file set here, never the cluster's certificate authority, and the proxy never gets the cluster's client certificate. Helm and local terminals do not use it.")
+}

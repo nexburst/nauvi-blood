@@ -1,0 +1,74 @@
+/// The tables of the original's catalog and catalogPath tests.
+namespace fleet
+
+fn ctx(name: str) -> contexts.ContextInfo {
+    contexts.ContextInfo { name: name.clone(), context: name.clone(), current: false, ns: .None, cluster: "c-$name", user: "u", server: "https://$name.example", file: "/home/u/.kube/config", source: "", login_command: "", login_plugin: false, plugin_login: false, local_files: [] }
+}
+
+test "opening checks no context that runs a plugin or sends local files" {
+    let eks = ctx("eks")
+    eks.login_plugin = true
+    let stolen = ctx("stolen")
+    stolen.local_files = ["/var/run/token"]
+    assert checked_on_open([ctx("kind"), eks, stolen]) == ["kind"]
+}
+
+test "only commands not allowed yet are asked about" {
+    let list: Vec<desk.ExecCommand> = [desk.ExecCommand { command: "aws", contexts: ["a", "b"], answer: .Unanswered }, desk.ExecCommand { command: "gcloud", contexts: ["c"], answer: .Allowed }, desk.ExecCommand { command: "sh", contexts: ["d"], answer: .Denied }]
+    assert commands_to_ask(list, []).map({ e => e.command.clone() }) == ["aws", "sh"]
+    assert commands_to_ask(list, ["b"]).map({ e => e.command.clone() }) == ["aws"]
+    assert commands_to_ask(list, ["c"]).is_empty()
+}
+
+test "names, pins and when a context was last used" {
+    assert display_name("prod", "  Production ") == "Production"
+    assert display_name("pr\u{202e}od", "") == "prod"
+    assert toggle_favourite(["a"], "b") == ["a", "b"]
+    assert toggle_favourite(["a", "b"], "a") == ["b"]
+    let now: i64 = 1_000_000_000_000
+    for (ago, want) in [(5_000i64, "just now"), (300_000, "5m ago"), (10_800_000, "3h ago"), (172_800_000, "2d ago"), (-9_000, "just now")] { assert last_used_text((now - ago).to_u64(), now) == want }
+    assert last_used_text(0, now) == "never"
+}
+
+test "namespace lists" {
+    assert parse_namespaces(" team-a, team-b  team-a,,") == ["team-a", "team-b"]
+    assert parse_namespaces("").is_empty()
+    for good in ["", "team-a", "a"] { assert namespace_error(good) == "" }
+    for bad in ["Team_A", "-a", "a-", "a b"] { assert namespace_error(bad).contains("not a valid namespace name") }
+}
+
+test "the filter looks at id, name, server and file" {
+    let prod = ctx("prod (work.yaml)")
+    prod.file = "/w/work.yaml"
+    let s = desk.Settings {}
+    s.contexts.insert("dev", desk.ContextSettings { display_name: "Laptop" })
+    for (q, want) in [("laptop", "dev"), ("work.yaml", "prod (work.yaml)"), ("example", "dev|prod (work.yaml)"), (" ", "dev|prod (work.yaml)")] {
+        assert base.join(filter_contexts([ctx("dev"), prod.clone()], q, s).map({ x => x.name.clone() }), "|") == want
+    }
+}
+
+test "pinned contexts lead in pin order, hidden ones are left out" {
+    let c = front.Ctx { contexts: [ctx("a"), ctx("b"), ctx("c"), ctx("d")] }
+    c.settings.favourites = ["c", "gone", "a"]
+    c.settings.hidden_contexts = ["b"]
+    assert listed(c, "", false).map({ x => x.name.clone() }) == ["c", "a", "d"]
+    assert listed(c, "", true).map({ x => x.name.clone() }) == ["c", "a", "b", "d"]
+    assert count_text(4, hidden_count(c)) == "4 clusters, 1 hidden"
+    assert count_text(1, 0) == "1 cluster"
+}
+
+test "a path is cut after each slash, and wraps between folders" {
+    assert path_parts("/Users/pedro/.kube/nauvi-kind.yaml") == ["/", "Users/", "pedro/", ".kube/", "nauvi-kind.yaml"]
+    assert path_parts("C:\\Users\\me\\.kube\\") == ["C:\\", "Users\\", "me\\", ".kube\\"]
+    assert path_parts("config") == ["config"]
+    assert path_parts("") == [""]
+    assert path_lines("/tmp/nauvi-qa-area5-catalog-Z95d7V-with-a-much-longer-folder-name/clusters/dead.yaml", 28) == ["/tmp/", "nauvi-qa-area5-catalog-", "Z95d7V-with-a-much-longer-", "folder-name/", "clusters/dead.yaml"]
+    assert path_lines("/a/b", 28) == ["/a/b"]
+    assert path_lines("abcdefgh", 3) == ["abc", "def", "gh"]
+}
+
+test "a row does not repeat that the login failed" {
+    assert row_message("Login to `prod` failed: `aws` did not finish within 5 min", "prod") == "`aws` did not finish within 5 min"
+    assert row_message("Login to `dev` failed: x", "prod") == "Login to `dev` failed: x"
+    assert row_message("Cannot reach the cluster for `prod`", "prod") == "Cannot reach the cluster for `prod`"
+}
