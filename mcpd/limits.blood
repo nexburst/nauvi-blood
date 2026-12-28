@@ -1,0 +1,50 @@
+/// `nauvi mcp`, the MCP server over stdio. Here: the output caps. Every tool result is bounded in
+/// lines and bytes, so a model cannot pull a whole cluster (or a whole log) into its context with one
+/// call.
+namespace mcpd
+
+/// Most bytes and lines of one tool result.
+pub const MAX_BYTES: u64 = 65_536
+pub const MAX_LINES: u64 = 1000
+/// Log lines per call without a `tail`, and at most per pod.
+const DEFAULT_TAIL: i64 = 100
+const MAX_TAIL: i64 = 1000
+/// Most pods whose logs one `logs` call on a workload reads.
+const MAX_LOG_PODS: u64 = 10
+/// Objects per `list` call without a `limit`, and at most.
+const DEFAULT_LIST: i64 = 100
+const MAX_LIST: i64 = 500
+/// Events per `events` call without a `limit`, and at most.
+const DEFAULT_EVENTS: i64 = 50
+const MAX_EVENTS: i64 = 200
+/// Most events one `events` call reads from the API server (it shows the newest of them).
+const MAX_EVENTS_READ: u64 = 2000
+/// Most characters of one event message.
+const MAX_EVENT_MESSAGE: u64 = 500
+/// Largest manifest `apply` accepts.
+const MAX_MANIFEST_BYTES: u64 = 524_288
+
+/// `requested` (or `otherwise`) within `1..=max`.
+fn clamp(requested: Option<i64>, otherwise: i64, max: i64) -> i64 { std.num.min(std.num.max(requested ?? otherwise, 1), max) }
+
+/// `text` cut to at most `max_lines` lines and `max_bytes` bytes (at a line, or a character,
+/// boundary), with a note that says so.
+fn cap_text(text: str, max_lines: u64, max_bytes: u64) -> str {
+    let lines = text.lines_views()
+    if lines.len() <= max_lines && text.len() <= max_bytes { return text.clone() }
+    let out = ""
+    let kept: u64 = 0
+    for line in lines {
+        if kept == max_lines || out.len() + line.len() + 1 > max_bytes { break }
+        out.push(line)
+        out.push("\n")
+        kept = kept + 1
+    }
+    if kept == 0 && lines.len() > 0 {
+        // One line longer than the whole budget: keep its start.
+        let end = std.num.min(max_bytes, text.len())
+        while end < text.len() && text.byte(end) & 0xc0 == 0x80 { end = end - 1 }
+        return "${text[0..end]}\n[truncated: the first line is longer than the output limit]\n"
+    }
+    "$out[truncated: showing $kept of ${lines.len()} lines; the limit is $max_lines lines and ${max_bytes / 1024} KiB per call]\n"
+}

@@ -1,0 +1,85 @@
+/// `nauvi mcp` as a client drives it. No cluster: the server connects on the first tool call.
+namespace mcpd
+
+const HELLO: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"nauvi-tests","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#
+
+/// The answers to `messages`, one a line, by id (calls run at the same time), then how the server ended.
+fn answers(messages: str, allow_writes: bool) -> (Vec<base.Json>, str) needs { kube.Online, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(messages)
+        let ended = match try serve_stdio(McpOptions { allow_writes, kubeconfig: .Some("/nonexistent/kubeconfig") }) { .Ok(_) => "", .Err(e) => e.message() }
+        let out: Vec<base.Json> = []
+        let text: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        for l in std.text.lines(text ?? "") { out.push(base.Json.parse(std.bytes.of_str(l)) ?? base.Json.empty()) }
+        out.sort_by_key({ j => j.int_or(j.root(), ["id"], -1) })
+        (out, ended)
+    }
+}
+
+fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+fn call(id: u64, tool: str, arguments: str) -> str { request(id, "tools/call", "{\"name\":\"$tool\",\"arguments\":$arguments}") }
+
+fn names_of(j: base.Json) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in j.items(j.at(j.root(), ["result", "tools"])) { names.push(j.text(t, ["name"])) }
+    names
+}
+
+/// A failed tool call's text.
+fn failure_of(j: base.Json) -> str {
+    let r = j.at(j.root(), ["result"])
+    assert j.flag(r, ["isError"])
+    j.text(j.items(j.at(r, ["content"]))[0], ["text"])
+}
+
+test "protocol: initialize lists the server and its tools capability" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (got, ended) = answers("$HELLO${request(1, "ping", "{}")}", false)
+    let r = got[0].at(got[0].root(), ["result"])
+    assert ended == "" && got.len() == 2
+    std.test.assert_eq("name", got[0].text(r, ["serverInfo", "name"]), "nauvi")
+    std.test.assert_eq("protocol", got[0].text(r, ["protocolVersion"]), "2025-06-18")
+    assert got[0].kind(got[0].at(r, ["capabilities", "tools"])) == .Object && got[0].text(r, ["instructions"]).contains("read-only")
+    assert got[1].kind(got[1].at(got[1].root(), ["result"])) == .Object
+} }
+
+test "protocol: tools are read-only unless writes are allowed" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (got, _) = answers("$HELLO${request(1, "tools/list", "{}")}", false)
+    std.test.assert_eq("tools", std.text.join(names_of(got[1]), " "), "list get describe logs events problems top image_vulnerabilities")
+    for t in got[1].items(got[1].at(got[1].root(), ["result", "tools"])) {
+        assert got[1].flag(t, ["annotations", "readOnlyHint"]) && got[1].text(t, ["inputSchema", "type"]) == "object"
+    }
+    let (writes, _) = answers("$HELLO${request(1, "tools/list", "{}")}", true)
+    std.test.assert_eq("write tools", std.text.join(std.slice.to_vec(names_of(writes[1])[8..]), " "), "scale restart delete apply")
+} }
+
+test "protocol: write tools are refused without the flag" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let sent = HELLO.clone()
+    for (i, tool) in [(1u64, "scale"), (2u64, "restart"), (3u64, "delete"), (4u64, "apply"), (5u64, "exec")] { sent.push(call(i, tool, "{\"kind\":\"deploy/web\"}")) }
+    let (got, _) = answers(sent, false)
+    for i in 1..5 { assert failure_of(got[i]).contains("--allow-writes") }
+    assert failure_of(got[5]).contains("unknown tool")
+} }
+
+test "protocol: a missing kubeconfig is a tool error, not a crash" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (got, ended) = answers("$HELLO${call(1, "list", "{\"kind\":\"pods\"}")}${request(2, "tools/list", "{}")}", false)
+    assert failure_of(got[1]).lower().contains("kubeconfig") && names_of(got[2]).len() == 8 && ended == ""
+} }
+
+test "protocol: unknown methods and messages get a JSON-RPC error" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (got, _) = answers("$HELLO${request(1, "no/such/method", "{}")}{\"id\":7}\nnot json\n", false)
+    assert got.len() == 3
+    std.test.assert_eq("invalid", got[0].int_or(got[0].root(), ["error", "code"], 0), -32600)
+    std.test.assert_eq("method", got[2].int_or(got[2].root(), ["error", "code"], 0), -32601)
+    let (none, ended) = answers("", false)
+    assert none.is_empty() && ended == "connection closed: initialize request"
+} }
+
+test "protocol: a stateless client needs no initialize" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let meta = r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}"#
+    let (got, _) = answers("${request(1, "tools/list", meta)}${request(2, "tools/list", meta.replace("2026-07-28", "1999-01-01"))}", false)
+    std.test.assert_eq("result", got[0].text(got[0].root(), ["result", "resultType"]), "complete")
+    std.test.assert_eq("version", got[1].int_or(got[1].root(), ["error", "code"], 0), -32022)
+} }

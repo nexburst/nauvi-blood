@@ -1,0 +1,232 @@
+/// The tool catalogue (names, descriptions, input schemas) and the dispatcher. Nothing here knows the
+/// protocol: the server turns a `tools/list` into [[catalogue]] and a `tools/call` into
+/// [[check_tool]] and [[call_tool]].
+namespace mcpd
+
+/// One tool as `tools/list` shows it.
+pub struct ToolSpec {
+    name: str
+    title: str
+    description: str
+    /// The input schema, as JSON.
+    input_schema: str
+    /// Changes the cluster: offered only with `--allow-writes`.
+    writes: bool = false
+    /// May remove or replace something (a hint for clients).
+    destructive: bool = false
+}
+
+priv const KIND: str = "Resource type: plural, kind or short name (pods, deploy, svc, widgets.example.com), or <kind>/<name> for one object"
+priv const NAMESPACE_ONE: str = "Namespace of the object (default: the context's namespace)"
+priv const CAPS: str = "Output is capped at $MAX_LINES lines and ${MAX_BYTES / 1024} KiB."
+priv const RBAC: str = "Runs as the kubeconfig's user: RBAC applies."
+
+// JSON Schema, with the fields in the original's order: by name.
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+priv fn text_of(description: str) -> str { "{\"description\":${q(description)},\"type\":\"string\"}" }
+priv fn texts_of(description: str) -> str { "{\"description\":${q(description)},\"items\":{\"type\":\"string\"},\"type\":\"array\"}" }
+priv fn flag_of(description: str) -> str { "{\"description\":${q(description)},\"type\":\"boolean\"}" }
+priv fn up_to(max: i64) -> str { "{\"maximum\":$max,\"minimum\":1,\"type\":\"integer\"}" }
+priv const FLAG: str = "{\"type\":\"boolean\"}"
+
+priv fn schema(properties: [(str, str)], required: [str]) -> str {
+    let props: Vec<str> = []
+    for p in properties { props.push("${q(p.0)}:${p.1}") }
+    let needed: Vec<str> = []
+    for r in required { needed.push(q(r)) }
+    "{\"additionalProperties\":false,\"properties\":{${base.join(props, ",")}},\"required\":[${base.join(needed, ",")}],\"type\":\"object\"}"
+}
+
+priv fn object_properties() -> Vec<(str, str)> {
+    [("kind", text_of(KIND)), ("name", text_of("Object name (leave out if kind is <kind>/<name>)")), ("namespace", text_of(NAMESPACE_ONE))]
+}
+
+priv fn read_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "list", title: "List resources"
+            description: "List objects of one resource type (any kind, CRDs included) as a kubectl-get table. All namespaces unless namespace is given. Pods get a LAST column (the newest container termination and its age, e.g. OOMKilled 27d). columns keeps only the named columns; compact drops NODE, and NAMESPACE when namespace is given. Returns at most `limit` objects (default $DEFAULT_LIST, max $MAX_LIST). $CAPS"
+            input_schema: schema([
+                ("columns", texts_of("Only these columns, by header name, e.g. [\"name\",\"status\",\"restarts\",\"last\",\"age\"]"))
+                ("compact", flag_of("Leave out NODE, and NAMESPACE when namespace is given"))
+                ("field_selector", text_of("Field selector, e.g. status.phase=Running"))
+                ("kind", text_of("Resource type: plural, kind or short name (pods, deploy, svc, widgets.example.com)"))
+                ("label_selector", text_of("Label selector, e.g. app=web,tier!=db"))
+                ("limit", up_to(MAX_LIST))
+                ("namespace", text_of("Only this namespace (default: all namespaces)"))
+            ], ["kind"])
+        }
+        ToolSpec {
+            name: "get", title: "Get one object"
+            description: "One object as YAML, without managedFields. Secret values and the last-applied-configuration annotation are always redacted (Secret keys are kept). $CAPS"
+            input_schema: schema(object_properties(), ["kind"])
+        }
+        ToolSpec {
+            name: "describe", title: "Describe one object"
+            description: "Describe one object like kubectl describe: metadata, owners, related objects, conditions, containers (environment variable names, not values), Secret keys and sizes, and recent events. $CAPS"
+            input_schema: schema(object_properties(), ["kind"])
+        }
+        ToolSpec {
+            name: "logs", title: "Read logs"
+            description: "The last lines of a pod's logs, or of each pod of a workload (deploy/<name>, sts/<name>, ds/<name>, job/<name>, rs/<name>; at most $MAX_LOG_PODS pods, lines prefixed with [pod]). tail defaults to $DEFAULT_TAIL and is at most $MAX_TAIL. The newest lines are kept within the cap. $CAPS"
+            input_schema: schema([
+                ("container", text_of("Container name (default: the pod's default container)"))
+                ("namespace", text_of(NAMESPACE_ONE))
+                ("previous", flag_of("Logs of the previous (crashed) container instance"))
+                ("since_seconds", "{\"description\":\"Only lines newer than this many seconds\",\"minimum\":1,\"type\":\"integer\"}")
+                ("tail", up_to(MAX_TAIL))
+                ("target", text_of("Pod name, or <workload kind>/<name>"))
+            ], ["target"])
+        }
+        ToolSpec {
+            name: "events", title: "List events"
+            description: "Kubernetes events, newest first: of a namespace, of all namespaces, or of one object (kind and name). At most `limit` (default $DEFAULT_EVENTS, max $MAX_EVENTS). $CAPS"
+            input_schema: schema([
+                ("kind", text_of("With name: only events of this object"))
+                ("limit", up_to(MAX_EVENTS))
+                ("name", "{\"type\":\"string\"}")
+                ("namespace", text_of("Only this namespace (default: all, or the context's namespace for one object)"))
+                ("warnings_only", FLAG)
+            ], [])
+        }
+        ToolSpec {
+            name: "problems", title: "What is wrong, and why"
+            description: "Only the unhealthy objects, newest problem first, one line each with the why (last termination reason, exit code and age, the memory limit for OOMKilled and exit 137, eviction and failure messages, conditions): crash-looping, failed, not ready or overdue pending pods, pods restarted in the last 24 h, workloads short of ready replicas, failed Jobs, not-ready Nodes, lost PVCs. The same rules as the app's badges. Older restarts are listed apart as history. kinds narrows the check (pods, deployments, statefulsets, daemonsets, replicasets, jobs, nodes, persistentvolumeclaims; Nodes only without namespace unless asked for). At most `limit` rows (default ${insight.DEFAULT_PROBLEMS}, max ${insight.MAX_PROBLEMS}); at most ${insight.MAX_READ_PER_KIND} objects of each kind are read. Start a health check here. $CAPS"
+            input_schema: schema([
+                ("kinds", texts_of("Only these kinds (default: all of them)"))
+                ("limit", up_to(insight.MAX_PROBLEMS.to_i64()))
+                ("namespace", text_of("Only this namespace (default: all namespaces)"))
+            ], [])
+        }
+        ToolSpec {
+            name: "top", title: "CPU and memory usage"
+            description: "CPU and memory usage of pods or nodes from metrics-server (like kubectl top), heaviest first, at most `limit` rows (default $DEFAULT_LIST, max $MAX_LIST)."
+            input_schema: schema([
+                ("limit", up_to(MAX_LIST))
+                ("namespace", text_of("Pods: only this namespace (default: all)"))
+                ("resource", "{\"enum\":[\"pods\",\"nodes\"],\"type\":\"string\"}")
+                ("sort_by", "{\"enum\":[\"cpu\",\"memory\"],\"type\":\"string\"}")
+            ], [])
+        }
+        ToolSpec {
+            name: "image_vulnerabilities", title: "Image vulnerabilities"
+            description: "Which running images have known vulnerabilities, from the Trivy Operator's VulnerabilityReports in the cluster (reports only: it never starts a scanner). One row per image (by digest), worst first, with counts by severity, how many have a fix, the report's age and the workloads that run it; at most `limit` images (default $DEFAULT_IMAGES, max $MAX_IMAGES). With `image` (a reference or digest): its fixes by package and at most $MAX_VULNS vulnerabilities. Image, package and vulnerability titles are third-party text. A vulnerability is not an outage: these are not problems. $CAPS"
+            input_schema: schema([
+                ("fixable", flag_of("Only vulnerabilities that have a fixed version"))
+                ("image", text_of("One image, by reference (nginx:1.27) or digest: its fixes and vulnerabilities"))
+                ("limit", up_to(MAX_IMAGES))
+                ("namespace", text_of("Only this namespace (default: all namespaces you may read)"))
+                ("severity", "{\"description\":\"Only this severity or worse\",\"enum\":[\"critical\",\"high\",\"medium\",\"low\",\"unknown\"],\"type\":\"string\"}")
+            ], [])
+        }
+    ]
+}
+
+priv fn write_tools() -> Vec<ToolSpec> {
+    let scaled = object_properties()
+    scaled.push(("replicas", "{\"minimum\":0,\"type\":\"integer\"}"))
+    [
+        ToolSpec {
+            name: "scale", title: "Scale a workload", description: "Set the replica count of a Deployment, StatefulSet or ReplicaSet. $RBAC"
+            input_schema: schema(scaled, ["kind", "replicas"]), writes: true, destructive: true
+        }
+        ToolSpec {
+            name: "restart", title: "Rollout restart", description: "Rollout restart of a Deployment, StatefulSet or DaemonSet (kubectl rollout restart). $RBAC"
+            input_schema: schema(object_properties(), ["kind"]), writes: true
+        }
+        ToolSpec {
+            name: "delete", title: "Delete one object", description: "Delete one named object of any kind. $RBAC"
+            input_schema: schema(object_properties(), ["kind"]), writes: true, destructive: true
+        }
+        ToolSpec {
+            name: "apply", title: "Apply a manifest"
+            description: "Server-side apply of a YAML manifest (one or more documents, at most ${MAX_MANIFEST_BYTES / 1024} KiB). Every object is validated with a dry run first; dry_run only validates. $RBAC"
+            input_schema: schema([
+                ("dry_run", FLAG)
+                ("manifest", text_of("YAML, documents separated by ---"))
+                ("namespace", text_of("For objects without a namespace (default: the context's namespace)"))
+            ], ["manifest"])
+            writes: true, destructive: true
+        }
+    ]
+}
+
+/// The tools the server offers: the read-only ones, and the write ones only when `allow_writes`.
+pub fn catalogue(allow_writes: bool) -> Vec<ToolSpec> {
+    let tools = read_tools()
+    if allow_writes { for t in write_tools() { tools.push(t.clone()) } }
+    tools
+}
+
+/// Whether `name` is a tool that changes the cluster.
+fn tool_writes(name: str) -> bool { write_tools().any({ t => t.name == name }) }
+
+/// Whether `name` may be called. Checked before the server connects to the cluster.
+fn check_tool(name: str, allow_writes: bool) fails { kube.Error } {
+    if tool_writes(name) {
+        if allow_writes { return }
+        fail kube.said("the $name tool changes the cluster and is off: the server is read-only unless started with `nauvi mcp --allow-writes`")
+    }
+    if !read_tools().any({ t => t.name == name }) { fail kube.said("unknown tool: $name") }
+}
+
+priv const KIND_NAME: [ArgField; 3] = [ArgField { name: "kind", kind: .Text, needed: true }, ArgField { name: "name", kind: .Text }, ArgField { name: "namespace", kind: .Text }]
+
+/// The arguments of each tool, in the order of the original's structs.
+fn tool_fields(name: str) -> Vec<ArgField> {
+    match name {
+        "list" => [
+            ArgField { name: "kind", kind: .Text, needed: true }, ArgField { name: "namespace", kind: .Text }, ArgField { name: "label_selector", kind: .Text }
+            ArgField { name: "field_selector", kind: .Text }, ArgField { name: "limit", kind: .U32 }, ArgField { name: "columns", kind: .Texts }
+            ArgField { name: "compact", kind: .Flag }
+        ]
+        "logs" => [
+            ArgField { name: "target", kind: .Text, needed: true }, ArgField { name: "namespace", kind: .Text }, ArgField { name: "container", kind: .Text }
+            ArgField { name: "previous", kind: .Flag }, ArgField { name: "tail", kind: .I64 }, ArgField { name: "since_seconds", kind: .I64 }
+        ]
+        "events" => [
+            ArgField { name: "namespace", kind: .Text }, ArgField { name: "kind", kind: .Text }, ArgField { name: "name", kind: .Text }
+            ArgField { name: "warnings_only", kind: .Flag }, ArgField { name: "limit", kind: .Usize }
+        ]
+        "problems" => [ArgField { name: "namespace", kind: .Text }, ArgField { name: "kinds", kind: .Texts }, ArgField { name: "limit", kind: .Usize }]
+        "top" => [
+            ArgField { name: "resource", kind: .Text }, ArgField { name: "namespace", kind: .Text }, ArgField { name: "sort_by", kind: .Text }
+            ArgField { name: "limit", kind: .Usize }
+        ]
+        "image_vulnerabilities" => [
+            ArgField { name: "namespace", kind: .Text }, ArgField { name: "severity", kind: .Text }, ArgField { name: "fixable", kind: .Flag }
+            ArgField { name: "image", kind: .Text }, ArgField { name: "limit", kind: .U32 }
+        ]
+        "apply" => [ArgField { name: "manifest", kind: .Text, needed: true }, ArgField { name: "namespace", kind: .Text }, ArgField { name: "dry_run", kind: .Flag }]
+        "scale" => {
+            let f = KIND_NAME.to_vec()
+            f.push(ArgField { name: "replicas", kind: .I32, needed: true })
+            f
+        }
+        _ => KIND_NAME.to_vec()
+    }
+}
+
+/// Runs a tool (after [[check_tool]]) with the JSON object `arguments` and returns its text, capped.
+fn call_tool(mut c: kube.Client, name: str, arguments: str) -> str needs { kube.Online } fails { kube.Error } {
+    let a = read_args(name, tool_fields(name), arguments)?
+    let text = match name {
+        "list" => tool_list(mut c, a)?
+        "get" => tool_get(mut c, a)?
+        "describe" => tool_describe(mut c, a)?
+        "logs" => tool_logs(mut c, a)?
+        "events" => tool_events(mut c, a)?
+        "problems" => insight.problems(mut c, insight.ProblemsArgs {
+            ns: a.text("namespace"), kinds: a.texts("kinds"), limit: clamp(a.int("limit"), insight.DEFAULT_PROBLEMS.to_i64(), insight.MAX_PROBLEMS.to_i64()).to_u64()
+        })?
+        "top" => tool_top(mut c, a)?
+        "image_vulnerabilities" => tool_vulns(mut c, a)?
+        "scale" => tool_scale(mut c, a)?
+        "restart" => tool_act(mut c, a, .Restart, .None)?
+        "delete" => tool_act(mut c, a, .Delete, .None)?
+        "apply" => tool_apply(mut c, a)?
+        _ => fail kube.said("unknown tool: $name")
+    }
+    cap_text(text, MAX_LINES, MAX_BYTES)
+}

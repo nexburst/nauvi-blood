@@ -1,0 +1,115 @@
+/// The arguments of a tool call, checked like the original's structs: the same words for a wrong
+/// type, an unknown field and a missing one.
+namespace mcpd
+
+@derive(Eq, Copy)
+enum ArgType { Text, Texts, Flag, U32, I32, I64, Usize }
+
+/// `needed`: must be there. The others may be missing or null, but a flag may not be null.
+struct ArgField { name: str, kind: ArgType, needed: bool = false }
+
+/// Arguments that passed [[read_args]].
+struct Args { priv j: base.Json }
+
+fn Args.text(a: Args, name: str) -> str { a.opt(name) ?? "" }
+fn Args.flag(a: Args, name: str) -> bool { a.j.flag(a.last(name), []) }
+
+/// A number above the largest i64 (only `usize` takes it) is as good as the largest: the limits clamp it.
+fn Args.int(a: Args, name: str) -> Option<i64> {
+    let n = a.last(name)
+    if a.j.kind(n) == .Number { .Some(a.j.int(n, []) ?? 9_223_372_036_854_775_807) } else { .None }
+}
+
+fn Args.opt(a: Args, name: str) -> Option<str> {
+    let n = a.last(name)
+    if a.j.kind(n) == .Text { .Some(a.j.str_of(n)) } else { .None }
+}
+
+fn Args.texts(a: Args, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a.j.items(a.last(name)) { out.push(a.j.str_of(x)) }
+    out
+}
+
+/// The value of `name`; the last one when it is there twice.
+priv fn Args.last(a: Args, name: str) -> u32 {
+    let found = base.NONE
+    for x in a.j.items(a.j.root()) { if a.j.key(x) == name { found = x } }
+    found
+}
+
+/// `json` (an object, `""` for none) as the arguments of `tool`.
+fn read_args(tool: str, fields: [ArgField], json: str) -> Args fails { kube.Error } {
+    let j = base.Json.parse_text(if json.is_empty() { "{}" } else { json }) ?? base.Json.empty()
+    let a = Args { j }
+    match args_fault(a, fields) { .Some(why) => fail kube.said("invalid arguments for $tool: $why"), .None => a }
+}
+
+priv fn args_fault(a: Args, fields: [ArgField]) -> Option<str> {
+    // The original looks at them by name.
+    let names: Vec<str> = []
+    for x in a.j.items(a.j.root()) { names.push(a.j.key(x)) }
+    names.sort()
+    for name in names {
+        let i = fields.find_index({ f => f.name == name }) ?? return .Some("unknown field `$name`, expected ${one_of(fields)}")
+        let fault = value_fault(a.j, a.last(name), fields[i])
+        if fault.is_some() { return fault }
+    }
+    for f in fields { if f.needed && a.last(f.name) == base.NONE { return .Some("missing field `${f.name}`") } }
+    .None
+}
+
+priv fn one_of(fields: [ArgField]) -> str {
+    let out: Vec<str> = []
+    for f in fields { out.push("`${f.name}`") }
+    if out.len() == 2 { base.join(out, " or ") } else { "one of ${base.join(out, ", ")}" }
+}
+
+priv fn value_fault(j: base.Json, n: u32, f: ArgField) -> Option<str> {
+    if j.kind(n) == .Null && !f.needed && f.kind != .Flag { return .None }
+    match f.kind {
+        .Text => if j.kind(n) != .Text { return .Some(wrong_type(j, n, "a string")) }
+        .Flag => if j.kind(n) != .Bool { return .Some(wrong_type(j, n, "a boolean")) }
+        .Texts => {
+            if j.kind(n) != .List { return .Some(wrong_type(j, n, "a sequence")) }
+            for x in j.items(n) { if j.kind(x) != .Text { return .Some(wrong_type(j, x, "a string")) } }
+        }
+        .U32 => return int_fault(j, n, "u32", 0, 4_294_967_295)
+        .I32 => return int_fault(j, n, "i32", -2_147_483_648, 2_147_483_647)
+        .I64 => return int_fault(j, n, "i64", -9_223_372_036_854_775_807 - 1, 9_223_372_036_854_775_807)
+        .Usize => return int_fault(j, n, "usize", 0, 9_223_372_036_854_775_807)
+    }
+    .None
+}
+
+/// Whole numbers a 64-bit integer holds; the others are floating point.
+priv fn is_whole(raw: str) -> bool {
+    let (signed, unsigned): (Option<i64>, Option<u64>) = (try std.num.parse_i64(raw), try std.num.parse_u64(raw))
+    signed.is_some() || unsigned.is_some()
+}
+
+priv fn int_fault(j: base.Json, n: u32, name: str, low: i64, high: i64) -> Option<str> {
+    let raw = std.text.from_utf8_lossy(j.raw(n))
+    if j.kind(n) != .Number || !is_whole(raw) { return .Some(wrong_type(j, n, name)) }
+    let v = std.num.parse_i64(raw) ?? return if name == "usize" { .None } else { .Some("invalid value: integer `$raw`, expected $name") }
+    if v < low || v > high { .Some("invalid value: integer `$raw`, expected $name") } else { .None }
+}
+
+priv fn wrong_type(j: base.Json, n: u32, wanted: str) -> str {
+    let raw = std.text.from_utf8_lossy(j.raw(n))
+    let what = match j.kind(n) {
+        .Missing | .Null => "null"
+        .Bool => "boolean `$raw`"
+        .Text => "string ${kube.debug_text(j.str_of(n))}"
+        .List => "sequence"
+        .Object => "map"
+        .Number => if is_whole(raw) { "integer `$raw`" } else { "floating point `${float_text(j.float(n, []) ?? 0.0)}`" }
+    }
+    "invalid type: $what, expected $wanted"
+}
+
+priv fn float_text(x: f64) -> str {
+    let s = "$x"
+    if !s.contains("e") { return if s.contains(".") { s } else { "$s.0" } }
+    if s.contains("e-") { s } else { s.replace("e", "e+") }
+}

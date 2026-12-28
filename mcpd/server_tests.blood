@@ -1,0 +1,69 @@
+/// The write tools follow the app's mode of the context.
+namespace mcpd
+
+const KUBECONFIG: str = "apiVersion: v1\nkind: Config\ncurrent-context: prod\nclusters:\n- name: c\n  cluster: {server: \"https://127.0.0.1:1\"}\nusers:\n- name: u\n  user: {token: t}\ncontexts:\n- name: prod\n  context: {cluster: c, user: u}\n"
+
+fn put_kubeconfigs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in ["work.yaml", "prod.yaml", "dev.yaml", "other.yaml", "nauvi-shell-1-1.yaml"] { std.sys.write_text("$dir/$f", KUBECONFIG)? }
+}
+
+/// The app's settings: `files` are added kubeconfigs, each with the mode stored for its `prod` (`""`: none
+/// stored, so normal).
+fn write_settings(dir: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<str> = []
+    let modes: Vec<str> = []
+    for (name, mode) in files {
+        sources.push("$dir/$name")
+        if !mode.is_empty() { modes.push("${std.json.encode("prod ($name)")}:{\"mode\":\"$mode\",\"mode_source\":${std.json.encode(shell.ModeSource.new("$dir/$name", "prod"))}}") }
+    }
+    std.sys.write_text("$dir/settings.json", "{\"kubeconfig_sources\":${std.json.encode(sources)},\"contexts\":{${std.text.join(modes, ",")}}}")?
+}
+
+/// What a write is refused with; `""` when it is not.
+fn refusal(dir: str, kubeconfig: str, mode_file: str) -> str needs { kube.Online } {
+    let s = NauviMcp.new(McpOptions {
+        allow_writes: true, kubeconfig: .Some(kubeconfig.clone()), context: .Some("prod"), app_settings: .Some("$dir/settings.json")
+        mode_file: if mode_file.is_empty() { .None } else { .Some("$dir/$mode_file") }
+    })
+    let r = try s.check_mode()
+    s.close()
+    match r { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+// An Ask AI terminal's `nauvi mcp` reads a per-terminal kubeconfig (in the temp directory); `--mode-file`
+// names the file the app knows the context from.
+test "mode: the mode file finds the app's mode of the context" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-mcp") { dir =>
+        put_kubeconfigs(dir)?
+        let temp = "${std.sys.temp_dir()}/nauvi-shell-1-1.yaml"
+        write_settings(dir, [("work.yaml", "")])?
+        assert refusal(dir, temp, "").contains("not in nauvi's cluster catalog")
+        std.test.assert_eq("none stored", refusal(dir, temp, "work.yaml"), "")
+        write_settings(dir, [("work.yaml", "normal")])?
+        std.test.assert_eq("normal", refusal(dir, temp, "work.yaml"), "")
+        write_settings(dir, [("work.yaml", "protected")])?
+        assert refusal(dir, temp, "work.yaml").contains("prod is protected")
+        write_settings(dir, [("work.yaml", "readOnly")])?
+        assert refusal(dir, temp, "work.yaml").contains("read-only")
+    }?
+} }
+
+// The client's own files count too, and the strictest mode wins; an unknown result is ignored only for a
+// per-terminal temp file.
+test "mode: the mode file never relaxes the client's own mode" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-mcp") { dir =>
+        put_kubeconfigs(dir)?
+        write_settings(dir, [("prod.yaml", "protected"), ("dev.yaml", "normal")])?
+        assert refusal(dir, "$dir/prod.yaml", "dev.yaml").contains("protected")
+        write_settings(dir, [("prod.yaml", "readOnly"), ("dev.yaml", "")])?
+        assert refusal(dir, "$dir/prod.yaml", "dev.yaml").contains("read-only")
+        // A stricter mode file wins over a normal client file too.
+        write_settings(dir, [("prod.yaml", ""), ("dev.yaml", "protected")])?
+        assert refusal(dir, "$dir/prod.yaml", "dev.yaml").contains("protected")
+        std.test.assert_eq("own", refusal(dir, "$dir/prod.yaml", ""), "")
+        write_settings(dir, [("dev.yaml", "normal")])?
+        assert refusal(dir, "$dir/other.yaml", "dev.yaml").contains("not in nauvi's cluster catalog")
+        // Named like a per-terminal one, outside the temp directory.
+        assert refusal(dir, "$dir/nauvi-shell-1-1.yaml", "dev.yaml").contains("not in nauvi's cluster catalog")
+    }?
+} }

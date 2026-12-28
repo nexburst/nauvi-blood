@@ -1,0 +1,37 @@
+/// The tools that change the cluster: scale, restart, delete and apply, offered only with
+/// `--allow-writes`. They act as the kubeconfig's user, so the API server's RBAC decides what they
+/// may do; a refusal comes back as a plain sentence.
+namespace mcpd
+
+/// Runs one action on the object the call names.
+fn tool_act(mut c: kube.Client, a: Args, action: res.ActionId, replicas: Option<i32>) -> str needs { kube.Online } fails { kube.Error } {
+    let t = call_target(mut c, a)?
+    try { res.run_action(mut c, t.kind.resource, t.ns, t.name, action, replicas)? } catch { e => fail kube.said(res.describe_error(e)) }
+}
+
+fn tool_scale(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let replicas = a.int("replicas") ?? 0
+    if replicas < 0 { fail kube.said("replicas must be 0 or more") }
+    tool_act(mut c, a, .Scale, .Some(replicas.to_i32()))?
+}
+
+/// Server-side apply of a manifest, a line per object like `kubectl apply`. Nothing is applied unless
+/// every object passes a dry run first.
+fn tool_apply(mut c: kube.Client, a: Args) -> str needs { kube.Online } fails { kube.Error } {
+    let manifest = a.text("manifest")
+    if manifest.len() > MAX_MANIFEST_BYTES { fail kube.said("the manifest is ${manifest.len() / 1024} KiB; at most ${MAX_MANIFEST_BYTES / 1024} KiB per call") }
+    let kinds = res.discover(mut c)?
+    let ns = a.text("namespace")
+    if ns.is_empty() { ns = c.target.ns.clone() }
+    let dry_run = a.flag("dry_run")
+    let results = res.apply_manifests(mut c, kinds, manifest, ns, res.ManifestOptions { dry_run })
+    if results.is_empty() { fail kube.said("the manifest has no objects") }
+    let text = ""
+    let failed: u64 = 0
+    for r in results {
+        text.push("${res.result_line(r, dry_run)}\n")
+        if r.status == .Failed { failed = failed + 1 }
+    }
+    if failed > 0 { fail kube.said("$text$failed of ${results.len()} objects failed.\n") }
+    text
+}
