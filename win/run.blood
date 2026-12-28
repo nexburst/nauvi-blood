@@ -44,6 +44,8 @@ fn App.open(mut a: App, d: desk.Desk, first: str) {
     a.next = id + 1
     let w = Win.new(id, d, first)
     w.c.zone = a.zone.clone()
+    // What the system said to the windows there are.
+    if !a.wins.is_empty() { w.dark = a.wins[0].dark; w.still = a.wins[0].still }
     w.out.jobs.push(front.Started { job: .Contexts { start: true }, cluster: .Some("") })
     a.wins.push(move w)
 }
@@ -87,7 +89,7 @@ fn shell(a: App, mut sh: ui.app.Shell<u64, Root>) {
         if w.closed { continue }
         let size = if w.c.main { remembered_size(w.c.memory) } else { ui.app.Size { w: 1280.0, h: 800.0 } }
         let id = w.id
-        sh.window_with(id, w.title, ui.app.WindowSpec { kind: .Standard { initial_size: size }, theme: if w.c.theme.dark { .Dark } else { .Light } })
+        sh.window_with(id, w.title, ui.app.WindowSpec { kind: .Standard { initial_size: size }, theme: if w.c.theme.dark { .Dark } else { .Light }, motion: if w.still { .Reduced } else { .Full } })
         sh.on_close(.At { win: id, m: .CloseAsked })
         sh.on_change({ info => .At { win: id, m: .Resized { info } } })
     }

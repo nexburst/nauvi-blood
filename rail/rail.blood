@@ -365,7 +365,9 @@ pub fn foot(s: State, c: front.Ctx, mut v: ui.View<Msg>) { footer(s, c, mut v) }
 
 pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     if s.summoned && !c.column { summoned(s, c, mut v) }
-    if s.panel is .Some(log) { watch_panel(s, c, log, mut v) }
+    // Asked for while the panel is away too, or it would have nothing to turn from when it opens.
+    let turn = look.stir(mut v, "sweep", if s.panel == .Some(true) { 1 } else { 0 } + if seen_here(c) is .Some(x) { x.total } else { 0 }, 1.2)
+    if s.panel is .Some(log) { watch_panel(s, c, log, turn, mut v) }
     if s.dialog is .Some(d) { draw_dialog(s, d, c, mut v) }
     if s.menu is .Some(m) { draw_menu(m, c, mut v) }
 }

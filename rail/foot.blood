@@ -112,7 +112,7 @@ fn diamond(mut g: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
     g.tri_solid(a, b, ui.canvas.Pt.new(x, y + r), ink, 0u32)
 }
 
-fn watch_panel(s: State, c: front.Ctx, log: bool, mut v: ui.View<Msg>) {
+fn watch_panel(s: State, c: front.Ctx, log: bool, turn: f32, mut v: ui.View<Msg>) {
     let t = c.theme
     let w = std.num.min(460.0f32, c.w - 24.0)
     let seen = seen_here(c)
@@ -133,7 +133,7 @@ fn watch_panel(s: State, c: front.Ctx, log: bool, mut v: ui.View<Msg>) {
                     }
                     look.rule(mut v, "under", t.border, true)
                 }
-                if log { if c.watch.last_seen == 0 { say(mut v, "none", "The watch log of this cluster starts when the Overview is open.", look.BASE, t.muted) } else { watch_log(c, seen, w - 30.0, mut v) } } else { problems_list(c, seen, w - 30.0, mut v) }
+                if log { if c.watch.last_seen == 0 { say(mut v, "none", "The watch log of this cluster starts when the Overview is open.", look.BASE, t.muted) } else { watch_log(c, seen, turn, w - 30.0, mut v) } } else { problems_list(c, seen, w - 30.0, mut v) }
             }
         }
     }
@@ -198,13 +198,13 @@ fn problem_row(p: insight.ProblemPod, known: bool, w: f32, t: look.Theme, mut v:
     }
 }
 
-fn watch_log(c: front.Ctx, seen: Option<front.Seen>, w: f32, mut v: ui.View<Msg>) {
+fn watch_log(c: front.Ctx, seen: Option<front.Seen>, turn: f32, w: f32, mut v: ui.View<Msg>) {
     let t = c.theme
     let l = c.watch
     let now = c.now_ms
     let calm = l.calm_since != 0
     v.row("log", ui.Box { h: .Hug, align: .Center, gap: 18.0, pad: ui.Insets.xy(2.0, 4.0) }) { mut v =>
-        sonar(seen, t, t.bg_raised, 150.0, mut v)
+        sonar(seen, t, t.bg_raised, 150.0, turn, mut v)
         v.col("words", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
             v.row("top", ui.Box { h: .Hug, justify: .SpaceBetween }) { mut v =>
                 v.text("title", "Watch log", v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))

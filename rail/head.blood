@@ -6,7 +6,12 @@ fn status_pill(c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let k = match c.status.ok { .Some(true) => t.green, .Some(false) => t.red, .None => t.amber }
     v.row("status", ui.Box { w: .Hug, h: .Fixed { pt: 21.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(look.mix(k, 0.1, t.bg_sunken)), border_w: 1.0, border: .Some(look.mix(k, 0.28 + 0.72 * 0.1, t.bg_sunken)), radius: 10.5, pad: ui.Insets { left: 8.0, right: 10.0 }, ..ui.Style.plain() }) }) { mut v =>
-        v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(k), radius: 4.0, ..ui.Style.plain() }) })
+        // A change of the state sends out one ring.
+        let ping = look.stir(mut v, "ping", match c.status.ok { .Some(true) => 2, .Some(false) => 0, .None => 1 }, 0.6)
+        v.canvas_static("dot", ui.Size { w: 8.0, h: 8.0 }) { mut g =>
+            disc(mut g, 4.0, 4.0, 4.0, k)
+            if ping > 0.01 { circle(mut g, 4.0, 4.0, 4.0 * (1.0 + 2.4 * (1.0 - ping)), 1.5, k.with_alpha(0.9 * ping)) }
+        }
         v.text("text", c.status.text, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
         v.describe_live_polite()
     }
@@ -318,7 +323,8 @@ fn ask_ai(c: front.Ctx, mut v: ui.View<Msg>) {
                 v.on_click(.Want { w: .AiOpen { on: !c.ai_open } })
                 v.describe_click_label("Ask AI list: ${if n == 1 { "1 object" } else { "$n objects" }}")
                 look.tip(mut v, "The Ask AI list: ${if n == 1 { "1 object" } else { "$n objects" }} to ask about together")
-                v.row("n", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.accent), radius: 8.0, pad: ui.Insets.xy(4.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+                let scale = look.swell(look.stir(mut v, "stir", n, 0.6), 0.12)
+                v.row("n", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { scale, bg: .Some(t.accent), radius: 8.0, pad: ui.Insets.xy(4.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
                     v.text("t", "$n", v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(look.XS, look.SEMIBOLD) }, color: .Some(t.on_accent), ..ui.Style.plain() }))
                 }
             }
@@ -367,12 +373,14 @@ fn dial(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         if seen.is_some() { v.on_click(.Panel { log: if s.panel.is_some() { .None } else { .Some(false) } }) }
         v.describe_click_label(if total.is_some() { pill_text(total) } else { "Problem pods: not counted yet" })
         look.tip(mut v, pill_title(total))
+        let ring = 1.0 - look.stir(mut v, "ring", s.spins + (total ?? 0), 0.6)
         let list: Vec<Blip> = if seen is .Some(x) { blips(x.problems, 92.0) } else { [] }
         v.canvas_static("mini", ui.Size { w: 18.0, h: 18.0 }) { mut g =>
             circle(mut g, 9.0, 9.0, 8.1, 0.9, t.border_strong)
             circle(mut g, 9.0, 9.0, 4.05, 0.9, t.border_strong)
             for i in 0..std.num.min(list.len(), 6u64) { disc(mut g, 9.0 + list[i].x / 92.0 * 8.1, 9.0 + list[i].y / 92.0 * 8.1, 1.44, if list[i].error { t.red } else { t.amber }) }
             disc(mut g, 9.0, 9.0, 1.17, t.accent)
+            if ring < 0.99 { circle(mut g, 9.0, 9.0, 8.1 * (0.2 + 0.8 * ring), 0.9, t.accent.with_alpha(1.0 - ring)) }
         }
         v.text("t", pill_text(total), v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(look.SM, look.MEDIUM) }, color: .Some(ink), ..ui.Style.plain() }))
     }

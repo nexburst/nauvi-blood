@@ -110,9 +110,11 @@ fn keep(d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Task
     let mark = d.sources_mark()
     let last = std.sys.Clock.wall().ns
     let look = Dark {}
+    let still = Still {}
     let turn: u64 = 0
     while true {
         if look.changed() is .Some(on) { say(.Dark { on }) }
+        if still.changed() is .Some(on) { say(.Still { on }) }
         if (try std.tasks.sleep(std.time.millis(KEEP_EVERY_MS))) is .Err(_) { break }
         let now = std.sys.Clock.wall().ns
         if now - last > (KEEP_EVERY_MS + 30_000) * 1_000_000 { say(.Woke) }
@@ -141,6 +143,23 @@ fn Dark.changed(mut l: Dark) -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
     let on = is_dark(bytes)
     if l.on == .Some(on) { return .None }
     l.on = .Some(on)
+    .Some(on)
+}
+
+/// Whether the system asks for less motion. ponytail: macOS only, as `Dark`; asked again only when its file changed.
+struct Still { mark: i64 = -1, on: bool = false }
+
+fn Still.changed(mut l: Still) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !std.os.macos() { return .None }
+    let mark = match try std.sys.Fs.stat("${std.sys.Env.var("HOME") ?? ""}/Library/Preferences/com.apple.Accessibility.plist") { .Ok(s) => s.modified.ns, .Err(_) => 0 }
+    if mark == l.mark { return .None }
+    l.mark = mark
+    let cmd = std.sys.command("/usr/bin/defaults")
+    for a in ["read", "com.apple.Accessibility", "ReduceMotionEnabled"] { std.sys.arg(mut cmd, a) }
+    let got: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let on = if got is .Some(o) { o.stdout.trim() == "1" } else { false }
+    if on == l.on { return .None }
+    l.on = on
     .Some(on)
 }
 

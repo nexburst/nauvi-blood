@@ -1,0 +1,19 @@
+/// Motion that says "this changed". What comes and goes needs none of it: `fade_enter`, `enter_dy` and `animate` do that.
+namespace look
+
+/// 1 at the moment `n` changes, falling to 0 in about `secs`; 0 while it stays, on first sight, and with reduced motion.
+/// `n` is what is shown (a count) or anything that moves by 1 or more with each change.
+pub fn stir<Msg>(mut v: ui.View<Msg>, name: str, n: u64, secs: f32) -> f32 {
+    let s = motion.Spring { duration: secs, bounce: 0.0 }
+    let to = n.to_f32()
+    std.num.clamp((to - v.spring(name, to, motion.Token { enter: s, exit: s })).abs(), 0.0, 1.0)
+}
+
+/// The size of a count that has just changed: it swells by `most` and is back.
+pub fn swell(stirred: f32, most: f32) -> f32 { 1.0 + most * 4.0 * stirred * (1.0 - stirred) }
+
+test "a count swells on its way and is its own size before and after" {
+    assert swell(0.0, 0.18) == 1.0
+    assert swell(1.0, 0.18) == 1.0
+    assert (swell(0.5, 0.18) - 1.18).abs() < 0.001
+}

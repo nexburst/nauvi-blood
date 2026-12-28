@@ -26,6 +26,8 @@ pub enum Msg {
     Woke
     /// The system went dark or light.
     Dark { on: bool }
+    /// The system asks for less motion, or no longer does.
+    Still { on: bool }
     Tick
     Hover { id: ui.Id, at: ui.Rect, text: str }
     Pressing { on: bool }
@@ -121,6 +123,7 @@ pub struct Win {
     windows: Vec<str> = []
     serial: u64 = 0
     dark: bool = true
+    still: bool = false
     zoom: u32 = 0
     /// The cluster to show first, `""` for the remembered one.
     first: str = ""
@@ -757,6 +760,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
         .FilesChanged => w.only("contexts", .Contexts { start: false })
         .Woke => w.tell(d, .Wake)
         .Dark { on } => w.dark = on
+        .Still { on } => w.still = on
         .Tick => {
             w.news(d)
             w.tell(d, .Tick)

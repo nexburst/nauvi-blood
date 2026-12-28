@@ -160,10 +160,27 @@ fn plot_ref(mut g: ui.canvas.Ctx, t: look.Theme, f: ChartFrame, l: RefLine, w: f
     while x < w { across(mut g, y, x, std.num.min(x + 4.0, w), ref_color(t, l.label)); x += 7.0 }
 }
 
+/// The points of a line of `n` that are drawn: all, or evenly fewer, as a canvas takes no more than 256 strokes and would drop
+/// the newest. The last one is always there.
+fn joints(n: u64) -> Vec<u64> {
+    let step = std.num.max(1u64, (n + 253) / 254)
+    let out: Vec<u64> = []
+    for i in 0..n { if (n - 1 - i) % step == 0 { out.push(i) } }
+    out
+}
+
+test "a long line keeps its newest point within the strokes of a canvas" {
+    assert joints(0).is_empty()
+    assert joints(3) == [0, 1, 2]
+    let long = joints(361)
+    assert long.len() <= 256 && long[long.len() - 1] == 360
+}
+
 fn plot_line(mut g: ui.canvas.Ctx, f: ChartFrame, r: Resource, l: ChartLine, ink: ui.Color, width: f32, w: f32, h: f32) {
     let p = f.points(l.samples, r, w, h)
     let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
-    for k in 1..p.len() { g.line(ui.canvas.Pt.new(1.0 + p[k - 1].0, 1.0 + p[k - 1].1), ui.canvas.Pt.new(1.0 + p[k].0, 1.0 + p[k].1), st) }
+    let ends = joints(p.len())
+    for k in 1..ends.len() { g.line(ui.canvas.Pt.new(1.0 + p[ends[k - 1]].0, 1.0 + p[ends[k - 1]].1), ui.canvas.Pt.new(1.0 + p[ends[k]].0, 1.0 + p[ends[k]].1), st) }
     if p.len() == 1 { g.line(ui.canvas.Pt.new(0.99 + p[0].0, 1.0 + p[0].1), ui.canvas.Pt.new(1.01 + p[0].0, 1.0 + p[0].1), ui.canvas.StrokeStyle { width: 4.0, ink, caps: ui.CAP_ROUND }) }
 }
 

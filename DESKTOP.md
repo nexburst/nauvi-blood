@@ -79,6 +79,10 @@ pub fn draw / banner / side / over / toolbar ... (s: State, c: front.Ctx, mut v:
 - `on_input` belongs to the node that was closed last: write it after the container's `}`, never first inside it (it does nothing
   there, and nothing tells you). `on_click`, `on_drag` and `look.tip` may come first inside.
 - Only the topmost node with an `on_input` gets the wheel: a row that has one sends `.Wheel` on. `dy` is positive downwards.
+- A canvas draws at most 256 strokes and says nothing about the rest: a dashed line is one stroke with `dash_period`, `dash_duty`
+  and `caps: ui.CAP_DASH` (without the cap bit it is solid), not one stroke per dash.
+- "This changed" is `look.stir(v, name, n, secs)`: 1 when `n` changes, falling to 0. It must be asked for in every draw; the first one
+  gives 0.
 - A release comes only to the node whose `on_input` answered the press with `.Take` or `.Send`.
 - Only `look.tip` shows a tip; `describe_click_label` is for screen readers.
 

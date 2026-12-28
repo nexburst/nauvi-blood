@@ -333,7 +333,8 @@ fn kind_line(c: front.Ctx, l: Line, at: LineAt, mut v: ui.View<Msg>) {
 
 /// The red count of what needs attention; hollow once nobody watches.
 fn count_mark(mut v: ui.View<Msg>, key: str, n: u64, live: bool, t: look.Theme) {
-    let st = if live { ui.Style { bg: .Some(t.red), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() } } else { ui.Style { border_w: 1.0, border: .Some(t.red), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() } }
+    let scale = look.swell(look.stir(mut v, "stir/$key", n, 0.6), 0.18)
+    let st = if live { ui.Style { scale, bg: .Some(t.red), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() } } else { ui.Style { scale, border_w: 1.0, border: .Some(t.red), radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() } }
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: v.style(st) }) { mut v => v.text("n", "$n", v.style(look.ink(10.5, look.MONO_SEMIBOLD, if live { t.bg_sunken } else { t.red }))) }
 }
 
