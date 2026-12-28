@@ -314,3 +314,8 @@ test "the badge of newer tags" {
     assert check_label(0, 0) == "Checking…" && check_label(12, 31) == "Checking 12/31…"
     assert check_tip(2, 5, ["Docker Hub", "ghcr.io"]) == "Checked 2 of 5 images, waiting for Docker Hub, ghcr.io" && check_tip(5, 5, []) == "Checked 5 of 5 images"
 }
+
+test "the water gives way to a long text" {
+    assert water_width(400.0, 200.0) == 120.0
+    assert (water_width(528.0, 654.0) - 79.7).abs() < 0.1
+}

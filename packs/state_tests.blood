@@ -365,6 +365,19 @@ test "upgrade: the repository that has the release's version, its own values, an
     assert s.dep.sources_error == not_in_repos("web") && !can_preview(s)
 }
 
+test "an upgrade that changes nothing shows no change, however helm ends the two manifests" {
+    let s = opened()
+    let c = seen(front.HELM)
+    on(mut s, .Rel { m: .Upgrade }, c, mut an_out())
+    let seq = s.dep.seq
+    on(mut s, .Dep { m: .Versions { seq, list: found(0, 2), error: "" } }, c, mut an_out())
+    on(mut s, .Dep { m: .Preview }, c, mut an_out())
+    let r = a_result("Dry run")
+    r.previous_manifest = "kind: ConfigMap\n\n"
+    on(mut s, .Dep { m: .Ran { seq, o: s.dep.order(), r: .Some(r), error: "" } }, c, mut an_out())
+    assert s.dep.step == .Preview && s.dep.diff.chunks.is_empty()
+}
+
 test "metrics: the add-on's values and option, who may not install it, and what is confirmed" {
     let s = State { looked: true, ..State {} }
     let c = seen("overview")
