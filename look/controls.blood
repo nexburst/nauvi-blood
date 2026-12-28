@@ -199,13 +199,13 @@ pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, w
     let shown = if h > most { most } else { h }
     let x = if at.x + w > win.w - 8.0 { win.w - 8.0 - w } else { at.x }
     let y = if at.y + shown > win.h - 8.0 { win.h - 8.0 - shown } else { at.y }
-    let veil = v.style(ui.Style { overlay: true, pad: ui.Insets { left: if x > 0.0 { x } else { 0.0 }, top: if y > 0.0 { y } else { 0.0 } }, ..ui.Style.plain() })
-    v.stack(key, ui.Box { h: .Fill }) { mut v =>
+    // Only the whole is an overlay: one that fills the window keeps clicks and keys from what is under it, also from "beside".
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, close.clone())
-        v.rect("beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) })
+        v.rect("beside", ui.Box { h: .Fill })
         v.on_click(move close)
         v.decorative()
-        v.col("place", ui.Box { h: .Fill, style: veil }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: if x > 0.0 { x } else { 0.0 }, top: if y > 0.0 { y } else { 0.0 } } }) { mut v =>
             let frame = v.style(ui.Style {
                 overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 8.0
                 pad: ui.Insets.all(4.0), shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, clip_children: true
