@@ -4,20 +4,23 @@ namespace rail
 
 /// Where the filter's field is, to give it the keyboard.
 fn lens_id(c: front.Ctx) -> ui.Id {
-    let side = ui.key("root").child("page").child("main").child("part").child("rail")
-    (if c.column { side.child("column") } else { side.child("float").child("column") }).child("head").child("find").child("lens")
+    let page = front.root()
+    let at = if c.column { page.child("page").child("main").child("part").child("rail") } else { page.child("part").child("rail").child("float") }
+    at.child("column").child("head").child("find").child("lens")
 }
 
-/// The kinds over the sheet, down to the dock. Drawn from the side, whose height is the sheet's.
+/// The kinds over the sheet, beside the berths. ponytail: down to the footer, so over an open dock too; the original ends at the
+/// dock, whose height only the dock knows.
 fn summoned(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let left = BERTH_W + 1.0 + if hotbar_items(c).is_empty() { 0.0 } else { 48.0 }
-    v.stack("float", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill }) { mut v =>
-        v.rect("scrim", ui.Box { w: .Fixed { pt: c.w - left }, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_sunken.with_alpha(0.55)), ..ui.Style.plain() }) })
+    v.row("float", ui.Box { h: .Fill, pad: ui.Insets { left, top: 40.0, bottom: 27.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Summon { on: false })
+        v.col("column", ui.Box { w: .Fixed { pt: 319.0 }, h: .Fill, style: v.style(ui.Style { blocks_input: true, bg: .Some(t.bg_sunken), shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, fade_enter: true, ..ui.Style.plain() }) }) { mut v => sidebar(s, c, mut v) }
+        look.rule(mut v, "edge", t.border_strong, false)
+        v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg_sunken.with_alpha(0.55)), ..ui.Style.plain() }) })
         v.on_click(.Summon { on: false })
         v.decorative()
-        v.key(.Escape, ui.Mods {}, .Summon { on: false })
-        v.row("column", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_sunken), shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, fade_enter: true, ..ui.Style.plain() }) }) { mut v => sidebar(s, c, mut v) }
     }
 }
 
@@ -39,7 +42,7 @@ fn lens(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     v.row("find", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets { left: 8.0, right: 6.0 }, ..ui.Style.plain() }) }) { mut v =>
         look.icon(mut v, "icon", .Search, 14.0, t.muted)
         let size = if c.column { look.BASE } else { look.MD }
-        let st = v.style(ui.Style { color: .Some(if s.lens.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), font: ui.Font.sized(size, look.REGULAR), ..ui.Style.plain() })
+        let st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(0.0), color: .Some(if s.lens.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), font: ui.Font.sized(size, look.REGULAR), ..ui.Style.plain() })
         v.text_field("lens", if c.column { "Filter kinds…" } else { "Find a kind: po, deploy…" }, s.lens, ui.FieldSpec { h: .Fixed { pt: 28.0 }, font: .Some(ui.Font.sized(size, look.REGULAR)), style: st }, { move change => .Lens { change: move change } })
         v.on_key(.Enter, ui.Mods {}, .LensEnter)
         v.on_key(.Escape, ui.Mods {}, .LensEscape)
@@ -98,12 +101,12 @@ fn clusters(s: State, c: front.Ctx, filter: str, w: f32, mut v: ui.View<Msg>) {
         v.col_ix(i, ui.Box { h: .Hug, gap: 1.0, pad: ui.Insets { top: if i == 0 { 0.0 } else { 10.0 } } }) { mut v =>
             v.row("source", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0), hover_color: .Some(t.text), ..ui.Style.plain() }) }) { mut v =>
                 v.on_click(.FoldSource { path: g.path.clone() })
-                on_right(mut v, { x, y => .SourceMenu { path: g.path.clone(), x, y } })
                 v.describe_click_label("${if closed { "Expand" } else { "Collapse" }} $name")
                 look.tip(mut v, base.multi_line(if name == default_source_name(g.path) { g.title } else { "$name\n${g.title}" }))
                 chevron(mut v, !closed, look.mix(t.muted, 0.7, t.bg_sunken))
                 v.text("name", look.cut(mut v, name, w - 30.0, ui.Font.sized(look.SM, look.SEMIBOLD)), v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))
             }
+            on_right(mut v, { x, y => .SourceMenu { path: g.path.clone(), x, y } })
             if !closed { for k in 0..g.contexts.len() { v.col_ix(k, ui.Box { h: .Hug }) { mut v => cluster(s, c, g.contexts[k], filter, w, mut v) } } }
         }
     }
@@ -137,7 +140,6 @@ fn cluster(s: State, c: front.Ctx, x: contexts.ContextInfo, filter: str, w: f32,
             let ink = if here { t.text } else { t.muted }
             v.row("name", ui.Box { h: .Fill, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 2.0, right: 6.0 }, ..ui.Style.plain() }) }) { mut v =>
                 v.on_click(.Show { id: id.clone(), view: "" })
-                on_right(mut v, { x, y => .ClusterMenu { id: id.clone(), x, y } })
                 v.describe_click_label(if here { "$label, shown" } else { label })
                 let is = if state == .Idle && n.state == .Connected && !here { "Disconnected while idle: it connects again when used" } else { n.state.text(here) }
                 look.tip(mut v, "${bits.cluster_full(c, id)}: $is${if here && state != .Connected { " (${c.status.text})" } else { "" }}")
@@ -148,6 +150,7 @@ fn cluster(s: State, c: front.Ctx, x: contexts.ContextInfo, filter: str, w: f32,
                     look.tip(mut v, "Hidden in nauvi: unhide it in the catalog")
                 }
             }
+            on_right(mut v, { x, y => .ClusterMenu { id: id.clone(), x, y } })
         }
         // Over the end of the row, so they take no room from the name.
         v.row("over", ui.Box { h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
@@ -304,7 +307,6 @@ fn kind_line(c: front.Ctx, l: Line, at: LineAt, mut v: ui.View<Msg>) {
     let st = ui.Style { bg: if on { .Some(t.accent_soft) } else { .None }, hover_bg: if faint { .None } else if on { .Some(t.accent_soft) } else { .Some(t.bg_hover) }, radius: 6.0, pad: ui.Insets { right: 8.0 }, ..ui.Style.plain() }
     v.row("${if copy { "pin/" } else { "" }}${l.view}", ui.Box { h: .Fixed { pt: if two { 44.0 } else { 26.0 } }, align: .Center, style: v.style(st) }) { mut v =>
         if l.can_open(c) || !mine { v.on_click(if mine { .Go { view: l.view.clone() } } else { .Show { id: at.id.clone(), view: l.view.clone() } }) }
-        if mine && l.absent.is_empty() && front.can_pin(l.view) { on_right(mut v, { x, y => .LineMenu { view: l.view.clone(), label: l.label.clone(), x, y } }) }
         v.describe_click_label("${l.label}${if copy { " (pinned)" } else { "" }}")
         look.tip(mut v, if !l.absent.is_empty() { l.absent.clone() } else if l.kind is .Some(k) {
             if denied { c.denied_reason(k) } else if mine { "${k.label}: ${k.resource.kind} (${if k.resource.group.is_empty() { "" } else { "${k.resource.group}/" }}${k.resource.version})" } else { k.label.clone() }
@@ -326,6 +328,7 @@ fn kind_line(c: front.Ctx, l: Line, at: LineAt, mut v: ui.View<Msg>) {
             v.text("key", "${at.pin}", v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(0.7), inherit_hover: true, ..look.ink(look.XS, look.MONO, t.muted) }))
         }
     }
+    if mine && l.absent.is_empty() && front.can_pin(l.view) { on_right(mut v, { x, y => .LineMenu { view: l.view.clone(), label: l.label.clone(), x, y } }) }
 }
 
 /// The red count of what needs attention; hollow once nobody watches.
@@ -373,13 +376,15 @@ fn kinds(s: State, c: front.Ctx, filter: str, w: f32, mut v: ui.View<Msg>) {
                 let key = "${sec.id}/${g.0}"
                 let starts = !filter.is_empty() || g.1.any({ l => l.view == c.view })
                 let unfolded = starts != s.turned.contains(key)
-                v.row(key, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 10.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
-                    v.on_click(.Turn { key })
-                    look.tip(mut v, g.0)
-                    chevron(mut v, unfolded, look.mix(t.muted, 0.7, t.bg_sunken))
-                    v.text("t", look.cut(mut v, if g.0.is_empty() { "core" } else { g.0 }, w - 40.0, ui.Font.sized(look.SM, look.REGULAR)), v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                v.col(key, ui.Box { h: .Hug }) { mut v =>
+                    v.row("head", ui.Box { h: .Fixed { pt: 25.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 10.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
+                        v.on_click(.Turn { key })
+                        look.tip(mut v, g.0)
+                        chevron(mut v, unfolded, look.mix(t.muted, 0.7, t.bg_sunken))
+                        v.text("t", look.cut(mut v, if g.0.is_empty() { "core" } else { g.0 }, w - 40.0, ui.Font.sized(look.SM, look.REGULAR)), v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+                    }
+                    if unfolded { for l in g.1 { kind_line(c, l, LineAt { pad: 22.0, ..at.clone() }, mut v) } }
                 }
-                if unfolded { for l in g.1 { kind_line(c, l, LineAt { pad: 22.0, ..at.clone() }, mut v) } }
             }
         }
         if !c.kinds_loaded { v.row("wait", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 12.0) }) { mut v => v.text("t", "Discovering…", v.style(look.ink(look.SM, look.REGULAR, t.muted))) } } else if !any {
@@ -408,7 +413,7 @@ fn section_head(c: front.Ctx, id: str, title: str, open: bool, problems: u64, mu
 
 fn more_line(c: front.Ctx, sec: Section, open: bool, rest: Vec<Line>, mut v: ui.View<Msg>) {
     let t = c.theme
-    v.row("more/${sec.id}", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 33.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
+    v.row("more/${sec.id}", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 33.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
         v.on_click(.MoreOf { id: sec.id.clone() })
         look.tip(mut v, if open { "Show only the common kinds of ${sec.title}" } else { "Show every kind of ${sec.title}" })
         v.text("t", if open { "Fewer" } else { "${rest.len()} more" }, v.style(look.ink(look.SM, look.REGULAR, t.muted)))

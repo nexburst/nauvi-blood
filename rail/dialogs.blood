@@ -23,7 +23,7 @@ pub struct Dialog {
 
 fn DialogKind.has_field(k: DialogKind) -> bool { k is .Rename { .. } | .RenameSource { .. } | .Label { .. } }
 
-fn dialog_id() -> ui.Id { ui.key("root").child("part").child("rail").child("ask").child("place").child("dialog") }
+fn dialog_id() -> ui.Id { front.root().child("part").child("rail").child("ask").child("place").child("dialog") }
 
 fn State.ask(mut s: State, c: front.Ctx, move kind: DialogKind, mut out: front.Out<Msg, Job>) {
     let d = Dialog { kind: kind.clone() }

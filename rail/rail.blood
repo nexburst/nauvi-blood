@@ -330,7 +330,10 @@ pub fn head(s: State, c: front.Ctx, mut v: ui.View<Msg>) { header(s, c, mut v) }
 
 pub fn side(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     hotbar(s, c, mut v)
-    if c.column { v.col("column", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.theme.bg_sunken)) }) { mut v => sidebar(s, c, mut v) } } else { berths(s, c, mut v) }
+    if c.column { 
+        v.col("column", ui.Box { w: .Fixed { pt: 219.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.theme.bg_sunken)) }) { mut v => sidebar(s, c, mut v) }
+        look.rule(mut v, "column-edge", c.theme.border, false)
+    } else { berths(s, c, mut v) }
 }
 
 pub fn foot(s: State, c: front.Ctx, mut v: ui.View<Msg>) { footer(s, c, mut v) }

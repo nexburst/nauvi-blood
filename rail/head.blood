@@ -91,23 +91,29 @@ fn lead(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             gap(mut v, "g13", 2.0)
         }
         switcher(c, mut v)
-        gap(mut v, "g14", 12.0)
         let others: Vec<str> = []
         for x in c.contexts { if x.name != c.cluster && s.node(x.name).state == .Connected { others.push(x.name.clone()) } }
         if !others.is_empty() {
+            gap(mut v, "g14", 12.0)
             v.text("also", "Also connected:", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
             look.tip(mut v, "Other clusters this window is still connected to")
-            gap(mut v, "g15", 2.0)
-            for i in 0..std.num.min(others.len(), CHIPS_MAX) { chip(c, others[i], i, mut v) }
+            for i in 0..std.num.min(others.len(), CHIPS_MAX) {
+                gap(mut v, "chip$i", if i == 0 { 2.0 } else { 6.0 })
+                chip(c, others[i], i, mut v)
+            }
             if others.len() > CHIPS_MAX {
                 let rest: Vec<str> = []
                 for i in CHIPS_MAX..others.len() { rest.push(c.label(others[i])) }
+                gap(mut v, "g16", 6.0)
                 v.row("rest", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("n", "+${rest.len()}", v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
                 look.tip(mut v, "Also connected: ${base.join(rest, ", ")}")
-                gap(mut v, "g16", 12.0)
-            } else { gap(mut v, "g17", 6.0) }
+            }
         }
-        if mode_badge(c, c.cluster, mut v) { gap(mut v, "g18", 12.0) }
+        if c.settings.context_mode(c.cluster) != .Normal {
+            gap(mut v, "g17", 12.0)
+            let _ = mode_badge(c, c.cluster, mut v)
+        }
+        gap(mut v, "g18", 4.0)
         window_tool(mut v, t, "catalog", .Grid, c.view == front.CATALOG, "Cluster catalog", "Cluster catalog: every kubeconfig context, with its status", .Go { view: front.CATALOG.clone() })
         if !c.contexts.is_empty() {
             gap(mut v, "g19", 4.0)
@@ -166,17 +172,17 @@ fn switcher(c: front.Ctx, mut v: ui.View<Msg>) {
         return
     }
     v.row("switch", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 29.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets { left: 11.0, right: 9.0 }, ..ui.Style.plain() }) }) { mut v =>
-        v.on_input({ move e => match e.kind {
-            .Down { button: .Left, .. } => .Send(.OpenMenu { m: switch_menu(c, e.rect.x, e.rect.w) })
-            .Key { key, .. } => if key is .Enter | .Space | .Down { .Send(.OpenMenu { m: switch_menu(c, e.rect.x, e.rect.w) }) } else { .Pass }
-            _ => .Pass
-        } })
         v.describe_click_label("Cluster context")
         look.tip(mut v, bits.cluster_full(c, c.cluster))
         v.text("name", c.label(c.cluster), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
         v.space()
-        look.icon(mut v, "icon", .ChevronDown, 12.0, t.muted)
+        look.icon(mut v, "icon", .ChevronDown, 16.0, t.text)
     }
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(.OpenMenu { m: switch_menu(c, e.rect.x, e.rect.w) })
+        .Key { key, .. } => if key is .Enter | .Space | .Down { .Send(.OpenMenu { m: switch_menu(c, e.rect.x, e.rect.w) }) } else { .Pass }
+        _ => .Pass
+    } })
 }
 
 fn chip(c: front.Ctx, id: str, i: u64, mut v: ui.View<Msg>) {
@@ -197,7 +203,6 @@ fn chip(c: front.Ctx, id: str, i: u64, mut v: ui.View<Msg>) {
             look.icon(mut v, "icon", .Close, 11.0, t.muted)
         }
     }
-    gap(mut v, "g20", 6.0)
 }
 
 /// The way anywhere: the palette.

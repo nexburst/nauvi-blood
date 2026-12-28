@@ -51,7 +51,6 @@ fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, labe
                     .End => .Some(.HotbarDrop)
                     _ => .Some(.HotbarDrag { id: id.clone(), over: .None })
                 } })
-                on_right(mut v, { x, y => .HotbarMenu { id: id.clone(), x, y } })
                 v.on_key(.Up, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: true })
                 v.on_key(.Down, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: false })
                 let shortcut = if i < 9 { " (${if front.on_mac() { "⌥⌘" } else { "Ctrl+Alt+" }}${i + 1})" } else { "" }
@@ -61,6 +60,7 @@ fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, labe
                 if i < 9 { v.col("key", ui.Box { h: .Hug, pad: ui.Insets { left: 3.0, top: 1.0 } }) { mut v => v.text("n", "${i + 1}", v.style(look.ink(8.0, look.MONO, look.mix(t.text, 0.55, bg)))) } }
                 v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("label", label, v.style(look.ink(11.0, look.MONO_SEMIBOLD, t.text))) }
             }
+            on_right(mut v, { x, y => .HotbarMenu { id: id.clone(), x, y } })
         }
         v.col("state", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 1.0 } }) { mut v =>
             v.row("cut", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_sunken), radius: 6.5, ..ui.Style.plain() }) }) { mut v => state_dot(mut v, "dot", state, 9.0, t, .None) }
@@ -128,7 +128,6 @@ fn berth(c: front.Ctx, view: str, n: u64, mut v: ui.View<Msg>) {
     let ink = look.mix(if here { t.text } else { t.muted }, if known { 1.0 } else { 0.4 }, t.bg_sunken)
     v.stack_ix(n, ui.Box { h: .Fixed { pt: 50.0 }, style: v.style(ui.Style { bg: if here { .Some(t.bg) } else { .None }, hover_bg: .Some(t.bg_hover), ..ui.Style.plain() }) }) { mut v =>
         if known { v.on_click(.Go { view: view.clone() }) }
-        if view != "overview" { on_right(mut v, { _x, _y => .Want { w: .Berth { view: view.clone() } } }) }
         v.describe_click_label("Berth $n: $label")
         look.tip(mut v, "$label${if badge is .Some(b) { ": ${b.count} need attention" } else { "" }} ($n)")
         if here { v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.accent)) }) }
@@ -153,6 +152,7 @@ fn berth(c: front.Ctx, view: str, n: u64, mut v: ui.View<Msg>) {
             }
         }
     }
+    if view != "overview" { on_right(mut v, { _x, _y => .Want { w: .Berth { view: view.clone() } } }) }
     v.rect("line$n", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style.plain().with_bg(t.border)) })
 }
 
