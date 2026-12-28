@@ -174,6 +174,8 @@ fn intro(now: Option<contexts.ContextInfo>, others: bool, c: front.Ctx, mut v: u
     line(mut v, "title", title, look.XXL, look.SEMIBOLD, t.text, w)
     v.describe_heading()
     if !lead.is_empty() { gap(mut v, "g2", 6.0); bits.code_text(mut v, "lead", lead, std.num.min(640.0f32, w), look.MD, t.muted, 21.7, false) }
+    gap(mut v, "g-exp", 8.0)
+    para(mut v, "experimental", desk.EXPERIMENTAL, look.MD, look.MEDIUM, t.amber)
     if now.is_some() {
         gap(mut v, "g3", 14.0)
         v.row("go", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "overview", "Open the Overview", "", look.ButtonSpec { kind: if c.status.ok is .Some(true) { .Primary } else { .Plain }, h: 28.0, wide: c.status.ok is .Some(true) }, .Want { w: .Go { view: "overview" } }) }

@@ -343,7 +343,7 @@ The desktop app, everywhere:
 - The position of the window is not remembered (its size is), and the app quits when its last window closes.
 - A clicked `nauvi://` link does not reach it: Blood's windows do not get the system's "open this address" event. `nauvi-desktop nauvi://...` and `nauvi show` work.
 - It has a settings folder, a socket, a log and a cache of its own (`com.nauvi.blood`), so it does not see what was set in the original. `nauvi mcp` reads both settings files, the original's only to obey a read-only or protected mode set there.
-- It says that it is the port: the title of its windows ends with "nauvi (Blood)", About and the diagnostics say "the port to Blood", and Report a bug opens an issue in this repository.
+- It says that it is the port: the title of its windows ends with "nauvi (Blood)", the welcome page and About warn that it is experimental and not for production clusters, About and the diagnostics say "the port to Blood", and Report a bug opens an issue in this repository.
 - The update note tells of releases of the original, and opens their page; it does not install anything.
 - News from the cluster shows up to 1 second late, and a job that another window started is told after 2 seconds.
 - Scrollbars lie over the content; selects are drawn, not the system's; number fields have no arrows; text areas have no resize handle; the Menu key does nothing (Shift+F10 does).

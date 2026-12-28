@@ -39,4 +39,5 @@ k apply -f $at/metrics-server.yaml -f $at/demo.yaml -f $at/trivy-vulnerabilityre
 k -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q kubelet-insecure-tls ||
     k -n kube-system patch deploy metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
 for d in kube-system/metrics-server demo/web demo/logger; do k -n "${d%/*}" rollout status "deploy/${d#*/}" --timeout=180s; done
-echo "ready: target/rust/nauvi and the cluster of .100x/kind.kubeconfig"
+ln -sf ../.100x/kind.kubeconfig target/kind.kubeconfig
+echo "ready: target/rust/nauvi and the cluster of target/kind.kubeconfig"

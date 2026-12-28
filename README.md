@@ -13,7 +13,7 @@ The same question to the same cluster, asked by both, with a clock: `scripts/rac
 
 ![Pods in the original, left, and in this port, right](docs/compare/04-pods-dark.jpg)
 
-The original is on the left, the port on the right. All 18 views in both themes: [docs/compare](docs/compare/README.md).
+The original is on the left, the port on the right, each with its own data: the original draws the test cluster of its repository. All 18 views in both themes: [docs/compare](docs/compare/README.md).
 
 ## Build and run
 
@@ -34,7 +34,7 @@ To see it next to the original, on a cluster of its own (needs docker and kubect
 
 ```sh
 scripts/setup.sh                                            # the official v0.5.0 binary, checked, and a kind cluster with demo objects
-scripts/race.py .100x/kind.kubeconfig problems              # one command, both programs, side by side with the clock
+scripts/race.py target/kind.kubeconfig problems              # one command, both programs, side by side with the clock
 ```
 
 That prints the picture above with your numbers, and the bars run while it measures. Any command that only reads works too, for example `get pods -A`.
@@ -58,11 +58,12 @@ web view, it does not install updates by itself, clicked `nauvi://` links do not
 
 [BUGS.md](BUGS.md) lists the 37 bugs of the original that turned up on the way. They are fixed here. 12 were seen in the original as it runs, the
 other 25 were read in its source. Two of the 12 show Kubernetes Secrets in clear (1 and 27), so they are worth a look if you use the
-original. `scripts/bugs.py .100x/kind.kubeconfig` shows six in both programs, in half a minute.
+original. `scripts/bugs.py target/kind.kubeconfig` shows six in both programs, in half a minute.
 
 ## Which one is faster?
 
-This port, in nearly everything measured, on one Apple M2 Pro. Medians; Rust against itself stays within a few percent of 1.
+This port, in nearly everything measured, on one Apple M2 Pro. Medians; Rust against itself stays within 5% of 1 on recorded answers, and
+moves up to 7% on the real cluster.
 
 | | Rust | Blood | |
 |---|--:|--:|---|
@@ -101,7 +102,7 @@ scripts/blood test                 # everything; scripts/blood test PACKAGE for 
 scripts/blood check PACKAGE
 scripts/parity.sh 'get pods'       # against the original, on the cluster of scripts/setup.sh; without an argument, all 746 cases
 scripts/mcp.sh                     # the MCP server against the original
-scripts/shots.sh .100x/kind.kubeconfig OUT                  # pictures of the app at four sizes
+scripts/shots.sh target/kind.kubeconfig OUT                  # pictures of the app at four sizes
 target/nauvi-desktop --kubeconfig KIND --config-dir SCRATCH --play play/sheet.txt    # drives the app without a window and takes pictures
 ```
 

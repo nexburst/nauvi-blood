@@ -344,7 +344,9 @@ fn cell(s: State, c: front.Ctx, col: Column, w: f32, r: res.ResourceRow, bg: ui.
             }
         }
         if hit { v.col("hit", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("l", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(ui.Style.plain().with_bg(t.accent)) }) } }
-        if link is .Some(x) && col.kind != .Owner { link_icon(mut v, x, bg, focused, t) }
+        // With the keyboard on the row the icon shows where it hides no text; under the pointer it always does.
+        let free = v.measure_text(shown, font) + 34.0 <= w
+        if link is .Some(x) && col.kind != .Owner { link_icon(mut v, x, bg, focused && free, t) }
     }
     look.tip(mut v, tip)
 }

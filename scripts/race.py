@@ -77,10 +77,11 @@ def main(kubeconfig, *command):
             print(" │ ".join(cut(l, half).ljust(half) for l in (side[i] if i < len(side) else "" for side in (left, right))))
         if lines > MOST:
             print(f"… {lines - MOST} more lines on each side, compared too")
-    print("\n" + bars(), end="")
+    refused = same and said["Rust"][1]
+    print("\n" + ("" if refused else bars()), end="")
     a, b = ms["Rust"], ms["Blood"]
-    if same and said["Rust"][1]:
-        print(f"\nNo race: both refused it with the same words and exit code {said['Rust'][1]}.")
+    if refused:
+        print(f"No race: both refused it with the same words and exit code {said['Rust'][1]}.")
         return 1
     print(f"\n{'The same answer, byte for byte.' if same else 'The same answer but for the ages.' if near else 'THE ANSWERS DIFFER.'} "
           f"{'Blood' if b < a else 'Rust'} was first, {max(a, b) / min(a, b):.1f} times as fast (median of {ROUNDS}).")

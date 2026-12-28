@@ -735,7 +735,7 @@ port-forward cm/settings :80 -n $NS
 @seq=scale scale ds/agent --replicas 1 -n $NS
 @seq=scale scale web --replicas 1 -n $NS
 @seq=scale scale deploy/nothere --replicas 1 -n $NS
-@seq=scale scale deploy/web --replicas 1
+@seq=scale scale deploy/web --replicas 1 -n nothere-$NS
 @seq=scale restart deploy/web -n $NS
 @seq=scale restart ds/agent -n $NS
 @seq=scale restart job/once -n $NS
@@ -758,7 +758,7 @@ port-forward cm/settings :80 -n $NS
 @seq=pods delete cm/other -n $NS
 @seq=pods delete cm -n $NS
 @seq=pods delete nope/x -n $NS
-@seq=pods delete secret/creds
+@seq=pods delete secret/creds -n nothere-$NS
 @kc=limited delete pod/crashed -n demo
 @kc=limited scale deploy/web --replicas 1 -n demo
 @kc=limited restart deploy/web -n demo
