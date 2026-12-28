@@ -1,0 +1,220 @@
+/// Where contexts come from: the default kubeconfig and the files and folders added in the app, with the
+/// answers about their login commands and the proxies set per cluster.
+namespace desk
+
+struct Sources { approvals: Approvals, proxies: std.Map<str, kube.ClusterProxy> }
+
+/// Where pasted kubeconfigs are saved.
+pub fn Desk.pasted_dir(d: Desk) -> str { in_dir(d.dir, "kubeconfigs") }
+
+fn Desk.input(d: Desk) -> contexts.CatalogInput needs { std.sys.Env } {
+    let extra: Vec<str> = []
+    for p in d.settings.with({ mut k => k.now.kubeconfig_sources.clone() }) { extra.push(contexts.expand_home(p)) }
+    let pasted = d.pasted_dir()
+    let input = contexts.CatalogInput.here(extra, if pasted.is_empty() { .None } else { .Some(pasted) })
+    if d.kubeconfig is .Some(file) { input.default_paths = [file.clone()] }
+    input
+}
+
+/// Every context and source, read from the files now.
+pub fn Desk.catalog(d: Desk) -> contexts.Catalog needs { std.sys.Fs, std.sys.Env } { contexts.load_catalog(d.input()) }
+
+/// Changes when one of the files does. The app asks every 3 s.
+pub fn Desk.sources_mark(d: Desk) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let input = d.input()
+    let paths = input.default_paths.clone()
+    for p in input.extra { paths.push(p.clone()) }
+    contexts.sources_fingerprint(paths)
+}
+
+/// A login command of an added source, and the contexts that run it.
+@derive(Eq)
+pub struct ExecCommand { command: str, contexts: Vec<str>, answer: ExecAnswer }
+
+/// The login commands of the added source `source`.
+pub fn Desk.exec_commands(d: Desk, source: str) -> Vec<ExecCommand> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<ExecCommand> = []
+    for c in d.catalog().contexts {
+        if c.source != source || c.login_command.is_empty() { continue }
+        match out.find_index({ e => e.command == c.login_command }) {
+            .Some(i) => out[i].contexts.push(c.name.clone())
+            .None => out.push(ExecCommand { command: c.login_command.clone(), contexts: [c.name.clone()], answer: d.answer_of(source, c.login_command) })
+        }
+    }
+    out
+}
+
+fn Desk.answer_of(d: Desk, source: str, command: str) -> ExecAnswer { d.sources.with { mut s => s.approvals.answer(source, command) } }
+
+/// Remembers whether `command` of `source` may run, until the source is removed.
+pub fn Desk.answer_exec(d: Desk, source: str, command: str, allow: bool) needs { std.sys.Fs } fails { kube.Error } {
+    d.change_approvals({ mut a => a.set(source, command, allow) })?
+}
+
+fn Desk.change_approvals(d: Desk, change: (mut Approvals) -> ()) needs { std.sys.Fs } fails { kube.Error } {
+    // The file is small and local: written under the lock, so two answers cannot overtake each other.
+    d.sources.with({ mut s =>
+        change(mut s.approvals)
+        s.approvals.save(in_dir(d.dir, "exec-approvals.json"))?
+    })
+}
+
+/// A context that may log in: how to connect, and the added file as it was read for the check (`None`:
+/// the default kubeconfig).
+pub struct Approved { target: contexts.ContextTarget, kubeconfig: Option<kube.Kubeconfig>, proxy: Option<kube.ClusterProxy> }
+
+/// Why a context may not log in.
+pub enum GateError {
+    /// Its id, file or entry is broken.
+    Invalid { why: str }
+    /// Its login command is not allowed (yet).
+    NotAllowed { why: str }
+}
+
+pub fn GateError.message(e: GateError) -> str { match e { .Invalid { why } => why.clone(), .NotAllowed { why } => why.clone() } }
+
+/// Context `id` (`""`: the default kubeconfig's current one), checked against the answers about added
+/// kubeconfigs' login commands. The added file is read once, here: the command checked is the one the
+/// client, helm and local shells then run, whatever happens to the file.
+pub fn Desk.approved(d: Desk, id: str) -> Approved needs { std.sys.Fs, std.sys.Env } fails { GateError } {
+    let catalog = d.catalog()
+    let target = try { catalog.resolve(id)? } catch { e => fail GateError.Invalid { why: e.message() } }
+    let proxy = d.proxy_of(target.id)
+    let file = target.kubeconfig ?? {
+        // The default kubeconfig, or the one given on the command line, is the user's own.
+        if d.kubeconfig is .Some(given) { target.kubeconfig = .Some(given.clone()) }
+        return Approved { target, kubeconfig: .None, proxy }
+    }
+    let source = match catalog.find(target.id) { .Some(c) => c.source, .None => "" }
+    let kc = try { kube.Kubeconfig.read(file)? } catch { e => fail GateError.Invalid { why: kube.kubeconfig_error_text(e, .Some(file.clone())) } }
+    let command = contexts.context_login_command(kc, target.context)
+    if !command.is_empty() {
+        let answer = d.answer_of(source, command)
+        if answer != .Allowed { fail GateError.NotAllowed { why: not_allowed_message(target.id, command, source, answer) } }
+    }
+    Approved { target, kubeconfig: .Some(kc), proxy }
+}
+
+fn Approved.options(a: Approved) -> kube.ConnectOptions {
+    kube.ConnectOptions { kubeconfig: a.target.kubeconfig.clone(), context: .Some(a.target.context.clone()), proxy: a.proxy.clone() }
+}
+
+/// A client on the checked context. Never prompts.
+fn Approved.connect(a: Approved) -> kube.Client needs { kube.Online } fails { kube.Error } {
+    let logins = kube.Logins.new()
+    defer logins.release()
+    match a.kubeconfig { .Some(kc) => kube.connect_kubeconfig(kc, a.options(), logins)?, .None => kube.connect(a.options(), logins)? }
+}
+
+/// The local files outside the added file's folder that logging in sends.
+fn Approved.local_files(a: Approved) -> Vec<str> needs { std.sys.Fs } {
+    if a.kubeconfig is .Some(kc) && a.target.kubeconfig is .Some(file) { contexts.context_local_files(kc, a.target.context, file) } else { [] }
+}
+
+/// An added file's context on its own, for helm and local shells (`None`: they read the default kubeconfig).
+pub fn Approved.flat(a: Approved) -> Option<kube.Kubeconfig> fails { kube.Error } {
+    if a.kubeconfig is .Some(kc) && a.target.kubeconfig is .Some(file) { .Some(contexts.flatten_context(kc, a.target.context, file)?) } else { .None }
+}
+
+/// Logs in to context `id`'s cluster and reports whether it answers, within 15 s. `asked`: the user chose
+/// to check this one; otherwise a context that sends local files from outside its folder is not checked.
+pub fn Desk.check_context(d: Desk, id: str, asked: bool) -> contexts.ContextCheck needs { kube.Online, std.tasks.Tasks } {
+    match move (try d.approved(id)) {
+        .Err(e) => contexts.ContextCheck { name: id.clone(), state: if e is .Invalid { .. } { .Invalid } else { .NotAllowed }, message: e.message(), version: "" }
+        .Ok(a) => {
+            let files = a.local_files()
+            if !asked && !files.is_empty() {
+                let list = base.join(files, ", ")
+                return contexts.ContextCheck { name: id.clone(), state: .LocalFiles, version: "",
+                    message: "Not checked: logging in to `${a.target.id}` sends local files from outside its kubeconfig's folder ($list). Choose Check to check it." }
+            }
+            let logins = kube.Logins.new()
+            defer logins.release()
+            contexts.check_with(a.target.id, a.kubeconfig, a.options(), logins, 15_000)
+        }
+    }
+}
+
+/// Adds a kubeconfig file or a folder of them. Returns the sources.
+pub fn Desk.add_source(d: Desk, path: str) -> Vec<contexts.SourceInfo> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let typed = path.trim()
+    if typed.is_empty() { fail kube.said("Type the path of a kubeconfig file or folder.") }
+    let full = contexts.expand_home(typed)
+    if !std.path.OsPath.from_str(full).is_absolute() { fail kube.said("Use a full path (for example ~/.kube/work.yaml), not $typed.") }
+    let real = real_path(full)
+    if d.catalog().sources.any({ s => real_path(s.path) == real }) { fail kube.said("$full is already a source.") }
+    contexts.check_source(full)?
+    d.settings.with { mut k => k.now.kubeconfig_sources.push(full.clone()); k.changes = k.changes + 1 }
+    d.catalog().sources
+}
+
+fn real_path(p: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(p) ?? p.clone() }
+
+/// Removes an added source. A pasted kubeconfig's file is deleted too; any other stays where it is.
+pub fn Desk.remove_source(d: Desk, path: str) -> Vec<contexts.SourceInfo> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    if !d.settings().kubeconfig_sources.contains(path) {
+        fail kube.said("$path was not added in nauvi, so it cannot be removed here. The default kubeconfig comes from KUBECONFIG or ~/.kube/config.")
+    }
+    let file = contexts.expand_home(path)
+    // Added again later, its commands are asked about again.
+    try { d.change_approvals({ mut a => a.answers = a.answers.filter({ x => x.source != file }) })? } catch { e => d.log(.Warn, e.message()) }
+    if !d.dir.is_empty() && (std.path.parent(file) ?? "") == d.pasted_dir() {
+        if (try std.sys.Fs.remove(file)) is .Err(e) && e.kind != .NotFound { fail kube.said("Could not delete the pasted kubeconfig $path: $e") }
+    }
+    d.settings.with { mut k =>
+        k.now.kubeconfig_sources = k.now.kubeconfig_sources.filter({ p => p != path })
+        let _ = k.now.source_names.shift_remove(path)
+        k.changes = k.changes + 1
+    }
+    d.catalog().sources
+}
+
+/// Saves a pasted kubeconfig, readable only by the user, and adds it as a source. `name` names the file
+/// (`""`: its first context).
+pub fn Desk.paste_source(d: Desk, yaml: str, name: str) -> Vec<contexts.SourceInfo> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let dir = d.pasted_dir()
+    if dir.is_empty() { fail kube.said("There is no app config directory to save the kubeconfig in.") }
+    let path = contexts.save_pasted_kubeconfig(dir, yaml, name)?
+    d.settings.with { mut k => k.now.kubeconfig_sources.push(path.clone()); k.changes = k.changes + 1 }
+    d.catalog().sources
+}
+
+fn Desk.proxy_of(d: Desk, id: str) -> Option<kube.ClusterProxy> { d.sources.with { mut s => s.proxies.lookup(id) } }
+
+/// The proxy of the cluster of context `id`.
+pub fn Desk.proxy(d: Desk, id: str) -> ProxyInfo needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let catalog = d.catalog()
+    let c = catalog.find(id) ?? fail kube.said("There is no context $id in your kubeconfigs.")
+    let own = ""
+    if (try catalog.resolve(id)) is .Ok(t) {
+        let file = if t.kubeconfig.is_some() { t.kubeconfig.clone() } else { d.kubeconfig.clone() }
+        let kc = match file { .Some(f) => (try kube.Kubeconfig.read(f)).ok(), .None => (try kube.Kubeconfig.read_default()).ok() }
+        if kc is .Some(kc) { own = kube.kubeconfig_proxy_url(kc, .Some(t.context)) ?? "" }
+    }
+    proxy_info(d.proxy_of(id), own, kube.is_local_server_url(c.server))
+}
+
+/// Sets the proxy of the cluster of context `id`: `""` removes it, `None` keeps the saved one and changes
+/// only `local` or the CA file. Used the next time a window connects.
+pub fn Desk.set_proxy(d: Desk, id: str, url: Option<str>, local: bool, ca_file: Option<str>) -> ProxyInfo needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    if id.is_empty() { fail kube.said("Name the cluster to set a proxy for.") }
+    if d.catalog().find(id).is_none() { fail kube.said("There is no context $id in your kubeconfigs.") }
+    let saved = d.proxy_of(id)
+    let next: Option<kube.ClusterProxy> = match url {
+        .Some(text) => if text.trim().is_empty() { .None } else {
+            let old_ca: Option<str> = match saved { .Some(p) => p.ca_file.clone(), .None => .None }
+            .Some(proxy_with_ca(kube.ProxyUrl.parse(text.trim())?, local, ca_file, old_ca)?)
+        }
+        .None => match saved {
+            .Some(p) => .Some(proxy_with_ca(p.url, local, ca_file, p.ca_file)?)
+            .None => fail kube.said("No proxy is set for $id.")
+        }
+    }
+    d.sources.with({ mut s =>
+        let all = s.proxies.clone()
+        match next { .Some(p) => all.insert(id.clone(), p.clone()), .None => { let _ = all.shift_remove(id) } }
+        save_proxies(in_dir(d.dir, "proxies.json"), all)?
+        s.proxies = move all
+    })
+    d.proxy(id)?
+}

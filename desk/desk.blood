@@ -1,29 +1,83 @@
-/// The app's shared state. Jobs of any thread use it at once.
+/// The app's shared state: the settings, where contexts come from, and one connection per cluster and
+/// window. Jobs of any thread use it at once; every lock is held for a moment, never over the network.
 namespace desk
 
+/// One cluster in one window. A window is connected to several clusters and shows one of them.
+@derive(Eq)
+pub struct Place {
+    win: u64 = 0
+    /// The context's catalog id.
+    cluster: str = ""
+}
+
 pub struct Desk {
+    /// The config directory, `""` for none: then nothing outlives the app.
+    dir: str
+    /// The kubeconfig given on the command line instead of the default one.
     kubeconfig: Option<str>
-    context: Option<str>
-    priv base: std.sync.Mutex<Vec<kube.Client>>
+    priv settings: std.sync.Mutex<Kept>
+    priv sources: std.sync.Mutex<Sources>
+    priv links: std.sync.Mutex<Vec<Link>>
+    priv news: std.sync.Mutex<Vec<(u64, News)>>
+    priv lines: std.sync.Mutex<Vec<(Level, str)>>
+    priv serial: std.sync.Atomic<u64>
 }
 
-pub fn Desk.new(kubeconfig: Option<str>, context: Option<str>) -> Desk {
-    Desk { kubeconfig: kubeconfig.clone(), context: context.clone(), base: std.sync.Mutex.new<Vec<kube.Client>>([]) }
+/// What the app tells a window without being asked.
+@derive(Eq)
+pub enum News {
+    /// Connecting to `cluster` failed `failed` times in a row, or works (0).
+    Connect { cluster: str, failed: u32, error: str }
+    /// A cluster the window does not show changed state, or what keeps it connected changed.
+    State { cluster: str, state: ClusterState, pinned_by: Vec<Pin> }
 }
 
-/// A client of the caller's own on the shared login.
-pub fn Desk.client(d: Desk) -> kube.Client needs { kube.Online } fails { kube.Error } {
-    d.base.with { mut have =>
-        if have.is_empty() {
-            let logins = kube.Logins.new()
-            defer logins.release()
-            have.push(kube.connect(kube.ConnectOptions { kubeconfig: d.kubeconfig.clone(), context: d.context.clone() }, logins)?)
-        }
-        have[0].twin()
+pub fn Desk.open(dir: str, kubeconfig: Option<str>) -> Desk needs { std.sys.Fs } {
+    let (settings, said) = if dir.is_empty() { (Settings {}, "") } else { load_settings(std.path.join(dir, "settings.json")) }
+    let approvals = Approvals.load(in_dir(dir, "exec-approvals.json"))
+    let proxies = load_proxies(in_dir(dir, "proxies.json"))
+    Desk {
+        dir: dir.clone(), kubeconfig: kubeconfig.clone(),
+        settings: std.sync.Mutex.new(Kept { now: settings, changes: 0, saved: 0 }),
+        sources: std.sync.Mutex.new(Sources { approvals, proxies }),
+        links: std.sync.Mutex.new<Vec<Link>>([]),
+        news: std.sync.Mutex.new<Vec<(u64, News)>>([]),
+        lines: std.sync.Mutex.new<Vec<(Level, str)>>(if said.is_empty() { [] } else { [(.Warn, said)] }),
+        serial: std.sync.Atomic.new(0u64),
     }
 }
 
-pub fn Desk.close(move d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
-    let Desk { kubeconfig: _, context: _, base } = d
-    for c in move (base.into_inner()) { c.close() }
+fn in_dir(dir: str, name: str) -> str { if dir.is_empty() { "" } else { std.path.join(dir, name) } }
+
+/// How bad what the log says is.
+@derive(Eq, Copy, std.Show)
+pub enum Level { Error, Warn, Info }
+
+/// A line for the app's log, from any thread. [[Desk.write_log]] writes it.
+pub fn Desk.log(d: Desk, level: Level, line: str) { d.lines.with { mut all => all.push((level, line.clone())) } }
+
+/// Unique in this run: `prefix-1`, `prefix-2`...
+pub fn Desk.new_id(d: Desk, prefix: str) -> str { "$prefix-${d.serial.fetch_add(1, .Relaxed) + 1}" }
+
+fn Desk.tell(d: Desk, win: u64, move n: News) { d.news.with { mut all => all.push((win, move n)) } }
+
+/// What there is to tell window `win` since the last time.
+pub fn Desk.take_news(d: Desk, win: u64) -> Vec<News> {
+    d.news.with { mut all =>
+        let (mine, others): (Vec<News>, Vec<(u64, News)>) = ([], [])
+        for (w, n) in move (std.mem.replace<Vec<(u64, News)>>(mut all, [])) { if w == win { mine.push(move n) } else { others.push((w, move n)) } }
+        all = move others
+        move mine
+    }
+}
+
+/// Writes what is not saved yet and closes every connection.
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    d.save()
+    let Desk { settings, sources, links, news, lines, .. } = d
+    let _ = settings.into_inner()
+    let _ = sources.into_inner()
+    let _ = news.into_inner()
+    let _ = lines.into_inner()
+    for l in move (links.into_inner()) { l.close() }
 }

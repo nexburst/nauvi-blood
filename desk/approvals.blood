@@ -1,0 +1,42 @@
+/// Which login commands of added kubeconfigs the user allowed. A kubeconfig's `exec` plugin is a
+/// command the app runs to log in. The default kubeconfig is the user's own setup; an added file may
+/// come from anyone, so its commands run only once the user saw them and said yes. The answers are kept
+/// per source and command line in `exec-approvals.json`: a changed command is a new question.
+namespace desk
+
+@derive(Eq, Copy, std.Show)
+pub enum ExecAnswer { Unanswered, Allowed, Denied }
+
+@derive(Eq, std.Json)
+struct Answered { source: str, command: str, allowed: bool }
+
+@derive(std.Json)
+struct Approvals { answers: Vec<Answered> }
+
+fn Approvals.load(path: str) -> Approvals needs { std.sys.Fs } {
+    if path.is_empty() { return Approvals { answers: [] } }
+    std.json.decode<Approvals>((try std.sys.Fs.read_text(path)).ok() ?? "") ?? Approvals { answers: [] }
+}
+
+fn Approvals.answer(a: Approvals, source: str, command: str) -> ExecAnswer {
+    match a.answers.find({ x => x.source == source && x.command == command }) {
+        .Some(x) => if x.allowed { .Allowed } else { .Denied }
+        .None => .Unanswered
+    }
+}
+
+fn Approvals.set(mut a: Approvals, source: str, command: str, allowed: bool) {
+    a.answers = a.answers.filter({ x => !(x.source == source && x.command == command) })
+    a.answers.push(Answered { source: source.clone(), command: command.clone(), allowed })
+}
+
+fn Approvals.save(a: Approvals, path: str) needs { std.sys.Fs } fails { kube.Error } {
+    if path.is_empty() { return }
+    try { write_private(path, std.json.encode_pretty(a))? } catch { e => fail kube.said("Could not save the answer in $path: $e") }
+}
+
+/// Why a context whose login command is not allowed did not log in. It starts like every failed login.
+fn not_allowed_message(id: str, command: str, source: str, answer: ExecAnswer) -> str {
+    let why = if answer == .Denied { "you chose not to run it" } else { "you have not allowed it yet" }
+    "${kube.LOGIN_FAILED}$id` was not started: it runs `$command` (from $source), and $why. Open the cluster catalog and choose Check to allow it."
+}

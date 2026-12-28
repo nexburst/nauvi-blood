@@ -1,0 +1,53 @@
+/// Idle disconnect. A cluster a window is connected to but does not show, that nothing keeps connected and
+/// that was not used for `idle_disconnect_minutes`, is disconnected: its client and its caches are dropped.
+/// The link stays, so the next use connects again.
+namespace desk
+
+/// One pass over all windows. `disconnect`: also disconnect, not only tell what changed. The job that calls
+/// it every [[REAP_EVERY_MS]] says a message, so that the windows look at the news.
+pub fn Desk.reap(d: Desk, disconnect: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let minutes = d.settings.with { mut k => k.now.idle_disconnect_minutes }
+    let after: Option<u64> = if disconnect && minutes > 0 { .Some(minutes.to_u64() * 60_000) } else { .None }
+    let ask: Vec<str> = []
+    for c in d.catalog().contexts { if c.plugin_login { ask.push(c.name.clone()) } }
+    d.reap_at(now_ms(), after, ask)
+}
+
+/// `after`: disconnect what was not used this long. `ask`: the clusters that sign in through a plugin that
+/// may ask the user, never disconnected.
+fn Desk.reap_at(d: Desk, now: u64, after: Option<u64>, ask: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let told: Vec<(u64, News)> = []
+    let old_clients: Vec<kube.Client> = []
+    let old_probers: Vec<kube.Prober> = []
+    d.links.with { mut all => for i in 0..all.len() {
+        // Shown: told again once it is hidden.
+        if all[i].visible { all[i].reported = .None; continue }
+        if all[i].building { continue }
+        let pinned: Vec<Pin> = []
+        for p in PINS { if all[i].pins.contains(p) { pinned.push(p) } }
+        if ask.contains(all[i].at.cluster) { pinned.push(.PluginLogin) }
+        if all[i].used == 0 { all[i].used = now }
+        let state: ClusterState = .Connected
+        if all[i].client.is_some() {
+            if after is .Some(ms) && now >= all[i].used + ms && pinned.is_empty() {
+                state = .Idle
+                all[i].idle = true
+                all[i].kinds = []
+                all[i].version = ""
+                if move (std.mem.replace<Option<kube.Client>>(mut all[i].client, .None)) is .Some(c) { old_clients.push(c) }
+                if move (std.mem.replace<Option<kube.Prober>>(mut all[i].prober, .None)) is .Some(p) { old_probers.push(p) }
+            }
+        } else if all[i].idle { state = .Idle } else { continue }
+        if state == .Idle { pinned = [] }
+        let report: Option<(ClusterState, Vec<Pin>)> = .Some((state, pinned.clone()))
+        if all[i].reported == report { continue }
+        all[i].reported = report
+        told.push((all[i].at.win, News.State { cluster: all[i].at.cluster.clone(), state, pinned_by: pinned }))
+    } }
+    for c in move old_clients { c.close() }
+    for p in move old_probers { p.release() }
+    for (win, n) in move told {
+        if n is .State { cluster, state, .. } && state == .Idle { d.log(.Info, "disconnected idle cluster $cluster in window $win; ${d.live()} cluster sessions still connected") }
+        d.tell(win, move n)
+    }
+}

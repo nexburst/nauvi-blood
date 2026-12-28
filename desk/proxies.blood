@@ -1,0 +1,88 @@
+/// The proxies set per cluster in the app, by context id, in `proxies.json`, readable only by the user.
+/// Not in the settings: a proxy URL can hold a password. What is shown has it masked.
+namespace desk
+
+@derive(std.Json)
+struct SavedProxy {
+    url: str
+    local: bool = false
+    @std.Json(omit_empty: true)
+    ca_file: Option<str> = .None
+}
+
+/// A missing or broken file gives no proxies; a bad entry is skipped.
+fn load_proxies(path: str) -> std.Map<str, kube.ClusterProxy> needs { std.sys.Fs } {
+    let out: std.Map<str, kube.ClusterProxy> = std.Map.new()
+    if path.is_empty() { return out }
+    let j = base.Json.parse_text((try std.sys.Fs.read_text(path)).ok() ?? "") ?? return out
+    if j.kind(j.root()) != .Object { return out }
+    for n in j.items(j.root()) {
+        let s = std.json.decode<SavedProxy>(raw_text(j, n)) ?? continue
+        let url = kube.ProxyUrl.parse(s.url) ?? continue
+        out.insert(j.key(n), kube.ClusterProxy { url, local: s.local, ca_file: s.ca_file })
+    }
+    out
+}
+
+fn save_proxies(path: str, proxies: std.Map<str, kube.ClusterProxy>) needs { std.sys.Fs } fails { kube.Error } {
+    if path.is_empty() { return }
+    let saved: std.Map<str, SavedProxy> = std.Map.new()
+    for (id, p) in proxies.entries() { saved.insert(id.clone(), SavedProxy { url: p.url.secret_text(), local: p.local, ca_file: p.ca_file.clone() }) }
+    try { write_private(path, std.json.encode_pretty(saved))? } catch { e => fail kube.said("Could not save the proxy in $path: $e") }
+}
+
+/// A cluster's proxy, for its settings page and the diagnostics. No field holds a password.
+@derive(Eq)
+pub struct ProxyInfo {
+    /// The proxy set in the app, masked; `""` for none.
+    url: str = ""
+    has_credentials: bool = false
+    /// Use the proxy for a cluster on this machine too.
+    local: bool = false
+    /// An https proxy's CA file, besides the system's trust store.
+    ca_file: str = ""
+    /// The kubeconfig's own proxy-url, masked.
+    kubeconfig_proxy: str = ""
+    /// The API server is on this machine.
+    server_local: bool = false
+    /// How the next connection goes, in a sentence.
+    route: str = ""
+}
+
+fn proxy_info(set: Option<kube.ClusterProxy>, kubeconfig_proxy: str, server_local: bool) -> ProxyInfo {
+    let info = ProxyInfo { kubeconfig_proxy: kubeconfig_proxy.clone(), server_local }
+    if set is .Some(p) {
+        info.url = p.url.redacted()
+        info.has_credentials = p.url.has_credentials()
+        info.local = p.local
+        info.ca_file = (p.ca_file ?? "").clone()
+        if p.local || !server_local {
+            let checked = if p.url.scheme() != "https" { "" } else if info.ca_file.is_empty() { ", its certificate checked against the system's trust store" }
+                else { ", its certificate checked against the system's trust store and ${info.ca_file}" }
+            info.route = "Connects through ${info.url}$checked."
+            return info
+        }
+    }
+    info.route = if !kubeconfig_proxy.is_empty() { "Connects through the kubeconfig's proxy-url, $kubeconfig_proxy." }
+        else if set is .Some(_) { "Connects directly: the cluster is on this machine, and the proxy is not used for it unless you ask below." }
+        else { "Connects directly. Proxy environment variables (HTTPS_PROXY) are not used." }
+    info
+}
+
+/// The proxy to keep for `url`, with the CA file `ca_file` (`None`: the `saved` one, `""`: none). Only an
+/// https proxy has one: a saved one is dropped for another scheme, a new one refused.
+fn proxy_with_ca(url: kube.ProxyUrl, local: bool, ca_file: Option<str>, saved: Option<str>) -> kube.ClusterProxy needs { std.sys.Fs } fails { kube.Error } {
+    let https = url.scheme() == "https"
+    let ca: Option<str> = match ca_file {
+        .None => if https { saved.clone() } else { .None }
+        .Some(path) => {
+            let path = path.trim()
+            if path.is_empty() { .None } else {
+                if !https { fail kube.said("A CA file is only used for an https:// proxy.") }
+                let _ = kube.ProxyTrust.from_ca_file(path)?
+                .Some(path.clone())
+            }
+        }
+    }
+    kube.ClusterProxy { url: url.clone(), local, ca_file: ca }
+}

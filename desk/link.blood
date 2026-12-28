@@ -1,0 +1,307 @@
+/// The connections. A window has one [[Link]] per cluster it is connected to; its client is built on
+/// first use and shared by every job of that window and cluster.
+///
+/// Building a client logs in and makes the first request, so a server that does not answer fails it only
+/// after the connect timeout. Calls that wait for an attempt take its outcome instead of starting the
+/// next one, and a call right after a failure takes that too, so the views that start together make one
+/// attempt, not one each. Retry now forgets the failure and abandons the attempt in progress, unless it
+/// logs in with a plugin, which may be waiting for the user.
+namespace desk
+
+/// Why something started for a cluster is dropped.
+pub const SWITCHED: str = "the window is no longer connected to this cluster"
+
+/// How long a failure stands for the calls that come after it.
+const SHARE_FAILURE_MS: u64 = 2_000
+
+/// How often the clusters no window shows are looked at.
+pub const REAP_EVERY_MS: u64 = 30_000
+
+/// What keeps a cluster connected while the window does not show it, in the order it is named.
+@derive(Eq, Copy, std.Show)
+pub enum Pin {
+    PortForward
+    /// An exec, attach, debug or node shell.
+    Terminal
+    LocalShell
+    LogStream
+    Drain
+    /// It signs in through a plugin that may ask the user.
+    PluginLogin
+}
+
+const PINS: [Pin; 5] = [.PortForward, .Terminal, .LocalShell, .LogStream, .Drain]
+
+@derive(Eq, Copy, std.Show)
+pub enum ClusterState {
+    Connected
+    /// Disconnected because it was idle; the next use connects again.
+    Idle
+    Disconnected
+}
+
+struct Link {
+    at: Place
+    /// Another one after a reconnect: an attempt of the old one must not end up here.
+    serial: u64
+    server: str = ""
+    client: Option<kube.Client> = .None
+    prober: Option<kube.Prober> = .None
+    building: bool = false
+    /// Failed attempts in a row, and all of them.
+    failed: u32 = 0
+    failures: u64 = 0
+    last_error: str = ""
+    failed_at: u64 = 0
+    retries: u64 = 0
+    /// The window was told that it works.
+    told: bool = false
+    visible: bool = false
+    /// The last use, 0 for none yet.
+    used: u64 = 0
+    idle: bool = false
+    reported: Option<(ClusterState, Vec<Pin>)> = .None
+    pins: Vec<Pin> = []
+    kinds: Vec<res.ResourceKind> = []
+    version: str = ""
+}
+
+fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Link { client, prober, .. } = l
+    if move client is .Some(c) { c.close() }
+    if move prober is .Some(p) { p.release() }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 + 1 }
+
+/// Where the link of `at` is; `None` if the window is not connected to that cluster.
+fn spot(all: Vec<Link>, at: Place) -> Option<u64> { all.find_index({ l => l.at == at }) }
+
+/// Connects window `at.win` to a cluster without showing it. No login yet: that is the first use's.
+pub fn Desk.join(d: Desk, at: Place) needs { std.sys.Clock } {
+    let now = now_ms()
+    let serial = d.serial.fetch_add(1, .Relaxed) + 1
+    d.links.with { mut all =>
+        match spot(all, at) {
+            .Some(i) => all[i].used = now
+            .None => all.push(Link { at: at.clone(), serial, used: now })
+        }
+    }
+}
+
+/// Shows a cluster in its window, connecting to it if needed. The one shown before stays connected.
+pub fn Desk.show(d: Desk, at: Place) needs { std.sys.Clock } {
+    d.join(at)
+    d.links.with { mut all => for i in 0..all.len() { if all[i].at.win == at.win { all[i].visible = all[i].at == at } } }
+}
+
+fn Desk.take_links(d: Desk, which: (Link) -> bool) -> Vec<Link> {
+    d.links.with { mut all =>
+        let (gone, kept): (Vec<Link>, Vec<Link>) = ([], [])
+        for l in move (std.mem.replace<Vec<Link>>(mut all, [])) { if which(l) { gone.push(move l) } else { kept.push(move l) } }
+        let empty = std.mem.replace<Vec<Link>>(mut all, move kept)
+        for l in move empty { gone.push(move l) }
+        move gone
+    }
+}
+
+/// Disconnects a cluster the window does not show. The caller ends its streams first.
+pub fn Desk.leave(d: Desk, at: Place) needs { std.sys.Net, std.sys.Poll, std.sys.Process } fails { kube.Error } {
+    if at.cluster.is_empty() || d.shown(at) {
+        let name = if at.cluster.is_empty() { "This" } else { at.cluster.clone() }
+        fail kube.said("$name is the cluster this window shows; switch to another one first")
+    }
+    for l in move (d.take_links({ l => l.at == at })) { l.close() }
+    d.tell(at.win, .State { cluster: at.cluster.clone(), state: .Disconnected, pinned_by: [] })
+}
+
+/// Starts a cluster over, for example after its proxy changed: the next use logs in again. The caller
+/// ends its streams, all but the drains.
+pub fn Desk.reconnect(d: Desk, at: Place) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let visible = d.shown(at)
+    if !d.is_connected(at) { return }
+    for l in move (d.take_links({ l => l.at == at })) { l.close() }
+    if visible { d.show(at) } else { d.join(at) }
+}
+
+/// The window is gone: closes all its connections.
+pub fn Desk.close_window(d: Desk, win: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    for l in move (d.take_links({ l => l.at.win == win })) { l.close() }
+}
+
+/// The clusters window `win` is connected to.
+pub fn Desk.connected(d: Desk, win: u64) -> Vec<str> {
+    d.links.with { mut all =>
+        let out: Vec<str> = []
+        for i in 0..all.len() { if all[i].at.win == win { out.push(all[i].at.cluster.clone()) } }
+        out
+    }
+}
+
+/// How many connections of all windows are logged in.
+pub fn Desk.live(d: Desk) -> u64 {
+    d.links.with { mut all =>
+        let n: u64 = 0
+        for i in 0..all.len() { if all[i].client.is_some() || all[i].building { n = n + 1 } }
+        n
+    }
+}
+
+/// Says that something keeps the cluster connected. Undo it with [[Desk.unpin]], in a `defer`.
+pub fn Desk.pin(d: Desk, at: Place, p: Pin) { d.links.with { mut all => if spot(all, at) is .Some(i) { all[i].pins.push(p) } } }
+
+pub fn Desk.unpin(d: Desk, at: Place, p: Pin) {
+    d.links.with { mut all => if spot(all, at) is .Some(i) && all[i].pins.find_index({ x => x == p }) is .Some(k) { let _ = try all[i].pins.swap_remove(k) } }
+}
+
+/// The next use of the cluster really tries, and the attempt in progress is abandoned for a new one.
+/// Whether there was one.
+pub fn Desk.retry_now(d: Desk, at: Place) -> bool {
+    d.links.with { mut all =>
+        let i = spot(all, at) ?? return false
+        all[i].failed_at = 0
+        all[i].retries = all[i].retries + 1
+        all[i].building
+    }
+}
+
+pub fn Desk.is_connected(d: Desk, at: Place) -> bool { d.links.with { mut all => spot(all, at).is_some() } }
+
+fn Desk.shown(d: Desk, at: Place) -> bool { d.links.with { mut all => if spot(all, at) is .Some(i) { all[i].visible } else { false } } }
+
+fn Desk.retries(d: Desk, at: Place) -> Option<u64> { d.links.with { mut all => if spot(all, at) is .Some(i) { Option<u64>.Some(all[i].retries) } else { Option<u64>.None } } }
+
+enum Turn {
+    Gone
+    Have { client: kube.Client }
+    Wait
+    Build { serial: u64 }
+    Failed { why: str }
+}
+
+/// A client of the caller's own on the cluster's login. Close it.
+pub fn Desk.client(d: Desk, at: Place) -> kube.Client needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let mark: Option<u64> = .None
+    let serial = loop () {
+        let now = now_ms()
+        let turn = d.links.with { mut all =>
+            let i = spot(all, at) ?? return Turn.Gone
+            all[i].used = now
+            if all[i].client is .Some(c) { return Turn.Have { client: c.twin() } }
+            if all[i].building {
+                if mark.is_none() { mark = .Some(all[i].failures) }
+                return Turn.Wait
+            }
+            // An attempt failed while this call waited, or a moment ago: its outcome is this call's too.
+            if (mark is .Some(m) && m != all[i].failures) || (all[i].failed_at != 0 && now < all[i].failed_at + SHARE_FAILURE_MS) { return Turn.Failed { why: all[i].last_error.clone() } }
+            all[i].building = true
+            Turn.Build { serial: all[i].serial }
+        }
+        match move turn {
+            .Gone => fail kube.said(SWITCHED)
+            .Have { client } => return client
+            .Failed { why } => fail kube.said(why)
+            .Build { serial } => break serial
+            .Wait => {
+                if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { fail kube.Error.Net { error: .Cancelled } }
+                continue()
+            }
+        }
+    }
+    d.build(at, serial)?
+}
+
+/// One attempt, and what came of it.
+fn Desk.build(d: Desk, at: Place, serial: u64) -> kube.Client needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let ctx = d.catalog().find(at.cluster)
+    let server = match ctx { .Some(c) => c.server.clone(), .None => "" }
+    let plugin = match ctx { .Some(c) => c.login_plugin, .None => false }
+    // Two attempts may both end up here when Retry now came at the last moment.
+    let slot = std.sync.Mutex.new<Vec<kube.Client>>([])
+    let error: Option<kube.Error> = loop () {
+        let before = d.retries(at) ?? 0
+        let end: Option<Option<kube.Error>> = if plugin { .Some(d.connect_into(at.cluster, slot)) } else {
+            race { .Some(d.connect_into(at.cluster, slot)), d.until_retry(at, before) }
+        }
+        if end is .Some(e) { break e.clone() }
+        if std.tasks.scope_cancelled() { break .Some(.Net { error: .Cancelled }) }
+    }
+    let now = now_ms()
+    let spare = slot.into_inner()
+    let mine: Vec<kube.Client> = []
+    let old: Vec<kube.Prober> = []
+    // The caller went away: no failure of the cluster.
+    let cancelled = std.tasks.scope_cancelled()
+    let news: Option<News> = d.links.with { mut all =>
+        let i = spot(all, at) ?? return Option<News>.None
+        if all[i].serial != serial { return Option<News>.None }
+        all[i].building = false
+        if error is .Some(e) {
+            if cancelled { return .None }
+            all[i].failed = all[i].failed + 1
+            all[i].failures = all[i].failures + 1
+            all[i].last_error = e.message()
+            all[i].failed_at = now
+            return .Some(.Connect { cluster: all[i].at.cluster.clone(), failed: all[i].failed, error: all[i].last_error.clone() })
+        }
+        if spare.is_empty() { return .None }
+        mine.push(spare[0].twin())
+        let prober = kube.Prober.for_server(spare[0].twin(), server)
+        if move (std.mem.replace<Option<kube.Prober>>(mut all[i].prober, .Some(prober))) is .Some(p) { old.push(p) }
+        if move (std.mem.replace<Option<kube.Client>>(mut all[i].client, (try spare.pop()).ok())) is .Some(c) { spare.push(c) }
+        all[i].server = server.clone()
+        let tell = all[i].failed > 0 || !all[i].told
+        all[i].failed = 0
+        all[i].failed_at = 0
+        all[i].told = true
+        all[i].idle = false
+        if tell { Option<News>.Some(.Connect { cluster: all[i].at.cluster.clone(), failed: 0, error: "" }) } else { Option<News>.None }
+    }
+    for p in move old { p.release() }
+    // The window left the cluster meanwhile.
+    for c in move spare { c.close() }
+    if news is .Some(n) {
+        if n is .Connect { failed, error, .. } && failed > 0 { d.log(.Warn, "connect attempt $failed to ${at.cluster} (${kube.redact_credentials(server)}) failed: $error") }
+        d.tell(at.win, n.clone())
+    }
+    let first = try mine.pop()
+    for c in move mine { c.close() }
+    match move first {
+        .Ok(c) => c
+        .Err(_) => fail if error is .Some(e) { e.clone() } else { kube.said(SWITCHED) }
+    }
+}
+
+/// Connects and puts the client in `slot`, or says why not.
+fn Desk.connect_into(d: Desk, id: str, slot: std.sync.Mutex<Vec<kube.Client>>) -> Option<kube.Error> needs { kube.Online } {
+    let a = match move (try d.approved(id)) { .Ok(a) => a, .Err(e) => return .Some(kube.said(e.message())) }
+    match move (try a.connect()) {
+        .Ok(c) => { slot.with { mut all => all.push(c) }; .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Ends when Retry now was pressed since `before`.
+fn Desk.until_retry(d: Desk, at: Place, before: u64) -> Option<Option<kube.Error>> needs { std.tasks.Tasks } {
+    while (d.retries(at) ?? before) == before { if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { break } }
+    .None
+}
+
+/// A client that watches over its connection ([[kube.Client.guarded]]), for streams and watches. Every one
+/// of the cluster shares one prober.
+pub fn Desk.watching(d: Desk, at: Place) -> kube.Client needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    let probers: Vec<kube.Prober> = []
+    d.links.with { mut all => if spot(all, at) is .Some(i) && all[i].prober is .Some(p) { probers.push(p.share()) } }
+    let first = try probers.pop()
+    for p in move probers { p.release() }
+    match move first {
+        .Err(_) => c
+        .Ok(p) => {
+            let g = c.guarded(p, kube.Liveness {})
+            p.release()
+            c.close()
+            g
+        }
+    }
+}

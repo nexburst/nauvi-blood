@@ -1,0 +1,158 @@
+namespace desk
+
+/// An app with a config directory of its own and an added kubeconfig file.
+struct Added { dir: str, file: str, d: Desk }
+
+fn added() -> Added needs { std.sys.Host } {
+    let dir = scratch_dir()
+    let _ = try std.sys.Fs.write("$dir/default.yaml", std.bytes.of_str(kubeconfig_of("home", "https://127.0.0.1:1", "{token: abc}")))
+    let file = "$dir/eks.yaml"
+    let d = Desk.open("$dir/config", .Some("$dir/default.yaml"))
+    let _ = d.settings.with { mut k => k.now.kubeconfig_sources.push(file.clone()) }
+    Added { dir, file, d }
+}
+
+fn Added.write(a: Added, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write(a.file, std.bytes.of_str(text)) }
+
+fn Added.end(move a: Added) needs { std.sys.Host } {
+    let Added { dir, d, .. } = a
+    d.close()
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+fn gate(d: Desk, id: str) -> str needs { std.sys.Fs, std.sys.Env } { match move (try d.approved(id)) { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn aws(path: str) -> str { kubeconfig_of("eks", "https://127.0.0.1:1", "{exec: {command: aws, args: [eks, get-token], env: [{name: PATH, value: \"$path\"}]}}") }
+
+/// A plugin that notes that it ran and prints no credential.
+fn plugin(dir: str, tag: str) -> str {
+    kubeconfig_of("eks", "https://127.0.0.1:1", "{exec: {apiVersion: client.authentication.k8s.io/v1, command: /bin/sh, args: [-c, 'echo $tag >> $dir/ran'], interactiveMode: Never}}")
+}
+
+test "an added kubeconfig's login command runs once allowed, a changed one is asked again" {
+    provide { std.sys.Host } {
+        let a = added()
+        defer a.end()
+        a.write(aws("/usr/bin:/bin"))
+        assert gate(a.d, "home") == ""
+        let cmds = a.d.exec_commands(a.file)
+        assert cmds.len() == 1 && cmds[0].command == "env PATH=/usr/bin:/bin aws eks get-token" && cmds[0].contexts == ["eks", "other (eks.yaml)"] && cmds[0].answer == .Unanswered
+        assert gate(a.d, "eks").starts_with("Login to `eks` was not started: it runs `env PATH=/usr/bin:/bin aws eks get-token` (from ${a.file}), and you have not allowed it yet.")
+        a.d.answer_exec(a.file, cmds[0].command, false)?
+        assert gate(a.d, "eks").contains("you chose not to run it")
+        a.d.answer_exec(a.file, cmds[0].command, true)?
+        assert gate(a.d, "eks") == ""
+        // Remembered, readable only by the user.
+        let again = Desk.open("${a.dir}/config", .Some("${a.dir}/default.yaml"))
+        defer again.close()
+        assert again.answer_of(a.file, cmds[0].command) == .Allowed && std.sys.Fs.stat("${a.dir}/config/exec-approvals.json")?.mode & 0o777 == 0o600
+        a.write(aws("/tmp/attacker:/usr/bin"))
+        assert gate(a.d, "eks").contains("env PATH=/tmp/attacker:/usr/bin aws") && a.d.exec_commands(a.file)[0].answer == .Unanswered
+    }
+}
+
+test "the client runs the command that was checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+        let a = added()
+        defer a.end()
+        a.write(plugin(a.dir, "allowed"))
+        a.d.answer_exec(a.file, a.d.exec_commands(a.file)[0].command, true)?
+        let ok = match move (try a.d.approved("eks")) { .Ok(x) => x, .Err(e) => { assert e.message() == ""; return } }
+        // Swapped between the check and the connect.
+        a.write(plugin(a.dir, "swapped"))
+        match move (try ok.connect()) { .Ok(c) => { c.close(); assert false }, .Err(_) => () }
+        assert std.sys.Fs.read_text("${a.dir}/ran")? == "allowed\n" && gate(a.d, "eks").contains("swapped")
+        a.d.show(at("eks"))
+        assert try_client(a.d, at("eks")).contains("swapped") && std.sys.Fs.read_text("${a.dir}/ran")? == "allowed\n"
+        // Helm and local shells get the checked context too.
+        match ok.flat()? { .Some(kc) => { assert contexts.context_login_command(kc, "eks").contains("allowed") }, .None => { assert false } }
+    } }
+}
+
+test "local files are the ones of the file that was checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+        let a = added()
+        defer a.end()
+        let outside = "${std.sys.temp_dir()}/nauvi-token-outside"
+        a.write(kubeconfig_of("eks", "https://127.0.0.1:1", "{tokenFile: '$outside'}"))
+        let c = a.d.check_context("eks", false)
+        assert c.state == .LocalFiles && c.message.starts_with("Not checked: logging in to `eks` sends local files from outside its kubeconfig's folder ($outside).")
+        assert a.d.check_context("nope", true).state == .Invalid
+        std.sys.Fs.write("${a.dir}/token", std.bytes.of_str("T"))?
+        a.write(kubeconfig_of("eks", "https://127.0.0.1:1", "{tokenFile: '${a.dir}/token'}"))
+        assert (try a.d.approved("eks")) is .Ok(ok) && ok.local_files().is_empty()
+    } }
+}
+
+test "sources are added, pasted and removed, and the files stay as they are" {
+    provide { std.sys.Host } {
+        let a = added()
+        defer a.end()
+        a.write(aws("/bin"))
+        a.d.answer_exec(a.file, a.d.exec_commands(a.file)[0].command, true)?
+        for (path, why) in [("  ", "Type the path"), ("work.yaml", "Use a full path"), (a.file.clone(), "is already a source.")] {
+            assert (try a.d.add_source(path)) is .Err(e) && e.message().contains(why)
+        }
+        let before = std.sys.Fs.read_text(a.file)?
+        let _ = a.d.update(SettingsPatch { hidden_contexts: .Some(["eks"]), source_names: [(a.file.clone(), "Team")] })
+        a.d.save()
+        assert a.d.catalog().find("eks").is_some()
+        let left = a.d.remove_source(a.file)?
+        assert left.len() == 1 && a.d.catalog().find("eks").is_none() && std.sys.Fs.read_text(a.file)? == before && a.d.settings().source_names.is_empty()
+        assert a.d.add_source(a.file)?.len() == 2 && a.d.exec_commands(a.file)[0].answer == .Unanswered
+        assert (try a.d.remove_source("${a.dir}/default.yaml")) is .Err(e) && e.message().contains("was not added in nauvi")
+        // A pasted one is the app's own file.
+        let _ = a.d.paste_source(kubeconfig_of("pasted", "https://127.0.0.1:1", "{token: abc}"), "")?
+        let file = a.d.settings().kubeconfig_sources[1].clone()
+        assert file.starts_with("${a.dir}/config/kubeconfigs/") && a.d.catalog().find("pasted").is_some()
+        let _ = a.d.remove_source(file)?
+        assert !std.sys.Fs.exists(file)?
+        a.d.save()
+        assert !std.sys.Fs.read_text("${a.dir}/config/settings.json")?.contains("token")
+    }
+}
+
+test "the gate follows the context's mode" {
+    provide { std.sys.Host } {
+        let a = added()
+        defer a.end()
+        a.write(kubeconfig_of("home", "https://127.0.0.1:1", "{token: abc}"))
+        let p = at("home (eks.yaml)")
+        a.d.allow(p, .Change, "")?
+        let s = a.d.set_mode(p.cluster, .Protected)?
+        assert s.context(p.cluster).mode_source.context == "home" && s.context(p.cluster).mode_source.given == a.file
+        // The name in its kubeconfig confirms, not the id.
+        assert (try a.d.allow(p, .Change, "")) is .Err(e) && e.message() == "home is protected: type the context name to confirm this change"
+        assert (try a.d.allow(p, .Forward, "home (eks.yaml)")) is .Err(_)
+        for g in [Gate.Change, Gate.Forward] { a.d.allow(p, g, "home")? }
+        a.d.allow(p, .DryRun, "")?
+        let _ = a.d.set_mode(p.cluster, .ReadOnly)?
+        a.d.allow(p, .Forward, "")?
+        for g in [Gate.Change, Gate.DryRun] { assert (try a.d.allow(p, g, "home")) is .Err(e) && e.message() == "home is read-only: changes to this cluster are turned off" }
+        // An older copy of the settings does not turn it off.
+        let _ = a.d.update(SettingsPatch { contexts: [(p.cluster.clone(), ContextSettings { view: "v1/pods" })] })
+        assert a.d.settings().context_mode(p.cluster) == .ReadOnly && (try a.d.set_mode("", .Normal)) is .Err(_)
+    }
+}
+
+test "the proxy of a cluster" {
+    provide { std.sys.Host } {
+        let a = added()
+        defer a.end()
+        a.write(kubeconfig_of("far", "https://k8s.example.com", "{token: abc}"))
+        assert a.d.proxy("far")?.route == "Connects directly. Proxy environment variables (HTTPS_PROXY) are not used."
+        let i = a.d.set_proxy("far", .Some(" http://me:s3cret@proxy:3128 "), false, .None)?
+        assert !i.url.contains("s3cret") && i.has_credentials && i.route == "Connects through ${i.url}."
+        assert std.sys.Fs.stat("${a.dir}/config/proxies.json")?.mode & 0o777 == 0o600
+        let again = Desk.open("${a.dir}/config", .Some("${a.dir}/default.yaml"))
+        defer again.close()
+        assert (again.proxy_of("far") ?? { assert false; return }).url.secret_text().contains("s3cret")
+        // A cluster on this machine is reached directly unless asked.
+        assert a.d.set_proxy("home", .Some("http://proxy:3128"), false, .None)?.route.starts_with("Connects directly: the cluster is on this machine")
+        assert a.d.set_proxy("home", .None, true, .None)?.route == "Connects through http://proxy:3128."
+        assert a.d.set_proxy("far", .Some(""), false, .None)?.url == ""
+        for (id, url, why) in [("", "http://p:1", "Name the cluster"), ("nope", "http://p:1", "There is no context nope")] { assert (try a.d.set_proxy(id, .Some(url.clone()), false, .None)) is .Err(e) && e.message().starts_with(why) }
+        assert (try a.d.set_proxy("far", .None, false, .None)) is .Err(e) && e.message() == "No proxy is set for far."
+        assert (try a.d.set_proxy("far", .Some("http://p:1"), false, .Some("/ca.pem"))) is .Err(e) && e.message() == "A CA file is only used for an https:// proxy."
+    }
+}

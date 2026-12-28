@@ -1,0 +1,74 @@
+/// The settings in memory. The file follows shortly after a change ([[Desk.save]]).
+namespace desk
+
+struct Kept { now: Settings, changes: u64, saved: u64 }
+
+/// How long to wait for more changes before writing the file.
+pub const SAVE_DELAY_MS: u64 = 400
+
+pub fn Desk.settings(d: Desk) -> Settings { d.settings.with { mut k => k.now.clone() } }
+
+/// Applies `patch` and returns the settings as they are now.
+pub fn Desk.update(d: Desk, patch: SettingsPatch) -> Settings {
+    d.settings.with { mut k =>
+        k.now.apply(patch)
+        k.changes = k.changes + 1
+        k.now.clone()
+    }
+}
+
+/// How many changes there were; a write is due once this stood still for [[SAVE_DELAY_MS]].
+pub fn Desk.changes(d: Desk) -> u64 { d.settings.with { mut k => k.changes } }
+
+/// Writes pending changes now.
+pub fn Desk.save(d: Desk) needs { std.sys.Fs } {
+    if d.dir.is_empty() { return }
+    let pending = d.settings.with { mut k => if k.changes == k.saved { Option<(Settings, u64)>.None } else { Option<(Settings, u64)>.Some((k.now.clone(), k.changes)) } }
+    if pending is .Some((s, n)) {
+        let path = in_dir(d.dir, "settings.json")
+        match try save_settings(path, s) {
+            .Ok(_) => ()
+            .Err(e) => d.log(.Warn, "could not save $path: $e")
+        }
+        // Not tried again until the next change, as the original.
+        d.settings.with { mut k => k.saved = n }
+    }
+}
+
+/// Makes the context `id` read-only, protected or normal again, with the file it comes from, so
+/// `nauvi mcp` finds the mode whatever id it gives the context. The caller closes the terminals of a
+/// context that turned read-only.
+pub fn Desk.set_mode(d: Desk, id: str, mode: shell.ContextMode) -> Settings needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    if id.is_empty() { fail kube.said("No context is selected") }
+    let source = match d.catalog().find(id) { .Some(c) => shell.ModeSource.new(c.file, c.context), .None => shell.ModeSource {} }
+    d.settings.with { mut k =>
+        let c = k.now.context(id)
+        c.mode = mode
+        c.mode_source = source.clone()
+        k.now.contexts.insert(id.clone(), c)
+        k.changes = k.changes + 1
+        k.now.clone()
+    }
+}
+
+/// What a gated change does, which decides what each mode allows.
+@derive(Eq, Copy)
+pub enum Gate {
+    /// Changes the cluster or opens a shell.
+    Change
+    /// Starts a port-forward: it only reads through a tunnel, so a read-only context allows it, but it can
+    /// reach a service that writes, so a protected one wants the confirmation too.
+    Forward
+    /// Only validates: no confirmation, but refused on a read-only context.
+    DryRun
+}
+
+/// The gate of everything that changes a cluster: fails when the context is read-only, or protected and
+/// `confirm` is not its name. Every job that changes something calls it first.
+pub fn Desk.allow(d: Desk, at: Place, gate: Gate, confirm: str) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let mode = d.settings.with { mut k => k.now.context_mode(at.cluster) }
+    if mode == .Normal || (gate == .DryRun && mode == .Protected) || (gate == .Forward && mode == .ReadOnly) { return }
+    // The name in its kubeconfig, which the user types: `prod` for `prod (work.yaml)`.
+    let name = match d.catalog().find(at.cluster) { .Some(c) => c.context, .None => at.cluster.clone() }
+    if shell.refusal(mode, name, confirm) is .Some(why) { fail kube.said(why) }
+}

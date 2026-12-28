@@ -1,0 +1,192 @@
+namespace desk
+
+/// How the server treats one connection.
+@derive(Eq, Copy)
+enum Reply { Ok, Broken, Hang }
+
+/// An API server on 127.0.0.1 that treats its connections as told, and then is gone.
+fn play_server(listener: std.os.Fd, replies: Vec<Reply>, seen: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    for r in replies {
+        let conn = match move (try std.sys.Net.accept(listener)) { .Ok(c) => c, .Err(_) => return }
+        let _ = seen.fetch_add(1, .SeqCst)
+        let rx = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(rx.view_of()).contains("\r\n\r\n") { if (std.sys.Net.recv(conn, mut rx) ?? 0) == 0 { break } }
+        let body = "{\"gitVersion\":\"v1.33.1\"}"
+        if r == .Hang { while (std.sys.Net.recv(conn, mut rx) ?? 0) > 0 {} } else {
+            let code = if r == .Ok { "200 OK" } else { "503 Service Unavailable" }
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $code\r\ncontent-length: ${body.len()}\r\n\r\n$body").view_of())
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+fn kubeconfig_of(id: str, server: str, user: str) -> str {
+    "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {server: \"$server\"}\nusers:\n- name: u\n  user: $user\ncontexts:\n- name: $id\n  context: {cluster: c, user: u}\n- name: other\n  context: {cluster: c, user: u}\ncurrent-context: $id\n"
+}
+
+fn at(cluster: str) -> Place { Place { win: 1, cluster: cluster.clone() } }
+
+/// What window 1 was told, in words.
+fn news(d: Desk) -> str {
+    let out: Vec<str> = []
+    for n in d.take_news(1) { out.push(match n {
+        .Connect { cluster, failed, .. } => "$cluster failed $failed"
+        .State { cluster, state, pinned_by } => "$cluster $state [${base.join(pinned_by.map({ p => "$p" }), " ")}]"
+    }) }
+    base.join(out, ", ")
+}
+
+fn try_client(d: Desk, p: Place) -> str needs { kube.Online, std.tasks.Tasks } {
+    match move (try d.client(p)) { .Ok(c) => { c.close(); "ok" }, .Err(e) => e.message() }
+}
+
+/// An app whose contexts `one` and `other` are on a server of the test's own.
+struct Rig { dir: str, listener: std.os.Fd, d: Desk, seen: std.sync.Atomic<u64> }
+
+fn rig() -> Rig needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = scratch_dir()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let _ = try std.sys.Fs.write("$dir/kc.yaml", std.bytes.of_str(kubeconfig_of("one", "http://127.0.0.1:$port", "{token: abc}")))
+    Rig { listener, d: Desk.open("", .Some("$dir/kc.yaml")), seen: std.sync.Atomic.new(0u64), dir }
+}
+
+fn Rig.end(move r: Rig) needs { std.sys.Host } {
+    let Rig { dir, listener, d, seen: _ } = r
+    d.close()
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+test "failures are counted, shared for a moment, and a success clears them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig()?
+        defer r.end()
+        provide { std.sys.Env.Snapshot } { scope {
+            let server = fork { play_server(r.listener, [.Broken, .Broken, .Ok], r.seen) }
+            let one = at("one")
+            assert try_client(r.d, one) == SWITCHED
+            r.d.show(one)
+            assert try_client(r.d, one) != "ok" && r.seen.load(.SeqCst) == 1
+            assert news(r.d) == "one failed 1"
+            let why = r.d.links.with { mut all => all[0].last_error.clone() }
+            // The calls right after it take its outcome.
+            assert try_client(r.d, one) == why && !why.is_empty() && r.seen.load(.SeqCst) == 1 && r.d.take_news(1).is_empty()
+            assert !r.d.retry_now(one) && try_client(r.d, one) == why && r.seen.load(.SeqCst) == 2
+            assert news(r.d) == "one failed 2"
+            let _ = r.d.retry_now(one)
+            assert try_client(r.d, one) == "ok" && try_client(r.d, one) == "ok" && r.seen.load(.SeqCst) == 3
+            assert news(r.d) == "one failed 0" && r.d.live() == 1
+            server.cancel()
+        } }
+    }
+}
+
+test "waiting calls make one attempt, and Retry now starts it over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig()?
+        defer r.end()
+        provide { std.sys.Env.Snapshot } { scope {
+            let server = fork { play_server(r.listener, [.Hang, .Ok], r.seen) }
+            let one = at("one")
+            r.d.show(one)
+            scope {
+                let a = fork { try_client(r.d, one) }
+                let b = fork { try_client(r.d, one) }
+                while r.seen.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+                std.sys.Clock.sleep(std.time.millis(40))
+                assert r.seen.load(.SeqCst) == 1 && r.d.retry_now(one)
+                let (x, y) = (a.join_ok(), b.join_ok())
+                assert x == "ok" && y == "ok"
+            }
+            assert r.seen.load(.SeqCst) == 2 && r.d.live() == 1 && !r.d.retry_now(one)
+            server.cancel()
+        } }
+    }
+}
+
+test "an attempt whose caller went away is not left running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig()?
+        defer r.end()
+        provide { std.sys.Env.Snapshot } { scope {
+            let server = fork { play_server(r.listener, [.Hang, .Ok], r.seen) }
+            let one = at("one")
+            r.d.show(one)
+            scope {
+                let a = fork { try_client(r.d, one) }
+                while r.seen.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+                a.cancel()
+            }
+            assert !r.d.retry_now(one) && r.d.take_news(1).is_empty() && try_client(r.d, one) == "ok"
+            server.cancel()
+        } }
+    }
+}
+
+test "windows, switching, leaving and starting over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig()?
+        defer r.end()
+        provide { std.sys.Env.Snapshot } { scope {
+            let server = fork { play_server(r.listener, [.Ok, .Ok, .Ok], r.seen) }
+            let (one, other) = (at("one"), at("other"))
+            r.d.show(one)
+            r.d.join(other)
+            assert try_client(r.d, one) == "ok" && r.d.connected(1) == ["one", "other"] && r.d.connected(2).is_empty()
+            assert (try r.d.leave(one)) is .Err(e) && e.message() == "one is the cluster this window shows; switch to another one first"
+            // Switching keeps the old one connected.
+            r.d.show(other)
+            assert r.d.live() == 1
+            r.d.show(one)
+            r.d.reconnect(one)
+            assert r.d.live() == 0 && r.d.shown(one) && try_client(r.d, one) == "ok" && r.d.live() == 1
+            r.d.show(other)
+            let _ = r.d.take_news(1)
+            assert (try r.d.leave(one)) is .Ok(_)
+            assert r.d.connected(1) == ["other"] && try_client(r.d, one) == SWITCHED && r.d.live() == 0
+            assert news(r.d) == "one ClusterState.Disconnected []"
+            r.d.show(Place { win: 2, cluster: "one" })
+            assert try_client(r.d, Place { win: 2, cluster: "one" }) == "ok"
+            r.d.close_window(1)
+            assert r.d.connected(1).is_empty() && r.d.live() == 1
+            server.cancel()
+        } }
+    }
+}
+
+test "idle clusters are disconnected unless something keeps them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig()?
+        defer r.end()
+        provide { std.sys.Env.Snapshot } { scope {
+            let server = fork { play_server(r.listener, [.Ok, .Ok], r.seen) }
+            let (one, other) = (at("one"), at("other"))
+            r.d.show(one)
+            assert try_client(r.d, one) == "ok"
+            let _ = r.d.take_news(1)
+            let later = now_ms() + 700_000
+            // Shown: never.
+            r.d.reap_at(later, .Some(600_000), [])
+            assert r.d.live() == 1 && r.d.take_news(1).is_empty()
+            r.d.show(other)
+            r.d.pin(one, .Drain)
+            r.d.pin(one, .Terminal)
+            r.d.reap_at(later, .Some(600_000), ["one"])
+            r.d.reap_at(later, .Some(600_000), ["one"])
+            assert news(r.d) == "one ClusterState.Connected [Pin.Terminal Pin.Drain Pin.PluginLogin]" && r.d.live() == 1
+            r.d.unpin(one, .Drain)
+            r.d.unpin(one, .Terminal)
+            r.d.reap_at(now_ms(), .Some(600_000), [])
+            r.d.reap_at(later, .None, [])
+            assert news(r.d) == "one ClusterState.Connected []" && r.d.live() == 1
+            r.d.reap_at(later, .Some(600_000), [])
+            assert news(r.d) == "one ClusterState.Idle []" && r.d.live() == 0
+            // The next use connects again.
+            assert try_client(r.d, one) == "ok" && news(r.d) == ""
+            r.d.reap_at(now_ms(), .Some(600_000), [])
+            assert news(r.d) == "one ClusterState.Connected []" && r.d.live() == 1
+            server.cancel()
+        } }
+    }
+}
