@@ -2,15 +2,16 @@
 /// the file as it was then.
 namespace desk
 
-/// What removing context `at.cluster` from its kubeconfig would change. Writes nothing; refused where the removal would be.
+/// What removing context `at.cluster` from its kubeconfig would change. Writes nothing; refused where the removal would be, but not
+/// for a background connection of this window: the window closes that one before it removes.
 pub fn Desk.plan_removal(d: Desk, at: Place) -> contexts.ContextRemoval needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
-    let (file, context, others) = d.removal_target(at)?
+    let (file, context, others) = d.removal_target(at, true)?
     contexts.plan_context_removal(file, context, others)?
 }
 
 /// Removes it, if the file is still the one `fingerprint` (from the plan) names.
 pub fn Desk.remove_context(d: Desk, at: Place, fingerprint: str) -> contexts.ContextRemoval needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kube.Error } {
-    let (file, context, others) = d.removal_target(at)?
+    let (file, context, others) = d.removal_target(at, false)?
     let done = contexts.remove_context(file, context, others, fingerprint)?
     d.log(.Info, "removed the context ${at.cluster} from ${done.file}")
     done
@@ -19,9 +20,9 @@ pub fn Desk.remove_context(d: Desk, at: Place, fingerprint: str) -> contexts.Con
 /// The file the context comes from, its name there, and what the other files of the default kubeconfig say about it: kubectl
 /// merges them, so a context of one may use another's entries, or have the same name. They are read whole, not through the
 /// catalog, which shows only the first context of each name. An added file stands on its own.
-fn Desk.removal_target(d: Desk, at: Place) -> (str, str, contexts.OtherFiles) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+fn Desk.removal_target(d: Desk, at: Place, plan: bool) -> (str, str, contexts.OtherFiles) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
     let why = d.why_not_remove(at)
-    if !why.is_empty() { fail kube.said(why) }
+    if !why.is_empty() && !(plan && why.ends_with(DISCONNECT_FIRST)) { fail kube.said(why) }
     let c = d.catalog().find(at.cluster) ?? fail kube.said("${at.cluster} is no longer in any kubeconfig file.")
     if !c.source.is_empty() { return (c.file, c.context, contexts.OtherFiles {}) }
     let own = real_path(c.file)
@@ -29,6 +30,8 @@ fn Desk.removal_target(d: Desk, at: Place) -> (str, str, contexts.OtherFiles) ne
     for p in d.input().default_paths { if real_path(p) != own { rest.push(p.clone()) } }
     (c.file, c.context, contexts.other_files(rest, c.context)?)
 }
+
+const DISCONNECT_FIRST: str = "disconnect it before removing it."
 
 /// Why the context may not be removed now: a window still uses it. `""`: it may.
 fn Desk.why_not_remove(d: Desk, at: Place) -> str {
@@ -41,7 +44,7 @@ fn Desk.why_not_remove(d: Desk, at: Place) -> str {
     } } }
     match own {
         .Some(true) => "$id is shown in this window: switch to another cluster before removing it."
-        .Some(false) => "$id is connected in this window: disconnect it before removing it."
+        .Some(false) => "$id is connected in this window: $DISCONNECT_FIRST"
         .None => if used { "$id is open in another nauvi window: close it there before removing it." } else { "" }
     }
 }

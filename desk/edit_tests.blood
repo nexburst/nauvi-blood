@@ -20,7 +20,9 @@ test "a context a window uses is not removed" { provide { std.sys.Host } {
     d.show(here)
     assert edit_why(try d.plan_removal(here)).contains("shown in this window")
     d.show(Place { win: 0, cluster: "two" })
-    assert edit_why(try d.plan_removal(here)).contains("connected in this window")
+    // Planned while it is connected in the background, but not removed before that ends.
+    let early = d.plan_removal(here)?
+    assert edit_why(try d.remove_context(here, early.fingerprint)).contains("connected in this window")
     assert edit_why(try d.plan_removal(there)).contains("another nauvi window")
     d.leave(here)?
     let plan = d.plan_removal(here)?
