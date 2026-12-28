@@ -49,4 +49,6 @@ printf '%s\n' ${@:-$all} | sort -t_ -k2,2.7 | grep -v escalar | xargs -P 2 -I{} 
 swiftc -O scripts/tour/film.swift -o "$OUT/film"
 was=title; for s in $all end; do echo "$OUT/$s $OUT/$was"; was=$s; done | (echo "$OUT/title"; cat) | xargs -P 4 -L 1 bash -c 'cut "$@"' _
 for s in title $all end; do echo "file '$OUT/$s.mp4'"; done > "$OUT/list"
-ffmpeg -v error -y -f concat -safe 0 -i "$OUT/list" -c copy -movflags +faststart "$OUT/tour.mp4"
+swiftc -O scripts/tour/sound.swift -o "$OUT/sound"
+"$OUT/sound" "$OUT/sound.wav" 3 $(printf "$OUT/%s " $all)
+ffmpeg -v error -y -f concat -safe 0 -i "$OUT/list" -i "$OUT/sound.wav" -af loudnorm=I=-16:TP=-1.5:LRA=11 -ar 48000 -c:v copy -c:a aac -b:a 192k -movflags +faststart "$OUT/tour.mp4"

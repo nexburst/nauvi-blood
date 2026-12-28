@@ -47,6 +47,7 @@ def palette(q, after=1.2):
     key("cmd+k", "⌘ K", 0.3); text(q, 0.6); key("enter", "↩", after)
 
 def tap(path, after=0.8): steps.append(f"tap {path}"); hold(after)
+def chime(): steps.append("# chime")  # for sound.swift; the app skips it
 def off(*more):  # before the film starts
     for m in more: steps.extend([m, "quiet"])
 def to(q, wait=1200): off("key cmd+k", f"text {q}", "key enter", f"wait {wait}")

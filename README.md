@@ -13,7 +13,7 @@ The same question to the same cluster, asked by both, with a clock: `scripts/rac
 
 ![Pods in the original, left, and in this port, right](docs/compare/04-pods-dark.jpg)
 
-The original is on the left, the port on the right, each with its own data: the original draws the test cluster of its repository. All 18 views in both themes: [docs/compare](docs/compare/README.md). A tour of the app in two minutes, in Spanish: [docs/tour.mp4](docs/tour.mp4), filmed by `scripts/tour/run.sh`.
+The original is on the left, the port on the right, each with its own data: the original draws the test cluster of its repository. All 18 views in both themes: [docs/compare](docs/compare/README.md). A tour of the app in two minutes, in Spanish, with sound: [docs/tour.mp4](docs/tour.mp4), filmed by `scripts/tour/run.sh`.
 
 ## Build and run
 

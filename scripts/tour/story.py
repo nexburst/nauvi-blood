@@ -36,7 +36,7 @@ def s05_terminal():
 def s06_escalar():
     to("ns tienda"); to("deployments"); off("key j", "key j", "key j", "key j")
     say("Escalar un Deployment, de 3 a 6")
-    key("s", "S", 1); key("cmd+a", "", 0.2); text("6", 0.8); key("enter", "↩", 1.5)
+    key("s", "S", 1); key("cmd+a", "", 0.2); text("6", 0.8); chime(); key("enter", "↩", 1.5)
     palette("pods", 3.5)
 def s07_editar():
     to("ns tienda"); to("configmaps"); off("key j", "key e", "wait 1200")
@@ -45,7 +45,7 @@ def s07_editar():
 def s08_puertos():
     to("ns tienda"); to("services")
     say("Port-forward desde el menú de un Service")
-    click(400, 164, 0.8, "right"); click(450, 241, 1); key("tab", "", 0.3); text("19080", 0.8); key("enter", "↩", 1.5)
+    click(400, 164, 0.8, "right"); click(450, 241, 1); key("tab", "", 0.3); text("19080", 0.8); chime(); key("enter", "↩", 1.5)
     palette("Port forwards", 2.5)
 def s09_secretos():
     to("ns tienda"); to("secrets"); off("key /", "text base", "key enter", "key j")
