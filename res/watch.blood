@@ -1,0 +1,253 @@
+/// Watching tables: rows as they change, in batches.
+namespace res
+
+/// Changes are collected this long before they are sent on.
+pub const FLUSH_MS: u64 = 150
+
+impl kube.Keyed for ResourceRow {
+    fn key(x: Self) -> str { x.key.clone() }
+    fn same(a: Self, b: Self) -> bool { a.name == b.name && a.ns == b.ns && a.cells == b.cells }
+}
+
+impl kube.Keyed for PodInfo {
+    fn key(x: Self) -> str { "${x.ns}/${x.name}" }
+    fn same(a: Self, b: Self) -> bool { a.name == b.name && a.ns == b.ns && a.phase == b.phase && a.node == b.node }
+}
+
+impl kube.Keyed for NamespaceInfo {
+    fn key(x: Self) -> str { x.name.clone() }
+    fn same(a: Self, b: Self) -> bool { a.name == b.name && a.status == b.status }
+}
+
+impl kube.Keyed for NodeInfo {
+    fn key(x: Self) -> str { x.name.clone() }
+    fn same(a: Self, b: Self) -> bool { a.name == b.name && a.ready == b.ready && a.version == b.version }
+}
+
+/// Rows that changed; `snapshot` when `applied` is everything there is.
+@derive(Eq, std.Json)
+pub struct Batch<T> {
+    snapshot: bool
+    applied: Vec<T>
+    /// Keys.
+    deleted: Vec<str>
+}
+
+pub enum Output<T> { Batch { batch: Batch<T> }, State { state: kube.WatchState } }
+
+/// Collects updates; the last one of a row counts, and one that changes nothing visible is dropped.
+pub struct Batcher<T> {
+    priv known: Map<str, T>
+    priv applied: Map<str, T>
+    priv deleted: Set<str>
+}
+
+pub fn Batcher.new<T: kube.Keyed + std.Clone>() -> Batcher<T> { Batcher { known: [], applied: [], deleted: [] } }
+
+pub fn Batcher.apply<T: kube.Keyed + std.Clone>(mut b: Batcher<T>, item: T) {
+    let key = kube.Keyed.key<T>(item)
+    let _ = b.deleted.remove(key)
+    b.applied.insert(key, item.clone())
+}
+
+pub fn Batcher.delete<T: kube.Keyed + std.Clone>(mut b: Batcher<T>, item: T) {
+    let key = kube.Keyed.key<T>(item)
+    let _ = b.applied.remove(key)
+    let _ = b.deleted.insert(key)
+}
+
+/// Starts over with `items`.
+pub fn Batcher.snapshot<T: kube.Keyed + std.Clone>(mut b: Batcher<T>, items: Vec<T>) -> Batch<T> {
+    b.applied = []
+    b.deleted = []
+    b.known = []
+    for i in items { b.known.insert(kube.Keyed.key<T>(i), i.clone()) }
+    Batch { snapshot: true, applied: items.clone(), deleted: [] }
+}
+
+/// What changed since the last time, by key; `None` for nothing.
+pub fn Batcher.flush<T: kube.Keyed + std.Clone>(mut b: Batcher<T>) -> Option<Batch<T>> {
+    let changed = std.Map.into_entries(b.applied.clone())
+    b.applied = []
+    changed.sort_by_key({ c => c.0.clone() })
+    let applied: Vec<T> = []
+    for c in changed {
+        let same = match b.known.lookup(c.0) { .Some(k) => kube.Keyed.same<T>(k, c.1), .None => false }
+        if same { continue }
+        b.known.insert(c.0.clone(), c.1.clone())
+        applied.push(c.1.clone())
+    }
+    let deleted: Vec<str> = []
+    for key in b.deleted.items() { if b.known.contains(key) { deleted.push(key.clone()) } }
+    for key in deleted { let _ = b.known.remove(key) }
+    deleted.sort()
+    b.deleted = []
+    if applied.is_empty() && deleted.is_empty() { .None } else { .Some(Batch { snapshot: false, applied, deleted }) }
+}
+
+/// Turns the events of a [[Watcher]] into updates. A failure is told once, until it works again.
+pub struct Tracker<T> {
+    priv server: str
+    priv poll_ms: u64
+    priv init: Vec<T>
+    /// The rows of the last list, only for a kind that is polled.
+    priv known: Option<Vec<T>>
+    priv live: bool
+    priv failing: bool
+    /// Forbidden: it is over.
+    done: bool
+}
+
+/// `server` is the cluster's URL for messages; `poll_ms` as in the [[WatchQuery]].
+pub fn Tracker.new<T: kube.Keyed + std.Clone>(server: str, poll_ms: u64) -> Tracker<T> {
+    Tracker { server: server.clone(), poll_ms, init: [], known: .None, live: false, failing: false, done: false }
+}
+
+pub fn Tracker.step<T: kube.Keyed + std.Clone>(mut t: Tracker<T>, e: WatchEvent, convert: (base.Json, u32) -> T) -> Vec<kube.Update<T>> {
+    let out: Vec<kube.Update<T>> = []
+    match e {
+        .Quiet => ()
+        .Init => t.init = []
+        .Page { list } => for n in arr(list, list.root(), ["items"]) { t.init.push(convert(list, n)) }
+        .InitDone => t.listed(mut out)
+        .Apply { j, n } => {
+            out.push(.Applied { item: convert(j, n) })
+            t.goes_live(mut out)
+        }
+        .Delete { j, n } => {
+            out.push(.Deleted { item: convert(j, n) })
+            t.goes_live(mut out)
+        }
+        .Failed { error } => {
+            if error.code() == 403 {
+                t.done = true
+                t.live = false
+                out.push(.State { state: .Forbidden { error: error.message() } })
+            } else if !t.failing {
+                t.failing = true
+                t.live = false
+                out.push(.State { state: .Reconnecting { error: kube.failure_text(error, t.server) } })
+            }
+        }
+    }
+    out
+}
+
+fn Tracker.goes_live<T: kube.Keyed + std.Clone>(mut t: Tracker<T>, mut out: Vec<kube.Update<T>>) {
+    t.failing = false
+    if t.live { return }
+    t.live = true
+    out.push(.State { state: if t.poll_ms == 0 { .Live } else { .Polling { interval_secs: std.num.clamp(t.poll_ms / 1000, 1, 4_294_967_295).to_u32() } } })
+}
+
+fn Tracker.listed<T: kube.Keyed + std.Clone>(mut t: Tracker<T>, mut out: Vec<kube.Update<T>>) {
+    let rows = t.init.clone()
+    t.init = []
+    match t.known {
+        .None => out.push(.Snapshot { items: rows.clone() })
+        // A table that is polled is not redrawn: only what changed.
+        .Some(before) => {
+            let now: Set<str> = []
+            for r in rows { now.insert(kube.Keyed.key<T>(r)) }
+            let gone: Vec<(str, T)> = []
+            for b in before { if !now.contains(kube.Keyed.key<T>(b)) { gone.push((kube.Keyed.key<T>(b), b.clone())) } }
+            gone.sort_by_key({ g => g.0.clone() })
+            for g in gone { out.push(.Deleted { item: g.1.clone() }) }
+            for r in rows { out.push(.Applied { item: r.clone() }) }
+        }
+    }
+    if t.poll_ms > 0 { t.known = .Some(rows) } else { t.live = false }
+    t.goes_live(mut out)
+}
+
+/// Watches `q` and hands `sink` every update; `convert` makes the row of an object, and only rows are
+/// kept. Ends after a 403, or with [[kube.NetError.Cancelled]].
+pub fn watch_updates<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Prober, q: WatchQuery, convert: (base.Json, u32) -> T, sink: kube.Update<T> -> ())
+    needs { kube.Online } fails { kube.NetError } {
+    sink(.State { state: .Connecting })
+    let t: Tracker<T> = Tracker.new(prober.server(), q.poll_ms)
+    let w = Watcher.open(c, prober, q)
+    while !t.done {
+        match move (try w.next(0)) {
+            .Ok(e) => for u in t.step(e, convert) { sink(u) }
+            .Err(e) => {
+                w.close()
+                fail e
+            }
+        }
+    }
+    w.close()
+}
+
+/// [[watch_updates]] with the changes of `flush_ms` in one batch.
+pub fn watch_batched<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Prober, q: WatchQuery, convert: (base.Json, u32) -> T, flush_ms: u64, sink: Output<T> -> ())
+    needs { kube.Online } fails { kube.NetError } {
+    sink(.State { state: .Connecting })
+    let t: Tracker<T> = Tracker.new(prober.server(), q.poll_ms)
+    let b: Batcher<T> = Batcher.new()
+    let w = Watcher.open(c, prober, q)
+    // When to send what was collected; 0 for nothing.
+    let due: u64 = 0
+    while !t.done {
+        match move (try w.next(due)) {
+            .Err(e) => {
+                w.close()
+                fail e
+            }
+            .Ok(e) => {
+                let failed = e is .Failed { .. }
+                if failed || (due != 0 && std.sys.Clock.now() >= due) {
+                    due = 0
+                    if b.flush() is .Some(batch) { sink(.Batch { batch }) }
+                }
+                for u in t.step(e, convert) {
+                    match u {
+                        .Snapshot { items } => {
+                            due = 0
+                            sink(.Batch { batch: b.snapshot(items) })
+                        }
+                        .State { state } => sink(.State { state: state.clone() })
+                        .Applied { item } => {
+                            b.apply(item)
+                            if due == 0 { due = kube.deadline_in(flush_ms) }
+                        }
+                        .Deleted { item } => {
+                            b.delete(item)
+                            if due == 0 { due = kube.deadline_in(flush_ms) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.close()
+}
+
+pub fn can_watch(kind: ResourceKind) -> bool { mask_in("watch", kind.verbs) }
+
+/// The query for a kind in one namespace or (`""`) all; polls what cannot be watched.
+pub fn watch_query(kind: ResourceKind, ns: str) -> WatchQuery {
+    WatchQuery { path: kind.resource.path(ns, ""), poll_ms: if can_watch(kind) { 0 } else { kube.POLL_INTERVAL_MS } }
+}
+
+/// The rows of a kind as they change, in batches: a table of the app.
+pub fn watch_resource(c: kube.Client, prober: kube.Prober, kind: ResourceKind, ns: str, sink: Output<ResourceRow> -> ()) needs { kube.Online } fails { kube.NetError } {
+    watch_batched(c, prober, watch_query(kind, ns), { (j: base.Json, n: u32) -> ResourceRow => make_row(kind.resource, kind.columns, j, n) }, FLUSH_MS, sink)?
+}
+
+/// The pods of one namespace or (`""`) all, those a label selector matches when it is not empty.
+pub fn watch_pods(c: kube.Client, prober: kube.Prober, ns: str, selector: str, sink: kube.Update<PodInfo> -> ()) needs { kube.Online } fails { kube.NetError } {
+    watch_updates(c, prober, WatchQuery { path: pod_ref().path(ns, ""), selector: selector.clone() }, pod_info, sink)?
+}
+
+pub fn watch_pod_named(c: kube.Client, prober: kube.Prober, ns: str, name: str, sink: kube.Update<PodInfo> -> ()) needs { kube.Online } fails { kube.NetError } {
+    watch_updates(c, prober, WatchQuery { path: pod_ref().path(ns, ""), field_selector: "metadata.name=$name" }, pod_info, sink)?
+}
+
+pub fn watch_nodes(c: kube.Client, prober: kube.Prober, sink: kube.Update<NodeInfo> -> ()) needs { kube.Online } fails { kube.NetError } {
+    watch_updates(c, prober, WatchQuery { path: "/api/v1/nodes" }, node_info, sink)?
+}
+
+pub fn watch_namespaces(c: kube.Client, prober: kube.Prober, sink: kube.Update<NamespaceInfo> -> ()) needs { kube.Online } fails { kube.NetError } {
+    watch_updates(c, prober, WatchQuery { path: "/api/v1/namespaces" }, namespace_info, sink)?
+}

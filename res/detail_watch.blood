@@ -1,0 +1,150 @@
+/// One object and its events, watched for the detail panel.
+namespace res
+
+/// Time between two details of one object.
+pub const DETAIL_FLUSH_MS: u64 = 300
+
+@derive(Eq, std.Json)
+@std.Json(tag: "state", rename_all: "lowercase")
+pub enum DetailState {
+    Detail { detail: ResourceDetail }
+    Deleted
+    /// The watch does not work; the last detail may be old.
+    Error { error: str }
+}
+
+/// An object as a value of its own.
+struct Kept { j: base.Json, n: u32 }
+
+fn kept(j: base.Json, n: u32) -> Kept {
+    let own = base.Json.of(j.value(n))
+    Kept { n: own.root(), j: own }
+}
+
+struct DetailTracker {
+    current: Option<Kept> = .None
+    /// The object of a list that is not whole yet.
+    listed: Option<Kept> = .None
+    /// The first list is there.
+    known: bool = false
+    dirty: bool = false
+    last: Option<DetailState> = .None
+}
+
+fn DetailTracker.object(mut t: DetailTracker, e: WatchEvent) {
+    match e {
+        .Init => t.listed = .None
+        .Page { list } => for n in arr(list, list.root(), ["items"]) { t.listed = .Some(kept(list, n)) }
+        .InitDone => {
+            t.current = std.mem.replace<Option<Kept>>(mut t.listed, .None)
+            t.known = true
+            t.dirty = true
+        }
+        .Apply { j, n } => {
+            t.current = .Some(kept(j, n))
+            t.known = true
+            t.dirty = true
+        }
+        .Delete { .. } => {
+            t.current = .None
+            t.dirty = true
+        }
+        .Failed { .. } | .Quiet => ()
+    }
+}
+
+/// The error to tell, `None` when it was the last thing told. The detail comes again after it.
+fn DetailTracker.failed(mut t: DetailTracker, error: str) -> Option<DetailState> {
+    let state = DetailState.Error { error: error.clone() }
+    if t.last is .Some(l) { if l == state { return .None } }
+    t.last = .Some(state.clone())
+    t.dirty = true
+    .Some(state)
+}
+
+/// What is new since the last time.
+fn DetailTracker.flush(mut t: DetailTracker, r: ResourceRef, events: [Kept]) -> Option<DetailState> needs { std.sys.Clock } {
+    if !t.dirty || !t.known { return .None }
+    t.dirty = false
+    let next: DetailState = match t.current {
+        .None => .Deleted
+        .Some(o) => {
+            let uid = o.j.text(o.n, ["metadata", "uid"])
+            let list: buf<std.json.Value> = std.buf.new()
+            for e in events { if e.j.text(e.n, ["involvedObject", "uid"]) == uid { list.push(e.j.value(e.n)) } }
+            let about = base.Json.of(.List { items: list })
+            .Detail { detail: detail_of(r, o.j, o.n, summarize_events(about, about.items(about.root()))) }
+        }
+    }
+    if t.last is .Some(l) { if l == next { return .None } }
+    t.last = .Some(next.clone())
+    .Some(next)
+}
+
+/// The events of a watch, by key.
+struct EventStore { items: Map<str, Kept> = [], listed: Map<str, Kept> = [] }
+
+/// True when the events changed.
+fn EventStore.take(mut s: EventStore, e: WatchEvent) -> bool {
+    match e {
+        .Init => s.listed = []
+        .Page { list } => for n in arr(list, list.root(), ["items"]) { s.listed.insert("${ns_at(list, n)}/${name_at(list, n)}", kept(list, n)) }
+        .InitDone => {
+            s.items = std.mem.replace<Map<str, Kept>>(mut s.listed, [])
+            return true
+        }
+        .Apply { j, n } => {
+            s.items.insert("${ns_at(j, n)}/${name_at(j, n)}", kept(j, n))
+            return true
+        }
+        .Delete { j, n } => {
+            let _ = s.items.remove("${ns_at(j, n)}/${name_at(j, n)}")
+            return true
+        }
+        .Failed { .. } | .Quiet => ()
+    }
+    false
+}
+
+/// Hands `sink` the detail of an object whenever it or its events change, at most every `flush_ms`.
+/// Ends only with [[kube.NetError.Cancelled]].
+pub fn run_detail_watch(c: kube.Client, prober: kube.Prober, r: ResourceRef, ns: str, name: str, flush_ms: u64, sink: DetailState -> ())
+    needs { kube.Online } fails { kube.NetError } {
+    let scope_ns = if r.namespaced { ns.clone() } else { "" }
+    let about = "involvedObject.name=$name,involvedObject.kind=${r.kind}"
+    let objects = Watcher.open(c, prober, WatchQuery { path: r.path(scope_ns, ""), field_selector: "metadata.name=$name" })
+    let events = Watcher.open(c, prober, WatchQuery { path: if scope_ns.is_empty() { "/api/v1/events" } else { "/api/v1/namespaces/${kube.quote(scope_ns)}/events" }, field_selector: about })
+    let end = try detail_loop(mut objects, mut events, prober.server(), r, flush_ms, sink)
+    objects.close()
+    events.close()
+    match end { .Ok(_) => (), .Err(e) => fail e }
+}
+
+// ponytail: one task looks at the two watches in turn, half a flush each, so an open panel wakes a
+// few times a second; two tasks and a channel when kube.Online can enter tasks.
+fn detail_loop(mut objects: Watcher, mut events: Watcher, server: str, r: ResourceRef, flush_ms: u64, sink: DetailState -> ()) needs { kube.Online } fails { kube.NetError } {
+    let t = DetailTracker {}
+    let store = EventStore {}
+    let due = kube.deadline_in(flush_ms)
+    while true {
+        let turn = kube.deadline_in(std.num.max(flush_ms / 2, 1))
+        while true {
+            let e = objects.next(turn)?
+            if e is .Quiet { break }
+            if e is .Failed { error } { if t.failed(kube.failure_text(error, server)) is .Some(s) { sink(s) } } else { t.object(e) }
+            if std.sys.Clock.now() >= turn { break }
+        }
+        turn = kube.deadline_in(std.num.max(flush_ms / 2, 1))
+        while true {
+            let e = events.next(turn)?
+            if e is .Quiet { break }
+            if store.take(e) && t.current.is_some() { t.dirty = true }
+            if std.sys.Clock.now() >= turn { break }
+        }
+        if std.sys.Clock.now() < due { continue }
+        due = kube.deadline_in(flush_ms)
+        let known: Vec<Kept> = []
+        if t.dirty { for (_, e) in store.items.entries() { known.push(e.clone()) } }
+        if t.flush(r, known) is .Some(s) { sink(s) }
+    }
+}

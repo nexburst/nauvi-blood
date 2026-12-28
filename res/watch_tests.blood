@@ -1,0 +1,112 @@
+namespace res
+
+fn watch_pod(name: str, phase: str) -> PodInfo { PodInfo { created: 0, name: name.clone(), ns: "a", phase: phase.clone(), node: "", age: "" } }
+
+fn pod_words(pods: Vec<PodInfo>) -> str {
+    let out: Vec<str> = []
+    for p in pods { out.push("${p.name}:${p.phase}") }
+    base.join(out, ",")
+}
+
+fn state_words(s: kube.WatchState) -> str {
+    match s {
+        .Connecting => "connecting"
+        .Live => "live"
+        .Reconnecting { error } => "reconnecting($error)"
+        .Forbidden { error } => "forbidden($error)"
+        .Polling { interval_secs } => "polling($interval_secs)"
+    }
+}
+
+/// `+applied -deleted`, `=snapshot`; `nothing` for no batch.
+fn batch_words(b: Option<Batch<PodInfo>>) -> str {
+    match b {
+        .None => "nothing"
+        .Some(b) => "${if b.snapshot { "=" } else { "+" }}${pod_words(b.applied)} -${base.join(b.deleted, ",")}"
+    }
+}
+
+fn update_words(all: Vec<kube.Update<PodInfo>>) -> str {
+    let out: Vec<str> = []
+    for u in all {
+        out.push(match u {
+            .Snapshot { items } => "=${pod_words(items)}"
+            .Applied { item } => "+${item.name}"
+            .Deleted { item } => "-${item.name}"
+            .State { state } => state_words(state)
+        })
+    }
+    base.join(out, " ")
+}
+
+test "a batch holds what changed for the eye" {
+    // `=x:P` starts over, `+x:P` applies, `-x` deletes, `!` flushes.
+    let rows: Vec<(str, Vec<str>, str)> = [
+        ("the last one counts", ["+x:Pending", "+x:Running", "!", "!"], "+x:Running -|nothing")
+        ("the same again", ["=x:Running", "+x:Running", "!", "+x:Failed", "!"], "nothing|+x:Failed -"), ("made and deleted", ["+x:Pending", "-x", "!"], "nothing")
+        ("deleted and made again", ["=x:Running", "-x", "+x:Running", "!"], "nothing"), ("a deletion is told once", ["=x:Running", "-x", "!", "-x", "!"], "+ -a/x|nothing")
+        ("starting over forgets", ["+old:Running", "=new:Running", "!"], "nothing"), ("sorted by key", ["=c:R", "+z:R", "+b:R", "-c", "!"], "+b:R,z:R -a/c")
+    ]
+    for r in rows {
+        let b: Batcher<PodInfo> = Batcher.new()
+        let got: Vec<str> = []
+        for step in r.1 {
+            if step == "!" {
+                got.push(batch_words(b.flush()))
+                continue
+            }
+            let words = cut_once(txt_from(step, 1), ":") ?? (txt_from(step, 1), "")
+            let pod = watch_pod(words.0, words.1)
+            // The age is not worth a message.
+            pod.age = "${got.len()}m"
+            if step.starts_with("=") { let _ = b.snapshot([pod]) } else if step.starts_with("+") { b.apply(pod) } else { b.delete(pod) }
+        }
+        std.test.assert_eq(r.0, base.join(got, "|"), r.2)
+    }
+    let b: Batcher<PodInfo> = Batcher.new()
+    std.test.assert_eq("snapshot", batch_words(.Some(b.snapshot([watch_pod("x", "Running")]))), "=x:Running -")
+    std.test.assert_eq("json", std.json.encode(Batch<str> { snapshot: false, applied: ["a"], deleted: ["b"] }), r#"{"snapshot":false,"applied":["a"],"deleted":["b"]}"#)
+}
+
+/// The updates of events in short: `[x,y]` a list, `+x`, `-x`, or an error.
+fn track(mut t: Tracker<PodInfo>, events: [str]) -> str needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    for e in events {
+        let names = txt_from(e, 1).replace("]", "")
+        let items: Vec<str> = []
+        for n in names.split(",") { if !n.is_empty() { items.push("{\"metadata\": {\"name\": \"$n\", \"namespace\": \"a\"}, \"status\": {\"phase\": \"Running\"}}") } }
+        let j = js("{\"items\": [${base.join(items, ",")}]}")
+        let n = j.item(j.get(j.root(), "items"), 0)
+        let events: Vec<WatchEvent> = match e.byte(0) {
+            '[' => [.Init, .Page { list: j }, .InitDone]
+            '+' => [.Apply { j, n }]
+            '-' => [.Delete { j, n }]
+            _ => [.Failed { error: match e {
+                "403" => test_api_error(403, "pods is forbidden", "")
+                "lost" => .Net { error: .Lost { detail: "The API server is not answering" } }
+                "cut" => .Net { error: .Service { phase: .Body, detail: "connection error: reset", timed_out: false } }
+                _ => test_api_error(500, "boom", "")
+            } }]
+        }
+        let told: Vec<kube.Update<PodInfo>> = []
+        for one in events { for u in t.step(one, pod_info) { told.push(u.clone()) } }
+        out.push(update_words(told))
+    }
+    base.join(out, " | ")
+}
+
+test "a watch tells its state once" { provide { std.sys.Clock.Live } {
+    let rows: Vec<(str, u64, Vec<str>, str)> = [
+        ("a failure is told once", 0, ["[x]", "500", "500", "+y", "-y"], "=x:Running live | reconnecting(The API server answered with an error: boom; retrying.) |  | +y live | -y")
+        ("lost, and live with the next list", 0, ["[]", "lost", "lost", "[]"], "= live | reconnecting(The API server is not answering; retrying.) |  | = live")
+        ("a dropped connection", 0, ["[]", "cut", "cut", "[x]"], "= live | reconnecting(Lost the connection to the cluster (https://127.0.0.1:6443); retrying.) |  | =x:Running live")
+        ("forbidden", 0, ["403"], "forbidden(pods is forbidden)")
+        ("a polled table changes by row", 30_000, ["[x,y]", "[y,z]", "500", "500", "[z]"]
+         , "=x:Running,y:Running polling(30) | -x +y +z | reconnecting(The API server answered with an error: boom; retrying.) |  | -y +z polling(30)")
+    ]
+    for r in rows {
+        let t: Tracker<PodInfo> = Tracker.new("https://127.0.0.1:6443", r.1)
+        std.test.assert_eq(r.0, track(mut t, r.2), r.3)
+        std.test.assert_eq("${r.0}: over", t.done, r.0 == "forbidden")
+    }
+} }

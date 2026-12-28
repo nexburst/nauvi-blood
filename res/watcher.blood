@@ -1,0 +1,197 @@
+/// List, then watch: the changes of the objects behind one list path, for as long as it is asked.
+/// After an error it waits and lists again. Everything else that watches is built on it.
+namespace res
+
+pub struct WatchQuery {
+    /// The list, without a query: `kind.resource.path(ns, "")`.
+    path: str
+    selector: str = ""
+    field_selector: str = ""
+    /// For kinds that cannot be watched: lists again this often instead.
+    poll_ms: u64 = 0
+}
+
+pub enum WatchEvent {
+    /// A new list starts; what it does not hold is gone.
+    Init
+    /// Some of the list's `items`.
+    Page { list: base.Json }
+    InitDone
+    /// The object at `n` is new or changed.
+    Apply { j: base.Json, n: u32 }
+    Delete { j: base.Json, n: u32 }
+    /// It goes on by itself after this.
+    Failed { error: kube.Error }
+    /// Nothing happened until the deadline.
+    Quiet
+}
+
+priv enum WatchPhase {
+    Empty
+    Listing { more: str }
+    Listed
+    Start
+    Watching
+}
+
+/// Close it.
+pub struct Watcher {
+    priv client: kube.Client
+    priv query: WatchQuery
+    priv phase: WatchPhase
+    priv lines: Option<kube.Lines>
+    /// The version of the newest event.
+    priv version: str
+    priv backoff: kube.RetryBackoff
+    /// When this list and watch began, and when the next one may; as [[std.sys.Clock.now]].
+    priv started: u64
+    priv resume: u64
+    /// The server stopped answering.
+    priv lost: bool
+}
+
+priv const LIST_PAGE: u32 = 500
+
+/// `prober` notices when the server stops answering.
+pub fn Watcher.open(c: kube.Client, prober: kube.Prober, q: WatchQuery) -> Watcher needs { std.sys.Clock, std.sys.Random } {
+    Watcher {
+        client: c.guarded(prober, kube.Liveness {}), query: q.clone(), phase: .Empty, lines: .None, version: "", backoff: kube.RetryBackoff.new()
+        started: 0, resume: 0, lost: false
+    }
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Watcher { client, lines, .. } = w
+    match move lines { .Some(l) => l.close(), .None => () }
+    client.close()
+}
+
+fn Watcher.hang_up(mut w: Watcher) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace<Option<kube.Lines>>(mut w.lines, .None) { .Some(l) => l.close(), .None => () }
+}
+
+fn Watcher.hold(mut w: Watcher, move lines: kube.Lines) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace<Option<kube.Lines>>(mut w.lines, .Some(lines)) { .Some(l) => l.close(), .None => () }
+}
+
+/// The next event, `Quiet` when there was none by `deadline` ([[kube.deadline_in]]; 0 waits on).
+/// Listing and connecting are not cut short by it. Fails only when the task is cancelled.
+pub fn Watcher.next(mut w: Watcher, deadline: u64) -> WatchEvent needs { kube.Online } fails { kube.NetError } {
+    while true {
+        if w.lost {
+            w.client.recover()?
+            w.lost = false
+        }
+        let now = std.sys.Clock.now()
+        if now < w.resume {
+            let until = if deadline == 0 { w.resume } else { std.num.min(deadline, w.resume) }
+            if until > now { kube.nap((until - now) / 1_000_000 + 1)? }
+            if until < w.resume { return .Quiet }
+            continue
+        }
+        match move (try w.step(deadline)) {
+            .Ok(.Some(e)) => return e
+            .Ok(.None) => ()
+            .Err(e) => {
+                w.hang_up()
+                if e is .Net { error: .Cancelled } { fail kube.NetError.Cancelled }
+                w.phase = .Empty
+                w.lost = e is .Net { error: .Lost { .. } }
+                let ran = (std.sys.Clock.now() - w.started) / 1_000_000
+                w.resume = if w.lost { 0 } else { kube.deadline_in(if w.query.poll_ms > 0 { w.query.poll_ms } else { w.backoff.next(ran) }) }
+                return .Failed { error: e }
+            }
+        }
+    }
+    .Quiet
+}
+
+/// One step, `None` when it has nothing to tell.
+fn Watcher.step(mut w: Watcher, deadline: u64) -> Option<WatchEvent> needs { kube.Online } fails { kube.Error } {
+    match w.phase {
+        .Empty => {
+            w.phase = .Listing { more: "" }
+            w.started = std.sys.Clock.now()
+            .Some(.Init)
+        }
+        .Listing { more } => {
+            let query = if w.query.poll_ms > 0 { "" } else { "&limit=$LIST_PAGE" }
+            if !more.is_empty() { query.push("&continue=${kube.quote(more)}") }
+            let list = w.client.get(w.url(query))?
+            let (version, next) = (list.text(list.root(), ["metadata", "resourceVersion"]), list.text(list.root(), ["metadata", "continue"]))
+            if version.is_empty() && next.is_empty() && w.query.poll_ms == 0 { fail no_version() }
+            w.version = version
+            w.phase = if next.is_empty() { .Listed } else { .Listing { more: next } }
+            .Some(.Page { list })
+        }
+        .Listed => {
+            if w.query.poll_ms > 0 {
+                w.phase = .Empty
+                w.resume = kube.deadline_in(w.query.poll_ms)
+            } else { w.phase = .Start }
+            .Some(.InitDone)
+        }
+        .Start => {
+            // The server ends a watch after a while; the next one goes on at the last version.
+            let url = w.url("&watch=true&timeoutSeconds=290&allowWatchBookmarks=true&resourceVersion=${kube.quote(w.version)}")
+            let lines = w.client.open_lines(kube.Request { path: url, headers: api_json_headers("") })?
+            w.hold(lines)
+            w.phase = .Watching
+            .None
+        }
+        .Watching => {
+            match move w.line(deadline)? {
+                .Quiet => .Some(.Quiet)
+                .End => {
+                    w.hang_up()
+                    w.phase = .Start
+                    .None
+                }
+                .Text { bytes } => if bytes.is_empty() { .None } else { w.event(bytes)? }
+            }
+        }
+    }
+}
+
+fn Watcher.url(w: Watcher, more: str) -> str {
+    let query = "${txt_after_mark(list_query(w.query.selector, w.query.field_selector))}$more"
+    if query.is_empty() { w.query.path.clone() } else { "${w.query.path}?${txt_from(query, 1)}" }
+}
+
+/// `?a&b` as `&a&b`.
+fn txt_after_mark(query: str) -> str { if query.is_empty() { "" } else { "&${txt_from(query, 1)}" } }
+
+fn no_version() -> kube.Error { kube.said("no metadata.resourceVersion in watch result (does resource support watch?)") }
+
+fn Watcher.line(mut w: Watcher, deadline: u64) -> kube.Line needs { kube.Online } fails { kube.Error } {
+    match move std.mem.replace<Option<kube.Lines>>(mut w.lines, .None) {
+        .None => .End
+        .Some(l) => {
+            let lines: kube.Lines = l
+            let got = try w.client.next_line(mut lines, deadline)
+            w.hold(lines)
+            match move got {
+                .Ok(line) => line
+                .Err(e) => if kube.stream_over(e) { .End } else { fail e }
+            }
+        }
+    }
+}
+
+fn Watcher.event(mut w: Watcher, move bytes: Vec<u8>) -> Option<WatchEvent> fails { kube.Error } {
+    let j = try { base.Json.parse(bytes)? } catch { e => fail kube.said("Error deserializing response: $e") }
+    let object = j.get(j.root(), "object")
+    let kind = j.text(j.root(), ["type"])
+    if kind == "ERROR" {
+        let code = j.int_or(object, ["code"], 0)
+        fail .Api { status: kube.Status { code: std.num.clamp(code, 0, 65535).to_u16(), reason: j.text(object, ["reason"]), message: j.text(object, ["message"]), body: compact_json(j, object) } }
+    }
+    let version = j.text(object, ["metadata", "resourceVersion"])
+    if version.is_empty() { fail no_version() }
+    w.version = version
+    match kind {
+        "ADDED" | "MODIFIED" => .Some(.Apply { j, n: object })
+        "DELETED" => .Some(.Delete { j, n: object })
+        _ => .None
+    }
+}

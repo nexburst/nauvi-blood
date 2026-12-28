@@ -1,0 +1,66 @@
+namespace res
+
+fn cm_event(uid: str, labels: str) -> WatchEvent {
+    let j = js("{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"metadata\": {\"name\": \"x\", \"namespace\": \"ns\", \"uid\": \"$uid\", \"labels\": $labels}, \"spec\": {\"containers\": [{\"name\": \"c\", \"image\": \"busybox\"}]}}")
+    .Apply { n: j.root(), j }
+}
+
+fn cm_list(uid: str, labels: str) -> WatchEvent {
+    match cm_event(uid, labels) { .Apply { j, n } => .Page { list: js("{\"items\": [${compact_json(j, n)}]}") }, _ => .Quiet }
+}
+
+/// The uid and labels of a detail, or what else was told.
+fn detail_words(s: Option<DetailState>) -> str {
+    match s {
+        .None => "nothing"
+        .Some(.Deleted) => "deleted"
+        .Some(.Error { error }) => "error $error"
+        .Some(.Detail { detail }) => {
+            let out: Vec<str> = [detail.uid.clone()]
+            for l in detail.labels.items { out.push(l.0.clone()) }
+            base.join(out, " ")
+        }
+    }
+}
+
+test "a detail is sent after the first list, then for changes" { provide { std.sys.Clock.Live } {
+    let r = test_ref("", "ConfigMap", "configmaps", true)
+    let t = DetailTracker {}
+    let rows: Vec<(WatchEvent, str)> = [
+        (.Quiet, "nothing"), (.Init, "nothing"), (cm_list("u1", r#"{"a": "1"}"#), "nothing"), (.InitDone, "u1 a"), (.Quiet, "nothing"), (cm_event("u1", r#"{"a": "1"}"#), "nothing")
+        (cm_event("u1", r#"{"a": "1", "b": "2"}"#), "u1 a b"), (.Delete { j: base.Json.empty(), n: 0 }, "deleted"), (cm_event("u2", r#"{"c": "3"}"#), "u2 c")
+        (.Init, "nothing"), (.InitDone, "deleted")
+    ]
+    for i in 0..rows.len() {
+        t.object(rows[i].0)
+        std.test.assert_eq("step $i", detail_words(t.flush(r, [])), rows[i].1)
+    }
+    let gone = DetailTracker {}
+    gone.object(.Init)
+    gone.object(.InitDone)
+    std.test.assert_eq("missing", detail_words(gone.flush(r, [])), "deleted")
+    // An error is told once, and the detail comes again after it.
+    std.test.assert_eq("error", detail_words(gone.failed("x")), "error x")
+    std.test.assert_eq("same error", detail_words(gone.failed("x")), "nothing")
+    std.test.assert_eq("again", detail_words(gone.flush(r, [])), "deleted")
+} }
+
+test "the events of the object are in its detail" { provide { std.sys.Clock.Live } {
+    let store = EventStore {}
+    let event = r#"{"metadata": {"name": "x.REASON", "namespace": "ns"}, "involvedObject": {"uid": "UID", "name": "x", "kind": "Pod"}, "reason": "REASON", "type": "Warning", "message": "m", "count": 2}"#
+    let list = js("{\"items\": [${event.replace("REASON", "BackOff").replace("UID", "u1")}, ${event.replace("REASON", "Other").replace("UID", "old")}]}")
+    assert !store.take(.Init) && !store.take(.Page { list }) && store.take(.InitDone)
+    let t = DetailTracker {}
+    t.object(cm_event("u1", "{}"))
+    match t.flush(pod_ref(), store.items.values()) {
+        .Some(.Detail { detail }) => assert detail.events.len() == 1 && detail.events[0].reason == "BackOff" && detail.events[0].count == 2 && detail.pod.containers[0].name == "c"
+        _ => assert false
+    }
+    let more = js(event.replace("REASON", "Unhealthy").replace("UID", "u1"))
+    assert store.take(.Apply { n: more.root(), j: more.clone() })
+    t.dirty = true
+    match t.flush(pod_ref(), store.items.values()) { .Some(.Detail { detail }) => assert detail.events.len() == 2, _ => assert false }
+    assert store.take(.Delete { n: more.root(), j: more }) && store.items.len() == 2
+    std.test.assert_eq("json", std.json.encode(DetailState.Error { error: "e" }), r#"{"state":"error","error":"e"}"#)
+    std.test.assert_eq("deleted", std.json.encode(DetailState.Deleted), r#"{"state":"deleted"}"#)
+} }

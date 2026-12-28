@@ -167,7 +167,7 @@ impl std.Json for Pairs {
 }
 
 /// What the detail panel shows about any object.
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct ResourceDetail {
     name: str
     @std.Json(rename: "namespace")

@@ -2,7 +2,7 @@
 /// mounts and where the environment comes from. Secrets in commands are hidden.
 namespace res
 
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct PodExtras {
     phase: str = ""
     reason: str = ""
@@ -53,7 +53,7 @@ pub struct MountInfo {
 @derive(Eq, std.Json)
 pub struct EnvInfo { name: str, source: str }
 
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct ContainerDetail {
     name: str
     kind: ContainerKind
