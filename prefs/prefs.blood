@@ -21,6 +21,7 @@ pub fn preferences(mut _s: State, _section: str, _c: front.Ctx, mut _out: front.
 
 pub fn ask_ai(mut _s: State, _target: Option<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
+pub fn help(mut _s: State, _item: front.HelpItem, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
 pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 

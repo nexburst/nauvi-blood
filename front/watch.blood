@@ -1,0 +1,150 @@
+/// The watch log: a calm record, per cluster, of keeping watch over it. How long it has been calm (no problem pods), which hours
+/// of the day were calm or rough, how many problems cleared, and a few brass insignia. Nothing here nags: it only notes what
+/// already happened.
+namespace front
+
+/// The problem pods of a cluster as its overview last saw them.
+pub struct Seen {
+    cluster: str
+    /// The list may be cut short: `total` is how many there are.
+    problems: Vec<insight.ProblemPod> = []
+    total: u64 = 0
+    healthy: u64 = 0
+    at: i64 = 0
+    /// The overview is on screen and keeps the list up to date.
+    live: bool = true
+    /// The pods (`namespace/name`) that left the list with this update: the window fills it in.
+    cleared: Vec<str> = []
+}
+
+@derive(Eq, Copy, std.Json)
+pub struct HourMark { start: i64, rough: bool }
+
+/// A problem that cleared: `namespace/name` of the pod, and when.
+@derive(Eq, std.Json)
+pub struct Knot { key: str, at: i64 }
+
+@derive(Eq, std.Json)
+pub struct WatchLog {
+    /// Since when no problem pod was seen, 0 while there are some.
+    calm_since: i64 = 0
+    /// The longest calm stretch seen, in ms.
+    best_calm: i64 = 0
+    /// Problems that left the list, ever and today.
+    cleared: u64 = 0
+    cleared_today: u64 = 0
+    day: str = ""
+    /// The last 24 hours that were watched, newest first.
+    hours: Vec<HourMark> = []
+    /// The insignia earned, by id.
+    badges: Vec<str> = []
+    /// The problems cleared lately, newest last.
+    knots: Vec<Knot> = []
+    last: Vec<str> = []
+    /// The last list was cut short, so who left it is unknown.
+    last_partial: bool = true
+    /// 0: never watched.
+    last_seen: i64 = 0
+}
+
+const KNOTS_MAX: u64 = 24
+const HOUR_MS: i64 = 3_600_000
+const MINUTE_MS: i64 = 60_000
+/// A longer gap between updates breaks the calm streak: nobody watched.
+const WATCH_GAP_MS: i64 = 600_000
+
+pub struct Insignia { id: str, title: str, how: str }
+
+pub fn insignia() -> Vec<Insignia> {
+    [
+        Insignia { id: "first-light", title: "First light", how: "See the cluster with no problem pods" }
+        Insignia { id: "steady-hand", title: "Steady hand", how: "Clear a problem pod" }
+        Insignia { id: "calm-hour", title: "Calm hour", how: "Go an hour with no problem pods" }
+        Insignia { id: "clear-decks", title: "Clear decks", how: "Clear ten problem pods" }
+        Insignia { id: "long-watch", title: "Long watch", how: "Go four hours with no problem pods" }
+    ]
+}
+
+pub fn WatchLog.calm_for(l: WatchLog, now: i64) -> i64 { if l.calm_since == 0 { 0 } else { std.num.max(0i64, now - l.calm_since) } }
+
+/// How far one of the [[insignia]] is, 0 to 1, and in words: "23 / 60 min".
+pub fn WatchLog.progress(l: WatchLog, id: str, now: i64) -> (f32, str) {
+    let calm = std.num.max(l.calm_for(now), l.best_calm)
+    let (n, of, unit): (i64, i64, str) = match id {
+        "first-light" => (if l.calm_since != 0 { 1 } else { 0 }, 1, "")
+        "steady-hand" => (l.cleared.to_i64(), 1, "")
+        "calm-hour" => (calm / MINUTE_MS, 60, " min")
+        "clear-decks" => (l.cleared.to_i64(), 10, "")
+        _ => (calm / HOUR_MS, 4, " h")
+    }
+    let n = std.num.min(n, of)
+    (n.to_f32() / of.to_f32(), "$n / $of$unit")
+}
+
+/// One update of the overview: `problems` are the pods listed, `total` how many there are, `day` names today. `fresh` marks the
+/// first update of a feed, whose list is only something to compare the next with. Returns the pods that left the list, and the
+/// insignia just earned.
+pub fn WatchLog.observe(mut l: WatchLog, problems: Vec<str>, total: u64, now: i64, day: str, fresh: bool) -> (Vec<str>, str) {
+    let partial = total > problems.len()
+    let gap = now - l.last_seen > WATCH_GAP_MS
+    let cleared: Vec<str> = []
+    if !fresh && !gap && !partial && !l.last_partial { for k in l.last { if !problems.contains(k) { cleared.push(k.clone()) } } }
+    if l.day != day {
+        l.day = day.clone()
+        l.cleared_today = 0
+    }
+    l.cleared = l.cleared + cleared.len()
+    l.cleared_today = l.cleared_today + cleared.len()
+    for k in cleared { l.knots.push(Knot { key: k.clone(), at: now }) }
+    while l.knots.len() > KNOTS_MAX { let _ = try l.knots.remove(0) }
+
+    if total > 0 { l.calm_since = 0 } else if l.calm_since == 0 || gap { l.calm_since = now }
+    l.best_calm = std.num.max(l.best_calm, l.calm_for(now))
+
+    // One rough moment makes the hour rough.
+    let hour = now / HOUR_MS * HOUR_MS
+    if !l.hours.is_empty() && l.hours[0].start == hour { if total > 0 { l.hours[0].rough = true } } else {
+        let next: Vec<HourMark> = [HourMark { start: hour, rough: total > 0 }]
+        for h in l.hours { if next.len() < 24 { next.push(h) } }
+        l.hours = next
+    }
+    l.last = problems.clone()
+    l.last_partial = partial
+    l.last_seen = now
+    let earned = ""
+    for b in insignia() {
+        if !l.badges.contains(b.id) && l.progress(b.id, now).0 >= 1.0 {
+            l.badges.push(b.id.clone())
+            earned = b.id.clone()
+        }
+    }
+    (cleared, earned)
+}
+
+/// The last `n` hours, oldest first; `None` when nobody watched.
+pub fn WatchLog.recent_hours(l: WatchLog, now: i64, n: u64) -> Vec<(i64, Option<bool>)> {
+    let current = now / HOUR_MS * HOUR_MS
+    let out: Vec<(i64, Option<bool>)> = []
+    for i in 0..n {
+        let start = current - (n - 1 - i).to_i64() * HOUR_MS
+        out.push((start, l.hours.find({ h => h.start == start }).map({ move h => h.rough })))
+    }
+    out
+}
+
+/// The knots of the last `n` hours, each with where it is on their line (0 to 1).
+pub fn WatchLog.recent_knots(l: WatchLog, now: i64, n: u64) -> Vec<(Knot, f32)> {
+    let end = (now / HOUR_MS + 1) * HOUR_MS
+    let start = end - n.to_i64() * HOUR_MS
+    let out: Vec<(Knot, f32)> = []
+    for k in l.knots { if k.at >= start && k.at <= end { out.push((k.clone(), (k.at - start).to_f32() / (end - start).to_f32())) } }
+    out
+}
+
+/// "42m", "3h 05m", "2d 4h".
+pub fn streak_text(ms: i64) -> str {
+    let m = (ms / MINUTE_MS).to_u64()
+    if m < 60 { return "${m}m" }
+    let h = m / 60
+    if h < 48 { "${h}h ${if m % 60 < 10 { "0" } else { "" }}${m % 60}m" } else { "${h / 24}d ${h % 24}h" }
+}

@@ -57,6 +57,30 @@ test "a change to a protected cluster waits for its name, and never reaches anot
     let _ = move w
 } }
 
+test "the overview's problems go into the watch log of the cluster shown" { provide { std.sys.Host } {
+    let d = desk.Desk.open("", .None)
+    defer d.close()
+    let w = landed(d)
+    w.c.now_ms = 1_794_819_600_000
+    let pod = insight.ProblemPod { ns: "a", name: "x", status: "Error", reason: "", restarts: 0, created: 0, owner_kind: "", owner_name: "" }
+    w.want(d, .Seen { seen: front.Seen { cluster: "one", problems: [pod], total: 1 }, fresh: true })
+    w.want(d, .Seen { seen: front.Seen { cluster: "one" }, fresh: false })
+    assert w.c.watch.cleared == 1 && (w.c.seen.clone().map({ move s => s.cleared == ["a/x"] }) ?? false) && !w.c.earned.is_empty()
+    w.want(d, .Seen { seen: front.Seen { cluster: "two" }, fresh: false })
+    w.want(d, .Unseen)
+    assert w.c.seen.clone().map({ move s => s.cluster == "one" && !s.live }) ?? false
+    w.show(d, "two", "", false)
+    assert w.c.watch.cleared == 0 && w.c.earned.is_empty()
+    w.show(d, "one", "", false)
+    assert w.c.watch.cleared == 1
+    w.want(d, .Bell { on: true })
+    w.want(d, .Note { level: .Info, text: "read at once", target: .None })
+    assert w.c.notes.len() == 1 && w.c.unread == 0
+    w.want(d, .ClearNotes)
+    assert w.c.notes.is_empty()
+    let _ = move w
+} }
+
 test "namespaces are trimmed, counted once and close a panel they hide" { provide { std.sys.Host } {
     let d = desk.Desk.open("", .None)
     defer d.close()

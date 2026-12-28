@@ -356,6 +356,12 @@ fn prefs_ask_ai(mut s: Parts, target: Option<front.Target>, c: front.Ctx, mut ou
     out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
 }
 
+fn prefs_help(mut s: Parts, item: front.HelpItem, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.help(mut s.prefs, item, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
 fn fleet_settings(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
     let o = front.Out.new<fleet.Msg, fleet.Job>()
     fleet.settings(mut s.fleet, id, c, mut o)

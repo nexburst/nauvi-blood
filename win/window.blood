@@ -174,7 +174,7 @@ fn Win.note(mut w: Win, level: front.Level, text: str, target: Option<front.Targ
     if text.is_empty() { return }
     w.serial = w.serial + 1
     let n = front.Note { id: w.serial, at: w.c.now_ms, level, text: text.clone(), cluster: w.c.cluster.clone(), target: target.clone() }
-    if front.add_note(mut w.c.notes, move n) || w.c.unread == 0 { w.c.unread = w.c.unread + 1 }
+    if front.add_note(mut w.c.notes, move n) || w.c.unread == 0 { w.c.unread = if w.c.bell { 0 } else { w.c.unread + 1 } }
 }
 
 fn Win.notice(mut w: Win, level: front.Level, text: str, actions: Vec<(str, front.Want)>) {
@@ -290,7 +290,42 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             d.remember(key, value)
             w.c.memory = d.memory()
         }
+        .Back { back } => w.back(d, back)
+        .Tabs { list } => {
+            w.c.tabs = Map.new()
+            for (id, n) in list { w.c.tabs.insert(id.clone(), n) }
+        }
+        .Seen { seen, fresh } => w.watched(d, move seen, fresh)
+        .Unseen => if w.c.seen is .Some(s) {
+            let gone = s.clone()
+            gone.live = false
+            w.c.seen = .Some(move gone)
+        }
+        .Bell { on } => {
+            w.c.bell = on
+            w.c.unread = 0
+        }
+        .ClearNotes => {
+            w.c.notes = []
+            w.c.unread = 0
+        }
+        .Help { item } => w.ask(d, { mut p, c, mut o => prefs_help(mut p, item, c, mut o) })
     }
+}
+
+/// The overview saw the problem pods: they go into the watch log.
+fn Win.watched(mut w: Win, d: desk.Desk, move s: front.Seen, fresh: bool) {
+    if s.cluster != w.c.cluster { return }
+    let now = w.c.now_ms
+    let keys: Vec<str> = []
+    for p in s.problems { keys.push("${p.ns}/${p.name}") }
+    let day = std.time.at_offset(std.time.Timestamp { ns: now * 1_000_000 }, w.c.offset(now)).date
+    let (cleared, earned) = w.c.watch.observe(keys, s.total, now, "${day.year}-${day.month.to_u64()}-${day.day.to_u64()}", fresh)
+    if !earned.is_empty() { w.c.earned = move earned }
+    s.at = now
+    s.cleared = move cleared
+    w.c.seen = .Some(move s)
+    d.remember("watch.${w.c.cluster}", std.json.encode(w.c.watch))
 }
 
 /// Lets a part do something, and takes what it asks for.
@@ -421,6 +456,8 @@ fn Win.show(mut w: Win, d: desk.Desk, id: str, view: str, again: bool) {
     w.c.error = ""
     w.c.out_of_reach = false
     w.c.status = front.Status {}
+    w.c.watch = d.memory().lookup("watch.$id").and_then({ move t => (try std.json.decode<front.WatchLog>(t)).ok() }) ?? front.WatchLog {}
+    w.c.earned = ""
     let s = w.c.own()
     w.c.view = if !view.is_empty() { view.clone() } else if s.view.is_empty() { "overview" } else { s.view.clone() }
     w.title = if id.is_empty() { "nauvi" } else { base.single_line(id) }
@@ -583,7 +620,7 @@ fn Win.news(mut w: Win, d: desk.Desk) {
         any = true
         match n {
             .Connect { cluster, failed, error } => if failed == 0 { let _ = w.c.trouble.shift_remove(cluster) } else { w.c.trouble.insert(cluster.clone(), "$failed $error") }
-            .State { .. } => ()
+            .State { cluster, state, .. } => if state == .Idle { let _ = w.c.idle.insert(cluster.clone()) } else { let _ = w.c.idle.remove(cluster) }
         }
     }
     let now = d.connected(w.id)
@@ -699,6 +736,8 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
     let dark = match w.c.settings.theme { .Dark => true, .Light => false, .System => w.dark }
     if w.c.theme.dark != dark { w.c.theme = look.Theme.of(dark) }
     if w.c.ready { w.history.record(Spot { view: w.c.view.clone(), namespaces: w.c.selected.clone(), target: w.c.target.clone() }, w.c.now_ms) }
+    w.c.can_back = w.history.can_go(true)
+    w.c.can_forward = w.history.can_go(false)
     if d.unsaved() && !w.saving {
         w.saving = true
         w.out.jobs.push(front.Started { job: .Save, cluster: .Some("") })
