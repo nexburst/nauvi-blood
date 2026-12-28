@@ -1,0 +1,21 @@
+/// Objects for the next Ask AI: one list per cluster, in memory only. References, never their YAML or logs.
+namespace front
+
+/// `issue`: what the table says is wrong with it.
+@derive(Eq)
+pub struct AiObject { target: Target, issue: str = "" }
+
+pub const AI_LIST_MAX: u64 = 20
+
+/// The objects collected for the cluster shown.
+pub fn Ctx.ai_list(c: Ctx) -> Vec<AiObject> { c.ai_lists.lookup(c.cluster) ?? [] }
+
+/// Whether to offer Ask AI: an AI program was found, and the cluster is not read-only.
+pub fn Ctx.ai_offered(c: Ctx) -> bool { c.ai_found && c.mode() != .ReadOnly }
+
+/// Why an object cannot join the list; `""`: it can.
+pub fn Ctx.ai_refused(c: Ctx, t: Target) -> str {
+    let list = c.ai_list()
+    if list.any({ o => o.target.same(t) }) { return "Already in the Ask AI list." }
+    if list.len() >= AI_LIST_MAX { "The list holds $AI_LIST_MAX objects. Remove one to add another." } else { "" }
+}

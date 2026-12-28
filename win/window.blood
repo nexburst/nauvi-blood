@@ -289,6 +289,13 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .Preferences { section } => w.ask(d, { mut p, c, mut o => prefs_preferences(mut p, section, c, mut o) })
         .ClusterSettings { id } => w.ask(d, { mut p, c, mut o => fleet_settings(mut p, id, c, mut o) })
         .AskAi { target } => w.ask(d, { mut p, c, mut o => prefs_ask_ai(mut p, target, c, mut o) })
+        .AskAiAbout { list } => {
+            w.c.ai_about = move list
+            w.ask(d, { mut p, c, mut o => prefs_ask_ai(mut p, .None, c, mut o) })
+            w.c.ai_about = []
+        }
+        .AiList { list } => w.c.ai_lists.insert(w.c.cluster.clone(), move list)
+        .AiFound { on } => w.c.ai_found = on
         .Berth { view } => w.berth(d, view)
         .Column { on } => {
             w.c.column = on

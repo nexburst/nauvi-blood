@@ -116,6 +116,11 @@ pub struct Ctx {
     match_case: bool = false
     /// What `nauvi show` opened, while the panel shows it: the panel says "Opened by Ask AI".
     ai_shown: Option<Target> = .None
+    /// An AI program was found ([[Want.AiFound]]), the objects collected for it by cluster, and, while `prefs.ask_ai` is called for
+    /// [[Want.AskAiAbout]], those it is about.
+    ai_found: bool = false
+    ai_lists: std.Map<str, Vec<AiObject>> = std.Map.new()
+    ai_about: Vec<AiObject> = []
     /// Where the view is in the window, as it was drawn last: a part may lay out by it. `Event.Room` when it changes.
     room: ui.Rect = ui.Rect { x: 220.0, y: 91.0, w: 1060.0, h: 682.0 }
 }
@@ -238,6 +243,12 @@ pub enum Want {
     ClusterSettings { id: str }
     /// Ask AI about an object, or about the view.
     AskAi { target: Option<Target> }
+    /// Ask AI about these together.
+    AskAiAbout { list: Vec<AiObject> }
+    /// The objects collected for the cluster shown are these now.
+    AiList { list: Vec<AiObject> }
+    /// Whether there is an AI program to ask.
+    AiFound { on: bool }
     Berth { view: str }
     Column { on: bool }
     /// This part has edits not saved, or no longer has.
