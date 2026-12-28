@@ -40,6 +40,7 @@ fn run_job(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) nee
             // Closing the app saves too, so a cancelled wait loses nothing.
             if (try std.tasks.sleep(std.time.millis(desk.SAVE_DELAY_MS.to_i64()))) is .Err(_) { return }
             let bad = d.save()
+            d.write_log()
             if !bad.is_empty() { say(.Said { level: .Error, text: "The settings are not saved: $bad" }) }
             say(.Saved)
         }
