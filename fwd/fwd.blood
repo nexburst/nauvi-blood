@@ -131,10 +131,10 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         .Ports { seq, list } => if s.dialog is .Some(now) && now.seq == seq {
             let b = now.clone()
             b.ports = list
-            if b.remote.value.is_empty() && !b.ports.is_empty() {
-                b.remote.set("${b.ports[0].port}")
-                if b.local.value.is_empty() { out.focus = .Some(field_id("remote", "pick")) }
-            }
+            if b.remote.value.is_empty() && !b.ports.is_empty() { b.remote.set("${b.ports[0].port}") }
+            // The list takes the place of the field, and its keyboard unless the user went on.
+            let had = c.settings.saved_forward(c.cluster, b.edit)
+            if b.listed() && b.local.value == (if had is .Some(f) { f.local_port } else { "" }) { out.focus = .Some(field_id("remote", "pick")) }
             b.follow(c)
             s.dialog = .Some(b.clone())
         }
@@ -231,8 +231,8 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
             s.runs = s.runs.filter({ r => r.cluster != cluster })
             s.begun = s.begun.filter({ x => x != cluster })
         }
-        // Connected: once each time, the ones that start by themselves.
-        .Namespaces => if c.ready && c.connected.contains(c.cluster) && !s.begun.contains(c.cluster) {
+        // The namespaces are there: connected. Once each time, the ones that start by themselves.
+        .Namespaces => if c.ready && !c.cluster.is_empty() && !s.begun.contains(c.cluster) {
             s.begun.push(c.cluster.clone())
             s.bad = std.Map.new()
             for f in c.settings.saved_forwards(c.cluster) { if f.auto_start && !s.runs.any({ r => r.f.id == f.id }) { s.launch(f, c.cluster, .Auto, mut out) } }

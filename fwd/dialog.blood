@@ -110,13 +110,15 @@ fn text_field(mut v: ui.View<Msg>, t: look.Theme, name: str, hint: str, f: ui.Te
     v.on_key(.Escape, ui.Mods {}, send(.Close))
 }
 
-/// A box with what it says beside it: a click on either sets it.
+/// A box with what it says beside it: one control, so that the Tab key stops once and a click on the words sets it too.
 fn tick(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, words: str, more: str, on: bool, m: DialogMsg) {
-    v.row(key, ui.Box { h: .Fixed { pt: 19.0 }, align: .Center, gap: 8.0 }) { mut v =>
-        look.check(mut v, t, "box", name, on, false, send(m.clone()))
-        v.row("words", ui.Box { h: .Hug, align: .Baseline, gap: 4.0 }) { mut v =>
-            v.on_click(send(m.clone()))
-            v.decorative()
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center, gap: 11.0, style: v.style(ui.Style { radius: 3.0, pad: ui.Insets.xy(3.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(send(m.clone()))
+        v.describe_switch(on)
+        v.describe_click_label(name)
+        let st = ui.Style { bg: .Some(if on { t.accent } else { t.bg_raised }), border_w: 1.0, border: .Some(if on { t.accent } else { t.border_strong }), radius: 3.0, ..ui.Style.plain() }
+        v.row("box", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: v.style(st) }) { mut v => if on { look.icon(mut v, "on", .Check, 11.0, t.on_accent) } }
+        v.row("words", ui.Box { w: .Hug, h: .Hug, align: .Baseline, gap: 4.0 }) { mut v =>
             v.text("t", words, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
             if !more.is_empty() { v.text("more", more, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
         }
@@ -181,7 +183,7 @@ fn body(b: Dialog, t: look.Theme, mut v: ui.View<Msg>) {
         text_field(mut v, t, "Local port", "automatic", b.local, { move change => send(.Local { change }) })
         said(mut v, "hint", "Leave empty to pick one for you (the same port when it is free and ≥ 1024).", look.SM, t.muted)
     }
-    gap(mut v, "g-local", 12.0)
+    gap(mut v, "g-local", 22.0)
     tick(mut v, t, "https", "https", "https", "(the target speaks TLS: open and copy an https:// URL)", b.https, .Https)
     tick(mut v, t, "browser", "Open in browser", "Open in browser when it starts", "", b.browser, .Browser)
     tick(mut v, t, "auto", "Start automatically", "Start automatically", "(when the app connects to this cluster)", b.auto, .Auto)
@@ -191,7 +193,7 @@ fn body(b: Dialog, t: look.Theme, mut v: ui.View<Msg>) {
         v.text_box("error", look.fold(mut v, b.error, 378.0, ui.Font.sized(look.BASE, look.REGULAR)), .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.error_text)))
         gap(mut v, "g-error", 8.0)
     }
-    gap(mut v, "g-buttons", 8.0)
+    gap(mut v, "g-buttons", 3.0)
     v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
         let go = if b.edit.is_empty() { if b.busy { "Starting…" } else { "Start" } } else if b.busy { "Saving…" } else if b.restart { "Save and restart" } else { "Save" }
         let row = v.scope_id()
