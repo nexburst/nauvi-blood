@@ -1,0 +1,70 @@
+/// The backend benchmark of the port, the same steps as `bench/rust/backend_bench.rs`:
+///   bench backend-watch CONTEXT     connect, discover, watch the pods until `zz-last` is told
+///   bench backend-idle N            connect c1..cN, discover each, and hold them
+/// The rows go to the window as they are: both halves of the app are one program, there is no message to write.
+namespace bench
+
+bundle Live = { kube.Online, std.sys.Stdio }
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) }
+
+fn mark(name: str, start: u64) needs { std.sys.Stdio, std.sys.Clock } { say("$name ${std.sys.Clock.now() - start}") }
+
+struct Session { client: kube.Client, kinds: Vec<res.ResourceKind> }
+
+fn session(context: str, logins: kube.Logins) -> Session needs { Live } fails { kube.Error } {
+    let c = kube.connect(kube.ConnectOptions { context: .Some(context.clone()) }, logins)?
+    match move (try { kube.server_version(c, 5_000)?; res.discover(mut c)? }) {
+        .Ok(kinds) => Session { client: move c, kinds }
+        .Err(e) => {
+            c.close()
+            fail e
+        }
+    }
+}
+
+fn hold(n: u64, start: u64) needs { Live } fails { kube.Error } {
+    let logins = kube.Logins.new()
+    let held: Vec<Session> = []
+    for i in 1..=n {
+        match move (try session("c$i", logins)) { .Ok(s) => held.push(move s), .Err(e) => { std.sys.Stdio.eprintln(e.message()); std.sys.Process.exit(1) } }
+    }
+    mark("held", start)
+    std.time.sleep(std.time.seconds(3))
+    let kinds: u64 = 0
+    for h in held { kinds = kinds + h.kinds.len() }
+    logins.release()
+    for h in move held {
+        let Session { client, .. } = move h
+        client.close()
+    }
+    say("$kinds")
+    std.sys.Process.exit(0)
+}
+
+fn follow(context: str, start: u64) needs { Live } fails { kube.Error } {
+    let logins = kube.Logins.new()
+    let got = try session(context, logins)
+    logins.release()
+    let Session { client, kinds } = move (move got)?
+    mark("discovered", start)
+    for k in kinds {
+        if k.resource.kind != "Pod" || !k.resource.group.is_empty() { continue }
+        let batches: u64 = 0
+        let prober = kube.Prober.for_server(client.twin(), "")
+        let done = try res.watch_resource(client, prober, k, "") { out =>
+            if out is .Batch { batch } {
+                if batch.snapshot { mark("rows${batch.applied.len()}", start) } else { batches = batches + 1 }
+                if !batch.snapshot && batch.applied.any({ r => r.name == "zz-last" }) {
+                    mark("last", start)
+                    say("batches $batches")
+                    std.time.sleep(std.time.seconds(3))
+                    std.sys.Process.exit(0)
+                }
+            }
+        }
+        prober.release()
+        if done is .Err(e) { std.sys.Stdio.eprintln("the watch ended") }
+    }
+    client.close()
+}

@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$2/examples"
 rsync -a --exclude target --exclude .git --exclude node_modules "$1/" "$2/"
 mkdir -p "$2/examples"
-cp "$here/rust/core_bench.rs" "$2/examples/"
+cp "$here"/rust/*.rs "$2/examples/"
 cat >> "$2/src/resources/mod.rs" <<'R'
 
 pub fn bench_kind(group: &str, kind: &str, plural: &str) -> ResourceKind {
@@ -32,4 +32,4 @@ pub fn bench_kind(group: &str, kind: &str, plural: &str) -> ResourceKind {
     }
 }
 R
-cd "$2" && "${CARGO:-cargo}" build --release --locked --example core_bench
+cd "$2" && "${CARGO:-cargo}" build --release --locked --example core_bench --example backend_bench
