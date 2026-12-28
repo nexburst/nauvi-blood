@@ -77,6 +77,8 @@ pub struct Ctx {
     target: Option<Target> = .None
     tab: str = ""
     opened: u64 = 0
+    /// How often the user kept edits not saved: what was asked for then does not happen.
+    kept: u64 = 0
     /// The panel takes the whole sheet.
     wide: bool = false
     status: Status = Status {}

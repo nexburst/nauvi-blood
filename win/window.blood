@@ -776,7 +776,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
                 w.tell(d, .Discard)
                 for x in move held { w.want(d, move x) }
                 if closing { w.on(d, .CloseAsked) }
-            }
+            } else { w.c.kept = w.c.kept + 1 }
         }
         .Typed { change } => { let _ = w.typed.apply_change(change) }
         .Confirm { yes } => w.confirm(yes)
