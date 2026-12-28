@@ -9,7 +9,19 @@ priv const YAML_PAD: u64 = 100
 priv const YAML_RETRIES: u32 = 1000
 
 /// The documents of `text` (`all`), or its first. `quotes`: a quoted text may go on at any column.
+priv const YAML_FLOW: str = "flow continuation line not indented enough"
+
+priv fn yaml_can_pad(e: yaml.Error, quotes: bool) -> bool {
+    e.msg == YAML_FLOW || quotes && e.msg == "quoted scalar continuation not indented enough"
+}
+
 fn yaml_parse(text: str, all: bool, quotes: bool) -> yaml.Doc fails { yaml.Error } {
+    // Most files need no repair, and then no copy.
+    let first = match move (try { if all { yaml.parse_all(text)? } else { yaml.parse(text)? } }) {
+        .Ok(doc) => return move doc
+        .Err(e) => e.clone()
+    }
+    if !yaml_can_pad(first, quotes) { fail first }
     let src = text.clone()
     // The number of each line that was indented, once for every time it was.
     let padded: Vec<u64> = []
@@ -19,8 +31,8 @@ fn yaml_parse(text: str, all: bool, quotes: bool) -> yaml.Doc fails { yaml.Error
             .Ok(doc) => return move doc
             .Err(e) => e.clone()
         }
-        let flow = e.msg == "flow continuation line not indented enough"
-        if left == 0 || !(flow || quotes && e.msg == "quoted scalar continuation not indented enough") { fail yaml_unpad(e, padded) }
+        let flow = e.msg == YAML_FLOW
+        if left == 0 || !yaml_can_pad(e, quotes) { fail yaml_unpad(e, padded) }
         left = left - 1
         let from = std.num.min(e.offset, src.len())
         while from > 0 && src.byte(from - 1) != '\n' { from = from - 1 }
