@@ -92,7 +92,7 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 fn empty(t: look.Theme, mut v: ui.View<Msg>) {
     v.row("empty", ui.Box { h: .Hug, align: .Center, gap: 14.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
         bits.water(mut v, t, .Lighthouse)
-        v.text_box("t", "No port-forwards. Start one from a pod, Service or workload: right-click it and pick Port forward…, or use the Forward buttons in its details.", .Fixed { pt: 520.0 }, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.muted)))
+        v.col("say", ui.Box { h: .Hug, max_w: 520.0 }) { mut v => v.text_box("t", "No port-forwards. Start one from a pod, Service or workload: right-click it and pick Port forward…, or use the Forward buttons in its details.", .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.muted))) }
     }
 }
 

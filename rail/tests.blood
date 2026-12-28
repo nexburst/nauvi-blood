@@ -71,6 +71,23 @@ test "hidden contexts, and what runs on each cluster" {
     }
 }
 
+test "a cluster the window leaves is only connected if it ever was" {
+    let c = four()
+    c.connected = ["a", "b"]
+    let s = State {}
+    s.moved(c)
+    c.cluster = "b"
+    s.moved(c)
+    c.trouble.insert("b", "2 Cannot reach it")
+    c.cluster = "a"
+    s.moved(c)
+    assert s.node("b").state == .Failed && s.node("b").error == "Cannot reach it" && also_connected(s, c).is_empty()
+    c.trouble.clear()
+    c.cluster = "b"
+    s.moved(c)
+    assert also_connected(s, c) == ["a"]
+}
+
 test "contexts by source: the default kubeconfig first, then as the catalog lists them" {
     let got = by_source([context("a", "/x/team.yaml", "/x/team.yaml"), context("kind", "", "/home/u/.kube/config"), context("b", "/y/folder", "/y/folder/one.yaml"), context("c", "/x/team.yaml", "/x/team.yaml"), context("prod", "", "/etc/other")])
     assert base.join(got.map({ g => "${default_source_name(g.path)}:${base.join(g.contexts.map({ x => x.name.clone() }), ",")}" }), " ") == "Kubeconfig:kind,prod team.yaml:a,c folder:b"
@@ -207,17 +224,20 @@ test "a menu's keys pass over what is not offered" {
     }
 }
 
+const STEPS: Vec<f32> = [50.0, 50.0, 100.0, 50.0, 50.0]
+
 test "the header gives way before anything leaves the window" {
     // Alone at 1280 it has all its words; another cluster takes the room of Go to and of the word Terminal.
-    let a = head_fit(1280.0, 400.0, 500.0, 420.0, 90.0, [])
+    let a = head_fit(1280.0, 400.0, 500.0, 420.0, 90.0, [], STEPS)
     assert !a.narrow && a.chips == 0
-    let b = head_fit(1280.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0])
+    let b = head_fit(1280.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0], STEPS)
     assert b.narrow && b.chips == 2
     // Then the chips become a number.
-    let c = head_fit(1280.0, 480.0, 500.0, 420.0, 90.0, [90.0, 90.0])
+    let c = head_fit(1280.0, 480.0, 500.0, 420.0, 90.0, [90.0, 90.0], STEPS)
     assert c.narrow && c.chips == 1
-    assert head_fit(2000.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0, 90.0, 90.0]).chips == 3
-    assert head_fit(1100.0, 300.0, 500.0, 420.0, 90.0, []).narrow
+    assert head_fit(2000.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0, 90.0, 90.0], STEPS).chips == 3
+    assert head_fit(1100.0, 300.0, 500.0, 420.0, 90.0, [], STEPS).narrow
     // Last the switcher gives way.
-    assert head_fit(1100.0, 600.0, 500.0, 420.0, 90.0, []).cut == 40.0
+    assert head_fit(1100.0, 700.0, 500.0, 420.0, 90.0, [], STEPS).cut == 40.0
+    for (lead, less) in [(560.0f32, 0u64), (600.0, 1), (640.0, 2), (700.0, 3), (760.0, 3), (790.0, 4), (840.0, 5)] { assert head_fit(1100.0, lead, 500.0, 420.0, 90.0, [], STEPS).less == less }
 }

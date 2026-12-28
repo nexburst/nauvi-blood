@@ -107,6 +107,9 @@ fn sonar(s: Option<front.Seen>, t: look.Theme, on: ui.Color, size: f32, left: f3
     v.describe_image(if s.is_none() { "Waiting for the first update" } else if list.is_empty() { "Sonar: no problem pods" } else { "Sonar: ${list.len()} problem pod${if list.len() == 1 { "" } else { "s" }}" })
 }
 
+/// The pill without its words.
+fn pill_count(total: Option<u64>) -> str { if total is .Some(n) { "$n" } else { "—" } }
+
 /// "No problems", "1 problem pod", "4 problem pods"; `None`: not counted for this cluster yet.
 pub fn pill_text(total: Option<u64>) -> str {
     match total {

@@ -2,17 +2,17 @@
 namespace rail
 
 /// A pill of 21 points: a dot and a word in the colour of the connection.
-fn status_pill(c: front.Ctx, mut v: ui.View<Msg>) {
+fn status_pill(c: front.Ctx, words: bool, mut v: ui.View<Msg>) {
     let t = c.theme
     let k = match c.status.ok { .Some(true) => t.green, .Some(false) => t.red, .None => t.amber }
-    v.row("status", ui.Box { w: .Hug, h: .Fixed { pt: 21.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(look.mix(k, 0.1, t.bg_sunken)), border_w: 1.0, border: .Some(look.mix(k, 0.28 + 0.72 * 0.1, t.bg_sunken)), radius: 10.5, pad: ui.Insets { left: 8.0, right: 10.0 }, ..ui.Style.plain() }) }) { mut v =>
+    v.row("status", ui.Box { w: .Hug, h: .Fixed { pt: 21.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(look.mix(k, 0.1, t.bg_sunken)), border_w: 1.0, border: .Some(look.mix(k, 0.28 + 0.72 * 0.1, t.bg_sunken)), radius: 10.5, pad: ui.Insets { left: 8.0, right: if words { 10.0 } else { 8.0 } }, ..ui.Style.plain() }) }) { mut v =>
         // A change of the state sends out one ring.
         let ping = look.stir(mut v, "ping", match c.status.ok { .Some(true) => 2, .Some(false) => 0, .None => 1 }, 0.6)
         v.canvas_static("dot", ui.Size { w: 8.0, h: 8.0 }) { mut g =>
             disc(mut g, 4.0, 4.0, 4.0, k)
             if ping > 0.01 { circle(mut g, 4.0, 4.0, 4.0 * (1.0 + 2.4 * (1.0 - ping)), 1.5, k.with_alpha(0.9 * ping)) }
         }
-        v.text("text", c.status.text, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        if words { v.text("text", c.status.text, v.style(look.ink(look.SM, look.REGULAR, t.muted))) } else { look.tip(mut v, c.status.text) }
         v.describe_live_polite()
     }
 }
@@ -57,13 +57,15 @@ fn tip_keys(c: front.Ctx, k: front.Command) -> str { front.hint(k, front.on_mac(
 /// Other clusters this window is connected to, at most three by name.
 const CHIPS_MAX: u64 = 3
 
-/// What the header leaves out to fit its window.
+/// What the header leaves out to fit its window. `less`: how many of the steps of [[head_fit]] it took.
 /// `cut`: how much narrower the switcher is than its longest name.
-pub struct Fit { narrow: bool, chips: u64, cut: f32 = 0.0 }
+pub struct Fit { narrow: bool, chips: u64, cut: f32 = 0.0, less: u64 = 0 }
 
 /// `lead`, `wide` and `tight`: how wide the left part is without the other clusters, and the tools with and without their room.
+/// `steps`: what is left when the chips are gone, by how much it gives: the words "Also connected", the name of the app, the
+/// switcher (as much as needed), the words of the problem pill, those of the connection.
 /// The original only looks at the window: another connected cluster pushed the bell, the help and the settings out of 1280 points.
-pub fn head_fit(w: f32, lead: f32, wide: f32, tight: f32, also: f32, chips: Vec<f32>) -> Fit {
+pub fn head_fit(w: f32, lead: f32, wide: f32, tight: f32, also: f32, chips: Vec<f32>, steps: Vec<f32>) -> Fit {
     let n = std.num.min(chips.len(), CHIPS_MAX)
     let taken: f32 = if n == 0 { 0.0 } else { also }
     for i in 0..n { taken = taken + chips[i] }
@@ -74,10 +76,19 @@ pub fn head_fit(w: f32, lead: f32, wide: f32, tight: f32, also: f32, chips: Vec<
         n = n - 1
         taken = taken - chips[n]
     }
-    Fit { narrow: true, chips: n, cut: std.num.max(0.0f32, lead + taken + 120.0 + tight - w) }
+    let fit = Fit { narrow: true, chips: n }
+    let over = lead + taken + 120.0 + tight - w
+    for i in 0..steps.len() {
+        if over <= 0.0 { break }
+        if i == 2 { fit.cut = std.num.min(over, steps[i]) }
+        over = over - steps[i]
+        fit.less = i + 1
+    }
+    fit
 }
 
 const MORE_W: f32 = 40.0
+const SWITCH_MIN: f32 = 110.0
 
 /// The other clusters this window is connected to.
 fn also_connected(s: State, c: front.Ctx) -> Vec<str> { c.contexts.filter({ x => x.name != c.cluster && s.node(x.name).state == .Connected }).map({ x => x.name.clone() }) }
@@ -86,8 +97,10 @@ fn fit_in(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Fit {
     let small = ui.Font.sized(look.SM, look.REGULAR)
     let chips: Vec<f32> = []
     for id in also_connected(s, c) { chips.push(6.0 + 48.0 + v.measure_text(look.cut(mut v, c.label(id), 105.0, small), small)) }
-    let also = 14.0 + v.measure_text("Also connected:", ui.Font.sized(look.XS, look.REGULAR))
-    let lead = 12.0 + 28.0 + v.measure_text("nauvi", ui.Font.sized(look.LG, look.SEMIBOLD)) + 80.0 + 34.0 + v.measure_text(c.status.text, small) + switch_w(c, mut v) + 32.0
+    let words = v.measure_text("Also connected:", ui.Font.sized(look.XS, look.REGULAR))
+    let brand = v.measure_text("nauvi", ui.Font.sized(look.LG, look.SEMIBOLD))
+    let status = v.measure_text(c.status.text, small)
+    let lead = 12.0 + 28.0 + brand + 80.0 + 34.0 + status + switch_w(c, mut v) + 32.0
         + if bits.cluster_color(c, c.cluster).is_some() { 12.0 } else { 0.0 } + if c.contexts.is_empty() { 0.0 } else { 32.0 }
         + match c.settings.context_mode(c.cluster) { .Normal => 0.0, .ReadOnly => 90.0, .Protected => 96.0 }
     let ai = c.ai_found && !c.contexts.is_empty()
@@ -95,7 +108,10 @@ fn fit_in(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Fit {
     let tools = 12.0 + 29.0 + 31.0 + 26.0 * 3.0 + if c.cluster.is_empty() { 0.0 } else { 40.0 + v.measure_text(pill_text(total), ui.Font.sized(look.SM, look.MEDIUM)) }
         + if ai { 36.0 + v.measure_text("Ask AI", small) + if c.ai_offered() && !c.ai_list().is_empty() { 29.0 } else { 0.0 } } else { 0.0 }
     let gaps = 24.0
-    head_fit(c.w, lead + gaps, tools + 5.0 + v.measure_text("Terminal", small) + 72.0, tools + 48.0, also, chips)
+    let full = switch_w(c, mut v)
+    let pill = ui.Font.sized(look.SM, look.MEDIUM)
+    let steps: Vec<f32> = [if chips.is_empty() { 0.0 } else { words + 2.0 }, brand + 8.0, if listed(c).len() <= 1 { full } else { std.num.max(0.0f32, full - SWITCH_MIN) }, v.measure_text(pill_text(total), pill) - v.measure_text(pill_count(total), pill), status + 10.0]
+    head_fit(c.w, lead + gaps, tools + 5.0 + v.measure_text("Terminal", small) + 72.0, tools + 48.0, 14.0 + words, chips, steps)
 }
 
 fn header(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
@@ -115,7 +131,7 @@ fn header(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         v.row("line", ui.Box { h: .Fixed { pt: 39.0 }, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             lead(s, c, fit, mut v)
             goto(c, if narrow { 120.0 } else { 280.0 }, mut v)
-            tail(s, c, narrow, mut v)
+            tail(s, c, fit, mut v)
         }
     }
 }
@@ -124,14 +140,14 @@ fn lead(s: State, c: front.Ctx, fit: Fit, mut v: ui.View<Msg>) {
     let t = c.theme
     v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
         v.canvas_static("mark", ui.Size { w: 20.0, h: 20.0 }) { mut g => mark(mut g, t) }
-        gap(mut v, "g8", 8.0)
-        v.text("word", "nauvi", v.style(ui.Style { font: ui.Font { letter_spacing: -0.15, ..ui.Font.sized(look.LG, look.SEMIBOLD) }, color: .Some(t.text), ..ui.Style.plain() }))
+        if fit.less < 2 { gap(mut v, "g8", 8.0) }
+        if fit.less < 2 { v.text("word", "nauvi", v.style(ui.Style { font: ui.Font { letter_spacing: -0.15, ..ui.Font.sized(look.LG, look.SEMIBOLD) }, color: .Some(t.text), ..ui.Style.plain() })) }
         gap(mut v, "g9", 6.0)
         tool(mut v, t, "back", .ArrowLeft, 16.0, 4.0, !c.can_back, false, "Go back", "Back (${tip_keys(c, .Back)})", .Want { w: .Back { back: true } })
         gap(mut v, "g10", 2.0)
         tool(mut v, t, "forward", .ArrowRight, 16.0, 4.0, !c.can_forward, false, "Go forward", "Forward (${tip_keys(c, .Forward)})", .Want { w: .Back { back: false } })
         gap(mut v, "g11", 12.0)
-        status_pill(c, mut v)
+        status_pill(c, fit.less < 5, mut v)
         gap(mut v, "g12", 12.0)
         if bits.cluster_color(c, c.cluster) is .Some(k) {
             v.rect("swatch", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { bg: .Some(k), radius: 3.0, ..ui.Style.plain() }) })
@@ -142,8 +158,10 @@ fn lead(s: State, c: front.Ctx, fit: Fit, mut v: ui.View<Msg>) {
         let chips = fit.chips
         if !others.is_empty() {
             gap(mut v, "g14", 12.0)
-            v.text("also", "Also connected:", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
-            look.tip(mut v, "Other clusters this window is still connected to")
+            if fit.less < 1 {
+                v.text("also", "Also connected:", v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                look.tip(mut v, "Other clusters this window is still connected to")
+            }
             for i in 0..chips {
                 gap(mut v, "chip$i", if i == 0 { 2.0 } else { 6.0 })
                 chip(c, others[i], i, mut v)
@@ -216,7 +234,7 @@ fn switch_w(c: front.Ctx, mut v: ui.View<Msg>) -> f32 {
 fn switcher(c: front.Ctx, less: f32, mut v: ui.View<Msg>) {
     let t = c.theme
     let full = switch_w(c, mut v)
-    let w = std.num.max(std.num.min(full, 110.0f32), full - less)
+    let w = std.num.max(std.num.min(full, SWITCH_MIN), full - less)
     // With nothing to choose its place stays empty, and goes first in a narrow window.
     if listed(c).len() <= 1 {
         v.rect("switch", ui.Box { w: .Fixed { pt: std.num.max(0.0f32, full - less) }, h: .Fixed { pt: 29.0 } })
@@ -273,10 +291,11 @@ fn goto(c: front.Ctx, least: f32, mut v: ui.View<Msg>) {
     }
 }
 
-fn tail(s: State, c: front.Ctx, narrow: bool, mut v: ui.View<Msg>) {
+fn tail(s: State, c: front.Ctx, fit: Fit, mut v: ui.View<Msg>) {
     let t = c.theme
+    let narrow = fit.narrow
     v.row("tail", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: if narrow { 8.0 } else { 12.0 } }) { mut v =>
-        if !c.cluster.is_empty() { dial(s, c, mut v) }
+        if !c.cluster.is_empty() { dial(s, c, fit.less < 4, mut v) }
         v.row("refresh", ui.Box { w: .Fixed { pt: 29.0 }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
             v.on_click(.Refresh)
             v.describe_click_label("Refresh")
@@ -362,7 +381,7 @@ fn disc_wide(mut g: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color
 fn seen_here(c: front.Ctx) -> Option<front.Seen> { if c.seen is .Some(x) && x.cluster == c.cluster { .Some(x.clone()) } else { .None } }
 
 /// The problem pill: a sonar the size of a letter and how many pods need a look.
-fn dial(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+fn dial(s: State, c: front.Ctx, words: bool, mut v: ui.View<Msg>) {
     let t = c.theme
     let seen = seen_here(c)
     let total: Option<u64> = if seen is .Some(x) { .Some(x.total) } else { .None }
@@ -382,6 +401,6 @@ fn dial(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
             disc(mut g, 9.0, 9.0, 1.17, t.accent)
             if ring < 0.99 { circle(mut g, 9.0, 9.0, 8.1 * (0.2 + 0.8 * ring), 0.9, t.accent.with_alpha(1.0 - ring)) }
         }
-        v.text("t", pill_text(total), v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(look.SM, look.MEDIUM) }, color: .Some(ink), ..ui.Style.plain() }))
+        v.text("t", if words { pill_text(total) } else { pill_count(total) }, v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(look.SM, look.MEDIUM) }, color: .Some(ink), ..ui.Style.plain() }))
     }
 }

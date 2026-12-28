@@ -129,10 +129,11 @@ fn State.not_linked(mut s: State, id: str, error: str, mut out: front.Out<Msg, J
     s.set(id, move n)
 }
 
-/// The window shows another cluster: the one before stays connected.
+/// The window shows another cluster: the one before stays connected, if it ever was.
 fn State.moved(mut s: State, c: front.Ctx) {
     let before = std.mem.replace(mut s.shown, c.cluster.clone())
-    if !before.is_empty() && before != c.cluster && s.node(before).state != .Connected && c.connected.contains(before) { s.set(before, Node { state: .Connected }) }
+    if before != c.cluster && c.trouble.lookup(before) is .Some(why) { s.set(before, Node { state: .Failed, error: why[(why.find(" ") ?? 0)..].trim().clone(), turn: s.node(before).turn }) }
+    else if !before.is_empty() && before != c.cluster && s.node(before).state != .Connected && c.connected.contains(before) { s.set(before, Node { state: .Connected }) }
     if c.cluster.is_empty() { return }
     let n = s.node(c.cluster)
     s.set(c.cluster, Node { state: .Connected, kinds: move n.kinds, turn: n.turn })
