@@ -144,13 +144,15 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
             }
             if !f.accept() { break }
             let more = f.pass()
-            while f.jobs.try_pop() is .Some(job) {
+            let started = std.sys.Clock.now()
+            while f.next_job(tasks.count({ t => t.slow_at > started })) is .Some(job) {
                 count = count + 1
+                let slow_at: u64 = if job is .Dial { .. } { started + SLOW_DIAL_MS * 1_000_000 } else { 0 }
                 match move work.send(Work { task: count, client: f.lend(), job }) {
                     .Ok(_) => ()
                     .Err(.Closed { item }) | .Err(.Full { item }) => item.close()
                 }
-                tasks.push(Running { task: count, job: fork {
+                tasks.push(Running { task: count, slow_at, job: fork {
                     match move work.try_recv() {
                         .Ok(w) => {
                             let Work { task, client: c, job } = w
@@ -163,6 +165,8 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
                 } })
             }
             let at = f.next_at()
+            // A dial that waits for its turn gets it when one that runs turns out slow.
+            if !f.jobs.is_empty() { for t in tasks { if t.slow_at > started { at = sooner(at, t.slow_at) } } }
             let now = std.sys.Clock.now()
             let left: Option<u64> = if more { .Some(0) } else if at == 0 { .None } else { .Some(if at > now { at - now } else { 0 }) }
             if (try std.sys.Poll.wait(mut f.poll, mut events, left)) is .Err(_) { break }
@@ -177,7 +181,8 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
     f.close()
 }
 
-priv linear struct Running { task: u64, job: std.tasks.Task<(), std.tasks.NoError> }
+/// `slow_at`: from when a dial does not count for [[DIALS]] any more; 0 for other jobs.
+priv linear struct Running { task: u64, slow_at: u64, job: std.tasks.Task<(), std.tasks.NoError> }
 
 priv fn Running.join(move r: Running) needs { std.tasks.Tasks } {
     let Running { job, .. } = r

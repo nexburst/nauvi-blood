@@ -123,7 +123,12 @@ priv fn Socket.frame(mut s: Socket, op: u8, a: [u8], b: [u8]) needs { std.sys.Ra
     let mask = try { std.sys.Random.bytes(4)? } catch { _ => fail protocol("no secure random numbers") }
     s.out.push_bytes(mask.view_of())
     for i in 0..a.len() { s.out.push_byte(a[i] ^ mask[i % 4]) }
-    for i in 0..b.len() { s.out.push_byte(b[i] ^ mask[(a.len() + i) % 4]) }
+    // Eight bytes at a time: this is all the work there is in sending much.
+    let wide: u64 = 0
+    for i in 0..8 { wide = wide | (mask[(a.len() + i) % 4].to_u64() << (8 * i)) }
+    let whole = b.len() / 8 * 8
+    for i in 0..whole / 8 { s.out.push_u64_le(std.bytes.load_u64_le(b, 8 * i) ^ wide) }
+    for i in whole..b.len() { s.out.push_byte(b[i] ^ mask[(a.len() + i) % 4]) }
 }
 
 /// Queues a binary message: `head` then `body`. [[Socket.flush]] sends it.
@@ -158,6 +163,15 @@ pub fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } fails { NetErro
 
 /// Bytes queued and not handed to the connection yet.
 pub fn Socket.queued(s: Socket) -> u64 { s.out.len() - s.sent }
+
+/// See [[Conn.rest]].
+pub fn Socket.rest(mut s: Socket) needs { std.sys.Net } {
+    if s.sent == s.out.len() {
+        s.out = std.bytes.Bytes.new()
+        s.sent = 0
+    }
+    s.conn.rest()
+}
 
 priv fn socket_error(e: NetError) -> NetError {
     match e {

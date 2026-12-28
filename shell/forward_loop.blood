@@ -10,8 +10,13 @@ priv const ERROR_GRACE_MS: u64 = 300
 /// How long a new stream waits for the kubelet's SYN_REPLY.
 priv const REPLY_TIMEOUT_MS: u64 = 10_000
 /// How much waits for a slow local client, or for a slow API server, before we stop reading.
-priv const DOWN_LIMIT: u64 = 1 << 20
-priv const UP_LIMIT: u64 = 256 << 10
+priv const DOWN_LIMIT: u64 = 128 << 10
+priv const UP_LIMIT: u64 = 64 << 10
+
+/// How many tunnels are dialled at a time, since each takes a thread with its memory. One that takes
+/// longer than [[SLOW_DIAL_MS]] does not count: a pod that hangs holds up nobody else.
+priv const DIALS: u64 = 8
+const SLOW_DIAL_MS: u64 = 250
 
 /// How far a local connection is.
 @derive(Eq, Copy)
@@ -476,6 +481,7 @@ priv fn Forwarding.relay(mut f: Forwarding, i: u64) -> bool needs { std.sys.Net,
         }
     }
     f.locals[i].down.consume(sent)
+    if f.locals[i].down.is_empty() { f.locals[i].down = std.bytes.Bytes.new() }
     f.locals[i].received = f.locals[i].received + sent
     if f.locals[i].over && f.locals[i].down.is_empty() && !f.locals[i].shut {
         let _ = try std.sys.Net.shutdown_write(f.locals[i].fd)
@@ -600,7 +606,12 @@ fn Forwarding.next_at(f: Forwarding) -> u64 needs { std.sys.Clock } {
 }
 
 /// 0 is never.
-priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+/// The oldest job that may start while `dialling` tunnels are being opened.
+fn Forwarding.next_job(mut f: Forwarding, dialling: u64) -> Option<Job> {
+    match f.jobs.find_index({ j => dialling < DIALS || !(j is .Dial { .. }) }) { .Some(at) => (try f.jobs.remove(at)).ok(), .None => .None }
+}
 
 /// A client for a job.
 fn Forwarding.lend(mut f: Forwarding) -> kube.Client { match move f.idle.try_pop() { .Some(c) => c, .None => f.client.twin() } }

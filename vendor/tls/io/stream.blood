@@ -148,6 +148,9 @@ pub fn Stream.buffered_read(s: Stream) -> u64 { s.wire.buffered_read() }
 /// True when no complete TLS record (or invalid header) is already buffered in the receive buffer.
 pub fn Stream.needs_recv(s: Stream) -> bool { s.wire.needs_recv() }
 
+/// nauvi patch: see [[Wire.rest]].
+pub fn Stream.rest(mut s: Stream) { s.wire.rest() }
+
 /// Reports bytes immediately readable from the underlying socket.
 pub fn Stream.readable(s: Stream) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
     s.wire.readable()?

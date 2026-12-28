@@ -58,6 +58,12 @@ pub fn Wire.take_read(mut w: Wire, mut dst: std.bytes.Bytes) {
 /// Discards all buffered receive bytes.
 pub fn Wire.clear_read(mut w: Wire) { w.rx.clear() }
 
+/// nauvi patch: gives back the buffers with nothing in them, for a connection that goes quiet.
+pub fn Wire.rest(mut w: Wire) {
+    if w.rx.is_empty() { w.rx = std.bytes.Bytes.new() }
+    if w.tx.is_empty() { w.tx = std.bytes.Bytes.new() }
+}
+
 /// Steps a sans-I/O client handshake directly against this wire's receive and transmit buffers.
 pub fn Wire.step_client_handshake(mut w: Wire, move hs: tls.TlsHandshake) -> tls.Progress fails { tls.Error } {
     hs.step(mut w.rx, mut w.tx)?

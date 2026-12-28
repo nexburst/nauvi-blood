@@ -622,6 +622,21 @@ pub fn Conn.pending(c: Conn) -> [u8] from { c } { c.rx.view_range(c.at, c.rx.len
 
 pub fn Conn.consume(mut c: Conn, n: u64) { c.at = c.at + n }
 
+/// Gives back the buffers with nothing in them: for a connection among many that has nothing to do.
+pub fn Conn.rest(mut c: Conn) needs { std.sys.Net } {
+    if c.at == c.rx.len() {
+        c.rx = std.bytes.Bytes.new()
+        c.at = 0
+    }
+    match std.mem.replace<Link>(mut c.link, .Gone) {
+        .Secure { stream } => {
+            stream.rest()
+            link_put(mut c.link, .Secure { stream })
+        }
+        other => link_put(mut c.link, move other)
+    }
+}
+
 pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
     let Conn { link, inner, poll, events: _, rx: _, at: _ } = c
     let _ = try std.sys.Poll.close(mut poll)

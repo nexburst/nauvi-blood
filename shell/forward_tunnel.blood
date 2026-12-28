@@ -40,7 +40,10 @@ fn Tunnel.wake(mut t: Tunnel) needs { std.sys.Clock } {
 /// speak the protocol, ends the tunnel.
 fn Tunnel.receive(mut t: Tunnel, mut out: Vec<Inbound>) needs { std.sys.Net, std.sys.Random } {
     match try t.socket.take() {
-        .Ok(.None) => t.readable = false
+        .Ok(.None) => {
+            t.readable = false
+            t.socket.rest()
+        }
         .Ok(.Some(.Text { .. })) => ()
         .Ok(.Some(.Binary { bytes })) => if !bytes.is_empty() && !t.message(bytes, mut out) { t.end(mut out) }
         .Ok(.Some(.Closed { .. })) | .Err(_) => t.end(mut out)
