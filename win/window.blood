@@ -365,6 +365,7 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             w.tell(d, .Rows)
         }
         .DockOpen { on } => w.c.dock_open = on
+        .DockFull { on } => w.c.dock_full = on
         .Press { command } => w.key(d, command, 0)
         .NamespacesAgain => w.only("namespaces", .Namespaces)
         .KindsAgain => w.only("kinds", .Kinds)

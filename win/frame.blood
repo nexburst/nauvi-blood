@@ -26,9 +26,11 @@ fn frame(w: Win, mut v: ui.View<Msg>) {
         front.bind_keys(mut v, w.c.settings.k9s_keys, w.presses) { k, ix => .Key { k, ix } }
         v.col("page", ui.Box { h: .Fill }) { mut v =>
             part(mut v) { mut v => head_rail(w.parts, w.c, mut v) }
-            v.row("main", ui.Box { h: .Fill }) { mut v =>
-                part(mut v) { mut v => side_rail(w.parts, w.c, mut v) }
-                stage(w, mut v)
+            if !w.c.dock_full {
+                v.row("main", ui.Box { h: .Fill }) { mut v =>
+                    part(mut v) { mut v => side_rail(w.parts, w.c, mut v) }
+                    stage(w, mut v)
+                }
             }
             part(mut v) { mut v => draw_dock(w.parts, w.c, mut v) }
             part(mut v) { mut v => foot_rail(w.parts, w.c, mut v) }

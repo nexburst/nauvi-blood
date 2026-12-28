@@ -143,6 +143,8 @@ pub struct Ctx {
     laid: Vec<(ui.Id, ui.Rect)> = []
     /// What the table says is wrong with the object in the panel, with its restarts: the panel leads with it.
     verdict: str = ""
+    /// The dock takes the place of everything between the header and the footer ([[Want.DockFull]]).
+    dock_full: bool = false
 }
 
 pub fn Ctx.rect(c: Ctx, id: ui.Id) -> Option<ui.Rect> { for x in c.laid { if x.0 == id { return .Some(x.1) } }; .None }
@@ -333,6 +335,8 @@ pub enum Want {
     Watch { part: str, ids: Vec<ui.Id> }
     /// From the table: what is wrong with the object in the panel, as its row says it ([[Ctx.verdict]]); `""`: nothing.
     Verdict { text: str }
+    /// From the dock: it takes the place of everything between the header and the footer.
+    DockFull { on: bool }
 }
 
 @derive(Eq, Copy)
