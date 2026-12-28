@@ -1,0 +1,67 @@
+namespace images
+
+test "the namespace fallback shares one budget" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = fake_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let c = fake_client(port)
+        let server = fork { fake_serve(listener, .Namespaces { deny: "" }) }
+        let r = try image_vulns(mut c, VulnsArgs {})
+        let seen = fake_end(move c, port, move server)
+        let s = match move r { .Ok(s) => s, .Err(e) => fail e }
+        assert s.state == .Ok && base.join(s.namespaces_read, " ") == "default ns-0 ns-1 ns-2"
+        // The reports, and the unscanned images of default and ns-0 (read in full); not ns-1's (cut)
+        // or ns-2's (not read).
+        assert s.images.len() == MAX_REPORTS + 2 && s.unscanned == 2
+        let unscanned: Vec<ImageVulns> = []
+        for i in s.images { if !i.scanned { unscanned.push(i.clone()) } }
+        assert image_names(unscanned) == "default-other:1 ns-0-other:1"
+        assert s.notes.len() == 3 && s.notes[1] == "Only the first 2000 VulnerabilityReports were read; narrow with -n."
+        assert s.notes[2].starts_with("1 running image in namespaces ns-1, ns-2 is not listed: their reports were not read")
+        assert requests_with(seen, "/namespaces/ns-2/").is_empty()
+    }
+} }
+
+test "a cut cluster-wide list leaves out the namespaces from the cut" {
+    let unread = Unread { from_ns: .Some("m") }
+    let rows: Vec<ImageVulns> = []
+    for c in [("a", "a", false), ("m", "m", false), ("z", "z", false), ("scanned", "z", true)] {
+        let r = used_row(c.0, [(c.1.clone(), "Pod", "p")])
+        r.scanned = c.2
+        rows.push(r)
+    }
+    assert drop_unread(mut rows, unread) == 2 && image_names(rows) == "a scanned"
+    assert Unread.place(unread) == "namespace m and the ones after it (by name)"
+    assert drop_unread(mut rows, Unread {}) == 0
+}
+
+test "several namespaces skip the forbidden ones" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = fake_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let c = fake_client(port)
+        let server = fork { fake_serve(listener, .Namespaces { deny: "ns-1" }) }
+        let kinds: Vec<ServedKind> = [ServedKind { group: TRIVY_GROUP, plural: TRIVY_PLURAL }]
+        let r = try {
+            let s = image_vulns_in_namespaces(mut c, kinds, ["ns-0", "ns-1"], VulnsArgs {})?
+            assert s.state == .Ok && s.namespaces_read == ["ns-0"] && s.forbidden_namespaces == ["ns-1"] && s.images.len() == 901
+            let f = image_vulns_in_namespaces(mut c, kinds, ["ns-1"], VulnsArgs {})?
+            // The fake cluster allows only namespaced lists.
+            assert f.state == .Forbidden && f.forbidden_namespaces == ["ns-1"] && !f.all_namespaces_allowed
+            assert error_of(try image_vulns_in_namespaces(mut c, kinds, ["a/b"], VulnsArgs {})) != ""
+            // The app passes the kinds it discovered.
+            let none = image_vulns_in(mut c, [], VulnsArgs {})?
+            assert none.state == .NoOperator && none.source == .TrivyOperator
+            // A local scan's row is refused plainly, before its empty report name is checked.
+            let local = fixture_rows()[0].clone()
+            local.source = .LocalScanner
+            local.report_namespace = ""
+            assert error_of(try image_detail_triaged(mut c, local, VulnsArgs {}, Triage {})) == LOCAL_SCAN
+        }
+        let seen = fake_end(move c, port, move server)
+        assert error_of(r) == ""
+        for p in seen { assert p != "/apis/aquasecurity.github.io/v1alpha1" }
+    }
+} }

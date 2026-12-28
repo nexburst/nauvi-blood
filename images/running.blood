@@ -1,0 +1,138 @@
+/// The running images to scan with a local scanner, and the local scanner's results on the rows of
+/// a listing.
+///
+/// Without the Trivy Operator (or with the local scanner as the only source) the listing is the
+/// pods' images, unscanned; [[overlay_scans]] puts the kept local scans on them.
+namespace images
+
+/// Most nodes read to find an image's platform.
+priv const MAX_NODES: u64 = 2000
+
+/// The images the pods of `namespaces` (none: all) run, each unscanned, for the local scanner.
+/// Namespaces where the pods may not be listed are named in `forbidden_namespaces`; when that is
+/// all of them it fails.
+pub fn running_images(mut c: kube.Client, namespaces: Vec<str>) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    let list = distinct_namespaces(namespaces)?
+    let scopes: Vec<Option<str>> = []
+    for ns in list { scopes.push(.Some(ns.clone())) }
+    if scopes.is_empty() { scopes.push(.None) }
+    let out = VulnsSummary { source: .LocalScanner, ns: if list.len() == 1 { list[0].clone() } else { "" } }
+    let pods: Vec<PodUse> = []
+    let jobs = Map.new<str, Owner>()
+    let cut = false
+    for scope in scopes {
+        if pods.len() >= MAX_PODS {
+            cut = true
+            break
+        }
+        let mine: Vec<PodUse> = []
+        match move (try list_bounded(mut c, list_url("v1", "pods", scope), MAX_PODS - pods.len(), { j, x => mine.push(pod_use(j, x)) })) {
+            .Ok(more) => {
+                cut = cut || more
+                job_owners(mut c, scope, mine, mut jobs)
+                for p in mine { pods.push(p.clone()) }
+            }
+            .Err(e) => {
+                if !is_forbidden(e) { fail api_error("the pods", e) }
+                out.forbidden_namespaces.push((scope ?? "").clone())
+            }
+        }
+    }
+    if out.forbidden_namespaces.len() == scopes.len() {
+        let place = if list.is_empty() { "any namespace" } else { "namespace${plural_s(list.len())} ${base.join(list, ", ")}" }
+        fail kube.said("You are not allowed to list pods in $place, so nauvi does not know which images run there.")
+    }
+    if !out.forbidden_namespaces.is_empty() { out.notes.push("Not allowed to list pods in ${base.join(out.forbidden_namespaces, ", ")}: their images are not listed.") }
+    if cut { out.notes.push("Only the first $MAX_PODS pods were read; pick fewer namespaces.") }
+    if list.len() > 1 { for n in list { if !out.forbidden_namespaces.contains(n) { out.namespaces_read.push(n.clone()) } } }
+    let rows = aggregate(pod_images(pods, jobs), [])
+    for i in 0..rows.len() { rows[i].source = .LocalScanner }
+    out.unscanned = rows.len().to_u32()
+    out.images = rows
+    out
+}
+
+/// Puts `scan` on `row`: its counts, scanner and time.
+pub fn apply_scan(mut row: ImageVulns, scan: CachedScan) {
+    let counts = scan.counts()
+    row.source = .LocalScanner
+    row.scanned = true
+    row.counts = counts.0
+    row.fixable = counts.1
+    row.fixes_known = true
+    row.scanner = scan.scanner_text()
+    row.scanned_at = scan.scanned_at
+    row.report_namespace = ""
+    row.report_name = ""
+}
+
+/// [[apply_scan]], then `triage`'s ignores and KEV.
+pub fn apply_scan_triaged(mut row: ImageVulns, scan: CachedScan, triage: Triage) {
+    apply_scan(mut row, scan)
+    if !triage.is_empty() { triage.apply_row(mut row, marks_from(scan.found())) }
+}
+
+/// The local scans `lookup` finds (by digest) on the running rows of `summary` without a report,
+/// with `triage`'s ignores and KEV, then the rows sorted again and `unscanned` counted again.
+pub fn overlay_scans(mut summary: VulnsSummary, triage: Triage, lookup: str -> Option<CachedScan>) {
+    for i in 0..summary.images.len() {
+        if summary.images[i].scanned || !summary.images[i].running || summary.images[i].digest.is_empty() { continue }
+        if lookup(summary.images[i].digest) is .Some(scan) { apply_scan_triaged(mut summary.images[i], scan, triage) }
+    }
+    sort_rows(mut summary.images)
+    summary.unscanned = 0
+    for r in summary.images { if !r.scanned { summary.unscanned = summary.unscanned + 1 } }
+    // A scan here is something to show, whatever the operator had.
+    if summary.state == .NoReports && summary.unscanned.to_u64() < summary.images.len() { summary.state = .Ok }
+}
+
+/// `given` with the vulnerabilities and fixes of `scan` after `args`' filters, with `triage`'s
+/// ignores and KEV on the row and the findings.
+pub fn detail_of_scan(given: ImageVulns, scan: CachedScan, args: VulnsArgs, triage: Triage) -> ImageDetail {
+    let row = given.clone()
+    apply_scan_triaged(mut row, scan, triage)
+    let all = scan.found()
+    // Marked before the filter, so a known exploited one always shows.
+    triage.mark_kev(mut all)
+    let vulnerabilities = filter_vulnerabilities(all, args)
+    let d = ImageDetail { image: row, fix_groups: fix_groups(vulnerabilities), vulnerabilities }
+    triage.apply_detail(mut d)
+    d
+}
+
+fn node_platform(j: base.Json, node: u32) -> str {
+    let info = j.at(node, ["status", "nodeInfo"])
+    let p = std.text.ascii_lower_str("${j.text(info, ["operatingSystem"])}/${j.text(info, ["architecture"])}")
+    if (try check_platform(p)) is .Ok(_) { p } else { "" }
+}
+
+/// The platform (`linux/amd64`) the nodes run `row`'s image on: the one of every node when they all
+/// share it, else the node of a pod that runs its digest. Empty when it cannot be told: the scanner
+/// then picks its default.
+pub fn platform_of(mut c: kube.Client, row: ImageVulns) -> str needs { kube.Online } {
+    let by_node = Map.new<str, str>()
+    let distinct: Vec<str> = []
+    let read = try { list_bounded(mut c, "/api/v1/nodes", MAX_NODES, { j, x =>
+        let p = node_platform(j, x)
+        if !p.is_empty() {
+            let _ = by_node.insert(j.text(x, ["metadata", "name"]), p.clone())
+            if !distinct.contains(p) { distinct.push(p) }
+        }
+    })? }
+    if read is .Err(_) { return "" }
+    if distinct.len() == 1 { return distinct[0].clone() }
+    if row.digest.is_empty() { return "" }
+    let namespaces: Vec<str> = []
+    for i in 0..std.num.min(row.workloads.len(), 5) { if !namespaces.contains(row.workloads[i].ns) { namespaces.push(row.workloads[i].ns.clone()) } }
+    namespaces.sort()
+    for ns in namespaces {
+        let found = ""
+        let _ = try { list_bounded(mut c, list_url("v1", "pods", .Some(ns.clone())), 500, { j, pod =>
+            let runs = false
+            for s in j.items(j.at(pod, ["status", "containerStatuses"])) { if j.text(s, ["imageID"]).ends_with(row.digest) { runs = true } }
+            if runs && found.is_empty() { if by_node.lookup(j.text(pod, ["spec", "nodeName"])) is .Some(p) { found = p.clone() } }
+        })? }
+        if !found.is_empty() { return found }
+    }
+    ""
+}

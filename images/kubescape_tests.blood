@@ -1,0 +1,101 @@
+namespace images
+
+/// The summaries of a fake server, and what it was asked for.
+fn summaries_of(kind: Fake, ns: Option<str>, cap: u64) -> (Listed, Vec<str>) needs { kube.Online, std.tasks.Tasks } fails { std.sys.IoError, kube.Error } {
+    let listener = fake_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let c = fake_client(port)
+        let server = fork { fake_serve(listener, kind) }
+        let r = try kubescape_summaries(mut c, ns, cap)
+        let seen = fake_end(move c, port, move server)
+        match move r { .Ok(l) => (l, seen), .Err(e) => fail e }
+    }
+}
+
+test "every page asks for the full spec" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listed, seen) = summaries_of(.Storage { total: 45 }, .Some("shop"), 2000)?
+    assert listed.reports.len() == 45 && !listed.more && listed.reports[0].counts.high == 1
+    assert seen.len() == 3
+    for r in seen { assert r.contains("resourceVersion=fullSpec") && r.contains("limit=20") && !r.contains("resourceVersionMatch") }
+    assert seen[1].contains("continue=20")
+} }
+
+test "a crd that refuses the full spec is asked without it" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listed, seen) = summaries_of(.Crd { total: 25 }, .None, 2000)?
+    assert listed.reports.len() == 25 && seen.len() == 3
+    assert seen[0].contains("resourceVersion=fullSpec") && !seen[1].contains("resourceVersion") && !seen[2].contains("resourceVersion")
+} }
+
+test "endless empty pages end" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (listed, seen) = summaries_of(.Endless, .None, 40)?
+    assert listed.more && listed.reports.is_empty() && seen.len() <= 12
+} }
+
+test "an unavailable api service is not served" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = fake_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let c = fake_client(port)
+        let server = fork { fake_serve(listener, .Unavailable) }
+        let r = try {
+            assert !kubescape_served(mut c)?
+            assert image_vulns(mut c, VulnsArgs {})?.state == .NoOperator
+        }
+        let _ = fake_end(move c, port, move server)
+        assert error_of(r) == ""
+    }
+} }
+
+test "a summary page is read as kubevuln writes it" {
+    let (j, items) = listed_items(KUBESCAPE_SUMMARIES_JSON)
+    let list: Vec<ReportSummary> = []
+    for x in items { if kubescape_summary(j, x) is .Some(r) { list.push(r.clone()) } }
+    // The stub (a scan that failed) is left out.
+    assert list.len() == 2
+    let web = list[0].clone()
+    assert web.ns == "kubescape" && web.name == "docker.io-library-nginx-1.27-abcdef"
+    assert web.owner == Workload { kind: "Deployment", ns: "shop", name: "web", container: "nginx" }
+    assert web.reference == "docker.io/library/nginx:1.27" && web.tagged && web.digest == "sha256:1111" && web.scanner == "Kubescape"
+    assert web.scanned_at == 1_795_000_000
+    // Negligible counts as low.
+    assert web.counts.critical == 1 && web.counts.high == 2 && web.counts.low == 3 && web.fixable.total() == 0
+    // No timestamp annotation, no manifest namespace: the creation time and the operator's namespace.
+    let api = list[1].clone()
+    assert api.ns == "kubescape" && api.scanned_at == base.created_secs("2026-11-18T08:00:00Z")
+    assert api.owner.kind == "StatefulSet" && !api.tagged && api.reference == "ghcr.io/acme/api"
+}
+
+test "a manifest gives fixes, scores and safe links" {
+    let j = js(KUBESCAPE_MANIFEST_JSON)
+    let v = manifest_vulnerabilities(j, j.root()).0.clone()
+    assert v.len() == 3
+    assert v[0].id == "CVE-2026-0001" && v[0].package == "openssl" && v[0].installed_version == "3.0.11-1" && v[0].fixed_version == "3.0.15-1"
+    assert v[0].severity == .Critical && v[0].score == 9.8 && v[0].link == "https://security-tracker.debian.org/tracker/CVE-2026-0001"
+    // Not fixed, a long description cut, a link that is not http(s).
+    assert v[1].fixed_version == "" && v[1].title.ends_with("…") && base.chars_len(v[1].title) <= MAX_MANIFEST_TITLE && v[1].link == ""
+    assert v[2].severity == .Low
+}
+
+test "a long manifest says it was cut" {
+    for c in [(MAX_MATCHES + 1, true), (MAX_MATCHES, false)] {
+        let matches: Vec<str> = []
+        for _ in 0..c.0 { matches.push("{\"vulnerability\":{\"id\":\"CVE-2026-0001\",\"severity\":\"High\"},\"artifact\":{\"name\":\"openssl\",\"version\":\"1\"}}") }
+        let j = js("{\"spec\":{\"payload\":{\"matches\":[${base.join(matches, ",")}]}}}")
+        let found = manifest_vulnerabilities(j, j.root())
+        assert found.0.len() == MAX_MATCHES && found.1 == c.1
+    }
+}
+
+test "kubescape text is cleaned" {
+    let j = dirty_json("{\"metadata\":{\"name\":\"s\",\"namespace\":\"shop\",\"labels\":{\"kubescape.io/workload-kind\":@,\"kubescape.io/workload-name\":@,\"kubescape.io/workload-container-name\":@},\"annotations\":{\"kubescape.io/image-tag\":@,\"kubescape.io/image-id\":@}},\"spec\":{\"vulnerabilitiesRef\":{\"all\":{\"name\":@,\"namespace\":@}}}}")
+    let r = kubescape_summary(j, j.root()) ?? ReportSummary {}
+    assert r.name != ""
+    for t in [r.name.clone(), r.ns.clone(), r.owner.kind.clone(), r.owner.name.clone(), r.owner.container.clone(), r.reference.clone()] { std.test.assert_eq(t, clean(t), t.clone()) }
+}
+
+test "kinds are named as the pods name them" {
+    for c in [("deployment", "Deployment"), ("cronjob", "CronJob"), ("rollout", "Rollout"), ("", "")] { std.test.assert_eq(c.0, kubescape_kind(c.0), c.1) }
+}

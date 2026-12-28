@@ -1,0 +1,204 @@
+/// The requests of the listings: bounded lists, small pages of reports, and what the user may list.
+namespace images
+
+/// `cannot read <what>: <why>`.
+fn api_error(what: str, e: kube.Error) -> kube.Error { kube.said("cannot read $what: ${e.message()}") }
+
+fn is_forbidden(e: kube.Error) -> bool { e.code() == 403 }
+
+priv const ACCEPT_METADATA: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+
+fn list_page(mut c: kube.Client, path: str, limit: u64, token: str, accept: str, extra: str) -> base.Json needs { kube.Online } fails { kube.Error } {
+    let url = "$path?limit=$limit"
+    if !token.is_empty() { url.push("&continue=${kube.quote(token)}") }
+    url.push(extra)
+    c.ask_json(kube.Request { path: url, headers: [kube.Header { name: "accept", value: accept.clone() }] })?
+}
+
+fn continue_of(j: base.Json) -> str { j.text(j.root(), ["metadata", "continue"]) }
+
+/// At most `cap` objects at `path`, in pages of 500, each given to `each`. True when more exist: a
+/// continue token that expired (410) ends the read too.
+fn list_bounded(mut c: kube.Client, path: str, cap: u64, each: (base.Json, u32) -> ()) -> bool needs { kube.Online } fails { kube.Error } {
+    let read: u64 = 0
+    let token = ""
+    while true {
+        let want = std.num.max(std.num.min(cap - read, 500), 1)
+        let page = match move (try list_page(mut c, path, want, token, "application/json", "")) {
+            .Ok(p) => p
+            .Err(e) => {
+                if !token.is_empty() && e.code() == 410 { return true }
+                fail e
+            }
+        }
+        let list = page.get(page.root(), "items")
+        let x = page.first(list)
+        while x != base.NONE {
+            if read == cap { return true }
+            each(page, x)
+            read = read + 1
+            x = page.step(list, x)
+        }
+        token = continue_of(page)
+        if token.is_empty() { return false }
+        if read >= cap { return true }
+    }
+    false
+}
+
+/// Owner references: `ns/kind/name` of a ReplicaSet or Job -> its Deployment or CronJob.
+pub struct Owner { kind: str, name: str }
+
+fn owner_key(ns: str, kind: str, name: str) -> str { "$ns/$kind/$name" }
+
+/// Most ReplicaSets (and Jobs) read to name their Deployments (CronJobs).
+pub const MAX_OWNERS: u64 = 5000
+
+/// The controllers of kind `owner` of the ReplicaSets or Jobs (`kind`, at `plural` of
+/// `group_version`) in `ns` (`None`: all), metadata only. Errors leave them out.
+fn owners_of(mut c: kube.Client, group_version: str, plural: str, ns: Option<str>, kind: str, owner: str, mut out: Map<str, Owner>) needs { kube.Online } {
+    let path = list_url(group_version, plural, ns)
+    let read: u64 = 0
+    let token = ""
+    while true {
+        let page = match move (try list_page(mut c, path, 500, token, ACCEPT_METADATA, "")) { .Ok(p) => p, .Err(_) => return }
+        for item in page.items(page.get(page.root(), "items")) {
+            read = read + 1
+            for o in page.items(page.at(item, ["metadata", "ownerReferences"])) {
+                if !page.flag(o, ["controller"]) || page.text(o, ["kind"]) != owner { continue }
+                let key = owner_key(clean(page.text(item, ["metadata", "namespace"])), kind, clean(page.text(item, ["metadata", "name"])))
+                let _ = out.insert(key, Owner { kind: owner.clone(), name: clean(page.text(o, ["name"])) })
+                break
+            }
+        }
+        token = continue_of(page)
+        if token.is_empty() || read >= MAX_OWNERS { return }
+    }
+}
+
+/// `/apis/<group/version>[/namespaces/<ns>]/<plural>`.
+fn list_url(group_version: str, plural: str, ns: Option<str>) -> str {
+    let base = if group_version == "v1" { "/api/v1" } else { "/apis/$group_version" }
+    match ns { .Some(n) => "$base/namespaces/${kube.quote(n)}/$plural", .None => "$base/$plural" }
+}
+
+/// Reports asked for per request: one can hold thousands of vulnerabilities.
+pub const PAGE_SIZE: u64 = 20
+
+/// Most pages asked for beyond what the cap needs: a server that keeps answering empty pages with a
+/// continue token ends the read.
+priv const EXTRA_PAGES: u64 = 10
+
+/// The objects at `path`, at most `cap`, in pages of [[PAGE_SIZE]], each given to `keep`. True when
+/// more exist (or a continue token expired).
+///
+/// `version` goes on every page as `resourceVersion` (Kubescape's storage sends the spec only with
+/// `fullSpec`). A server that refuses it on the first page (400: a plain CRD) is asked again
+/// without it.
+fn list_paged(mut c: kube.Client, path: str, cap_asked: u64, version: str, keep: (base.Json, u32) -> ()) -> bool needs { kube.Online } fails { kube.Error } {
+    let cap = std.num.max(cap_asked, 1)
+    let max_pages = (cap + PAGE_SIZE - 1) / PAGE_SIZE + EXTRA_PAGES
+    let extra = if version.is_empty() { "" } else { "&resourceVersion=${kube.quote(version)}" }
+    let pages: u64 = 0
+    let read: u64 = 0
+    let token = ""
+    while pages < max_pages {
+        let want = std.num.max(std.num.min(PAGE_SIZE, cap - read), 1)
+        let page = match move (try list_page(mut c, path, want, token, "application/json", extra)) {
+            .Ok(p) => p
+            .Err(e) => {
+                if !token.is_empty() && e.code() == 410 { return true }
+                if token.is_empty() && !extra.is_empty() && e.code() == 400 {
+                    extra = ""
+                    continue
+                }
+                fail e
+            }
+        }
+        pages = pages + 1
+        for x in page.items(page.get(page.root(), "items")) {
+            if read >= cap { break }
+            read = read + 1
+            keep(page, x)
+        }
+        token = continue_of(page)
+        if token.is_empty() { return false }
+        if read >= cap { return true }
+    }
+    true
+}
+
+/// Whether discovery serves `plural` in `group_version`. A 404 is a no, and so is a 503 when
+/// `down_is_no`: an aggregated API whose server is down or gone has nothing to read.
+fn serves(mut c: kube.Client, group_version: str, plural: str, down_is_no: bool) -> bool needs { kube.Online } fails { kube.Error } {
+    let j = match move (try c.get("/apis/$group_version")) {
+        .Ok(j) => j
+        .Err(e) => {
+            if e.code() == 404 || (down_is_no && e.code() == 503) { return false }
+            fail e
+        }
+    }
+    j.find(j.get(j.root(), "resources"), "name", plural) != base.NONE
+}
+
+@derive(std.Json)
+priv struct ReviewAttributes {
+    verb: str
+    group: str
+    resource: str
+    @std.Json(omit_empty: true, rename: "namespace")
+    ns: str
+}
+@derive(std.Json)
+priv struct ReviewSpec { resourceAttributes: ReviewAttributes }
+@derive(std.Json)
+priv struct Review { apiVersion: str, kind: str, spec: ReviewSpec }
+
+/// Whether the user may list `plural` of `group` in `ns` (`None`: across all namespaces). A check
+/// that cannot be made counts as allowed: the API server still has the last word.
+fn can_list(mut c: kube.Client, group: str, plural: str, ns: Option<str>) -> bool needs { kube.Online } {
+    let review = Review {
+        apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectAccessReview"
+        spec: ReviewSpec { resourceAttributes: ReviewAttributes { verb: "list", group: group.clone(), resource: plural.clone(), ns: (ns ?? "").clone() } }
+    }
+    let r = kube.Request {
+        method: "POST", path: "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+        headers: [kube.Header { name: "accept", value: "application/json" }, kube.Header { name: "content-type", value: "application/json" }]
+        body: std.bytes.of_str(std.json.encode(review))
+    }
+    let j = match move (try c.ask_json(r)) { .Ok(j) => j, .Err(_) => return true }
+    let status = j.get(j.root(), "status")
+    !j.has(status) || j.flag(status, ["allowed"])
+}
+
+/// Where the reports may be listed.
+@derive(Eq)
+pub enum Access {
+    /// In the namespace asked for, or across all namespaces.
+    Scope
+    /// Not across the cluster, but in these namespaces.
+    Namespaces { list: Vec<str> }
+    /// Nowhere in the scope asked for.
+    Denied
+}
+
+/// Most namespaces checked one by one when the cluster-wide list is forbidden.
+priv const MAX_CHECKED_NAMESPACES: u64 = 50
+
+/// Where the user may list `plural` of `group`: in `ns`, or across the cluster, else namespace by
+/// namespace (the ones they may list, and the context's own).
+pub fn access_to(mut c: kube.Client, group: str, plural: str, ns: Option<str>) -> Access needs { kube.Online } {
+    if ns.is_some() { return if can_list(mut c, group, plural, ns) { .Scope } else { .Denied } }
+    if can_list(mut c, group, plural, .None) { return .Scope }
+    let candidates: Vec<str> = []
+    if (try c.get("/api/v1/namespaces")) is .Ok(j) {
+        for n in j.items(j.get(j.root(), "items")) { candidates.push(j.text(n, ["metadata", "name"])) }
+    }
+    let own = c.target.ns.clone()
+    if !candidates.contains(own) { let _ = try candidates.insert(0, own) }
+    let allowed: Vec<str> = []
+    for i in 0..std.num.min(candidates.len(), MAX_CHECKED_NAMESPACES) {
+        if can_list(mut c, group, plural, .Some(candidates[i].clone())) { allowed.push(candidates[i].clone()) }
+    }
+    if allowed.is_empty() { .Denied } else { .Namespaces { list: allowed } }
+}

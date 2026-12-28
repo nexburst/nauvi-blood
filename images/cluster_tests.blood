@@ -1,0 +1,28 @@
+namespace images
+
+/// The `seen` requests that hold `part`.
+fn requests_with(seen: Vec<str>, part: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in seen { if s.contains(part) { out.push(s.clone()) } }
+    out
+}
+
+test "without the crd there is no operator" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = fake_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let c = fake_client(port)
+        let server = fork { fake_serve(listener, .Nothing) }
+        let r = try {
+            assert !trivy_served(mut c)?
+            let s = image_vulns(mut c, VulnsArgs { ns: .Some("shop") })?
+            assert s.state == .NoOperator
+        }
+        let seen = fake_end(move c, port, move server)
+        assert error_of(r) == ""
+        // One discovery request, then the listing's two, nothing else.
+        assert seen.len() == 3
+        assert seen[2].starts_with("/apis/spdx.softwarecomposition.kubescape.io/v1beta1")
+    }
+} }

@@ -1,0 +1,49 @@
+namespace images
+
+fn local_row(image: str, digest: str, scanned: bool) -> ImageVulns {
+    ImageVulns { image: image.clone(), digest: digest.clone(), running: true, scanned, workloads: [Workload { kind: "Deployment", ns: "a", name: "web", container: "app" }] }
+}
+
+fn local_scan(digest: str) -> CachedScan {
+    let s = a_scan(.Trivy, digest, [a_vuln("CVE-1", .Critical, "2"), a_vuln("CVE-2", .Low, "")])
+    s.scanned_at = 50
+    s
+}
+
+fn row_named(s: VulnsSummary, image: str) -> ImageVulns {
+    for r in s.images { if r.image == image { return r.clone() } }
+    ImageVulns { image: "none" }
+}
+
+test "overlay fills only running rows without a report" {
+    let summary = VulnsSummary {
+        source: .TrivyOperator, state: .NoReports, unscanned: 2
+        images: [local_row("a:1", digest_of("1"), false), local_row("b:1", digest_of("2"), true), local_row("c:1", "", false)]
+    }
+    overlay_scans(mut summary, Triage {}, { d => .Some(local_scan(d)) })
+    let a = row_named(summary, "a:1")
+    assert a.scanned && a.source == .LocalScanner && a.counts.critical == 1 && a.fixable.critical == 1 && a.fixable.low == 0
+    assert a.scanner == "Trivy 0.58.1" && a.scanned_at == 50
+    // The operator's row is left alone; a row without a digest too.
+    assert row_named(summary, "b:1").source == .TrivyOperator && !row_named(summary, "c:1").scanned
+    assert summary.unscanned == 1 && summary.state == .Ok
+    // Worst first.
+    assert summary.images[0].image == "a:1"
+}
+
+test "detail of a scan is filtered" {
+    let detail = detail_of_scan(local_row("a:1", digest_of("1"), false), local_scan(digest_of("1")), VulnsArgs { severity: .Some(.High) }, Triage {})
+    assert detail.vulnerabilities.len() == 1 && detail.fix_groups.len() == 1
+    // The row counts everything.
+    assert detail.image.counts.low == 1
+}
+
+test "a KEV finding below the severity still shows" {
+    let d = digest_of("7")
+    let scan = a_scan(.Trivy, d, [a_vuln("CVE-1", .High, ""), a_vuln("CVE-2", .Medium, ""), a_vuln("CVE-3", .Low, "")])
+    let kev = Set.new<str>()
+    let _ = kev.insert("CVE-2")
+    let detail = detail_of_scan(local_row("a:1", d, false), scan, VulnsArgs { severity: .Some(.High), fixable: true }, Triage { kev })
+    // Only fixable and High: only the KEV one.
+    assert vuln_ids(detail.vulnerabilities) == "CVE-2" && detail.vulnerabilities[0].exploit.kev && detail.image.kev == 1
+}

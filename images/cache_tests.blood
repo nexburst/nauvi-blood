@@ -1,0 +1,67 @@
+namespace images
+
+fn digest_of(c: str) -> str { "sha256:${c.repeat(64)}" }
+
+fn a_scan(scanner: ScannerKind, digest: str, vulns: Vec<Vulnerability>) -> CachedScan {
+    CachedScan { scanner, scanner_version: "0.58.1", db_version: "2026-11-25", platform: "linux/amd64", digest: digest.clone(), reference: "docker.io/library/nginx@sha256:aaa", scanned_at: 100, vulnerabilities: cached_vulns(vulns) }
+}
+
+test "exploit signals are kept and checked" {
+    let v = a_vuln("CVE-1", .High, "")
+    v.exploit = Exploit { kev: true, epss: 0.4, epss_percentile: 0.97, risk: 30.0 }
+    let scan = a_scan(.Grype, digest_of("e"), [v])
+    let text = std.json.encode(scan)
+    let back = std.json.decode<CachedScan>(text)?
+    assert back == scan && back.found()[0].exploit.epss_percentile == 0.97
+    // The original reads and writes the same file.
+    assert text.contains("\"scanner\":\"grype\"") && text.contains("\"exploit\":{\"kev\":true,\"epss\":0.4,\"epss_percentile\":0.97,\"risk\":30.0}")
+    assert std.json.encode(a_scan(.Grype, "", [a_vuln("CVE-1", .High, "")])).contains("\"exploit\":{\"kev\":false,\"epss\":null,\"epss_percentile\":null,\"risk\":null}")
+    let edited = std.json.decode<CachedScan>(text.replace("\"epss\":0.4", "\"epss\":7.0"))?
+    assert edited.found()[0].exploit.epss == 0.0
+    // Kept before: no signals.
+    let old = std.json.decode<CachedScan>(text.replace(",\"exploit\":{\"kev\":true,\"epss\":0.4,\"epss_percentile\":0.97,\"risk\":30.0}", ""))?
+    assert old.found()[0].exploit == Exploit {}
+}
+
+test "kept by scanner and digest and fresh by versions" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-cache")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let cache = ScanCache { dir: t.join("scans")? }
+    let vulns: Vec<Vulnerability> = [a_vuln("CVE-1", .Critical, "2"), a_vuln("CVE-2", .High, "")]
+    let scan = a_scan(.Trivy, digest_of("a"), vulns)
+    assert cache.get(.Trivy, digest_of("a")).is_none()
+    cache.put(scan)?
+    let got = cache.get(.Trivy, digest_of("a")) ?? a_scan(.Grype, "", [])
+    assert got == scan && got.found() == vulns
+    let counts = got.counts()
+    assert counts.0.critical == 1 && counts.0.high == 1 && counts.1.critical == 1 && counts.1.high == 0
+    assert got.scanner_text() == "Trivy 0.58.1"
+    assert got.fresh_for("0.58.1", "2026-11-25", "linux/amd64") && !got.fresh_for("0.58.1", "2026-11-26", "linux/amd64")
+    assert !got.fresh_for("0.58.2", "2026-11-25", "linux/amd64") && !got.fresh_for("0.58.1", "2026-11-25", "linux/arm64")
+    // Another scanner, another digest: nothing. Not a digest: never a path.
+    assert cache.get(.Grype, digest_of("a")).is_none()
+    for d in [digest_of("b"), "../../etc/passwd", "sha256:../x"] { assert cache.get(.Trivy, d).is_none() }
+    let file = std.path.join(cache.dir, "trivy-${"a".repeat(64)}.json")
+    assert mode_of(cache.dir) == 0o700 && mode_of(file) == 0o600
+} }
+
+test "a file of another digest is not taken" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-swap")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let cache = ScanCache { dir: t.path() }
+    cache.put(a_scan(.Grype, digest_of("c"), []))?
+    std.sys.Fs.rename(t.join("grype-${"c".repeat(64)}.json")?, t.join("grype-${"d".repeat(64)}.json")?)?
+    assert cache.get(.Grype, digest_of("d")).is_none()
+} }
+
+test "the oldest go first" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-prune")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let cache = ScanCache { dir: t.path() }
+    for c in ["1", "2", "3", "4"] {
+        cache.put(a_scan(.Trivy, digest_of(c), []))?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    cache.prune(2)
+    assert cache.get(.Trivy, digest_of("1")).is_none() && cache.get(.Trivy, digest_of("2")).is_none() && cache.get(.Trivy, digest_of("4")).is_some()
+} }

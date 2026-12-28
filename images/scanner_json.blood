@@ -1,0 +1,165 @@
+/// The JSON of Trivy (`trivy image --format json`, `trivy version --format json`) and Grype
+/// (`grype -o json`, `grype version -o json`, `grype db status -o json`). A report describes an
+/// untrusted image, so every string is cleaned and links are kept only when they are plain web
+/// links.
+namespace images
+
+/// The most vulnerabilities kept from one report.
+pub const MAX_VULNS: u64 = 50_000
+
+/// The scanner's version and its vulnerability database's.
+@derive(Eq, std.Json)
+pub struct ScannerVersion {
+    /// `0.58.1`.
+    version: str = ""
+    /// When its vulnerability database was built (as the scanner says it), empty when it has none
+    /// yet.
+    db: str = ""
+}
+
+fn scanner_json(json: [u8]) -> base.Json fails { kube.Error } {
+    let j = match move (try base.Json.parse(json.to_vec())) { .Ok(j) => j, .Err(e) => fail kube.said("${kube.json_fault_of(json, e)}") }
+    // Something else than a report must not read as "no vulnerabilities".
+    if j.kind(j.root()) != .Object { fail kube.said("invalid type: expected a map") }
+    j
+}
+
+/// The list at `key`, nothing when it is missing or null.
+fn report_list(j: base.Json, n: u32, key: str) -> u32 fails { kube.Error } {
+    let list = j.get(n, key)
+    match j.kind(list) {
+        .List | .Missing | .Null => list
+        _ => fail kube.said("invalid type: expected a sequence in $key")
+    }
+}
+
+/// Once each (id, package, installed version).
+fn first_seen(mut seen: Set<str>, v: Vulnerability) -> bool { seen.insert("${v.id}\n${v.package}\n${v.installed_version}") }
+
+fn better(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let y = b ?? return a
+    let x = a ?? return b
+    if y > x { b } else { a }
+}
+
+/// `nvd`'s score of a kind, else the highest of any vendor.
+fn trivy_score_of(j: base.Json, cvss: u32, key: str) -> Option<f64> {
+    if j.float(cvss, ["nvd", key.clone()]) is .Some(s) { return .Some(s) }
+    let best: Option<f64> = .None
+    for vendor in j.items(cvss) { best = better(best, j.float(vendor, [key.clone()])) }
+    best
+}
+
+fn trivy_score(j: base.Json, cvss: u32) -> f64 {
+    let s = trivy_score_of(j, cvss, "V3Score") ?? trivy_score_of(j, cvss, "V2Score") ?? 0.0
+    if s.is_finite() && s >= 0.0 { s } else { 0.0 }
+}
+
+/// The vulnerabilities of a `trivy image --format json` report.
+pub fn parse_trivy_scan(json: [u8]) -> Vec<Vulnerability> fails { kube.Error } {
+    let j = scanner_json(json)?
+    let seen = Set.new<str>()
+    let out: Vec<Vulnerability> = []
+    for target in j.items(report_list(j, j.root(), "Results")?) {
+        for v in j.items(report_list(j, target, "Vulnerabilities")?) {
+            let x = Vulnerability {
+                id: clean(j.text(v, ["VulnerabilityID"])), package: clean(j.text(v, ["PkgName"]))
+                installed_version: clean(j.text(v, ["InstalledVersion"])), fixed_version: clean(j.text(v, ["FixedVersion"]))
+                severity: Severity.parse(j.text(v, ["Severity"])), score: trivy_score(j, j.get(v, "CVSS"))
+                title: take_chars(clean(j.text(v, ["Title"])), 300), link: safe_link(j.text(v, ["PrimaryURL"]))
+            }
+            if x.id.is_empty() || !first_seen(mut seen, x) { continue }
+            out.push(x)
+            if out.len() >= MAX_VULNS { return out }
+        }
+    }
+    out
+}
+
+fn short_clean(s: str) -> str { take_chars(clean(s), 64) }
+
+/// `trivy version --format json`: its version and when its database was built.
+pub fn parse_trivy_version(json: [u8]) -> ScannerVersion fails { kube.Error } {
+    let j = scanner_json(json)?
+    ScannerVersion { version: short_clean(j.text(j.root(), ["Version"])), db: short_clean(j.text(j.root(), ["VulnerabilityDB", "UpdatedAt"])) }
+}
+
+fn grype_best_score(j: base.Json, v: u32) -> Option<f64> {
+    let best: Option<f64> = .None
+    for c in j.items(j.get(v, "cvss")) {
+        if j.float(c, ["metrics", "baseScore"]) is .Some(s) { if s.is_finite() && s >= 0.0 { best = better(best, .Some(s)) } }
+    }
+    best
+}
+
+/// KEV, EPSS and risk of a match: from its vulnerability, else from the related ones (a GHSA's
+/// CVE). `all`: the vulnerability, then the related ones.
+fn grype_exploit(j: base.Json, all: Vec<u32>) -> Exploit {
+    let out = Exploit {}
+    let scored = false
+    let risk: Option<f64> = .None
+    for x in all {
+        if j.len(j.get(x, "knownExploited")) > 0 { out.kev = true }
+        for e in j.items(j.get(x, "epss")) {
+            let p = unit(j.float(e, ["epss"])) ?? continue
+            if scored && p < out.epss { continue }
+            scored = true
+            out.epss = p
+            out.epss_percentile = unit(j.float(e, ["percentile"])) ?? 0.0
+        }
+        if risk.is_none() { if j.float(x, ["risk"]) is .Some(r) { if r.is_finite() && r >= 0.0 { risk = .Some(r) } } }
+    }
+    out.risk = risk ?? 0.0
+    out
+}
+
+/// The vulnerabilities of a `grype -o json` report. A fix counts only in the `fixed` state.
+pub fn parse_grype_scan(json: [u8]) -> Vec<Vulnerability> fails { kube.Error } {
+    let j = scanner_json(json)?
+    let seen = Set.new<str>()
+    let out: Vec<Vulnerability> = []
+    for m in j.items(report_list(j, j.root(), "matches")?) {
+        let v = j.get(m, "vulnerability")
+        let all: Vec<u32> = [v]
+        for r in j.items(j.get(m, "relatedVulnerabilities")) { all.push(r) }
+        let versions: Vec<str> = []
+        if j.text(v, ["fix", "state"]).eq_ignore_ascii_case("fixed") { for x in j.items(j.at(v, ["fix", "versions"])) { versions.push(j.str_of(x)) } }
+        let description = ""
+        let score = grype_best_score(j, v)
+        let related_score: Option<f64> = .None
+        for i in 0..all.len() {
+            if description.is_empty() { description = j.text(all[i], ["description"]).trim() }
+            if i > 0 { related_score = better(related_score, grype_best_score(j, all[i])) }
+        }
+        let link = safe_link(j.text(v, ["dataSource"]))
+        for u in j.items(j.get(v, "urls")) { if link.is_empty() { link = safe_link(j.str_of(u)) } }
+        let x = Vulnerability {
+            id: clean(j.text(v, ["id"])), package: clean(j.text(m, ["artifact", "name"])), installed_version: clean(j.text(m, ["artifact", "version"]))
+            fixed_version: clean(base.join(versions, ", ")), severity: grype_severity(j.text(v, ["severity"])), score: score ?? related_score ?? 0.0
+            title: take_chars(clean(description), 300), link, exploit: grype_exploit(j, all)
+        }
+        if x.id.is_empty() || !first_seen(mut seen, x) { continue }
+        out.push(x)
+        if out.len() >= MAX_VULNS { break }
+    }
+    out
+}
+
+/// `grype version -o json`.
+pub fn parse_grype_version(json: [u8]) -> ScannerVersion fails { kube.Error } {
+    let j = scanner_json(json)?
+    ScannerVersion { version: short_clean(j.text(j.root(), ["version"])) }
+}
+
+/// When `grype db status -o json` says its database was built (empty when it cannot be read).
+pub fn parse_db_status(json: [u8]) -> str {
+    let j = base.Json.parse(json.to_vec()) ?? base.Json.empty()
+    short_clean(j.text(j.root(), ["built"]))
+}
+
+/// The `Built:` line of `grype db status` as text (older Grype has no JSON for it), empty when
+/// there is none.
+pub fn parse_db_status_text(text: [u8]) -> str {
+    for l in std.text.lines(std.text.from_utf8_lossy(text)) { if (try l.trim().strip_prefix("Built:")) is .Ok(v) { return short_clean(v) } }
+    ""
+}

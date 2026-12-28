@@ -1,0 +1,52 @@
+namespace images
+
+priv const KEV_SAMPLE: str = r#"{
+    "title": "CISA Catalog of Known Exploited Vulnerabilities",
+    "catalogVersion": "2026.11.25",
+    "dateReleased": "2026-11-25T19:48:12.4344Z",
+    "count": 3,
+    "vulnerabilities": [
+        {"cveID": "CVE-2026-1001", "dateAdded": "2026-11-20", "knownRansomwareCampaignUse": "Known"},
+        {"cveID": "CVE-2026-1001", "dateAdded": "2026-11-21"},
+        {"cveID": "not-a-cve", "dateAdded": "2026-11-21"},
+        {"cveID": "CVE-2025-12345", "dateAdded": "2025-01-02", "knownRansomwareCampaignUse": "Unknown"}
+    ]
+}"#
+
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } { (try { std.sys.Fs.stat(path)?.mode & 0o777 } catch { _ => 0 }) }
+
+test "the catalogue is parsed and checked" {
+    let c = parse_kev(std.bytes.of_str(KEV_SAMPLE).view_of(), 100)?
+    assert c.version == "2026.11.25" && c.released == "2026-11-25T19:48:12.4344Z" && c.entries.len() == 2
+    assert c.entries[0].ransomware && !c.entries[1].ransomware && c.ids().contains("CVE-2025-12345")
+    // The last: a clock set back.
+    assert !c.stale(100 + MAX_KEV_AGE - 1) && c.stale(100 + MAX_KEV_AGE) && c.stale(50)
+    assert error_of(try parse_kev(b"<html>blocked</html>", 0)) == "The KEV catalogue is not valid JSON: expected value at line 1 column 1"
+    assert error_of(try parse_kev(b"{\"vulnerabilities\":[]}", 0)).contains("no vulnerabilities")
+    assert is_cve("CVE-2026-103406") && !is_cve("CVE-26-1") && !is_cve("GHSA-1234-5678-9abc")
+}
+
+test "a download is kept and read back" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-kev")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.join("kept")?
+    assert load_kev(dir).is_none()
+    let c = keep_kev(std.bytes.of_str(KEV_SAMPLE).view_of(), dir, 7)?
+    assert load_kev(dir) == .Some(c.clone())
+    // Only the user can read it.
+    assert mode_of(kev_path(dir)) == 0o600 && mode_of(dir) == 0o700
+    // A failed download keeps the old copy.
+    assert error_of(try keep_kev(b"oops", dir, 8)) != ""
+    assert (load_kev(dir) ?? KevCatalog { version: "", released: "", fetched_at: 0, entries: [] }).fetched_at == 7
+    remove_kev(dir)
+    assert load_kev(dir).is_none()
+} }
+
+test "a folder that was there before is closed to others" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-private")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.join("open")?
+    std.sys.Fs.create_dir_mode(dir, 0o755)?
+    create_private_dir(dir)?
+    assert mode_of(dir) == 0o700
+} }

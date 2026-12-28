@@ -1,0 +1,118 @@
+/// Ignores and exploit signals applied to the rows and findings.
+///
+/// A listing keeps only counts of each report; to apply ignores and KEV to a row it keeps, per
+/// report, the few vulnerabilities [[Triage.wants]] as [[Mark]]s. An ignored vulnerability leaves
+/// the counts and is counted in `ignored`; a known exploited one (not ignored) is counted in `kev`.
+namespace images
+
+/// What a listing keeps of a vulnerability [[Triage.wants]].
+@derive(Eq)
+pub struct Mark {
+    id: str
+    severity: Severity
+    fixable: bool
+    /// The scanner says it is known to be exploited (Grype).
+    kev: bool
+}
+
+pub fn Mark.of(v: Vulnerability) -> Mark { Mark { id: v.id.clone(), severity: v.severity, fixable: !v.fixed_version.is_empty(), kev: v.exploit.kev } }
+
+fn marks_from(vulns: Vec<Vulnerability>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for v in vulns { out.push(Mark.of(v)) }
+    out
+}
+
+/// The ignores and the KEV ids in force for one listing.
+pub struct Triage {
+    /// nauvi's own ignores and the ignore file's, expired ones included (they do not apply).
+    rules: Vec<IgnoreRule> = []
+    /// The KEV catalogue's ids (empty when it is off).
+    kev: Set<str> = Set.new<str>()
+    /// The cluster (context id) of workload and namespace ignores.
+    context: str = ""
+    /// Unix seconds, for expiry.
+    now: i64 = 0
+}
+
+/// Nothing to apply.
+pub fn Triage.is_empty(t: Triage) -> bool { t.rules.is_empty() && t.kev.is_empty() }
+
+/// Whether a listing keeps `id`: an id an active ignore or the catalogue names.
+pub fn Triage.wants(t: Triage, id: str) -> bool {
+    if t.kev.contains(id) { return true }
+    for r in t.rules { if r.active(t.now) && r.id.eq_ignore_ascii_case(id) { return true } }
+    false
+}
+
+/// The active ignore of `id` in `row`, if any (nauvi's own before the file's).
+pub fn Triage.rule_for(t: Triage, id: str, row: ImageVulns) -> Option<IgnoreRule> {
+    let from_file: Option<IgnoreRule> = .None
+    for r in t.rules {
+        if !r.active(t.now) || !r.id.eq_ignore_ascii_case(id) || !r.covers(row, t.context) { continue }
+        if !r.from_file { return .Some(r.clone()) }
+        if from_file.is_none() { from_file = .Some(r.clone()) }
+    }
+    from_file
+}
+
+/// Takes the ignored vulnerabilities of `marks` (those of `row`'s report or scan) out of its
+/// counts, into `ignored`, and counts the known exploited ones that are left. `row`'s counts are
+/// the report's own (not yet triaged).
+pub fn Triage.apply_row(t: Triage, mut row: ImageVulns, marks: Vec<Mark>) {
+    let ignored = SeverityCounts {}
+    let ignored_fixable = SeverityCounts {}
+    let kev: u32 = 0
+    for m in marks {
+        if t.rule_for(m.id, row).is_some() {
+            ignored.add(m.severity)
+            if m.fixable { ignored_fixable.add(m.severity) }
+        } else if m.kev || t.kev.contains(m.id) { kev = add_u32(kev, 1) }
+    }
+    row.counts = counts_without(row.counts, ignored)
+    row.fixable = counts_without(row.fixable, ignored_fixable)
+    row.ignored = ignored
+    row.kev = kev
+}
+
+/// `c - less`, stopping at zero.
+fn counts_without(c: SeverityCounts, less: SeverityCounts) -> SeverityCounts {
+    let out = c
+    for s in SEVERITIES { out.set(s, c.get(s) - std.num.min(c.get(s), less.get(s))) }
+    out
+}
+
+/// Marks the known exploited ones of `vulns` (the scanner's own marks stay). Before a filter, so
+/// they always show.
+pub fn Triage.mark_kev(t: Triage, mut vulns: Vec<Vulnerability>) {
+    if t.kev.is_empty() { return }
+    for i in 0..vulns.len() { if t.kev.contains(vulns[i].id) { vulns[i].exploit.kev = true } }
+}
+
+/// Marks the known exploited findings of `detail` and moves its ignored ones to `ignored`, with
+/// their reasons; the fixes are grouped again. Its row is not changed.
+pub fn Triage.apply_detail(t: Triage, mut detail: ImageDetail) {
+    t.mark_kev(mut detail.vulnerabilities)
+    let kept: Vec<Vulnerability> = []
+    for v in detail.vulnerabilities.clone() {
+        match t.rule_for(v.id, detail.image) {
+            .Some(r) => detail.ignored.push(IgnoredVuln { vulnerability: v.clone(), reason: r.reason.clone(), from_file: r.from_file, expires: r.expires })
+            .None => kept.push(v.clone())
+        }
+    }
+    detail.fix_groups = fix_groups(kept)
+    detail.vulnerabilities = kept
+}
+
+/// A key that changes when what this triage would do changes (a rule, the catalogue, the day an
+/// ignore expires on).
+pub fn Triage.key(t: Triage) -> u64 {
+    if t.is_empty() { return 0 }
+    let text = std.json.encode(t.rules)
+    text.push("\n${t.context}")
+    let ids = t.kev.items()
+    ids.sort()
+    for id in ids { text.push("\n$id") }
+    for r in t.rules { text.push(if r.active(t.now) { "+" } else { "-" }) }
+    std.hash.xxh64(std.bytes.of_str(text).view_of(), 0)
+}

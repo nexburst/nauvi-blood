@@ -1,0 +1,200 @@
+/// One row per image from the running pods and the reports, the filters, and a report's fixes
+/// grouped by package.
+namespace images
+
+/// How a row of a report no running pod matched names its image: `nginx:1.27`, or
+/// `nginx@sha256:..` without a tag.
+fn report_image(r: ReportSummary) -> str {
+    let repo = short_reference(r.reference)
+    if r.tagged { return repo }
+    let bare = repo.strip_suffix(":latest") ?? repo
+    if r.digest.is_empty() { bare } else { "$bare@${r.digest}" }
+}
+
+fn add_workload(mut row: ImageVulns, w: Workload) { if !row.workloads.contains(w) { row.workloads.push(w.clone()) } }
+
+fn use_key(ns: str, kind: str, name: str, container: str) -> str { "$ns/$kind/$name/$container" }
+
+/// The row an owner's container is on, and the workload shown for it.
+priv struct OwnerRow { at: u64, workload: Workload }
+
+/// One row per distinct image: every running image, and every image a report covers. A report joins
+/// a running image by digest, else by the workload container it scanned, else by reference; the
+/// newest report of an image gives its counts.
+pub fn aggregate(running: Vec<RunningImage>, reports: Vec<ReportSummary>) -> Vec<ImageVulns> {
+    let rows: Vec<ImageVulns> = []
+    let by_digest = Map.new<str, u64>()
+    // A reference -> its row, `NONE_AT` when several rows have it.
+    let by_ref = Map.new<str, u64>()
+    let by_owner = Map.new<str, OwnerRow>()
+    for img in running {
+        let at = rows.len()
+        let row = ImageVulns { image: img.reference.clone(), digest: img.digest.clone(), running: true }
+        for u in img.uses {
+            let w = u.workload.clone()
+            add_workload(mut row, w)
+            // Kubescape names the workload (the Deployment), the Trivy Operator its direct owner
+            // (the ReplicaSet).
+            let _ = by_owner.insert(use_key(w.ns, w.kind, w.name, w.container), OwnerRow { at, workload: w.clone() })
+            let _ = by_owner.insert(use_key(w.ns, u.owner_kind, u.owner_name, w.container), OwnerRow { at, workload: w.clone() })
+        }
+        rows.push(row)
+        if !img.digest.is_empty() { let _ = by_digest.insert(img.digest.clone(), at) }
+        add_reference(mut by_ref, normalize(img.reference), at)
+    }
+    let running_rows = rows.len()
+    for r in reports {
+        let owner = by_owner.lookup(use_key(r.owner.ns, r.owner.kind, r.owner.name, r.owner.container))
+        let owner_at = match owner { .Some(o) => o.at, .None => NONE_AT }
+        let normalized = normalize(r.reference)
+        // A report with a digest joins only that digest: one no pod runs is of another build (an
+        // older push of a mutable tag), even when its workload still runs. Without a digest it
+        // joins its workload, else a unique reference, and only a tagged one.
+        let at = if !r.digest.is_empty() {
+            by_digest.lookup(r.digest) ?? NONE_AT
+        } else if owner_at != NONE_AT { owner_at } else if r.tagged { by_ref.lookup(normalized) ?? NONE_AT } else { NONE_AT }
+        let joined_owner = at != NONE_AT && at == owner_at
+        if at == NONE_AT {
+            at = rows.len()
+            rows.push(ImageVulns { image: report_image(r), digest: r.digest.clone() })
+            if !r.digest.is_empty() { let _ = by_digest.insert(r.digest.clone(), at) }
+            if r.tagged { add_reference(mut by_ref, normalized, at) }
+        }
+        // A report's own workload, as the pods show it when it joined them; as the report names it
+        // otherwise.
+        let workload = r.owner.clone()
+        if joined_owner { if owner is .Some(o) { workload = o.workload.clone() } }
+        // A running image lists the workloads its pods show, plus a CronJob's report: a CronJob
+        // runs pods only now and then, so a report is how its panel finds the image.
+        let cron = !joined_owner && r.owner.kind == "CronJob"
+        let row = rows[at].clone()
+        if (at >= running_rows || cron) && !workload.name.is_empty() { add_workload(mut row, workload) }
+        row.reports = row.reports + 1
+        if row.digest.is_empty() { row.digest = r.digest.clone() }
+        if !row.scanned || r.scanned_at > row.scanned_at {
+            row.scanned = true
+            row.counts = r.counts
+            row.fixable = r.fixable
+            row.report_namespace = r.ns.clone()
+            row.report_name = r.name.clone()
+            row.scanner = r.scanner.clone()
+            row.scanned_at = r.scanned_at
+        }
+        rows[at] = row
+    }
+    for i in 0..rows.len() { rows[i].workloads.sort() }
+    sort_rows(mut rows)
+    rows
+}
+
+fn add_reference(mut by_ref: Map<str, u64>, reference: str, at: u64) {
+    let one = if by_ref.contains(reference) { NONE_AT } else { at }
+    let _ = by_ref.insert(reference.clone(), one)
+}
+
+/// Worst first (more critical, then more high, ..), then by image; images without a report last.
+pub fn sort_rows(mut rows: Vec<ImageVulns>) {
+    rows.sort_by({ (a: ImageVulns, b: ImageVulns) -> std.Ordering =>
+        if a.scanned != b.scanned {
+            if a.scanned { .Less } else { .Greater }
+        } else { worse_first(a.counts, b.counts).then(a.image.cmp(b.image)).then(a.digest.cmp(b.digest)) }
+    })
+}
+
+/// The rows `args` asks for: with `severity`, only scanned images with a vulnerability that bad or
+/// worse; with `fixable`, only ones with a fix (that bad or worse).
+pub fn filter_rows(rows: Vec<ImageVulns>, args: VulnsArgs) -> Vec<ImageVulns> {
+    if args.severity.is_none() && !args.fixable { return rows.clone() }
+    let min = args.severity ?? Severity.Unknown
+    let out: Vec<ImageVulns> = []
+    for r in rows {
+        let c = if args.fixable { r.fixable } else { r.counts }
+        if r.scanned && c.at_least(min) > 0 { out.push(r.clone()) }
+    }
+    out
+}
+
+fn cmp_f64(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The vulnerabilities `args` asks for, worst first (then by score, id). A known exploited one is
+/// always kept, whatever its severity or fix.
+pub fn filter_vulnerabilities(vulns: Vec<Vulnerability>, args: VulnsArgs) -> Vec<Vulnerability> {
+    let min = args.severity ?? Severity.Unknown
+    let out: Vec<Vulnerability> = []
+    for v in vulns { if v.exploit.kev || (v.severity >= min && (!args.fixable || !v.fixed_version.is_empty())) { out.push(v.clone()) } }
+    out.sort_by({ (a: Vulnerability, b: Vulnerability) -> std.Ordering =>
+        b.severity.cmp(a.severity).then(cmp_f64(b.score, a.score)).then(a.id.cmp(b.id)).then(a.package.cmp(b.package))
+    })
+    out
+}
+
+/// The fixes by package: one group per package and installed version, with the versions that fix its
+/// vulnerabilities. Worst first, then the groups with more fixes. `vulns` come worst first.
+pub fn fix_groups(vulns: Vec<Vulnerability>) -> Vec<FixGroup> {
+    let out: Vec<FixGroup> = []
+    let index = Map.new<str, u64>()
+    let seen = Set.new<str>()
+    for v in vulns {
+        let key = "${v.package}\n${v.installed_version}"
+        let at = index.lookup(key) ?? out.len()
+        if at == out.len() {
+            let _ = index.insert(key.clone(), at)
+            out.push(FixGroup { package: v.package.clone(), installed_version: v.installed_version.clone() })
+        }
+        out[at].counts.add(v.severity)
+        if !v.fixed_version.is_empty() {
+            out[at].fixable = out[at].fixable + 1
+            if !out[at].fixed_in.contains(v.fixed_version) { out[at].fixed_in.push(v.fixed_version.clone()) }
+        }
+        if seen.insert("$key\n${v.id}") { out[at].ids.push(v.id.clone()) }
+    }
+    for i in 0..out.len() { out[i].fixed_in.sort() }
+    out.sort_by({ (a: FixGroup, b: FixGroup) -> std.Ordering =>
+        worse_first(a.counts, b.counts).then(b.fixable.cmp(a.fixable)).then(a.package.cmp(b.package)).then(a.installed_version.cmp(b.installed_version))
+    })
+    out
+}
+
+/// Whether `query` names `row`: its reference (as listed, or the same image normalized) or its
+/// digest (a prefix of at least 12 characters, with or without `sha256:`).
+pub fn row_matches(row: ImageVulns, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return false }
+    if row.image == q || (!q.contains("@") && normalize(row.image) == normalize(q)) { return true }
+    let d = if cut_last(q, "@") is .Some(p) { p.1.clone() } else { q.clone() }
+    let hex = d.strip_prefix("sha256:") ?? d
+    let row_hex = row.digest.strip_prefix("sha256:") ?? row.digest
+    hex.len() >= 12 && !row_hex.is_empty() && row_hex.starts_with(hex)
+}
+
+fn label_chars(s: str, dots: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '-' || (dots && b == '.')) { return false }
+    }
+    true
+}
+
+/// A namespace as the API accepts it (a DNS label), so it can go into a request path.
+pub fn check_namespace(ns: str) fails { kube.Error } {
+    let ok = !ns.is_empty() && ns.len() <= 63 && label_chars(ns, false) && !ns.starts_with("-") && !ns.ends_with("-")
+    if !ok { fail kube.said("${quoted(ns)} is not a valid namespace name") }
+}
+
+/// An object name as the API accepts it (a DNS subdomain), so it can go into a request path.
+pub fn check_object_name(name: str) fails { kube.Error } {
+    let ok = !name.is_empty() && name.len() <= 253 && label_chars(name, true)
+        && !name.starts_with("-") && !name.starts_with(".") && !name.ends_with("-") && !name.ends_with(".")
+    if !ok { fail kube.said("${quoted(name)} is not a valid object name") }
+}
+
+/// The namespaces of a picker: each checked, once, without empty ones.
+fn distinct_namespaces(namespaces: Vec<str>) -> Vec<str> fails { kube.Error } {
+    let list: Vec<str> = []
+    for ns in namespaces {
+        if ns.is_empty() { continue }
+        check_namespace(ns)?
+        if !list.contains(ns) { list.push(ns.clone()) }
+    }
+    list
+}

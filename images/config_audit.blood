@@ -1,0 +1,260 @@
+/// Misconfigurations: the Trivy Operator's ConfigAuditReports, one row per workload, and for one
+/// workload the checks it fails with what to change. Read only when asked, in small pages and kept
+/// as counts; one full report only when it is shown.
+///
+/// The operator audits a Deployment's ReplicaSet and a CronJob's Job; the row names the Deployment
+/// or CronJob and keeps the newest report of each.
+namespace images
+
+pub const CONFIG_AUDIT_PLURAL: str = "configauditreports"
+/// Most checks kept of one report, and messages of one check.
+priv const MAX_CHECKS: u64 = 500
+priv const MAX_MESSAGES: u64 = 20
+
+/// What a report is about: a Deployment, a StatefulSet, a Service, ..
+@derive(Eq, Ord, std.Json)
+pub struct ConfigTarget {
+    kind: str = ""
+    @std.Json(rename: "namespace")
+    ns: str = ""
+    name: str = ""
+}
+
+/// One workload (or other object) and how many checks it fails.
+@derive(Eq, std.Json)
+pub struct WorkloadConfig {
+    target: ConfigTarget = ConfigTarget {}
+    /// Failed checks by severity, from the newest report's summary.
+    failed: SeverityCounts = SeverityCounts {}
+    /// The newest report.
+    report_namespace: str = ""
+    report_name: str = ""
+    /// How many reports name it (old ReplicaSets of a Deployment too).
+    reports: u32 = 0
+    scanner: str = ""
+    /// Unix seconds, 0 when unknown.
+    scanned_at: i64 = 0
+}
+
+/// The result of a listing.
+@derive(Eq, std.Json)
+pub struct ConfigSummary {
+    /// `no_operator`: the cluster does not serve ConfigAuditReports.
+    state: VulnsState = .Ok
+    @std.Json(rename: "namespace")
+    ns: str = ""
+    /// The namespaces read when the cluster-wide list is not allowed.
+    namespaces_read: Vec<str> = []
+    /// Most failed checks first.
+    workloads: Vec<WorkloadConfig> = []
+    forbidden_namespaces: Vec<str> = []
+    /// With `forbidden` for chosen namespaces: all namespaces may be listed.
+    all_namespaces_allowed: bool = false
+    notes: Vec<str> = []
+}
+
+/// One check a workload fails, in the operator's words.
+@derive(Eq, std.Json)
+pub struct ConfigCheck {
+    /// `KSV014`.
+    id: str
+    title: str
+    severity: Severity
+    category: str
+    /// Why it matters.
+    description: str
+    /// What to change.
+    remediation: str
+    /// Where, as the check found it.
+    messages: Vec<str>
+    /// The container it is about, empty when not one.
+    container: str
+}
+
+/// One workload with the checks it fails.
+@derive(Eq, std.Json)
+pub struct ConfigDetail {
+    workload: WorkloadConfig
+    /// Worst first.
+    failed: Vec<ConfigCheck>
+    /// How many checks it passes.
+    passed: u32
+}
+
+fn config_row(j: base.Json, obj: u32) -> WorkloadConfig {
+    let r = j.get(obj, "report")
+    let failed = report_counts(j, obj)
+    failed.unknown = 0
+    WorkloadConfig {
+        target: ConfigTarget {
+            kind: clean(report_label(j, obj, "trivy-operator.resource.kind"))
+            ns: report_namespace(j, obj)
+            name: clean(report_label(j, obj, "trivy-operator.resource.name"))
+        }
+        failed
+        report_namespace: clean(j.text(obj, ["metadata", "namespace"]))
+        report_name: clean(j.text(obj, ["metadata", "name"]))
+        reports: 1
+        scanner: clean("${j.text(r, ["scanner", "name"])} ${j.text(r, ["scanner", "version"])}")
+        scanned_at: report_time(j, obj)
+    }
+}
+
+fn config_check(j: base.Json, c: u32) -> ConfigCheck {
+    let messages: Vec<str> = []
+    for m in j.items(j.get(c, "messages")) {
+        let t = clean(j.str_of(m))
+        if !t.is_empty() && messages.len() < MAX_MESSAGES { messages.push(t) }
+    }
+    ConfigCheck {
+        id: clean(j.text(c, ["checkID"])), title: clean(j.text(c, ["title"])), severity: Severity.parse(j.text(c, ["severity"]))
+        category: clean(j.text(c, ["category"])), description: clean(j.text(c, ["description"])), remediation: clean(j.text(c, ["remediation"]))
+        messages
+        container: if j.text(c, ["scope", "type"]).eq_ignore_ascii_case("container") { clean(j.text(c, ["scope", "value"])) } else { "" }
+    }
+}
+
+fn config_detail_from(j: base.Json, obj: u32) -> ConfigDetail {
+    let failed: Vec<ConfigCheck> = []
+    let passed: u32 = 0
+    for c in j.items(j.at(obj, ["report", "checks"])) {
+        if j.flag(c, ["success"]) { passed = add_u32(passed, 1) } else if failed.len() < MAX_CHECKS { failed.push(config_check(j, c)) }
+    }
+    failed.sort_by({ (a: ConfigCheck, b: ConfigCheck) -> std.Ordering => b.severity.cmp(a.severity).then(a.id.cmp(b.id)) })
+    ConfigDetail { workload: config_row(j, obj), failed, passed }
+}
+
+/// One row per target (after `owners` renamed ReplicaSets and Jobs), the newest report of each,
+/// most failed checks first.
+fn merge_configs(reports: Vec<WorkloadConfig>, owners: Map<str, Owner>) -> Vec<WorkloadConfig> {
+    let rows: Vec<WorkloadConfig> = []
+    let index = Map.new<str, u64>()
+    for given in reports {
+        let r = given.clone()
+        if owners.lookup(owner_key(r.target.ns, r.target.kind, r.target.name)) is .Some(o) {
+            r.target.kind = o.kind.clone()
+            r.target.name = o.name.clone()
+        }
+        let key = owner_key(r.target.ns, r.target.kind, r.target.name)
+        match index.lookup(key) {
+            .None => {
+                let _ = index.insert(key, rows.len())
+                rows.push(r)
+            }
+            .Some(i) => {
+                let n = rows[i].reports + 1
+                if r.scanned_at > rows[i].scanned_at { rows[i] = r }
+                rows[i].reports = n
+            }
+        }
+    }
+    rows.sort_by({ (a: WorkloadConfig, b: WorkloadConfig) -> std.Ordering => worse_first(a.failed, b.failed).then(a.target.cmp(b.target)) })
+    rows
+}
+
+/// The workloads of `ns` (`None`: every namespace the user may read) with their failed checks. Asks
+/// discovery whether the CRD exists.
+pub fn workload_configs(mut c: kube.Client, ns: Option<str>) -> ConfigSummary needs { kube.Online } fails { kube.Error } {
+    let list: Vec<str> = []
+    if ns is .Some(n) {
+        check_namespace(n)?
+        list.push(n.clone())
+    }
+    let served = match move (try serves(mut c, TRIVY_API, CONFIG_AUDIT_PLURAL, true)) { .Ok(s) => s, .Err(e) => fail api_error("the API groups", e) }
+    read_configs(mut c, served, list)?
+}
+
+/// [[workload_configs]] for the app: whether the CRD exists comes from the discovered kinds, and
+/// `namespaces` are the picker's (none: all).
+pub fn workload_configs_in_namespaces(mut c: kube.Client, kinds: Vec<ServedKind>, namespaces: Vec<str>) -> ConfigSummary needs { kube.Online } fails { kube.Error } {
+    let list = distinct_namespaces(namespaces)?
+    let out = read_configs(mut c, kind_served(kinds, TRIVY_GROUP, CONFIG_AUDIT_PLURAL), list)?
+    if out.state == .Forbidden && !list.is_empty() { out.all_namespaces_allowed = can_list(mut c, TRIVY_GROUP, CONFIG_AUDIT_PLURAL, .None) }
+    out
+}
+
+/// Which scopes to read (`None` when nothing may be read; the state is set).
+fn config_scopes(mut c: kube.Client, namespaces: Vec<str>, mut out: ConfigSummary) -> Option<Vec<Option<str>>> needs { kube.Online } {
+    let allowed: Vec<str> = []
+    if namespaces.is_empty() {
+        match access_to(mut c, TRIVY_GROUP, CONFIG_AUDIT_PLURAL, .None) {
+            .Scope => return .Some([.None])
+            .Denied => ()
+            .Namespaces { list } => {
+                allowed = list.clone()
+                out.namespaces_read = list.clone()
+                out.notes.push("Not allowed to list ConfigAuditReports in all namespaces; read ${base.join(list, ", ")}.")
+            }
+        }
+    } else {
+        for ns in namespaces {
+            if can_list(mut c, TRIVY_GROUP, CONFIG_AUDIT_PLURAL, .Some(ns.clone())) { allowed.push(ns.clone()) } else { out.forbidden_namespaces.push(ns.clone()) }
+        }
+        if namespaces.len() > 1 && !allowed.is_empty() { out.namespaces_read = allowed.clone() }
+    }
+    if allowed.is_empty() {
+        out.state = .Forbidden
+        return .None
+    }
+    let scopes: Vec<Option<str>> = []
+    for ns in allowed { scopes.push(.Some(ns.clone())) }
+    .Some(scopes)
+}
+
+fn any_target(rows: Vec<WorkloadConfig>, from: u64, kind: str) -> bool {
+    for i in from..rows.len() { if rows[i].target.kind == kind { return true } }
+    false
+}
+
+fn read_configs(mut c: kube.Client, served: bool, namespaces: Vec<str>) -> ConfigSummary needs { kube.Online } fails { kube.Error } {
+    let out = ConfigSummary { ns: if namespaces.len() == 1 { namespaces[0].clone() } else { "" } }
+    if !served {
+        out.state = .NoOperator
+        return out
+    }
+    let scopes = config_scopes(mut c, namespaces, mut out) ?? return out
+    let reports: Vec<WorkloadConfig> = []
+    let owners = Map.new<str, Owner>()
+    let forbidden: u64 = 0
+    let cut = false
+    for scope in scopes {
+        if reports.len() >= MAX_REPORTS {
+            cut = true
+            break
+        }
+        let before = reports.len()
+        let path = list_url(TRIVY_API, CONFIG_AUDIT_PLURAL, scope)
+        match move (try list_paged(mut c, path, MAX_REPORTS - before, "", { j, x => reports.push(config_row(j, x)) })) {
+            .Ok(more) => cut = cut || more
+            .Err(e) => {
+                if !is_forbidden(e) { fail api_error("ConfigAuditReports", e) }
+                forbidden = forbidden + 1
+                if scope is .Some(ns) { out.forbidden_namespaces.push(ns.clone()) }
+                continue
+            }
+        }
+        if any_target(reports, before, "ReplicaSet") { owners_of(mut c, "apps/v1", "replicasets", scope, "ReplicaSet", "Deployment", mut owners) }
+        if any_target(reports, before, "Job") { owners_of(mut c, "batch/v1", "jobs", scope, "Job", "CronJob", mut owners) }
+    }
+    if forbidden == scopes.len() {
+        out.state = .Forbidden
+        out.notes = []
+        return out
+    }
+    if cut { out.notes.push("Only the first $MAX_REPORTS ConfigAuditReports were read; narrow with -n.") }
+    if reports.is_empty() { out.state = .NoReports }
+    out.workloads = merge_configs(reports, owners)
+    out
+}
+
+/// The failed checks of `row` (a row of a listing): one request.
+pub fn config_detail(mut c: kube.Client, row: WorkloadConfig) -> ConfigDetail needs { kube.Online } fails { kube.Error } {
+    check_namespace(row.report_namespace)?
+    check_object_name(row.report_name)?
+    let path = "${list_url(TRIVY_API, CONFIG_AUDIT_PLURAL, .Some(row.report_namespace.clone()))}/${row.report_name}"
+    let j = match move (try c.get(path)) { .Ok(j) => j, .Err(e) => fail api_error("ConfigAuditReport ${row.report_name}", e) }
+    let d = config_detail_from(j, j.root())
+    // The row as listed (named after the Deployment, with its report count).
+    d.workload = row.clone()
+    d
+}

@@ -1,0 +1,47 @@
+namespace images
+
+priv const NIX_HASH: str = "0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hn"
+
+fn trivy_at(path: str) -> str { match version_from_path(path, "trivy") { .Some(v) => "${v.0} from ${v.1.place()}", .None => "" } }
+
+test "homebrew folders and nix store paths" {
+    for prefix in ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"] {
+        std.test.assert_eq(prefix, trivy_at("$prefix/Cellar/trivy/0.58.1/bin/trivy"), "0.58.1 from its Homebrew folder")
+    }
+    assert trivy_at("/opt/homebrew/Cellar/trivy/0.69.5_1/bin/trivy") == "0.69.5 from its Homebrew folder"
+    assert trivy_at("/nix/store/$NIX_HASH-trivy-0.58.1/bin/trivy") == "0.58.1 from its Nix store path"
+}
+
+test "lookalikes do not match" {
+    for p in [
+        "/opt/homebrew/Cellar/trivy/0.58.1/libexec/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58.1/bin/sub/trivy"
+        "/home/me/Cellar-old/trivy/0.58.1/bin/trivy"
+        "/home/me/Cellar/0.58.1/bin/trivy"
+        "/opt/homebrew/Cellar/trivy-evil/0.58.1/bin/trivy"
+        "/opt/homebrew/Cellar/other/0.58.1/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58.1/bin/trivy-evil"
+        "/opt/homebrew/Cellar/trivy/HEAD-abc123/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58.1.2/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/v0.58.1/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58.1-rc1/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58.1_/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/0.58.1_a/bin/trivy"
+        "/opt/homebrew/Cellar/trivy/../trivy/0.58.1/bin/trivy"
+        "Cellar/trivy/0.58.1/bin/trivy-x"
+        "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4h-trivy-0.58.1/bin/trivy"
+        "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hnn-trivy-0.58.1/bin/trivy"
+        "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4he-trivy-0.58.1/bin/trivy"
+        "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hn-trivy-evil-0.58.1/bin/trivy"
+        "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hn-trivyx-0.58.1/bin/trivy"
+        "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hn-trivy-0.58.1-bin/bin/trivy"
+        "/home/me/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hn-trivy-0.58.1/bin/trivy"
+        "/nix/store/x/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4hn-trivy-0.58.1/bin/trivy"
+        "/usr/local/bin/trivy"
+        "/home/me/go/bin/trivy"
+        "/opt/trivy-0.58.1/bin/trivy"
+    ] { std.test.assert_eq(p, trivy_at(p), "") }
+    // Another program's folder is not Trivy's.
+    assert version_from_path("/opt/homebrew/Cellar/trivy/0.58.1/bin/trivy", "grype").is_none()
+}

@@ -1,0 +1,207 @@
+/// The images the pods run: one per distinct image, keyed by digest (from the statuses'
+/// `imageID`), by reference when there is none.
+namespace images
+
+/// One container of a pod, with the owner Trivy Operator names in its report labels (the ReplicaSet
+/// of a Deployment's pod) and the workload shown to people (the Deployment).
+@derive(Eq)
+pub struct ContainerUse { owner_kind: str, owner_name: str, workload: Workload }
+
+/// One distinct image of the running pods.
+@derive(Eq)
+pub struct RunningImage {
+    /// The digest, else the normalized reference ([[normalize]]).
+    key: str
+    /// As the first pod names it (`nginx:1.27`).
+    reference: str
+    /// `sha256:..`, empty when the runtime reported none.
+    digest: str
+    uses: Vec<ContainerUse>
+}
+
+/// What is kept of a pod: its owner and its containers' images.
+priv struct PodUse {
+    ns: str
+    owner_kind: str
+    owner_name: str
+    kind: str
+    name: str
+    /// (container, reference, digest), init containers first.
+    containers: Vec<(str, str, str)>
+}
+
+/// `s` cut at its last `sep`.
+fn cut_last(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.rfind(sep) ?? return .None
+    .Some((s[0..at].clone(), s[at + sep.len()..].clone()))
+}
+
+/// `s` cut at its first `sep`.
+fn cut_first(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) ?? return .None
+    .Some((s[0..at].clone(), s[at + sep.len()..].clone()))
+}
+
+/// The repository digest in an `imageID` (`docker.io/library/nginx@sha256:ab`), empty when it has
+/// none. A bare `sha256:..` is the local image ID, which no registry or report knows.
+pub fn image_digest(image_id: str) -> str {
+    if cut_last(image_id, "@") is .Some(p) { if p.1.starts_with("sha256:") && p.1.len() > 7 { return p.1.clone() } }
+    ""
+}
+
+fn without_digest(reference: str) -> str {
+    let r = reference.trim()
+    if cut_first(r, "@") is .Some(p) { p.0.clone() } else { r }
+}
+
+/// `nginx`, `docker.io/nginx:latest` and `index.docker.io/library/nginx` all name
+/// `docker.io/library/nginx:latest`. A digest is dropped; a name that is not one is kept as
+/// written.
+pub fn normalize(reference: str) -> str {
+    let r = without_digest(reference)
+    match move (try tags.ImageRef.parse(r)) { .Ok(i) => "${i.registry}/${i.repository}:${i.tag}", .Err(_) => r }
+}
+
+/// [[normalize]]d, without the `docker.io/library/` or `docker.io/` that people leave out.
+pub fn short_reference(reference: str) -> str {
+    let n = normalize(reference)
+    n.strip_prefix("docker.io/library/") ?? n.strip_prefix("docker.io/") ?? n
+}
+
+/// The controller owner of a pod, else its first owner.
+fn pod_owner(j: base.Json, pod: u32) -> u32 {
+    let refs = j.at(pod, ["metadata", "ownerReferences"])
+    for o in j.items(refs) { if j.flag(o, ["controller"]) { return o } }
+    j.first(refs)
+}
+
+/// A pod as the listing keeps it. A ReplicaSet named after the pod's `pod-template-hash` is its
+/// Deployment's, so the Deployment is shown; a pod without an owner is its own.
+fn pod_use(j: base.Json, pod: u32) -> PodUse {
+    let pod_name = j.text(pod, ["metadata", "name"])
+    let o = pod_owner(j, pod)
+    let out = PodUse { ns: j.text(pod, ["metadata", "namespace"]), owner_kind: "Pod", owner_name: clean(pod_name), kind: "Pod", name: clean(pod_name), containers: [] }
+    if o != base.NONE {
+        let kind = j.text(o, ["kind"])
+        let name = j.text(o, ["name"])
+        out.owner_kind = clean(kind)
+        out.owner_name = clean(name)
+        let hash = j.at(pod, ["metadata", "labels", "pod-template-hash"])
+        if kind == "ReplicaSet" && j.kind(hash) == .Text {
+            if (try name.strip_suffix("-${j.str_of(hash)}")) is .Ok(deploy) {
+                if !deploy.is_empty() {
+                    kind = "Deployment"
+                    name = deploy.clone()
+                }
+            }
+        }
+        out.kind = clean(kind)
+        out.name = clean(name)
+    }
+    let status = j.get(pod, "status")
+    for field in ["initContainers", "containers"] {
+        for c in j.items(j.at(pod, ["spec", field.clone()])) {
+            let name = j.text(c, ["name"])
+            // Cluster text: clean before it is stored, shown or compared.
+            let reference = clean(j.text(c, ["image"]))
+            if reference.is_empty() { continue }
+            let s = j.find(j.get(status, "initContainerStatuses"), "name", name)
+            if s == base.NONE { s = j.find(j.get(status, "containerStatuses"), "name", name) }
+            out.containers.push((clean(name), reference, clean(image_digest(j.text(s, ["imageID"])))))
+        }
+    }
+    out
+}
+
+/// The CronJobs of the Jobs whose pods are in `pods`, from each Job's controller: one metadata list
+/// of the Jobs of `ns` (`None`: all), and only when a pod belongs to a Job. A list that is not
+/// allowed or fails leaves them out.
+fn job_owners(mut c: kube.Client, ns: Option<str>, pods: Vec<PodUse>, mut out: Map<str, Owner>) needs { kube.Online } {
+    for p in pods {
+        if p.owner_kind == "Job" {
+            owners_of(mut c, "batch/v1", "jobs", ns, "Job", "CronJob", mut out)
+            return
+        }
+    }
+}
+
+/// The distinct images of `pods`, in the order first seen: the same image in many pods is one entry
+/// with every workload container that uses it (once each). Init containers count; ephemeral
+/// containers do not. A Job's workload names its CronJob when `jobs` has it.
+fn pod_images(pods: Vec<PodUse>, jobs: Map<str, Owner>) -> Vec<RunningImage> {
+    let out: Vec<RunningImage> = []
+    let index = Map.new<str, u64>()
+    for p in pods {
+        let cron_job = ""
+        if p.kind == "Job" {
+            if jobs.lookup(owner_key(p.ns, p.kind, p.name)) is .Some(o) { if o.kind == "CronJob" { cron_job = o.name.clone() } }
+        }
+        for c in p.containers {
+            let key = if c.2.is_empty() { normalize(c.1) } else { c.2.clone() }
+            let at = index.lookup(key) ?? out.len()
+            if at == out.len() {
+                let _ = index.insert(key.clone(), at)
+                out.push(RunningImage { key, reference: c.1.clone(), digest: c.2.clone(), uses: [] })
+            }
+            let use = ContainerUse {
+                owner_kind: p.owner_kind.clone(), owner_name: p.owner_name.clone()
+                workload: Workload { kind: p.kind.clone(), ns: p.ns.clone(), name: p.name.clone(), container: c.0.clone(), cron_job: cron_job.clone() }
+            }
+            if !out[at].uses.contains(use) { out[at].uses.push(use) }
+        }
+    }
+    merge_pending(out)
+}
+
+/// A pod that has not started yet has no digest. Its use joins the one entry with a digest and the
+/// same reference, if there is exactly one and it already runs in the pod's namespace (a rollout in
+/// progress); a tag elsewhere may name another build, so it stays apart.
+fn merge_pending(images: Vec<RunningImage>) -> Vec<RunningImage> {
+    // normalized reference -> the entry with a digest, `NONE_AT` when there are several.
+    let by_ref = Map.new<str, u64>()
+    let namespaces: Vec<Vec<str>> = []
+    for i in 0..images.len() {
+        if !images[i].digest.is_empty() {
+            let r = normalize(images[i].reference)
+            let one = if by_ref.contains(r) { NONE_AT } else { i }
+            let _ = by_ref.insert(r, one)
+        }
+        let list: Vec<str> = []
+        for u in images[i].uses { if !list.contains(u.workload.ns) { list.push(u.workload.ns.clone()) } }
+        namespaces.push(list)
+    }
+    let all = images.clone()
+    for i in 0..all.len() {
+        if !all[i].digest.is_empty() { continue }
+        let target = by_ref.lookup(all[i].key) ?? NONE_AT
+        if target == NONE_AT { continue }
+        let kept: Vec<ContainerUse> = []
+        let uses = all[i].uses.clone()
+        for u in uses {
+            if !namespaces[target].contains(u.workload.ns) { kept.push(u.clone()) } else if !all[target].uses.contains(u) { all[target].uses.push(u.clone()) }
+        }
+        all[i].uses = kept
+    }
+    let out: Vec<RunningImage> = []
+    for x in all { if !x.uses.is_empty() { out.push(x.clone()) } }
+    out
+}
+
+priv const NONE_AT: u64 = 0xffff_ffff_ffff
+
+/// `s` in quotes with its special characters escaped, as Rust's `{:?}` prints it.
+fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if c == 0 {
+            out.push("\\0")
+        } else if base.is_hidden(c) { out.push("\\u{${hex(c.to_u64())}}") } else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+fn hex(n: u64) -> str {
+    if n < 16 { "0123456789abcdef"[n..n + 1].clone() } else { "${hex(n / 16)}${hex(n % 16)}" }
+}

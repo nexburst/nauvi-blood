@@ -1,0 +1,150 @@
+/// The local scanner's results on disk: one file per scanner and image digest, holding the
+/// scanner's and its database's versions and the platform. A scan is reused only while all of them
+/// still match ([[CachedScan.fresh_for]]); the listing shows the newest one either way, with its
+/// age.
+///
+/// The folder and its files are readable only by the user. It holds at most [[MAX_SCANS]] scans;
+/// older ones go first.
+namespace images
+
+/// Scans kept.
+pub const MAX_SCANS: u64 = 500
+/// A cache file larger than this is not read.
+priv const MAX_SCAN_FILE: u64 = 64 * 1024 * 1024
+
+/// [[Exploit]] as kept on disk.
+@derive(Eq, std.Json)
+pub struct CachedExploit {
+    kev: bool = false
+    epss: Option<f64> = .None
+    epss_percentile: Option<f64> = .None
+    risk: Option<f64> = .None
+}
+
+/// One vulnerability as kept on disk.
+@derive(Eq, std.Json)
+pub struct CachedVuln {
+    id: str
+    package: str
+    installed_version: str
+    fixed_version: str
+    severity: Severity
+    score: f64
+    title: str
+    link: str
+    /// KEV, EPSS and risk as the scanner gave them; none in a scan kept before.
+    exploit: CachedExploit = CachedExploit {}
+}
+
+/// One scan of one image digest.
+@derive(Eq, std.Json)
+pub struct CachedScan {
+    scanner: ScannerKind
+    scanner_version: str
+    /// The scanner's database version (when it was built).
+    db_version: str
+    /// `linux/amd64`, empty for the scanner's default.
+    platform: str
+    digest: str
+    /// The reference that was scanned (`docker.io/library/nginx@sha256:..`).
+    reference: str
+    /// Unix seconds.
+    scanned_at: i64
+    vulnerabilities: Vec<CachedVuln>
+}
+
+/// A probability, `None` when missing or out of range.
+fn unit(p: Option<f64>) -> Option<f64> {
+    match p { .Some(x) => if x.is_finite() && x >= 0.0 && x <= 1.0 { .Some(x) } else { .None }, .None => .None }
+}
+
+fn above_zero(x: f64) -> Option<f64> { if x > 0.0 { .Some(x) } else { .None } }
+
+/// The vulnerabilities as a scan keeps them.
+pub fn cached_vulns(vulns: Vec<Vulnerability>) -> Vec<CachedVuln> {
+    let out: Vec<CachedVuln> = []
+    for v in vulns {
+        out.push(CachedVuln {
+            id: v.id.clone(), package: v.package.clone(), installed_version: v.installed_version.clone(), fixed_version: v.fixed_version.clone()
+            severity: v.severity, score: v.score, title: v.title.clone(), link: v.link.clone()
+            exploit: CachedExploit { kev: v.exploit.kev, epss: above_zero(v.exploit.epss), epss_percentile: above_zero(v.exploit.epss_percentile), risk: above_zero(v.exploit.risk) }
+        })
+    }
+    out
+}
+
+/// Its vulnerabilities, cleaned again (the file could have been edited).
+pub fn CachedScan.found(s: CachedScan) -> Vec<Vulnerability> {
+    let out: Vec<Vulnerability> = []
+    for v in s.vulnerabilities {
+        let risk = finite_or_zero(v.exploit.risk)
+        out.push(Vulnerability {
+            id: clean(v.id), package: clean(v.package), installed_version: clean(v.installed_version), fixed_version: clean(v.fixed_version)
+            severity: v.severity, score: finite_or_zero(.Some(v.score)), title: clean(v.title), link: safe_link(v.link)
+            exploit: Exploit { kev: v.exploit.kev, epss: unit(v.exploit.epss) ?? 0.0, epss_percentile: unit(v.exploit.epss_percentile) ?? 0.0, risk: if risk >= 0.0 { risk } else { 0.0 } }
+        })
+    }
+    out
+}
+
+/// All counts, and those with a fix.
+pub fn CachedScan.counts(s: CachedScan) -> (SeverityCounts, SeverityCounts) {
+    let all = SeverityCounts {}
+    let fixable = SeverityCounts {}
+    for v in s.vulnerabilities {
+        all.add(v.severity)
+        if !v.fixed_version.trim().is_empty() { fixable.add(v.severity) }
+    }
+    (all, fixable)
+}
+
+/// `Trivy 0.58.1`.
+pub fn CachedScan.scanner_text(s: CachedScan) -> str { clean("${s.scanner.label()} ${s.scanner_version}") }
+
+/// Whether this scan can stand for a new one: same scanner version, database and platform.
+pub fn CachedScan.fresh_for(s: CachedScan, scanner_version: str, db_version: str, platform: str) -> bool {
+    s.scanner_version == scanner_version && s.db_version == db_version && s.platform == platform
+}
+
+/// The folder of scans.
+@derive(Eq)
+pub struct ScanCache { dir: str }
+
+fn ScanCache.file(c: ScanCache, scanner: ScannerKind, digest: str) -> Option<str> {
+    if !tags.is_digest(digest) { return .None }
+    .Some(std.path.join(c.dir, "${scanner.binary()}-${digest["sha256:".len()..]}.json"))
+}
+
+/// The newest scan of `digest` by `scanner`, if any.
+pub fn ScanCache.get(c: ScanCache, scanner: ScannerKind, digest: str) -> Option<CachedScan> needs { std.sys.Fs } {
+    let path = c.file(scanner, digest) ?? return .None
+    let bytes = read_small(path, MAX_SCAN_FILE) ?? return .None
+    let scan = match move (try std.json.decode_bytes<CachedScan>(bytes.view_of())) { .Ok(s) => s, .Err(_) => return .None }
+    if scan.digest == digest && scan.scanner == scanner { .Some(scan) } else { .None }
+}
+
+/// Keeps `scan` (replacing the one of its digest), then drops the oldest beyond [[MAX_SCANS]].
+pub fn ScanCache.put(c: ScanCache, scan: CachedScan) needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    let path = c.file(scan.scanner, scan.digest) ?? fail kube.said("not a sha256 digest")
+    let wrote = try {
+        create_private_dir(c.dir)?
+        write_private(path, std.bytes.of_str(std.json.encode(scan)).view_of())?
+    }
+    if wrote is .Err(e) { fail kube.said(kube.io_text(e)) }
+    c.prune(MAX_SCANS)
+}
+
+priv struct KeptFile { at: i64, path: str }
+
+fn ScanCache.prune(c: ScanCache, keep: u64) needs { std.sys.Fs } {
+    let entries = match move (try std.sys.Fs.list(c.dir)) { .Ok(l) => l, .Err(_) => return }
+    let files: Vec<KeptFile> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let path = std.path.join(c.dir, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(st) { files.push(KeptFile { at: st.modified.ns, path }) }
+    }
+    if files.len() <= keep { return }
+    files.sort_by({ (a: KeptFile, b: KeptFile) -> std.Ordering => a.at.cmp(b.at).then(a.path.cmp(b.path)) })
+    for i in 0..files.len() - keep { let _ = try std.sys.Fs.remove(files[i].path) }
+}

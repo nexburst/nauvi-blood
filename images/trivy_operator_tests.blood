@@ -1,0 +1,86 @@
+namespace images
+
+test "reports are read in small pages" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = fake_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let c = fake_client(port)
+        let server = fork { fake_serve(listener, .Reports { total: 45 }) }
+        let r = try {
+            assert trivy_served(mut c)?
+            let listed = trivy_summaries(mut c, .Some("shop"), MAX_REPORTS, { _ => false })?
+            assert listed.reports.len() == 45 && !listed.more
+            assert listed.reports[44].name == "r44" && listed.reports[0].fixable.high == 1
+        }
+        let seen = requests_with(fake_end(move c, port, move server), "vulnerabilityreports")
+        assert error_of(r) == ""
+        assert seen.len() == 3
+        for p in seen { assert p.contains("limit=20") }
+        assert seen[0].starts_with("/apis/aquasecurity.github.io/v1alpha1/namespaces/shop/")
+    }
+} }
+
+test "a page is reduced to counts" {
+    assert continue_of(js(REPORTS_JSON)) == "next-page"
+    let reports = fixture_reports({ _ => false })
+    assert reports.len() == 3
+    let web = reports[0].clone()
+    assert web.ns == "shop" && web.name == "replicaset-web-5f6b7c-nginx"
+    assert web.owner == Workload { kind: "ReplicaSet", ns: "shop", name: "web-5f6b7c", container: "nginx" }
+    assert web.reference == "index.docker.io/library/nginx:1.27" && web.digest == "sha256:1111" && web.scanner == "Trivy 0.58.1"
+    assert web.scanned_at == base.created_secs("2026-11-20T10:00:00Z") && web.scanned_at > 0
+    // The summary's counts, not the list's (which may be cut).
+    assert web.counts.critical == 1 && web.counts.high == 2 && web.counts.total() == 6
+    assert web.fixable.critical == 1 && web.fixable.high == 1 && web.fixable.total() == 3
+}
+
+test "missing fields fall back" {
+    // No digest, no updateTimestamp: the creation time; the long name from the annotation.
+    let cache = fixture_reports({ _ => false })[2].clone()
+    assert cache.digest == "" && cache.scanned_at == base.created_secs("2026-11-18T08:00:00Z") && cache.owner.name == "cache" && cache.counts.total() == 0
+}
+
+test "a full report keeps what is shown" {
+    let full = fixture_report()
+    assert full.vulnerabilities.len() == 6
+    let v = full.vulnerabilities[0].clone()
+    assert v.id == "CVE-2026-0001" && v.package == "openssl" && v.installed_version == "3.0.11-1" && v.fixed_version == "3.0.15-1"
+    assert v.severity == .Critical && v.score == 9.8 && v.link == "https://avd.aquasec.com/nvd/cve-2026-0001"
+    // No score: 0.
+    assert full.vulnerabilities[5].score == 0.0
+    assert full.summary.fixable.total() == 3
+}
+
+priv const DIRTY: str = "a\u{202E}b\u{200B}c\u{1b}[31md\u{2066}e\nf"
+
+/// `template` with a dirty text for every `@`.
+fn dirty_json(template: str) -> base.Json { js(template.replace("@", std.json.encode(DIRTY))) }
+
+test "report text is clean in json" {
+    let j = dirty_json("{\"metadata\":{\"name\":\"r\",\"namespace\":\"shop\",\"labels\":{\"trivy-operator.resource.kind\":@,\"trivy-operator.resource.name\":@,\"trivy-operator.container.name\":@}},\"report\":{\"artifact\":{\"repository\":@,\"tag\":@,\"digest\":@},\"registry\":{\"server\":@},\"scanner\":{\"name\":@,\"version\":@},\"vulnerabilities\":[{\"vulnerabilityID\":@,\"resource\":@,\"installedVersion\":@,\"fixedVersion\":@,\"severity\":\"HIGH\",\"title\":@,\"primaryLink\":\"https://x.example/\u{202E}a\"}]}}")
+    let full = full_report(j, j.root())
+    let s = full.summary.clone()
+    let v = full.vulnerabilities[0].clone()
+    for t in [s.owner.kind.clone(), s.owner.name.clone(), s.owner.container.clone(), s.reference.clone(), s.digest.clone(), s.scanner.clone(), v.id.clone(), v.package.clone(), v.installed_version.clone(), v.fixed_version.clone(), v.title.clone()] {
+        std.test.assert_eq(t, t.starts_with("abc[31mde f"), true)
+    }
+    assert v.title == "abc[31mde f" && v.link == ""
+    let json = std.json.encode(full.vulnerabilities)
+    for bad in ["\u{202E}", "\u{200B}", "\u{1b}", "\u{2066}", "\n", "\\u001b", "\\n"] { assert !json.contains(bad) }
+}
+
+test "only plain web links are kept" {
+    for ok in ["https://avd.aquasec.com/nvd/cve-2026-0001", "http://example.com/a?b=c#d"] { std.test.assert_eq(ok, safe_link(ok), ok.clone()) }
+    assert safe_link("  https://a.example/x ") == "https://a.example/x"
+    for bad in [
+        "", "javascript:alert(1)", "file:///etc/passwd", "ftp://a.example/x", "https://user:pw@a.example/x", "https://a.example@b.example/", "https:///nohost"
+        "//a.example/x", "/relative", "https://a.example/x y", "https://a.example/\u{202E}x", "data:text/html,hi"
+    ] { std.test.assert_eq(bad, safe_link(bad), "") }
+}
+
+test "list paths" {
+    assert list_url(TRIVY_API, TRIVY_PLURAL, .Some("shop")) == "/apis/aquasecurity.github.io/v1alpha1/namespaces/shop/vulnerabilityreports"
+    assert list_url(TRIVY_API, TRIVY_PLURAL, .None) == "/apis/aquasecurity.github.io/v1alpha1/vulnerabilityreports"
+    assert list_url(TRIVY_API, CONFIG_AUDIT_PLURAL, .Some("shop")) == "/apis/aquasecurity.github.io/v1alpha1/namespaces/shop/configauditreports"
+}

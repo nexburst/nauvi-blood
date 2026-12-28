@@ -1,0 +1,222 @@
+namespace images
+
+fn target_of(image: str, digest: str, platform: str) -> str {
+    match move (try scan_target(image, digest, platform)) { .Ok(t) => t.reference.clone(), .Err(e) => "! ${e.message()}" }
+}
+
+fn nginx_target() -> ScanTarget fails { kube.Error } { scan_target("nginx:1.27", digest_of("a"), "linux/amd64")? }
+
+test "a reference is rebuilt from its parts by digest" {
+    let t = nginx_target()?
+    assert t.reference == "docker.io/library/nginx@${digest_of("a")}" && t.registry == "docker.io" && t.platform == "linux/amd64"
+    // The digest that runs wins over one pinned in the reference.
+    std.test.assert_eq("pinned", target_of("ghcr.io/org/app:1@${digest_of("b")}", digest_of("c"), ""), "ghcr.io/org/app@${digest_of("c")}")
+    std.test.assert_eq("port", target_of("registry.example.com:5000/team/app", digest_of("a"), "linux/arm64/v8"), "registry.example.com:5000/team/app@${digest_of("a")}")
+}
+
+test "hostile references are refused" {
+    for bad in [
+        "--help"
+        "-o/etc/passwd"
+        "--output=/tmp/x"
+        "--server=http://evil"
+        "nginx;rm -rf ~"
+        "nginx$$(id)"
+        "nginx`id`"
+        "nginx|sh"
+        "nginx&&id"
+        "nginx>x"
+        "nginx\nid"
+        "nginx:1.27\n--help"
+        "nginx\r"
+        "nginx\0"
+        "nginx 1"
+        "ngi nx"
+        "\u{202e}nginx"
+        "a/../b"
+        "evil.com/a%2f"
+        "Mongo"
+        ""
+        "localhost:5000/app"
+        "127.0.0.1:5000/app"
+        "169.254.169.254/app"
+        "metadata.google.internal/app"
+        "[::1]:5000/app"
+    ] { std.test.assert_eq(bad, target_of(bad, digest_of("a"), "").starts_with("! "), true) }
+    assert target_of("${"a".repeat(600)}:1", digest_of("a"), "").starts_with("! ")
+}
+
+test "only a real digest and platform" {
+    assert target_of("nginx", "", "").contains("by digest only")
+    for bad in ["sha256:abc", "sha512:aa", "--help", "sha256:${"A".repeat(64)}", "sha256:${"a".repeat(64)};id"] { std.test.assert_eq(bad, target_of("nginx", bad, "").starts_with("! "), true) }
+    for bad in ["linux", "linux/amd64/v8/x", "linux/AMD64", "--x/y", "linux/amd 64", "linux/$$(id)"] { std.test.assert_eq(bad, target_of("nginx", digest_of("a"), bad).starts_with("! "), true) }
+}
+
+test "the reference is the last item after a double dash" {
+    let t = nginx_target()?
+    let o = ScanOptions { db_repository: "mirror.gcr.io/aquasec/trivy-db:2", skip_db_update: true }
+    std.test.assert_eq("trivy", base.join(scan_args(.Trivy, "0.58.1", t, o), " "), "image --format=json --quiet --scanners=vuln --image-src=remote --skip-version-check --platform=linux/amd64 --db-repository=mirror.gcr.io/aquasec/trivy-db:2 --skip-db-update --skip-java-db-update -- ${t.reference}")
+    // Old Trivy has no --skip-version-check; a server takes the DB options' place.
+    let args = base.join(scan_args(.Trivy, "0.50.0", t, ScanOptions { server_url: "https://trivy.internal:4954", ..o }), " ")
+    assert !args.contains("--skip-version-check") && args.contains(" --server=https://trivy.internal:4954 ") && !args.contains("--db-repository") && args.ends_with(" -- ${t.reference}")
+    std.test.assert_eq("grype", base.join(scan_args(.Grype, "0.84.0", t, ScanOptions {}), " "), "--output=json --quiet --platform=linux/amd64 -- registry:${t.reference}")
+}
+
+fn env_text(k: ScannerKind, o: ScanOptions) -> str { base.join(env_with([], scanner_env(k, o)), " ") }
+
+test "trivy runs without telemetry or a version check" {
+    for skip in [false, true] {
+        let env = env_text(.Trivy, ScanOptions { skip_db_update: skip })
+        assert env.contains("TRIVY_DISABLE_TELEMETRY=true") && env.contains("TRIVY_SKIP_VERSION_CHECK=true")
+    }
+    let grype = env_text(.Grype, ScanOptions {})
+    assert grype.contains("GRYPE_CHECK_FOR_APP_UPDATE=false") && !grype.contains("TRIVY_")
+    // Over what the user has set.
+    assert base.join(env_with(["TRIVY_X=1", "A=2"], [("TRIVY_X", "3")]), " ") == "A=2 TRIVY_X=3"
+}
+
+fn option_error(k: ScannerKind, o: ScanOptions) -> str { error_of(try check_options(k, o)) }
+
+test "scan options are checked" {
+    let ok = ScanOptions { db_repository: "ghcr.io/aquasecurity/trivy-db:2", server_url: "http://10.0.0.5:4954" }
+    assert option_error(.Trivy, ok) == "" && option_error(.Grype, ok) != ""
+    for db in ["--x", "a b", "localhost/db", "169.254.169.254/db", "x;y"] { std.test.assert_eq(db, option_error(.Trivy, ScanOptions { db_repository: db.clone() }) != "", true) }
+    for url in ["ftp://x", "file:///etc", "--server", "http://user:pw@x", "http://x y", "x"] { std.test.assert_eq(url, option_error(.Trivy, ScanOptions { server_url: url.clone() }) != "", true) }
+}
+
+test "malicious trivy releases are refused" {
+    for v in ["0.69.4", "v0.69.5", "0.69.6", "0.69.4-rc1"] { std.test.assert_eq(v, (refused_version(.Trivy, v) ?? "").contains("CVE-2026-33634"), true) }
+    for v in ["0.69.3", "0.69.7", "0.58.1", "v0.70.0"] { std.test.assert_eq(v, refused_version(.Trivy, v) ?? "", "") }
+    // Grype has no such release; an unreadable version is refused.
+    assert refused_version(.Grype, "0.69.5").is_none() && refused_version(.Trivy, "dev").is_some() && refused_version(.Trivy, "").is_some()
+    assert parse_release("v1.2") == .Some(ScannerRelease { major: 1, minor: 2, patch: 0 })
+}
+
+fn go_info(module: str, version: str, x: Vec<(str, str)>) -> BuildInfo { BuildInfo { main_module: module.clone(), main_version: version.clone(), ldflags_x: x.clone() } }
+
+/// [[refused_build]] of a file outside any package manager's folder.
+fn refused_plain(k: ScannerKind, info: Option<BuildInfo>) -> str { refused_build(k, info, "/usr/local/bin/trivy") ?? "" }
+
+fn trivy_block(go: str, version: str, build: str) -> Option<BuildInfo> { go_find(go_block(go, "path\tgithub.com/aquasecurity/trivy/cmd/trivy\nmod\tgithub.com/aquasecurity/trivy\t$version\t\n$build")) }
+
+test "malicious trivy builds are refused from the file" {
+    for v in ["v0.69.4", "v0.69.5", "v0.69.6", "v0.69.4-0.20260301000000-abcdef012345"] {
+        std.test.assert_eq(v, refused_plain(.Trivy, .Some(go_info(TRIVY_MODULE, v, []))).contains("is one of the malicious releases"), true)
+    }
+    // A devel build with the release's version set; a fine module version, but a malicious one set.
+    let x: Vec<(str, str)> = [(TRIVY_VERSION_VAR, "0.69.6")]
+    for v in ["(devel)", "v0.58.1"] { std.test.assert_eq(v, refused_plain(.Trivy, .Some(go_info(TRIVY_MODULE, v, x))).contains("Trivy 0.69.6 is one"), true) }
+    // Fine. The last: Trivy 0.26 and before (`-X main.version=`, no module).
+    assert refused_plain(.Trivy, .Some(go_info(TRIVY_MODULE, "v0.69.3", []))) == ""
+    assert refused_plain(.Trivy, .Some(go_info(TRIVY_MODULE, "(devel)", [(TRIVY_VERSION_VAR, "0.58.1")]))) == ""
+    assert refused_plain(.Trivy, .Some(go_info("", "", [("main.version", "0.26.0")]))) == ""
+    // Another program is not Trivy, whatever its version.
+    assert refused_plain(.Trivy, .Some(go_info("example.com/other", "v0.69.5", []))).starts_with("This file is not Trivy: its Go build info names the module example.com/other")
+    assert refused_plain(.Trivy, .Some(go_info(GRYPE_MODULE, "v0.84.0", []))) != ""
+}
+
+test "a malicious trivy found as grype is refused as one" {
+    for bad in [go_info(TRIVY_MODULE, "v0.69.5", []), go_info(TRIVY_MODULE, "(devel)", [(TRIVY_VERSION_VAR, "0.69.4")]), go_info("", "", [(TRIVY_VERSION_VAR, "0.69.6")])] {
+        assert refused_plain(.Grype, .Some(bad.clone())).contains("is one of the malicious releases")
+    }
+    for other in [go_info(TRIVY_MODULE, "v0.58.1", []), go_info("example.com/evil", "v1.0.0", [("main.version", "0.69.5")])] {
+        let why = refused_plain(.Grype, .Some(other.clone()))
+        assert why.starts_with("This file is not Grype") && why.contains("Grype's is github.com/anchore/grype") && why.ends_with("Set NAUVI_GRYPE to the Grype you installed.")
+    }
+    // Its releases, a `(devel)` one, and one without a module or build info are left to what it prints.
+    for fine in [go_info(GRYPE_MODULE, "v0.84.0", []), go_info(GRYPE_MODULE, "(devel)", []), go_info("", "", [("main.version", "0.69.5")])] { assert refused_plain(.Grype, .Some(fine.clone())) == "" }
+    assert refused_plain(.Grype, .None) == ""
+    assert refused_plain(.Grype, go_find(go_block("go1.24.1", "path\tgithub.com/anchore/grype/cmd/grype\nmod\tgithub.com/anchore/grype\tv0.84.0\th1:x=\n"))) == ""
+}
+
+test "a build is read with its hash" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("nauvi-buildinfo")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let file = t.join("trivy")?
+    let data = zeros(1024 * 1024 + 48)
+    data.append_copy(go_block("go1.24.1", TRIVY_MODINFO))
+    data.append_copy(zeros(4096))
+    std.sys.Fs.write(file, data)?
+    let got = inspect_scanner(file)?
+    assert got.fingerprint == fingerprint(file)? && refused_plain(.Trivy, got.build.clone()) != ""
+    // They change with the file.
+    std.sys.Fs.write(file, b"one".to_vec())?
+    let a = fingerprint(file)?
+    std.sys.Fs.write(file, b"two".to_vec())?
+    assert a.size == 3 && a.sha256.len() == 64 && a.sha256 != fingerprint(file)?.sha256
+} }
+
+test "a trivy whose file names no version is refused" {
+    // A `(devel)` build under -trimpath: Go records no -ldflags then.
+    let devel = trivy_block("go1.23.4", "(devel)", "dep\tgithub.com/spf13/cobra\tv1.8.0\th1:def=\nbuild\t-trimpath=true\n")
+    let why = refused_plain(.Trivy, devel)
+    assert why.starts_with("This Trivy's Go build info names no version") && why.contains("CVE-2026-33634") && why.contains("-X $TRIVY_VERSION_VAR=<version>")
+    // A -X that is not a version.
+    assert refused_plain(.Trivy, trivy_block("go1.23.4", "(devel)", "build\t-ldflags=\"-X $TRIVY_VERSION_VAR=dev\"\n")).contains("names no version")
+    // A packed (UPX) binary, or a script: no build info nauvi can read.
+    let packed = b"\x7fELF\x02\x01\x01UPX!".to_vec()
+    while packed.len() < 64 * 1024 { packed.push(0x5a) }
+    assert go_find(packed).is_none()
+    let none = refused_plain(.Trivy, .None)
+    assert none.starts_with("nauvi finds no Go build info in this file") && none.contains("Install a release build of Trivy") && none.ends_with("or set NAUVI_TRIVY to one.")
+    // A release build runs.
+    assert refused_plain(.Trivy, trivy_block("go1.27.3", "v0.76.2", "build\t-ldflags=\"-s -w -extldflags '-static' -X $TRIVY_VERSION_VAR=0.76.2\"\n")) == ""
+    assert refused_plain(.Grype, devel).starts_with("This file is not Grype")
+}
+
+test "a versionless trivy in a package folder takes the folder's version" {
+    let brew = trivy_block("go1.25.3", "(devel)", "build\t-trimpath=true\n")
+    let cellar = "/opt/homebrew/Cellar/trivy/0.58.1/bin/trivy"
+    let nix = "/nix/store/$NIX_HASH-trivy-0.58.1/bin/trivy"
+    assert refused_build(.Trivy, brew, cellar).is_none() && file_version_note(.Trivy, brew, cellar) == .Some("Version 0.58.1 from its Homebrew folder.")
+    assert refused_build(.Trivy, brew, nix).is_none() && file_version_note(.Trivy, brew, nix) == .Some("Version 0.58.1 from its Nix store path.")
+    for p in ["/opt/homebrew/Cellar/trivy/0.69.5_1/bin/trivy", "/usr/local/Cellar/trivy/0.69.4/bin/trivy", "/nix/store/$NIX_HASH-trivy-0.69.6/bin/trivy"] {
+        let why = refused_build(.Trivy, brew, p) ?? ""
+        assert why.contains("is one of the malicious releases") && why.contains("nauvi read its version from its")
+    }
+    // Lookalikes: refused as naming no version.
+    for p in ["/opt/homebrew/Cellar/trivy-evil/0.58.1/bin/trivy", "/opt/homebrew/Cellar/trivy/0.58.1/libexec/bin/trivy", "/nix/store/0c3dk1fz9jq2gv8a6yx5zqr7mfbwl4h-trivy-0.58.1/bin/trivy", "/home/me/go/bin/trivy"] {
+        assert (refused_build(.Trivy, brew, p) ?? "").contains("names no version") && file_version_note(.Trivy, brew, p).is_none()
+    }
+    // The build info's version wins over the folder's.
+    let release = go_find(go_block("go1.24.1", TRIVY_MODINFO))
+    assert (refused_build(.Trivy, release, cellar) ?? "").contains("Trivy 0.69.5 is one") && file_version_note(.Trivy, release, cellar).is_none()
+    // No build info (a script, a packed file) in a Cellar: still refused. Grype: never a note.
+    assert (refused_build(.Trivy, .None, cellar) ?? "").starts_with("nauvi finds no Go build info") && file_version_note(.Grype, brew, cellar).is_none()
+    // Another program in a Trivy folder is refused by its module; so is one that names no module.
+    let grype = go_find(go_block("go1.25.3", "path\tgithub.com/anchore/grype/cmd/grype\nmod\tgithub.com/anchore/grype\t(devel)\t\nbuild\t-trimpath=true\n"))
+    assert (refused_build(.Trivy, grype, cellar) ?? "").starts_with("This file is not Trivy")
+    assert (refused_build(.Trivy, .Some(BuildInfo { go_version: "go1.25.3" }), cellar) ?? "").contains("names no version")
+    for p in ["/opt/homebrew/Cellar/grype/0.84.0/bin/grype", "/nix/store/$NIX_HASH-grype-0.84.0/bin/grype"] {
+        assert refused_build(.Grype, grype, p).is_none() && (refused_build(.Grype, brew, p) ?? "").starts_with("This file is not Grype")
+    }
+}
+
+test "a registry that resolves to this machine is not scanned" {
+    provide { std.sys.Dns.Memory } {
+        let t = scan_target("127.0.0.1.nip.io:8080/x", digest_of("a"), "")?
+        std.sys.DnsTable.set("127.0.0.1.nip.io", ["127.0.0.1"])
+        assert error_of(try check_target_resolves(t)).contains("resolves to this machine")
+        std.sys.DnsTable.set("127.0.0.1.nip.io", ["fd00:ec2::254"])
+        assert error_of(try check_target_resolves(t)).contains("a cloud metadata endpoint")
+        std.sys.DnsTable.set("127.0.0.1.nip.io", ["140.82.112.3"])
+        check_target_resolves(t)?
+        // Docker Hub is not looked up (the table does not have it).
+        check_target_resolves(nginx_target()?)?
+    }
+    assert target_of("127.1:2375/x", digest_of("a"), "").contains("loopback") && target_of("[fd00:ec2::254]:80/x", digest_of("a"), "").starts_with("! ")
+}
+
+fn failed_with(stderr: str) -> RunError { RunError.Failed { status: "exit status: 1", stderr: stderr.clone() } }
+
+test "failures in plain words" {
+    let t = scan_target("ghcr.io/org/app", digest_of("a"), "")?
+    let net = failure_text(.Trivy, failed_with("2026-11-26T10:00:00Z\tFATAL\tFatal error\timage scan error: unable to inspect: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io: no such host\n"), t)
+    assert net.starts_with("This computer cannot reach the registry ghcr.io.") && net.contains("no such host") && !net.contains("FATAL")
+    let auth = failure_text(.Grype, failed_with("GET https://ghcr.io/...: UNAUTHORIZED: authentication required"), t)
+    assert auth.contains("did not let Grype pull") && auth.contains("docker login ghcr.io")
+    assert failure_text(.Trivy, failed_with("ERROR MANIFEST_UNKNOWN: manifest unknown"), t).contains("has no image")
+    assert failure_text(.Trivy, failed_with("FATAL --skip-db-update cannot be specified on the first run"), t).contains("no vulnerability database yet")
+    std.test.assert_eq("other", failure_text(.Trivy, failed_with("FATAL something odd"), t), "Trivy could not scan ${t.reference}: something odd")
+    assert failure_text(.Trivy, .TimedOut { secs: 5 }, t).contains("did not finish within 5 s")
+}

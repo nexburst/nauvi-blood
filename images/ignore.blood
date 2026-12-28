@@ -1,0 +1,213 @@
+/// Ignoring vulnerabilities: nauvi's own ignores (a vulnerability, a scope, a reason and an
+/// optional expiry) and a `.trivyignore` file.
+///
+/// An ignored vulnerability is not counted, but never hidden silently. An expired ignore no longer
+/// applies, so its vulnerability counts again.
+namespace images
+
+/// Most ignores kept (nauvi's own, and read from a file).
+pub const MAX_RULES: u64 = 2000
+/// A reason is cut to this many characters.
+pub const MAX_REASON: u64 = 300
+/// A `.trivyignore` larger than this is not read.
+pub const MAX_IGNORE_FILE: u64 = 1024 * 1024
+
+/// What an ignore covers.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum IgnoreScope {
+    /// Every image of one repository (`nginx`, any tag or digest).
+    Image
+    /// One workload (its kind, namespace and name) of one cluster.
+    Workload
+    /// Every image in one namespace of one cluster.
+    Namespace
+    /// Everywhere: the lines of a `.trivyignore`.
+    Everywhere
+}
+
+/// One ignore.
+@derive(Eq, std.Json)
+pub struct IgnoreRule {
+    /// `CVE-2024-1234`, `GHSA-xxxx-xxxx-xxxx`.
+    id: str = ""
+    scope: IgnoreScope = .Image
+    /// The cluster (its context id) of a workload or namespace ignore.
+    context: str = ""
+    /// The image of an image ignore, as listed: every tag of its repository is covered.
+    image: str = ""
+    @std.Json(rename: "namespace")
+    ns: str = ""
+    /// The workload of a workload ignore: `Deployment`, `web`.
+    kind: str = ""
+    name: str = ""
+    /// Why it is ignored. Required.
+    reason: str = ""
+    /// When it stops applying (unix seconds), 0 for never.
+    expires: i64 = 0
+    /// When it was added (unix seconds), 0 when not known.
+    added: i64 = 0
+    /// Read from the ignore file (not one of nauvi's own).
+    from_file: bool = false
+}
+
+/// A vulnerability id as scanners write them: letters, digits and `-_.:`, 3 to 64 characters,
+/// starting with a letter or digit.
+pub fn valid_id(id: str) -> bool {
+    if id.len() < 3 || id.len() > 64 || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != ':' { return false }
+    }
+    true
+}
+
+/// The repository an image ignore matches: `docker.io/library/nginx` for `nginx:1.27`; the
+/// reference without its tag and digest when it does not parse.
+pub fn repository_of(image: str) -> str {
+    let r = without_digest(image)
+    match move (try tags.ImageRef.parse(r)) {
+        .Ok(i) => "${i.registry}/${i.repository}"
+        .Err(_) => {
+            if cut_last(r, ":") is .Some(p) { if !p.1.contains("/") { return p.0.clone() } }
+            r
+        }
+    }
+}
+
+fn rule_text(s: str, max: u64) -> str { take_chars(base.single_line(s).trim(), max) }
+
+/// The rule cleaned, or why it cannot be kept.
+pub fn IgnoreRule.checked(given: IgnoreRule) -> IgnoreRule fails { kube.Error } {
+    let r = given.clone()
+    r.id = r.id.trim()
+    if !valid_id(r.id) { fail kube.said("${quoted(r.id)} is not a vulnerability id.") }
+    r.reason = rule_text(r.reason, MAX_REASON)
+    if r.reason.is_empty() { fail kube.said("The ignore of ${r.id} needs a reason.") }
+    r.context = rule_text(r.context, 253)
+    r.image = rule_text(r.image, 253)
+    r.ns = rule_text(r.ns, 253)
+    r.kind = rule_text(r.kind, 253)
+    r.name = rule_text(r.name, 253)
+    r.expires = std.num.max(r.expires, 0)
+    let missing = match r.scope {
+        .Image => if r.image.is_empty() { "an image" } else { "" }
+        .Everywhere => ""
+        // Of one cluster: without one it would match every cluster.
+        .Namespace => if r.context.is_empty() { "a cluster" } else if r.ns.is_empty() { "a namespace" } else { "" }
+        .Workload => if r.context.is_empty() { "a cluster" } else if r.ns.is_empty() || r.kind.is_empty() || r.name.is_empty() { "a workload" } else { "" }
+    }
+    if !missing.is_empty() { fail kube.said("The ignore of ${r.id} needs $missing.") }
+    r
+}
+
+/// Whether it still applies at `now` (unix seconds).
+pub fn IgnoreRule.active(r: IgnoreRule, now: i64) -> bool { r.expires == 0 || now < r.expires }
+
+/// Whether it covers `row` of cluster `context`: an image ignore its repository; a workload or
+/// namespace ignore only when every workload that uses the image is covered.
+pub fn IgnoreRule.covers(r: IgnoreRule, row: ImageVulns, context: str) -> bool {
+    match r.scope {
+        .Everywhere => return true
+        .Image => return repository_of(r.image) == repository_of(row.image)
+        _ => ()
+    }
+    if (!r.context.is_empty() && r.context != context) || row.workloads.is_empty() { return false }
+    for w in row.workloads {
+        if w.ns != r.ns || (r.scope == .Workload && (w.kind != r.kind || w.name != r.name)) { return false }
+    }
+    true
+}
+
+/// Whether both ignore the same thing (an id in one scope), whatever their reasons.
+pub fn IgnoreRule.same_target(a: IgnoreRule, b: IgnoreRule) -> bool {
+    a.id.eq_ignore_ascii_case(b.id) && a.scope == b.scope && a.context == b.context
+        && (a.scope != .Image || repository_of(a.image) == repository_of(b.image))
+        && a.ns == b.ns && a.kind == b.kind && a.name == b.name
+}
+
+/// `rules` cleaned: invalid ones dropped, a later rule for the same target replacing an earlier
+/// one, at most [[MAX_RULES]].
+pub fn normalized_rules(rules: Vec<IgnoreRule>) -> Vec<IgnoreRule> {
+    let out: Vec<IgnoreRule> = []
+    for given in rules {
+        let r = match move (try given.checked()) { .Ok(r) => r, .Err(_) => continue }
+        for i in 0..out.len() {
+            if out[i].same_target(r) {
+                let _ = try out.remove(i)
+                break
+            }
+        }
+        out.push(r)
+    }
+    out.truncate(MAX_RULES)
+    out
+}
+
+/// `2024-03-01` as the start of that day, UTC (unix seconds).
+fn day_start(date: str) -> Option<i64> {
+    let day = if date.len() == 8 && !date.contains("-") { "${date[0..4]}-${date[4..6]}-${date[6..]}" } else { date }
+    if day.len() != 10 { return .None }
+    let ts = try { std.time.parse_rfc3339("${day}T00:00:00Z")? } catch { _ => return .None }
+    .Some(ts.ns / 1_000_000_000)
+}
+
+/// What a `.trivyignore` gave.
+@derive(Eq)
+pub struct IgnoreFile {
+    rules: Vec<IgnoreRule> = []
+    /// The numbers of the lines not understood (at most 20): only their numbers, so a file chosen
+    /// by mistake is not shown.
+    skipped: Vec<u32> = []
+}
+
+/// A `.trivyignore`: one id per line, optionally followed by `exp:YYYY-MM-DD` (it applies until
+/// that day) and a `# comment`. The reason is the comment on the line, else the comment lines just
+/// above it, else `Listed in <name>`. Blank lines end a comment block.
+pub fn parse_trivyignore(text: str, name: str) -> IgnoreFile {
+    let out = IgnoreFile {}
+    let comment: Vec<str> = []
+    let n: u32 = 0
+    for raw in std.text.split(text, "\n") {
+        n = n + 1
+        let line = raw.trim()
+        if line.is_empty() {
+            comment = []
+            continue
+        }
+        if (try line.strip_prefix("#")) is .Ok(c) {
+            let t = c.trim()
+            if !t.is_empty() { comment.push(t) }
+            continue
+        }
+        let entry = line.clone()
+        let reason = ""
+        if cut_first(line, "#") is .Some(p) {
+            entry = p.0.trim()
+            reason = p.1.trim()
+        }
+        let words = words_of(entry)
+        let expires: i64 = 0
+        let ok = !words.is_empty() && valid_id(words[0])
+        for i in 1..words.len() {
+            let day: Option<i64> = if (try words[i].strip_prefix("exp:")) is .Ok(d) { day_start(d) } else { .None }
+            match day { .Some(t) => expires = t, .None => ok = false }
+        }
+        if !ok {
+            if out.skipped.len() < 20 { out.skipped.push(n) }
+            continue
+        }
+        if reason.is_empty() { reason = if comment.is_empty() { "Listed in $name" } else { base.join(comment, " ") } }
+        let rule = IgnoreRule { id: words[0].clone(), scope: .Everywhere, reason, expires, from_file: true }
+        if (try rule.checked()) is .Ok(r) { out.rules.push(r.clone()) }
+        if out.rules.len() >= MAX_RULES { break }
+    }
+    out
+}
+
+/// The words of a line, whatever white space is between them.
+fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split(base.multi_line(s), " ") { if !w.trim().is_empty() { out.push(w.trim()) } }
+    out
+}

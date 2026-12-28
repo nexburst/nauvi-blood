@@ -1,0 +1,52 @@
+namespace images
+
+fn config_rows() -> Vec<WorkloadConfig> {
+    let (j, items) = listed_items(CONFIG_REPORTS_JSON)
+    let out: Vec<WorkloadConfig> = []
+    for x in items { out.push(config_row(j, x)) }
+    out
+}
+
+test "a config page is reduced to counts" {
+    let r = config_rows()
+    assert r.len() == 3
+    let web = r[0].clone()
+    assert web.target == ConfigTarget { kind: "ReplicaSet", ns: "shop", name: "web-5f6b7c" }
+    assert web.failed.high == 1 && web.failed.medium == 2 && web.failed.low == 3 && web.scanner == "Trivy 0.69.3"
+    assert web.scanned_at == base.created_secs("2026-11-20T10:00:00Z") && web.report_name == "replicaset-web-5f6b7c"
+    // No updateTimestamp: the creation time.
+    assert r[2].scanned_at == base.created_secs("2026-11-18T08:00:00Z")
+}
+
+test "replicasets are named after their deployment and the newest wins" {
+    let owners = no_owners()
+    for rs in ["web-5f6b7c", "web-old"] { let _ = owners.insert(owner_key("shop", "ReplicaSet", rs), Owner { kind: "Deployment", name: "web" }) }
+    let merged = merge_configs(config_rows(), owners)
+    assert merged.len() == 2
+    // The newer report's counts, not the old ReplicaSet's.
+    let web = merged[0].clone()
+    assert web.target.kind == "Deployment" && web.target.name == "web" && web.reports == 2 && web.report_name == "replicaset-web-5f6b7c" && web.failed.high == 1
+    // Without an owner the report's own name stays.
+    assert merge_configs(config_rows(), no_owners()).len() == 3
+}
+
+test "a full config report keeps the failed checks worst first" {
+    let j = js(CONFIG_REPORT_JSON)
+    let d = config_detail_from(j, j.root())
+    assert d.passed == 1 && d.failed.len() == 3
+    let first = d.failed[0].clone()
+    assert first.id == "KSV014" && first.severity == .High && first.title == "Root file system is not read-only"
+    assert first.remediation == "Change 'containers[].securityContext.readOnlyRootFilesystem' to 'true'."
+    assert first.container == "nginx" && first.messages.len() == 1
+    assert d.failed[1].severity == .Medium && d.failed[2].severity == .Low && d.failed[2].container == ""
+}
+
+test "config report text is clean" {
+    let j = dirty_json("{\"metadata\":{\"name\":@,\"namespace\":\"shop\",\"labels\":{\"trivy-operator.resource.kind\":@,\"trivy-operator.resource.name\":@}},\"report\":{\"scanner\":{\"name\":@,\"version\":@},\"checks\":[{\"checkID\":@,\"title\":@,\"severity\":\"HIGH\",\"category\":@,\"description\":@,\"remediation\":@,\"messages\":[@],\"success\":false,\"scope\":{\"type\":\"Container\",\"value\":@}}]}}")
+    let d = config_detail_from(j, j.root())
+    let c = d.failed[0].clone()
+    let w = d.workload.clone()
+    for t in [w.target.kind.clone(), w.target.name.clone(), w.report_name.clone(), w.scanner.clone(), c.id.clone(), c.title.clone(), c.category.clone(), c.description.clone(), c.remediation.clone(), c.messages[0].clone(), c.container.clone()] {
+        std.test.assert_eq(t, !t.is_empty() && clean(t) == t, true)
+    }
+}

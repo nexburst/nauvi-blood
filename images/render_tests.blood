@@ -1,0 +1,44 @@
+namespace images
+
+/// 2026-11-26T10:00:00Z.
+priv const TEST_NOW: i64 = 1_795_687_200
+
+test "each empty state says why" {
+    assert render_list(VulnsSummary { ns: "shop", state: .NoOperator }, TEST_NOW).starts_with("No Trivy Operator in this cluster")
+    let empty = render_list(VulnsSummary { ns: "shop", state: .NoReports, unscanned: 3 }, TEST_NOW)
+    assert empty.starts_with("No VulnerabilityReports in namespace shop yet") && empty.contains("3 running images not scanned.")
+    assert render_list(VulnsSummary { ns: "shop", state: .Forbidden }, TEST_NOW) == "Not allowed to list VulnerabilityReports (aquasecurity.github.io) in namespace shop.\n"
+}
+
+test "the list has one row per image and the age of the data" {
+    let text = render_list(VulnsSummary { ns: "shop", images: fixture_rows(), unscanned: 1 }, TEST_NOW)
+    let lines = std.text.lines(text)
+    assert lines[0].starts_with("IMAGE")
+    assert lines[1].starts_with("nginx:1.27") && lines[1].contains("6d ago") && lines[1].ends_with("deploy/web, pod/static")
+    assert lines[2].starts_with("redis:7") && lines[2].ends_with("sts/cache") && lines[3].contains("not scanned")
+    assert lines[4] == "(3 images in namespace shop, 1 running not scanned; from the Trivy Operator's reports (Trivy 0.58.1), the oldest 8d ago)"
+    let cols = std.text.split_whitespace(lines[1])
+    assert base.join(cols[1..8], " ") == "1 2 1 1 1 3 6d"
+}
+
+test "workloads are cut after three" {
+    let list = used_row("x", [("x", "Deployment", "a"), ("x", "Deployment", "a"), ("x", "Deployment", "b"), ("y", "Deployment", "c"), ("y", "Deployment", "d")]).workloads.clone()
+    assert workloads_cell(list, false) == "deploy/a, deploy/b, deploy/c +1 more"
+    assert workloads_cell([list[0].clone()], true) == "deploy/a (x)" && workloads_cell([], false) == "-"
+}
+
+fn line_of(text: str, start: str) -> str {
+    for l in std.text.lines(text) { if l.starts_with(start) { return l.clone() } }
+    ""
+}
+
+test "the detail groups fixes and strips control characters" {
+    let vulnerabilities = filter_vulnerabilities(fixture_report().vulnerabilities, VulnsArgs {})
+    let text = render_detail(ImageDetail { image: fixture_rows()[0].clone(), fix_groups: fix_groups(vulnerabilities), vulnerabilities }, TEST_NOW)
+    assert text.contains("Found:    1 critical, 2 high, 1 medium, 1 low, 1 unknown; 3 with a fix")
+    assert text.contains("Used by:  deploy/web (shop) [nginx], pod/static (shop) [nginx]")
+    let openssl = line_of(text, "openssl")
+    assert openssl.contains("3.0.14-1, 3.0.15-1") && openssl.contains("CVE-2026-0001, CVE-2026-0002")
+    assert line_of(text, "curl").contains("7.88.1-10+deb12u8 (1 of 2)")
+    assert text.contains("no fix yet") && !text.contains("\u{1b}")
+}

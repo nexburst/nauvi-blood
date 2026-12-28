@@ -1,0 +1,55 @@
+namespace images
+
+fn find_vuln(vulns: Vec<Vulnerability>, id: str) -> Vulnerability {
+    for v in vulns { if v.id == id { return v.clone() } }
+    Vulnerability {}
+}
+
+test "a trivy report becomes vulnerabilities" {
+    let v = parse_trivy_scan(std.bytes.of_str(TRIVY_SCAN_JSON).view_of())?
+    assert v.len() == 3
+    let ssl = find_vuln(v, "CVE-2026-1001")
+    assert ssl.package == "openssl" && ssl.installed_version == "3.0.11-1" && ssl.fixed_version == "3.0.15-1"
+    assert ssl.severity == .Critical && ssl.score == 9.8 && ssl.link == "https://avd.aquasec.com/nvd/cve-2026-1001"
+    // A hostile title is one clean line; a javascript: link is dropped; V2 when there is no V3.
+    let evil = find_vuln(v, "CVE-2026-1003")
+    assert !evil.title.is_empty() && !evil.title.contains("\n") && !evil.title.contains("\u{202e}") && evil.link == "" && evil.score == 5.0
+}
+
+test "empty and null results" {
+    for t in ["{\"SchemaVersion\":2,\"Results\":null}", "{\"Results\":[{\"Target\":\"x\",\"Vulnerabilities\":null}]}", "{}"] {
+        assert parse_trivy_scan(std.bytes.of_str(t).view_of())?.is_empty()
+    }
+    assert error_of(try parse_trivy_scan(b"not json")) == "expected ident at line 1 column 2"
+    // Not a report: never "no vulnerabilities".
+    for t in ["[]", "3", "{\"Results\":{}}", "{\"Results\":[{\"Vulnerabilities\":\"none\"}]}"] { std.test.assert_eq(t, error_of(try parse_trivy_scan(std.bytes.of_str(t).view_of())) != "", true) }
+}
+
+test "the version and database of trivy" {
+    let v = parse_trivy_version(b"{\"Version\":\"0.58.1\",\"VulnerabilityDB\":{\"Version\":2,\"UpdatedAt\":\"2026-11-25T06:13:33Z\"}}")?
+    assert v.version == "0.58.1" && v.db == "2026-11-25T06:13:33Z"
+    assert parse_trivy_version(b"{\"Version\":\"0.58.1\"}")?.db == ""
+}
+
+test "a grype report becomes vulnerabilities" {
+    let v = parse_grype_scan(std.bytes.of_str(GRYPE_SCAN_JSON).view_of())?
+    assert v.len() == 3
+    let ssl = v[0].clone()
+    assert ssl.id == "CVE-2026-1001" && ssl.package == "openssl" && ssl.fixed_version == "3.0.15-1" && ssl.severity == .Critical
+    assert ssl.score == 9.8 && ssl.link == "https://nvd.nist.gov/vuln/detail/CVE-2026-1001"
+    // "not-fixed" and "wont-fix" have no fixed version.
+    let curl = find_vuln(v, "CVE-2026-1002")
+    assert curl.fixed_version == "" && curl.title == "from the related one" && curl.score == 7.5
+    let low = find_vuln(v, "CVE-2026-1004")
+    assert low.severity == .Low && low.link == ""
+    // EPSS and risk where Grype gives them; KEV from a related CVE.
+    assert ssl.exploit == Exploit { kev: false, epss: 0.5, epss_percentile: 0.9, risk: 42.1 }
+    assert curl.exploit.kev && curl.exploit.epss == 0.0 && low.exploit == Exploit {}
+}
+
+test "the version and database of grype" {
+    assert parse_grype_version(b"{\"application\":\"grype\",\"version\":\"0.84.0\"}")?.version == "0.84.0"
+    assert parse_db_status(b"{\"schemaVersion\":\"v6.0.2\",\"built\":\"2026-11-25T04:07:12Z\"}") == "2026-11-25T04:07:12Z" && parse_db_status(b"garbage") == ""
+    assert parse_db_status_text(b"Location:  /home/u/.cache/grype/db/5\nBuilt:     2026-11-24 01:31:44 +0000 UTC\nSchema:    5\nStatus:    valid\n") == "2026-11-24 01:31:44 +0000 UTC"
+    assert parse_db_status_text(b"no db\n") == "" && parse_grype_scan(b"{\"matches\":null}")?.is_empty()
+}

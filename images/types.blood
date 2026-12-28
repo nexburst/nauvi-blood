@@ -1,0 +1,286 @@
+/// Image security: which running images have known vulnerabilities, from the scans the cluster
+/// already has (the Trivy Operator's or Kubescape's reports), read with the user's own access and
+/// only when asked. Nothing here reads `imagePullSecrets`.
+namespace images
+
+/// How bad a vulnerability is, as the scanner rates it, lowest first.
+@derive(Eq, Ord, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Severity { Unknown, Low, Medium, High, Critical }
+
+/// Every severity, worst first.
+pub const SEVERITIES: [Severity; 5] = [.Critical, .High, .Medium, .Low, .Unknown]
+
+/// The scanner's word (`CRITICAL`, `high`, ..); anything else is `Unknown`.
+pub fn Severity.parse(s: str) -> Severity {
+    let t = s.trim()
+    for v in SEVERITIES { if t.eq_ignore_ascii_case(v.label()) { return v } }
+    .Unknown
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s { .Critical => "critical", .High => "high", .Medium => "medium", .Low => "low", .Unknown => "unknown" }
+}
+
+/// Vulnerabilities by severity.
+@derive(Eq, Copy, std.Json)
+pub struct SeverityCounts {
+    critical: u32 = 0
+    high: u32 = 0
+    medium: u32 = 0
+    low: u32 = 0
+    unknown: u32 = 0
+}
+
+/// `a + b`, stopping at the largest number.
+fn add_u32(a: u32, b: u32) -> u32 { if a > 0xffff_ffff - b { 0xffff_ffff } else { a + b } }
+
+pub fn SeverityCounts.get(c: SeverityCounts, s: Severity) -> u32 {
+    match s { .Critical => c.critical, .High => c.high, .Medium => c.medium, .Low => c.low, .Unknown => c.unknown }
+}
+
+fn SeverityCounts.set(mut c: SeverityCounts, s: Severity, n: u32) {
+    match s { .Critical => c.critical = n, .High => c.high = n, .Medium => c.medium = n, .Low => c.low = n, .Unknown => c.unknown = n }
+}
+
+pub fn SeverityCounts.add(mut c: SeverityCounts, s: Severity) { c.set(s, add_u32(c.get(s), 1)) }
+
+pub fn SeverityCounts.total(c: SeverityCounts) -> u32 { c.at_least(.Unknown) }
+
+/// How many are `min` or worse.
+pub fn SeverityCounts.at_least(c: SeverityCounts, min: Severity) -> u32 {
+    let n: u32 = 0
+    for s in SEVERITIES { if s >= min { n = add_u32(n, c.get(s)) } }
+    n
+}
+
+/// The worst severity with a count, `None` when all are zero.
+pub fn SeverityCounts.worst(c: SeverityCounts) -> Option<Severity> {
+    for s in SEVERITIES { if c.get(s) > 0 { return .Some(s) } }
+    .None
+}
+
+/// The order of rows: more critical first, then more high, ..
+fn worse_first(a: SeverityCounts, b: SeverityCounts) -> std.Ordering {
+    for s in SEVERITIES { if a.get(s) != b.get(s) { return b.get(s).cmp(a.get(s)) } }
+    .Equal
+}
+
+/// A workload container that runs an image: the Deployment (not its ReplicaSet), StatefulSet,
+/// DaemonSet, Job, CronJob or bare Pod.
+@derive(Eq, Ord, std.Json)
+pub struct Workload {
+    kind: str = ""
+    @std.Json(rename: "namespace")
+    ns: str = ""
+    name: str = ""
+    container: str = ""
+    /// A Job's CronJob, from the Job's controller owner; empty for other workloads and when the
+    /// Jobs may not be listed.
+    cron_job: str = ""
+}
+
+/// Where vulnerability data comes from.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScanSource {
+    /// The Trivy Operator's VulnerabilityReports in the cluster.
+    TrivyOperator
+    /// Kubescape's VulnerabilityManifestSummaries, read when there are no Trivy Operator reports.
+    Kubescape
+    /// A Trivy or Grype the user installed, run on this computer.
+    LocalScanner
+}
+
+/// The API group of its reports, none for the local scanner.
+pub fn ScanSource.group(s: ScanSource) -> str {
+    match s { .TrivyOperator => TRIVY_GROUP, .Kubescape => KUBESCAPE_GROUP, .LocalScanner => "" }
+}
+
+/// The resource a listing reads (`vulnerabilityreports`).
+pub fn ScanSource.plural(s: ScanSource) -> str {
+    match s { .TrivyOperator => TRIVY_PLURAL, .Kubescape => KUBESCAPE_PLURAL, .LocalScanner => "" }
+}
+
+/// The kind, plural, as people read it in a sentence.
+pub fn ScanSource.reports(s: ScanSource) -> str {
+    match s { .TrivyOperator => "VulnerabilityReports", .Kubescape => "VulnerabilityManifestSummaries", .LocalScanner => "local scans" }
+}
+
+/// Who made the reports.
+pub fn ScanSource.maker(s: ScanSource) -> str {
+    match s { .TrivyOperator => "the Trivy Operator", .Kubescape => "Kubescape", .LocalScanner => "the local scanner" }
+}
+
+/// A kind the cluster serves, as discovery found it: enough of it to look for the reports.
+@derive(Eq)
+pub struct ServedKind { group: str, plural: str }
+
+fn kind_served(kinds: Vec<ServedKind>, group: str, plural: str) -> bool {
+    for k in kinds { if k.group == group && k.plural == plural { return true } }
+    false
+}
+
+/// Whether `kinds` (the app's discovery) has its reports.
+pub fn ScanSource.served_in(s: ScanSource, kinds: Vec<ServedKind>) -> bool {
+    s != .LocalScanner && kind_served(kinds, s.group(), s.plural())
+}
+
+/// The source to read from `kinds`: the Trivy Operator when it is there, else Kubescape.
+pub fn ScanSource.of_kinds(kinds: Vec<ServedKind>) -> Option<ScanSource> {
+    let first: ScanSource = .TrivyOperator
+    let second: ScanSource = .Kubescape
+    if first.served_in(kinds) { .Some(first) } else if second.served_in(kinds) { .Some(second) } else { .None }
+}
+
+/// One distinct image (by digest, else by reference) and what is known about its vulnerabilities.
+@derive(Eq, std.Json)
+pub struct ImageVulns {
+    source: ScanSource = .TrivyOperator
+    /// As a pod names it (`nginx:1.27`), or as the report does when no running pod matched.
+    image: str = ""
+    /// `sha256:..`, empty when neither the pods nor the report know it.
+    digest: str = ""
+    /// A pod in the scope runs it.
+    running: bool = false
+    /// A report covers this image.
+    scanned: bool = false
+    /// From the newest report's summary (all zero when not scanned).
+    counts: SeverityCounts = SeverityCounts {}
+    /// How many of `counts` have a fixed version.
+    fixable: SeverityCounts = SeverityCounts {}
+    /// Vulnerabilities an ignore covers, not in `counts`.
+    ignored: SeverityCounts = SeverityCounts {}
+    /// How many of `counts` are known to be exploited in the wild.
+    kev: u32 = 0
+    /// Whether `fixable` is known: false for Kubescape's summaries.
+    fixes_known: bool = true
+    /// The workload containers that use it, sorted, each once.
+    workloads: Vec<Workload> = []
+    /// The newest report (for Kubescape its manifest), empty when not scanned.
+    report_namespace: str = ""
+    report_name: str = ""
+    /// How many reports cover this image.
+    reports: u32 = 0
+    /// `Trivy 0.58.1`; empty when not scanned.
+    scanner: str = ""
+    /// When the newest report was made (unix seconds), 0 when not scanned.
+    scanned_at: i64 = 0
+}
+
+/// What a listing could show.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum VulnsState {
+    /// Reports were read (there may still be no image after the filters).
+    Ok
+    /// The cluster does not serve the reports.
+    NoOperator
+    /// The CRD is there but no report exists in the scope yet.
+    NoReports
+    /// The user may not list the reports in the scope.
+    Forbidden
+}
+
+/// The result of [[image_vulns]].
+@derive(Eq, std.Json)
+pub struct VulnsSummary {
+    source: ScanSource = .TrivyOperator
+    state: VulnsState = .Ok
+    /// The namespace asked for, empty for all namespaces.
+    @std.Json(rename: "namespace")
+    ns: str = ""
+    /// The namespaces that were read when the cluster-wide list is not allowed.
+    namespaces_read: Vec<str> = []
+    /// One row per image, worst first, after the filters.
+    images: Vec<ImageVulns> = []
+    /// Namespaces where listing the reports was not allowed.
+    forbidden_namespaces: Vec<str> = []
+    /// With `Forbidden` for chosen namespaces: all namespaces may be listed.
+    all_namespaces_allowed: bool = false
+    /// Running images no report covers (before the filters).
+    unscanned: u32 = 0
+    /// Plain notes: what could not be read, what was cut.
+    notes: Vec<str> = []
+}
+
+/// What is known about a vulnerability being exploited.
+@derive(Eq, Copy, std.Json)
+pub struct Exploit {
+    /// Known to be exploited in the wild: in CISA's catalogue, or as Grype says.
+    kev: bool = false
+    /// EPSS: the probability of exploitation in the next 30 days (0 to 1), 0 when not given.
+    epss: f64 = 0.0
+    /// Its percentile among all scored vulnerabilities (0 to 1), 0 when not given.
+    epss_percentile: f64 = 0.0
+    /// Grype's risk score, 0 when it gives none.
+    risk: f64 = 0.0
+}
+
+/// One vulnerability of a full report.
+@derive(Eq, std.Json)
+pub struct Vulnerability {
+    /// `CVE-2024-1234`, `GHSA-..`.
+    id: str = ""
+    /// The package or library.
+    package: str = ""
+    installed_version: str = ""
+    /// Empty when no fix is known.
+    fixed_version: str = ""
+    severity: Severity = .Unknown
+    /// The CVSS score the scanner reports, 0 when none.
+    score: f64 = 0.0
+    title: str = ""
+    /// The advisory's page, empty when none.
+    link: str = ""
+    exploit: Exploit = Exploit {}
+}
+
+/// A finding an ignore covers: shown apart, with its reason.
+@derive(Eq, std.Json)
+pub struct IgnoredVuln {
+    vulnerability: Vulnerability
+    reason: str
+    /// From the ignore file, not one of nauvi's own ignores.
+    from_file: bool
+    /// When the ignore ends (unix seconds), 0 for never.
+    expires: i64
+}
+
+/// The vulnerabilities one package upgrade would fix (or that have no fix yet): one package at one
+/// installed version.
+@derive(Eq, std.Json)
+pub struct FixGroup {
+    package: str
+    installed_version: str
+    /// The distinct fixed versions, sorted; empty when none has a fix.
+    fixed_in: Vec<str> = []
+    counts: SeverityCounts = SeverityCounts {}
+    /// How many of `counts` have a fixed version.
+    fixable: u32 = 0
+    /// The vulnerability ids, worst first.
+    ids: Vec<str> = []
+}
+
+/// One image with its full (newest) report.
+@derive(Eq, std.Json)
+pub struct ImageDetail {
+    image: ImageVulns
+    /// Worst first, after the filters.
+    vulnerabilities: Vec<Vulnerability> = []
+    /// Worst first, after the filters.
+    fix_groups: Vec<FixGroup> = []
+    /// What an ignore covers, not in `vulnerabilities`.
+    ignored: Vec<IgnoredVuln> = []
+}
+
+/// What to list: the arguments of `nauvi vulns`.
+@derive(Eq)
+pub struct VulnsArgs {
+    /// One namespace; `None` for all namespaces the user may read.
+    ns: Option<str> = .None
+    /// Only images (and vulnerabilities) of this severity or worse.
+    severity: Option<Severity> = .None
+    /// Only what has a fixed version.
+    fixable: bool = false
+}

@@ -1,0 +1,190 @@
+/// The Trivy Operator's VulnerabilityReports: whether the cluster serves them and reading them.
+///
+/// A listing reads the reports in small pages and keeps only counts of each, so a namespace of
+/// large reports never sits in memory. One full report is read only when it is shown.
+namespace images
+
+pub const TRIVY_GROUP: str = "aquasecurity.github.io"
+pub const TRIVY_PLURAL: str = "vulnerabilityreports"
+priv const TRIVY_API: str = "aquasecurity.github.io/v1alpha1"
+/// Most reports one listing reads.
+pub const MAX_REPORTS: u64 = 2000
+
+/// Whether the cluster serves VulnerabilityReports: one discovery request. A 404 means no.
+pub fn trivy_served(mut c: kube.Client) -> bool needs { kube.Online } fails { kube.Error } { serves(mut c, TRIVY_API, TRIVY_PLURAL, false)? }
+
+/// One report, reduced to what a listing shows.
+@derive(Eq)
+pub struct ReportSummary {
+    ns: str = ""
+    name: str = ""
+    /// The workload container that was scanned, as the report names it (a ReplicaSet).
+    owner: Workload = Workload {}
+    /// `index.docker.io/library/nginx:1.27`.
+    reference: str = ""
+    /// The reference has a tag (one without is not `:latest`).
+    tagged: bool = false
+    /// `sha256:..`, empty when the report has none.
+    digest: str = ""
+    /// `Trivy 0.58.1`.
+    scanner: str = ""
+    /// When it was made (unix seconds), 0 when not known.
+    scanned_at: i64 = 0
+    counts: SeverityCounts = SeverityCounts {}
+    fixable: SeverityCounts = SeverityCounts {}
+    /// The vulnerabilities the listing's triage wants: ignored or known exploited ones.
+    marks: Vec<Mark> = []
+}
+
+/// One full report.
+@derive(Eq)
+pub struct FullReport { summary: ReportSummary, vulnerabilities: Vec<Vulnerability> }
+
+/// Cluster text on one line, without control, bidi or zero-width characters: every string a report
+/// gives goes through it, so the JSON output is clean too.
+fn clean(s: str) -> str { base.single_line(s) }
+
+/// The most characters `s` keeps, without a mark that it was cut.
+fn take_chars(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == max { break }
+        out.push_scalar(c)
+        n = n + 1
+    }
+    out
+}
+
+/// A label of the report, else the annotation of the same name (the operator moves names longer
+/// than a label value allows there).
+fn report_label(j: base.Json, obj: u32, key: str) -> str {
+    let v = j.text(obj, ["metadata", "labels", key.clone()])
+    if v.is_empty() { j.text(obj, ["metadata", "annotations", key.clone()]) } else { v }
+}
+
+/// A count as the reports give it.
+fn count_at(j: base.Json, n: u32, path: [str]) -> u32 {
+    let v = j.int_or(n, path, 0)
+    if v <= 0 { 0 } else if v > 0xffff_ffff { 0xffff_ffff } else { v.to_u32() }
+}
+
+/// The namespace, scan time and scanner shared by the operator's report kinds.
+fn report_namespace(j: base.Json, obj: u32) -> str {
+    let ns = report_label(j, obj, "trivy-operator.resource.namespace")
+    clean(if ns.is_empty() { j.text(obj, ["metadata", "namespace"]) } else { ns })
+}
+
+fn report_time(j: base.Json, obj: u32) -> i64 {
+    let t = base.created_secs(j.text(obj, ["report", "updateTimestamp"]))
+    if t == 0 { base.created_secs(j.text(obj, ["metadata", "creationTimestamp"])) } else { t }
+}
+
+fn report_counts(j: base.Json, obj: u32) -> SeverityCounts {
+    let s = j.at(obj, ["report", "summary"])
+    SeverityCounts {
+        critical: count_at(j, s, ["criticalCount"]), high: count_at(j, s, ["highCount"]), medium: count_at(j, s, ["mediumCount"])
+        low: count_at(j, s, ["lowCount"]), unknown: count_at(j, s, ["unknownCount"])
+    }
+}
+
+fn report_summary(j: base.Json, obj: u32, fixable: SeverityCounts, marks: Vec<Mark>) -> ReportSummary {
+    let r = j.get(obj, "report")
+    let server = j.text(r, ["registry", "server"])
+    let tag = j.text(r, ["artifact", "tag"])
+    let reference = if server.is_empty() { "" } else { "$server/" }
+    reference.push(j.text(r, ["artifact", "repository"]))
+    if !tag.is_empty() { reference.push(":$tag") }
+    ReportSummary {
+        ns: clean(j.text(obj, ["metadata", "namespace"]))
+        name: clean(j.text(obj, ["metadata", "name"]))
+        owner: Workload {
+            kind: clean(report_label(j, obj, "trivy-operator.resource.kind"))
+            ns: report_namespace(j, obj)
+            name: clean(report_label(j, obj, "trivy-operator.resource.name"))
+            container: clean(report_label(j, obj, "trivy-operator.container.name"))
+        }
+        reference: clean(reference)
+        tagged: !tag.trim().is_empty()
+        digest: clean(j.text(r, ["artifact", "digest"]))
+        scanner: clean("${j.text(r, ["scanner", "name"])} ${j.text(r, ["scanner", "version"])}")
+        scanned_at: report_time(j, obj)
+        counts: report_counts(j, obj)
+        fixable
+        marks: marks.clone()
+    }
+}
+
+/// An advisory link as shown: an `http(s)://` URL with a host and no user info, else empty.
+pub fn safe_link(link: str) -> str {
+    let s = link.trim()
+    if s.contains(" ") || s != clean(s) { return "" }
+    let u = tags.Uri.parse(s) ?? return ""
+    if (u.scheme == "https" || u.scheme == "http") && web_authority(u.authority) { s } else { "" }
+}
+
+/// An authority with a host and without user info.
+fn web_authority(a: str) -> bool { !a.is_empty() && !a.starts_with(":") && !a.contains("@") }
+
+/// A report as a listing keeps it: counts, and the vulnerabilities `wants` names.
+fn lite_report(j: base.Json, obj: u32, wants: str -> bool) -> ReportSummary {
+    let fixable = SeverityCounts {}
+    let marks: Vec<Mark> = []
+    let list = j.at(obj, ["report", "vulnerabilities"])
+    let v = j.first(list)
+    while v != base.NONE {
+        let severity = Severity.parse(j.text(v, ["severity"]))
+        let has_fix = !clean(j.text(v, ["fixedVersion"])).is_empty()
+        if has_fix { fixable.add(severity) }
+        let id = j.text(v, ["vulnerabilityID"]).trim()
+        if !id.is_empty() && wants(id) { marks.push(Mark { id: clean(id), severity, fixable: has_fix, kev: false }) }
+        v = j.step(list, v)
+    }
+    report_summary(j, obj, fixable, marks)
+}
+
+fn finite_or_zero(x: Option<f64>) -> f64 {
+    let v = x ?? 0.0
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn full_report(j: base.Json, obj: u32) -> FullReport {
+    let all: Vec<Vulnerability> = []
+    let fixable = SeverityCounts {}
+    for v in j.items(j.at(obj, ["report", "vulnerabilities"])) {
+        let x = Vulnerability {
+            id: clean(j.text(v, ["vulnerabilityID"]))
+            package: clean(j.text(v, ["resource"]))
+            installed_version: clean(j.text(v, ["installedVersion"]))
+            fixed_version: clean(j.text(v, ["fixedVersion"]))
+            severity: Severity.parse(j.text(v, ["severity"]))
+            score: finite_or_zero(j.float(v, ["score"]))
+            title: clean(j.text(v, ["title"]))
+            link: safe_link(j.text(v, ["primaryLink"]))
+        }
+        if !x.fixed_version.is_empty() { fixable.add(x.severity) }
+        all.push(x)
+    }
+    FullReport { summary: report_summary(j, obj, fixable, []), vulnerabilities: all }
+}
+
+/// The reports a listing read.
+pub struct Listed {
+    reports: Vec<ReportSummary>
+    /// More exist than the cap (or a continue token expired).
+    more: bool
+}
+
+/// The reports in `ns` (`None`: all namespaces) as summaries, at most `cap`, keeping the
+/// vulnerabilities `wants` names.
+pub fn trivy_summaries(mut c: kube.Client, ns: Option<str>, cap: u64, wants: str -> bool) -> Listed needs { kube.Online } fails { kube.Error } {
+    let reports: Vec<ReportSummary> = []
+    let more = list_paged(mut c, list_url(TRIVY_API, TRIVY_PLURAL, ns), cap, "", { j, x => reports.push(lite_report(j, x, wants)) })?
+    Listed { reports, more }
+}
+
+/// One full report.
+pub fn trivy_report(mut c: kube.Client, ns: str, name: str) -> FullReport needs { kube.Online } fails { kube.Error } {
+    let j = c.get("${list_url(TRIVY_API, TRIVY_PLURAL, .Some(ns.clone()))}/${kube.quote(name)}")?
+    full_report(j, j.root())
+}

@@ -1,0 +1,131 @@
+/// Kubescape's vulnerability scans: VulnerabilityManifestSummary (one per workload container, in
+/// the workload's namespace) for a listing, and the VulnerabilityManifest it points to (a Grype
+/// document) for one image.
+///
+/// - `spec.severities.{critical,high,medium,low,negligible,unknown}.all`: the counts.
+/// - `spec.vulnerabilitiesRef.all.{namespace,name}`: the full manifest.
+/// - labels `kubescape.io/workload-{kind,name,namespace,container-name}`; the kind is lowercase.
+/// - annotations `kubescape.io/image-id`, `kubescape.io/image-tag`, `kubescape.io/timestamp`.
+///
+/// A summary counts by severity only: whether there is a fix is in the manifest. Grype's
+/// "Negligible" counts as low.
+namespace images
+
+pub const KUBESCAPE_GROUP: str = "spdx.softwarecomposition.kubescape.io"
+pub const KUBESCAPE_PLURAL: str = "vulnerabilitymanifestsummaries"
+priv const KUBESCAPE_API: str = "spdx.softwarecomposition.kubescape.io/v1beta1"
+priv const KUBESCAPE_MANIFESTS: str = "vulnerabilitymanifests"
+/// The resourceVersion that makes Kubescape's storage send the spec in a list.
+priv const FULL_SPEC: str = "fullSpec"
+/// Where the manifests are when a summary does not say.
+priv const KUBESCAPE_NAMESPACE: str = "kubescape"
+/// Most vulnerabilities kept of one manifest.
+pub const MAX_MATCHES: u64 = 5000
+/// Most characters of a title made from a description.
+priv const MAX_MANIFEST_TITLE: u64 = 120
+
+/// Whether the cluster serves the summaries (one discovery request).
+pub fn kubescape_served(mut c: kube.Client) -> bool needs { kube.Online } fails { kube.Error } { serves(mut c, KUBESCAPE_API, KUBESCAPE_PLURAL, true)? }
+
+/// `deployment` -> `Deployment`, as the pods' owners name kinds.
+fn kubescape_kind(kind: str) -> str {
+    let k = std.text.ascii_lower_str(kind.trim())
+    for known in ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "Pod"] { if k.eq_ignore_ascii_case(known) { return known.clone() } }
+    if k.is_empty() || k.byte(0) >= 128 { return k }
+    std.text.ascii_upper_str(k[0..1].clone()).concat(k[1..])
+}
+
+/// One summary as a listing row's report, `None` for a stub (a scan that failed or was skipped).
+fn kubescape_summary(j: base.Json, obj: u32) -> Option<ReportSummary> {
+    let s = j.at(obj, ["spec", "severities"])
+    let r = j.at(obj, ["spec", "vulnerabilitiesRef", "all"])
+    let name = j.text(r, ["name"])
+    if name.trim().is_empty() { return .None }
+    let image_id = j.text(obj, ["metadata", "annotations", "kubescape.io/image-id"])
+    let tag_ref = j.text(obj, ["metadata", "annotations", "kubescape.io/image-tag"])
+    let reference = if tag_ref.is_empty() {
+        if cut_first(image_id, "@") is .Some(p) { p.0.clone() } else { image_id.clone() }
+    } else { tag_ref.clone() }
+    let last = if cut_last(reference, "/") is .Some(p) { p.1.clone() } else { reference.clone() }
+    let stamp = std.num.parse_i64(j.text(obj, ["metadata", "annotations", "kubescape.io/timestamp"]).trim()) ?? 0
+    let ns = j.text(obj, ["metadata", "labels", "kubescape.io/workload-namespace"])
+    let manifest_ns = j.text(r, ["namespace"]).trim()
+    .Some(ReportSummary {
+        ns: clean(if manifest_ns.is_empty() { KUBESCAPE_NAMESPACE } else { manifest_ns })
+        name: clean(name)
+        owner: Workload {
+            kind: clean(kubescape_kind(j.text(obj, ["metadata", "labels", "kubescape.io/workload-kind"])))
+            ns: clean(if ns.is_empty() { j.text(obj, ["metadata", "namespace"]) } else { ns })
+            name: clean(j.text(obj, ["metadata", "labels", "kubescape.io/workload-name"]))
+            container: clean(j.text(obj, ["metadata", "labels", "kubescape.io/workload-container-name"]))
+        }
+        reference: clean(reference)
+        tagged: !tag_ref.is_empty() && last.contains(":")
+        digest: clean(image_digest(image_id))
+        scanner: "Kubescape"
+        scanned_at: if stamp > 0 { stamp } else { base.created_secs(j.text(obj, ["metadata", "creationTimestamp"])) }
+        counts: SeverityCounts {
+            critical: count_at(j, s, ["critical", "all"]), high: count_at(j, s, ["high", "all"]), medium: count_at(j, s, ["medium", "all"])
+            low: add_u32(count_at(j, s, ["low", "all"]), count_at(j, s, ["negligible", "all"])), unknown: count_at(j, s, ["unknown", "all"])
+        }
+    })
+}
+
+/// The summaries in `ns` (`None`: all), at most `cap` read.
+pub fn kubescape_summaries(mut c: kube.Client, ns: Option<str>, cap: u64) -> Listed needs { kube.Online } fails { kube.Error } {
+    let reports: Vec<ReportSummary> = []
+    let more = list_paged(mut c, list_url(KUBESCAPE_API, KUBESCAPE_PLURAL, ns), cap, FULL_SPEC, { j, x =>
+        if kubescape_summary(j, x) is .Some(r) { reports.push(r.clone()) }
+    })?
+    Listed { reports, more }
+}
+
+/// Grype's words: `Negligible` is low here.
+fn grype_severity(s: str) -> Severity { if s.trim().eq_ignore_ascii_case("negligible") { .Low } else { Severity.parse(s) } }
+
+fn manifest_title(description: str) -> str {
+    let d = clean(description)
+    if base.chars_len(d) <= MAX_MANIFEST_TITLE { return d }
+    let out = take_chars(d, MAX_MANIFEST_TITLE - 1).trim_end()
+    out.push("…")
+    out
+}
+
+fn manifest_vulnerability(j: base.Json, m: u32) -> Vulnerability {
+    let v = j.get(m, "vulnerability")
+    // The lowest version that fixes it: Grype lists them in order.
+    let fixed = ""
+    for f in j.items(j.at(v, ["fix", "versions"])) {
+        fixed = clean(j.str_of(f))
+        if !fixed.is_empty() { break }
+    }
+    let score = 0.0
+    for c in j.items(j.get(v, "cvss")) {
+        let s = finite_or_zero(j.float(c, ["metrics", "baseScore"]))
+        if s > score { score = s }
+    }
+    Vulnerability {
+        id: clean(j.text(v, ["id"])), package: clean(j.text(m, ["artifact", "name"])), installed_version: clean(j.text(m, ["artifact", "version"]))
+        fixed_version: fixed, severity: grype_severity(j.text(v, ["severity"])), score
+        title: manifest_title(j.text(v, ["description"])), link: safe_link(j.text(v, ["dataSource"]))
+    }
+}
+
+/// The first [[MAX_MATCHES]] vulnerabilities of a manifest, and whether there were more.
+fn manifest_vulnerabilities(j: base.Json, obj: u32) -> (Vec<Vulnerability>, bool) {
+    let list = j.at(obj, ["spec", "payload", "matches"])
+    let out: Vec<Vulnerability> = []
+    let m = j.first(list)
+    while m != base.NONE && out.len() < MAX_MATCHES {
+        out.push(manifest_vulnerability(j, m))
+        m = j.step(list, m)
+    }
+    (out, j.len(list) > MAX_MATCHES)
+}
+
+/// The vulnerabilities of one manifest (at most [[MAX_MATCHES]]), and whether it had more: its
+/// counts are then the summary's.
+pub fn kubescape_manifest(mut c: kube.Client, ns: str, name: str) -> (Vec<Vulnerability>, bool) needs { kube.Online } fails { kube.Error } {
+    let j = c.get("${list_url(KUBESCAPE_API, KUBESCAPE_MANIFESTS, .Some(ns.clone()))}/${kube.quote(name)}")?
+    manifest_vulnerabilities(j, j.root())
+}

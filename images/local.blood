@@ -1,0 +1,362 @@
+/// Scanning an image with a Trivy or Grype the user installed. A separate opt-in next to the Trivy
+/// Operator's reports.
+///
+/// - **nauvi never downloads a scanner or a vulnerability database.** The binary is `NAUVI_TRIVY` /
+///   `NAUVI_GRYPE` when set (an absolute path), else the first `trivy` / `grype` in an absolute
+///   `PATH` entry. The app runs it only on a path the user approved, by its [[Fingerprint]]. Known
+///   malicious releases are refused before anything of the binary runs, from the Go build info in
+///   the file ([[refused_build]]), and again by the version it prints ([[refused_version]]).
+/// - **The image reference comes from the cluster and is untrusted.** [[scan_target]] parses it,
+///   refuses registries on this machine, link-local addresses and metadata endpoints, and rebuilds
+///   it as `registry/repository@sha256:..` from the parsed parts. It is one argv item after `--`,
+///   never through a shell. Before the scanner starts, the registry's name is resolved and refused
+///   when any address it has is one of those ([[check_target_resolves]]); best effort, as the
+///   scanner resolves it again itself.
+/// - The scanner uses the user's own docker config for credentials; nauvi never reads
+///   `imagePullSecrets`.
+namespace images
+
+/// Which scanner.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ScannerKind { Trivy, Grype }
+
+/// The program's name on `PATH`.
+pub fn ScannerKind.binary(k: ScannerKind) -> str { match k { .Trivy => "trivy", .Grype => "grype" } }
+
+/// The variable that names its path instead.
+pub fn ScannerKind.env_var(k: ScannerKind) -> str { match k { .Trivy => "NAUVI_TRIVY", .Grype => "NAUVI_GRYPE" } }
+
+pub fn ScannerKind.label(k: ScannerKind) -> str { match k { .Trivy => "Trivy", .Grype => "Grype" } }
+
+fn install_page(k: ScannerKind) -> str {
+    match k { .Trivy => "https://trivy.dev/latest/getting-started/installation/", .Grype => "https://github.com/anchore/grype#installation" }
+}
+
+/// Why there is no scanner to run.
+pub fn not_installed(k: ScannerKind) -> str {
+    "${k.binary()} is not installed or not on PATH. Install it yourself (${install_page(k)}), or set ${k.env_var()} to its path: nauvi never downloads a scanner."
+}
+
+/// Where the scanner is: `NAUVI_TRIVY` (or `NAUVI_GRYPE`) when set, else the first one on `PATH`.
+/// The path has its links resolved.
+pub fn find_scanner(k: ScannerKind) -> str needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    find_scanner_in(k, std.sys.Env.var(k.env_var()) ?? "", std.sys.Env.var("PATH") ?? "")?
+}
+
+/// [[find_scanner]] with the variables given (empty: not set).
+pub fn find_scanner_in(k: ScannerKind, explicit: str, path: str) -> str needs { std.sys.Fs } fails { kube.Error } {
+    if explicit.is_empty() { return tags.find_on_path(k.binary(), path) ?? fail kube.said(not_installed(k)) }
+    if !explicit.starts_with("/") { fail kube.said("${k.env_var()} must be an absolute path, not $explicit.") }
+    let real = std.sys.Fs.resolve(explicit) ?? ""
+    let runs = (try { let st = std.sys.Fs.stat(real)?; st.kind == .File && (st.mode & 0o111) != 0 } catch { _ => false })
+    if real.is_empty() || !runs { fail kube.said("${k.env_var()} names $explicit, which is not an executable file.") }
+    real
+}
+
+/// What identifies one binary: the user approves this, and a binary that changed (another path,
+/// size, time or content) is asked about again.
+@derive(Eq, std.Json)
+pub struct Fingerprint {
+    path: str
+    size: u64
+    /// Last modified, unix seconds.
+    modified: i64
+    /// Hex SHA-256 of the file.
+    sha256: str
+}
+
+/// A scanner's file, looked at without running it.
+@derive(Eq)
+pub struct Inspected { fingerprint: Fingerprint, build: Option<BuildInfo> }
+
+/// [[Fingerprint]] of `path` and the Go build info in it, from one read of the file: what
+/// [[refused_build]] looks at. Reads the whole file.
+pub fn inspect_scanner(path: str) -> Inspected needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    let st = std.sys.Fs.stat(real)?
+    let fd = std.sys.Fs.open(real, .Read)?
+    let hash = std.crypto.Sha256.new()
+    let finder = GoFinder {}
+    let buf = std.bytes.Bytes.with_capacity(256 * 1024)
+    let read = try {
+        while true {
+            buf.clear()
+            if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+            hash.update(buf.view_of())
+            finder.feed(buf.view_of())
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if read is .Err(e) { fail e.clone() }
+    let secs = std.num.max(st.modified.ns, 0) / 1_000_000_000
+    Inspected { fingerprint: Fingerprint { path: path.clone(), size: st.len, modified: secs, sha256: std.enc.hex_32(hash.finish()) }, build: finder.finish() }
+}
+
+/// [[Fingerprint]] of `path`.
+pub fn fingerprint(path: str) -> Fingerprint needs { std.sys.Fs } fails { std.sys.IoError } { inspect_scanner(path)?.fingerprint.clone() }
+
+/// Three numbers of a version.
+@derive(Eq, Ord, Copy)
+pub struct ScannerRelease { major: u64, minor: u64, patch: u64 }
+
+impl std.Show for ScannerRelease { fn show(x: Self, mut s: str) { s.push("${x.major}.${x.minor}.${x.patch}") } }
+
+fn leading_number(s: str) -> Option<u64> {
+    let n: u64 = 0
+    while n < s.len() && std.text.is_ascii_digit(s.byte(n)) { n = n + 1 }
+    let v: Option<u64> = try std.num.parse_u64(s[0..n])
+    v
+}
+
+/// `0.58.1`, `v0.58.1`, `0.58.1-rc1` as numbers.
+pub fn parse_release(text: str) -> Option<ScannerRelease> {
+    let t = text.trim()
+    let parts = std.text.splitn(t.strip_prefix("v") ?? t, ".", 3)
+    if parts.len() < 2 { return .None }
+    .Some(ScannerRelease {
+        major: leading_number(parts[0]) ?? return .None, minor: leading_number(parts[1]) ?? return .None
+        patch: leading_number(if parts.len() > 2 { parts[2] } else { "0" }) ?? return .None
+    })
+}
+
+/// Trivy 0.69.4 to 0.69.6 were malicious releases published with stolen credentials
+/// (CVE-2026-33634).
+fn malicious_trivy(v: ScannerRelease) -> Option<str> {
+    if v.major != 0 || v.minor != 69 || v.patch < 4 || v.patch > 6 { return .None }
+    .Some("Trivy $v is one of the malicious releases (0.69.4 to 0.69.6, CVE-2026-33634): nauvi does not run it. Install another version, and rotate the credentials it could read on this computer.")
+}
+
+/// Why nauvi does not run this version (`None`: it may), as the scanner says it once run. A version
+/// nauvi cannot read is refused too.
+pub fn refused_version(k: ScannerKind, version: str) -> Option<str> {
+    match parse_release(version) {
+        .Some(v) => if k == .Trivy { malicious_trivy(v) } else { .None }
+        .None => .Some("Cannot tell which version of ${k.label()} this is (${quoted(clean(version))}), so nauvi does not run it.")
+    }
+}
+
+/// The module of Trivy's releases, and the variable its release builds set to their version
+/// (`-ldflags -X`).
+pub const TRIVY_MODULE: str = "github.com/aquasecurity/trivy"
+pub const TRIVY_VERSION_VAR: str = "github.com/aquasecurity/trivy/pkg/version/app.ver"
+/// Where old Trivy releases (0.26 and before) set it.
+priv const OLD_TRIVY_VERSION_VAR: str = "main.version"
+/// The module of Grype's releases.
+pub const GRYPE_MODULE: str = "github.com/anchore/grype"
+
+/// The main module a scanner's Go build info names.
+pub fn module_of(k: ScannerKind) -> str { match k { .Trivy => TRIVY_MODULE, .Grype => GRYPE_MODULE } }
+
+/// What a Trivy's file says of its version.
+priv enum FileVersion {
+    /// From its build info (module, `-X`): all of them.
+    Built { versions: Vec<ScannerRelease> }
+    /// None in its build info; from the package manager's folder.
+    Kept { version: ScannerRelease, store: Store }
+    /// No build info nauvi can read.
+    NoInfo
+    /// Build info without a version, not in a package manager's folder.
+    NoVersion
+}
+
+/// The Trivy versions a file's build info names, whatever it was found as: its module's version
+/// when that is Trivy's, and the version a Trivy build sets (`-X ../app.ver`; `-X main.version`
+/// only in Trivy's own module, as any program may set that one).
+fn trivy_build_versions(info: BuildInfo) -> Vec<ScannerRelease> {
+    let named: Vec<str> = []
+    let trivy = info.main_module == TRIVY_MODULE
+    if trivy { named.push(info.main_version.clone()) }
+    if info.x(TRIVY_VERSION_VAR) is .Some(v) { named.push(v.clone()) }
+    if trivy { if info.x(OLD_TRIVY_VERSION_VAR) is .Some(v) { named.push(v.clone()) } }
+    let out: Vec<ScannerRelease> = []
+    for n in named { if parse_release(n) is .Some(v) { out.push(v) } }
+    out
+}
+
+fn trivy_file_version(build: Option<BuildInfo>, path: str) -> FileVersion {
+    let info = build ?? return .NoInfo
+    let versions = trivy_build_versions(info)
+    // Trivy 0.26 and before: `-X main.version`, no module.
+    if info.main_module.is_empty() { if parse_release(info.x(OLD_TRIVY_VERSION_VAR) ?? "") is .Some(v) { versions.push(v) } }
+    if !versions.is_empty() { return .Built { versions } }
+    // Only a Go binary of Trivy's module: a script, a packed file or another program in a Cellar is
+    // not what Homebrew built.
+    if info.main_module != TRIVY_MODULE { return .NoVersion }
+    let kept = version_from_path(path, "trivy") ?? return .NoVersion
+    match parse_release(kept.0) { .Some(version) => .Kept { version, store: kept.1 }, .None => .NoVersion }
+}
+
+/// Why a Trivy of unknown version does not run, and what to do instead.
+priv const UNVERSIONED_TRIVY: str = "nauvi does not run it: Trivy 0.69.4 to 0.69.6 ran malicious code as soon as they started (CVE-2026-33634). Install a release build of Trivy (from its GitHub releases, its apt or yum repository, Homebrew or Nix), or set NAUVI_TRIVY to one."
+
+/// Why nauvi does not run this binary, from its file alone (before anything of it runs):
+///
+/// - for any scanner, a file whose build info names a malicious Trivy is refused, and so is one
+///   whose main module is not the scanner's;
+/// - a Trivy whose build info names no version takes it from `path` (resolved) when that is a
+///   Homebrew Cellar or Nix store folder, checked the same way;
+/// - any other Trivy with no version (a `(devel)` build elsewhere, a packed binary, a script around
+///   it) is refused: nauvi cannot tell it from a malicious one without running it. A Grype is left
+///   to what it prints.
+///
+/// `None`: it may run, and the version it prints is checked too, by [[refused_version]].
+pub fn refused_build(k: ScannerKind, build: Option<BuildInfo>, path: str) -> Option<str> {
+    if build is .Some(info) {
+        for v in trivy_build_versions(info) { if malicious_trivy(v) is .Some(why) { return .Some(why.clone()) } }
+        if !info.main_module.is_empty() && info.main_module != module_of(k) {
+            return .Some("This file is not ${k.label()}: its Go build info names the module ${clean(info.main_module)} (${k.label()}'s is ${module_of(k)}), so nauvi does not run it. Set ${k.env_var()} to the ${k.label()} you installed.")
+        }
+    }
+    if k != .Trivy { return .None }
+    match trivy_file_version(build, path) {
+        .Built { versions } => {
+            for v in versions { if malicious_trivy(v) is .Some(why) { return .Some(why.clone()) } }
+            .None
+        }
+        .Kept { version, store } => match malicious_trivy(version) { .Some(why) => .Some("$why (nauvi read its version from ${store.place()}.)"), .None => .None }
+        .NoInfo => .Some("nauvi finds no Go build info in this file (a packed binary, or a script around Trivy?), so it cannot tell which version of Trivy this is without running it. $UNVERSIONED_TRIVY")
+        .NoVersion => .Some("This Trivy's Go build info names no version (built from source?), so nauvi cannot tell which version it is without running it. $UNVERSIONED_TRIVY Or build it without -trimpath and with -ldflags \"-X $TRIVY_VERSION_VAR=<version>\".")
+    }
+}
+
+/// Where nauvi read a Trivy's version, when not from its build info: `Version 0.58.1 from its
+/// Homebrew folder.` (`None` otherwise).
+pub fn file_version_note(k: ScannerKind, build: Option<BuildInfo>, path: str) -> Option<str> {
+    if k != .Trivy { return .None }
+    match trivy_file_version(build, path) { .Kept { version, store } => .Some("Version $version from ${store.place()}."), _ => .None }
+}
+
+/// What one scan looks at: an image by digest, on one platform.
+@derive(Eq)
+pub struct ScanTarget {
+    /// `docker.io/library/nginx@sha256:..`, rebuilt from the parsed parts.
+    reference: str
+    /// `docker.io`, `ghcr.io`, `registry.example.com:5000`.
+    registry: str
+    digest: str
+    /// `linux/amd64`, empty for the scanner's default.
+    platform: str
+}
+
+fn has_space_or_control(s: str) -> bool {
+    for c in s.chars() { if c < 32 || (c >= 127 && c < 160) || std.text.is_whitespace(c) { return true } }
+    false
+}
+
+/// The scan of `image` (a pod's reference) at `digest` (from the pod's `imageID`) for `platform`.
+/// Everything here came from the cluster.
+pub fn scan_target(image: str, digest: str, platform: str) -> ScanTarget fails { kube.Error } {
+    if has_space_or_control(image) { fail kube.said("The image name has spaces or control characters: not scanned.") }
+    let r = tags.ImageRef.parse(image)?
+    if digest.is_empty() { fail kube.said("No pod reports which digest of ${r.shown()} it runs (has it started?): nauvi scans images by digest only.") }
+    if !tags.is_digest(digest) { fail kube.said("${r.shown()} runs a digest that is not sha256:<64 hex digits>: not scanned.") }
+    if r.registry != tags.DOCKER_HUB { tags.check_host(r.registry, false)? }
+    check_platform(platform)?
+    let reference = "${r.registry}/${r.repository}@$digest"
+    // The parts allow nothing else; checked again since this goes to argv.
+    let safe = !reference.starts_with("-")
+    for i in 0..reference.len() {
+        let b = reference.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '.' || b == '_' || b == '-' || b == '/' || b == ':' || b == '@' || b == '[' || b == ']'
+        safe = safe && plain
+    }
+    if !safe { fail kube.said("${r.shown()} is not a reference nauvi scans.") }
+    ScanTarget { reference, registry: r.registry.clone(), digest: digest.clone(), platform: platform.clone() }
+}
+
+/// Resolves `target`'s registry and refuses it when any of its addresses is on this machine,
+/// link-local or a metadata endpoint: the scanner connects to it with the user's credentials. Call
+/// it right before the scanner starts.
+pub fn check_target_resolves(target: ScanTarget) needs { std.sys.Dns } fails { kube.Error } {
+    if target.registry != tags.DOCKER_HUB { tags.check_resolved(target.registry, false)? }
+}
+
+/// `os/arch` or `os/arch/variant` (each `[a-z0-9_]`, at most 32), or empty.
+pub fn check_platform(p: str) fails { kube.Error } {
+    if p.is_empty() { return }
+    let parts = std.text.split(p, "/")
+    let ok = parts.len() == 2 || parts.len() == 3
+    for s in parts {
+        if s.is_empty() || s.len() > 32 { ok = false }
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !((b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '_') { ok = false }
+        }
+    }
+    if !ok { fail kube.said("${quoted(clean(p))} is not a platform (os/arch).") }
+}
+
+/// The user's options for the scanner (Settings, Image security).
+@derive(Eq)
+pub struct ScanOptions {
+    /// Trivy's `--db-repository` (an OCI repository), empty for its default.
+    db_repository: str = ""
+    /// Do not let the scanner update its database.
+    skip_db_update: bool = false
+    /// A Trivy server (`--server`), empty to scan here.
+    server_url: str = ""
+}
+
+/// Fails with what is wrong when `o` may not be passed to `k`.
+pub fn check_options(k: ScannerKind, o: ScanOptions) fails { kube.Error } {
+    let db = o.db_repository.trim()
+    if !db.is_empty() {
+        if k != .Trivy { fail kube.said("A database repository is a Trivy option; Grype has none.") }
+        let checked = try {
+            let r = tags.ImageRef.parse(db)?
+            if r.registry != tags.DOCKER_HUB { tags.check_host(r.registry, false)? }
+        }
+        if checked is .Err(e) { fail kube.said("The database repository: ${e.message()}") }
+    }
+    let server = o.server_url.trim()
+    if !server.is_empty() {
+        if k != .Trivy { fail kube.said("A scan server is a Trivy option; Grype has none.") }
+        let ok = !has_space_or_control(server) && match tags.Uri.parse(server) {
+            .Some(u) => (u.scheme == "http" || u.scheme == "https") && web_authority(u.authority)
+            .None => false
+        }
+        if !ok { fail kube.said("${quoted(server)} is not an http(s) URL of a Trivy server.") }
+    }
+}
+
+/// The arguments of one scan. Options take their value in the same item
+/// (`--platform=linux/amd64`), and the reference comes last, after `--`.
+pub fn scan_args(k: ScannerKind, version: str, target: ScanTarget, o: ScanOptions) -> Vec<str> {
+    if k == .Grype {
+        let args: Vec<str> = ["--output=json", "--quiet"]
+        if !target.platform.is_empty() { args.push("--platform=${target.platform}") }
+        args.push("--")
+        // From the registry, not a local daemon's copy.
+        args.push("registry:${target.reference}")
+        return args
+    }
+    // From the registry (like Grype), not a local daemon's copy.
+    let args: Vec<str> = ["image", "--format=json", "--quiet", "--scanners=vuln", "--image-src=remote"]
+    // The version check phones home. Trivy skips it only with telemetry off as well (see
+    // `scanner_env`); 0.54 added this switch.
+    if parse_release(version) is .Some(v) { if v.major > 0 || v.minor >= 54 { args.push("--skip-version-check") } }
+    if !target.platform.is_empty() { args.push("--platform=${target.platform}") }
+    let server = o.server_url.trim()
+    let db = o.db_repository.trim()
+    if !server.is_empty() { args.push("--server=$server") } else {
+        if !db.is_empty() { args.push("--db-repository=$db") }
+        if o.skip_db_update {
+            args.push("--skip-db-update")
+            args.push("--skip-java-db-update")
+        }
+    }
+    args.push("--")
+    args.push(target.reference.clone())
+    args
+}
+
+/// The environment added for the scanner (also for `version`): no update check and no telemetry,
+/// and Grype's database left alone when asked. An older Trivy ignores the variables it does not
+/// know.
+fn scanner_env(k: ScannerKind, o: ScanOptions) -> Vec<(str, str)> {
+    if k == .Trivy { return [("TRIVY_DISABLE_TELEMETRY", "true"), ("TRIVY_SKIP_VERSION_CHECK", "true")] }
+    let env: Vec<(str, str)> = [("GRYPE_CHECK_FOR_APP_UPDATE", "false")]
+    if o.skip_db_update { env.push(("GRYPE_DB_AUTO_UPDATE", "false")) }
+    env
+}

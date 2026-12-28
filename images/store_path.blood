@@ -1,0 +1,68 @@
+/// A scanner's version from where a package manager installed it, for a Trivy whose Go build info
+/// names none: Homebrew builds Trivy with `-trimpath`, but installs it in a folder named by its
+/// version; so does Nix.
+///
+/// Only the path nauvi already resolved (links followed) is read, and only these exact shapes:
+///
+/// - Homebrew: `<prefix>/Cellar/trivy/<version>[_N]/bin/trivy` (any prefix);
+/// - Nix: `/nix/store/<32-character hash>-trivy-<version>/bin/trivy`.
+///
+/// Versions are digits and dots only (`0.58.1`, Homebrew's `_N` revision dropped).
+namespace images
+
+/// Where the version came from, as the UI says it.
+@derive(Eq, Copy)
+pub enum Store { Homebrew, Nix }
+
+pub fn Store.place(s: Store) -> str { match s { .Homebrew => "its Homebrew folder", .Nix => "its Nix store path" } }
+
+/// `major.minor.patch`, digits only.
+fn strict_version(s: str) -> bool {
+    let parts = std.text.split(s, ".")
+    for p in parts { if p.len() > 9 || !all_digits(p) { return false } }
+    parts.len() == 3
+}
+
+/// Homebrew's `0.58.1` or `0.58.1_2` (a revision of the same version).
+fn homebrew_version(s: str) -> Option<str> {
+    let v = s.clone()
+    if cut_first(s, "_") is .Some(p) {
+        if p.1.len() > 4 || !all_digits(p.1) { return .None }
+        v = p.0.clone()
+    }
+    if strict_version(v) { .Some(v) } else { .None }
+}
+
+/// Nix's base32 alphabet (no e, o, u, t).
+fn nix_hash(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'z' && b != 'e' && b != 'o' && b != 'u' && b != 't') { return false }
+    }
+    s.len() == 32
+}
+
+/// The version of the `program` (`trivy`) at `path`, from a package manager's folder, and which
+/// one. `None` for any other path.
+pub fn version_from_path(path: str, program: str) -> Option<(str, Store)> {
+    if path == "." || path.starts_with("./") { return .None }
+    let parts: Vec<str> = []
+    for p in std.text.split(path, "/") {
+        if p == ".." { return .None }
+        if !p.is_empty() && p != "." { parts.push(p.clone()) }
+    }
+    // `../<dir>/bin/<program>`.
+    let n = parts.len()
+    if n < 3 || parts[n - 1] != program || parts[n - 2] != "bin" { return .None }
+    let dir = parts[n - 3].clone()
+    if n >= 5 && parts[n - 4] == program && parts[n - 5] == "Cellar" {
+        let v = homebrew_version(dir) ?? return .None
+        return .Some((v.clone(), .Homebrew))
+    }
+    if n == 5 && parts[0] == "nix" && parts[1] == "store" {
+        let p = cut_first(dir, "-") ?? return .None
+        let version = p.1.strip_prefix("$program-") ?? return .None
+        if nix_hash(p.0) && strict_version(version) { return .Some((version, .Nix)) }
+    }
+    .None
+}

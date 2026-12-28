@@ -1,0 +1,152 @@
+namespace images
+
+fn find_image(rows: Vec<ImageVulns>, image: str) -> ImageVulns {
+    for r in rows { if r.image == image { return r.clone() } }
+    ImageVulns {}
+}
+
+/// An ignore of `id` everywhere and the known exploited `kev`.
+fn everywhere(id: str, kev: str) -> Triage {
+    let ids = Set.new<str>()
+    if !kev.is_empty() { let _ = ids.insert(kev.clone()) }
+    Triage { rules: [IgnoreRule { id: id.clone(), scope: .Everywhere, reason: "not reachable" }], kev: ids }
+}
+
+test "a listing applies ignores and kev" {
+    let t = everywhere("CVE-2026-0001", "CVE-2026-0002")
+    t.rules = [IgnoreRule { id: "CVE-2026-0001", scope: .Image, image: "nginx:1.26", reason: "not reachable" }]
+    t.context = "kind"
+    t.now = 1
+    let reports = fixture_reports({ id => t.wants(id) })
+    assert reports[0].name == "replicaset-web-5f6b7c-nginx" && reports[0].marks.len() == 2
+    assert reports[0].marks[0].id == "CVE-2026-0001" && reports[0].marks[1].id == "CVE-2026-0002"
+    let rows = aggregate(fixture_running(), reports)
+    let before = rows[0].clone()
+    apply_triage(mut rows, reports, t)
+    let nginx = find_image(rows, "nginx:1.27")
+    assert nginx.counts.critical == before.counts.critical - 1 && nginx.ignored.critical == 1
+    assert nginx.fixable.critical == before.fixable.critical - 1 && nginx.kev == 1
+    assert find_image(rows, "redis:7").ignored.total() == 0
+}
+
+test "a kubescape row is triaged once" {
+    let all: Vec<Vulnerability> = [a_vuln("CVE-2026-0001", .Critical, "2"), a_vuln("CVE-2026-0002", .High, ""), a_vuln("CVE-2026-0003", .High, "")]
+    let t = everywhere("CVE-2026-0001", "CVE-2026-0002")
+    let row = fixture_rows()[0].clone()
+    row.source = .Kubescape
+    row.fixes_known = false
+    kubescape_row_of(mut row, all, false, t)
+    let first = row.clone()
+    assert first.counts.critical == 0 && first.counts.high == 2 && first.ignored.critical == 1 && first.fixable.total() == 0 && first.kev == 1
+    // The same counts on the second open.
+    kubescape_row_of(mut row, all, false, t)
+    assert row == first
+}
+
+test "a capped kubescape manifest keeps the summary counts" {
+    // The first matches of a manifest the summary counts 7000 highs in.
+    let all: Vec<Vulnerability> = [a_vuln("CVE-2026-0001", .Critical, ""), a_vuln("CVE-2026-0002", .High, "")]
+    let t = everywhere("CVE-2026-0001", "")
+    let row = fixture_rows()[0].clone()
+    row.source = .Kubescape
+    row.counts = SeverityCounts { critical: 3, high: 7000 }
+    kubescape_row_of(mut row, all, true, t)
+    let first = row.clone()
+    assert first.counts.critical == 2 && first.counts.high == 7000 && first.ignored.critical == 1
+    kubescape_row_of(mut row, all, true, t)
+    assert row == first
+    // Not cut: the manifest's own counts.
+    kubescape_row_of(mut row, all, false, t)
+    assert row.counts.high == 1
+}
+
+test "one row per image with the newest report" {
+    let rows = fixture_rows()
+    assert image_names(rows) == "nginx:1.27 redis:7 busybox:1.36"
+    let nginx = rows[0].clone()
+    assert nginx.scanned && nginx.digest == "sha256:1111" && nginx.reports == 2
+    // The Deployment's report (2026-11-20) is newer than the pod's.
+    assert nginx.report_name == "replicaset-web-5f6b7c-nginx" && nginx.counts.critical == 1 && nginx.fixable.total() == 3 && nginx.scanner == "Trivy 0.58.1"
+    assert workload_names(nginx.workloads) == "Deployment/web[nginx] Pod/static[nginx]"
+    // Joined by the workload (the report has no digest); clean.
+    let redis = rows[1].clone()
+    assert redis.scanned && redis.digest == "sha256:3333" && redis.counts.total() == 0 && workload_names(redis.workloads) == "StatefulSet/cache[redis]"
+    // No report: last.
+    assert !rows[2].scanned && workload_names(rows[2].workloads) == "Pod/static[init]"
+}
+
+fn report_of(kind: str, name: str, container: str, reference: str, tagged: bool, digest: str) -> ReportSummary {
+    ReportSummary {
+        ns: "shop", name: "r", owner: Workload { kind: kind.clone(), ns: "shop", name: name.clone(), container: container.clone() }
+        reference: reference.clone(), tagged, digest: digest.clone(), scanner: "Trivy 0.58.1", scanned_at: 1, counts: SeverityCounts { high: 4 }
+    }
+}
+
+test "a stale digest does not join by workload" {
+    let rows = aggregate(fixture_running(), [report_of("ReplicaSet", "web-5f6b7c", "nginx", "index.docker.io/library/nginx:1.27", true, "sha256:0ld")])
+    let live: Vec<ImageVulns> = []
+    let scanned: Vec<ImageVulns> = []
+    for r in rows { if r.image == "nginx:1.27" { if r.scanned { scanned.push(r.clone()) } else { live.push(r.clone()) } } }
+    assert live.len() == 1 && scanned.len() == 1
+    // Named as the report names it, not as the Deployment.
+    assert scanned[0].digest == "sha256:0ld" && !scanned[0].running && workload_names(scanned[0].workloads) == "ReplicaSet/web-5f6b7c[nginx]"
+    assert live[0].running && live[0].digest == "sha256:1111"
+}
+
+test "a cronjob report names the cronjob on a running image" {
+    let rows = aggregate(fixture_running(), [report_of("CronJob", "nightly", "backup", "index.docker.io/library/nginx:1.27", true, "sha256:1111")])
+    assert image_names(rows) == "nginx:1.27 busybox:1.36 redis:7"
+    assert rows[0].running && rows[0].scanned && workload_names(rows[0].workloads) == "CronJob/nightly[backup] Deployment/web[nginx] Pod/static[nginx]"
+}
+
+test "an untagged report does not join latest" {
+    let pods = pod_uses("{\"items\":[{\"metadata\":{\"name\":\"p\",\"namespace\":\"shop\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"app\"}]}}]}")
+    let rows = aggregate(pod_images(pods, no_owners()), [
+        report_of("Pod", "other", "c", "ghcr.io/org/app", false, ""), report_of("Pod", "other", "c", "index.docker.io/library/app", false, "sha256:abc")
+    ])
+    let names: Vec<str> = []
+    for r in rows { if r.running { assert !r.scanned } else { names.push(r.image.clone()) } }
+    assert base.join(names, " ") == "app@sha256:abc ghcr.io/org/app"
+}
+
+test "a report without a running pod is its own row" {
+    let rows = aggregate([], fixture_reports({ _ => false }))
+    assert image_names(rows) == "nginx:1.27 redis:7" && rows[0].reports == 2
+    // Without pods the scanned ReplicaSet is shown as it is.
+    assert workload_names(rows[0].workloads) == "Pod/static[nginx] ReplicaSet/web-5f6b7c[nginx]"
+}
+
+fn only(severity: Option<Severity>, fixable: bool) -> str { image_names(filter_rows(fixture_rows(), VulnsArgs { severity, fixable })) }
+
+test "filters by severity and fix" {
+    assert only(.None, false) == "nginx:1.27 redis:7 busybox:1.36"
+    // nginx has no fixable low but a fixable medium.
+    assert only(.Some(.Critical), false) == "nginx:1.27" && only(.Some(.Low), true) == "nginx:1.27" && only(.None, true) == "nginx:1.27"
+    assert only(.Some(.Unknown), false) == "nginx:1.27"
+}
+
+test "fixes group by package" {
+    let vulns = filter_vulnerabilities(fixture_report().vulnerabilities, VulnsArgs {})
+    assert vuln_ids(vulns) == "CVE-2026-0001 CVE-2026-0002 CVE-2026-0003 CVE-2026-0004 CVE-2026-0005 CVE-2026-0006"
+    let g = fix_groups(vulns)
+    assert g.len() == 4 && g[0].package == "openssl" && g[1].package == "zlib1g" && g[2].package == "curl" && g[3].package == "libc6"
+    assert base.join(g[0].fixed_in, " ") == "3.0.14-1 3.0.15-1" && g[0].fixable == 2 && g[0].counts.critical == 1 && base.join(g[0].ids, " ") == "CVE-2026-0001 CVE-2026-0002"
+    assert g[2].fixable == 1 && g[2].counts.total() == 2 && g[1].fixed_in.is_empty()
+    assert vuln_ids(filter_vulnerabilities(fixture_report().vulnerabilities, VulnsArgs { severity: .Some(.High), fixable: true })) == "CVE-2026-0001 CVE-2026-0002"
+}
+
+test "images are named by reference or digest" {
+    let nginx = fixture_rows()[0].clone()
+    // A digest needs 12 characters: the fixture's is too short.
+    for c in [("nginx:1.27", true), ("docker.io/library/nginx:1.27", true), ("sha256:1111", false), ("redis:7", false), ("", false)] {
+        std.test.assert_eq(c.0, row_matches(nginx, c.0), c.1)
+    }
+    nginx.digest = "sha256:0123456789abcdef"
+    assert row_matches(nginx, "0123456789ab") && row_matches(nginx, "nginx@sha256:0123456789abcdef") && !row_matches(nginx, "0123456789")
+}
+
+test "namespaces are dns labels" {
+    assert error_of(try check_namespace("team-a")) == ""
+    for bad in ["", "../x", "a/b", "A", "-a", "a-", "a".repeat(64)] { std.test.assert_eq(bad, error_of(try check_namespace(bad)), "${quoted(bad)} is not a valid namespace name") }
+    assert error_of(try check_object_name("a.b-1")) == "" && error_of(try check_object_name("a/b")) == "\"a/b\" is not a valid object name"
+}

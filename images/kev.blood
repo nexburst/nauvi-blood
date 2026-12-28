@@ -1,0 +1,119 @@
+/// CISA's catalogue of Known Exploited Vulnerabilities (KEV): which vulnerabilities are known to be
+/// exploited in the wild.
+///
+/// Downloaded only when the user turns it on: one static file from one host ([[KEV_URL]]), over
+/// https, at most [[MAX_KEV_BYTES]]; nothing about the clusters or images is sent. The app keeps a
+/// compact copy readable only by the user and reads it again after [[MAX_KEV_AGE]].
+namespace images
+
+/// The only host the catalogue comes from.
+pub const KEV_HOST: str = "www.cisa.gov"
+pub const KEV_URL: str = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+/// A larger answer is refused (the catalogue is about 2 MB).
+pub const MAX_KEV_BYTES: u64 = 16 * 1024 * 1024
+/// Most entries kept.
+pub const MAX_KEV_ENTRIES: u64 = 50_000
+/// A kept catalogue older than this many seconds is downloaded again (a day).
+pub const MAX_KEV_AGE: i64 = 24 * 3600
+/// The kept copy's file name.
+pub const KEV_FILE: str = "known-exploited.json"
+
+/// One vulnerability of the catalogue.
+@derive(Eq, std.Json)
+pub struct KevEntry {
+    /// `CVE-2026-1234`.
+    cve: str
+    /// When CISA added it (`2026-11-25`).
+    date_added: str
+    /// CISA says it is used in ransomware campaigns.
+    ransomware: bool
+}
+
+/// The catalogue as kept.
+@derive(Eq, std.Json)
+pub struct KevCatalog {
+    /// `2026.11.25`.
+    version: str
+    /// When CISA released it (as given).
+    released: str
+    /// When nauvi downloaded it (unix seconds).
+    fetched_at: i64
+    entries: Vec<KevEntry>
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+/// `CVE-YYYY-NNNN..`.
+pub fn is_cve(id: str) -> bool {
+    let rest = id.strip_prefix("CVE-") ?? return false
+    let p = cut_first(rest, "-") ?? return false
+    p.0.len() == 4 && all_digits(p.0) && p.1.len() >= 4 && p.1.len() <= 12 && all_digits(p.1)
+}
+
+/// The catalogue's JSON. Entries without a valid CVE id are left out; a file without any is refused
+/// (it is not the catalogue).
+pub fn parse_kev(json: [u8], fetched_at: i64) -> KevCatalog fails { kube.Error } {
+    let j = match move (try base.Json.parse(json.to_vec())) { .Ok(j) => j, .Err(e) => fail kube.said("The KEV catalogue is not valid JSON: ${kube.json_fault_of(json, e)}") }
+    let r = j.root()
+    let seen = Set.new<str>()
+    let entries: Vec<KevEntry> = []
+    let list = j.get(r, "vulnerabilities")
+    let v = j.first(list)
+    while v != base.NONE && entries.len() < MAX_KEV_ENTRIES {
+        let cve = j.text(v, ["cveID"]).trim()
+        if is_cve(cve) {
+            if seen.insert(cve.clone()) {
+                entries.push(KevEntry {
+                    cve, date_added: take_chars(clean(j.text(v, ["dateAdded"])), 32)
+                    ransomware: j.text(v, ["knownRansomwareCampaignUse"]).eq_ignore_ascii_case("known")
+                })
+            }
+        }
+        v = j.step(list, v)
+    }
+    if entries.is_empty() { fail kube.said("The KEV catalogue lists no vulnerabilities; it was not kept.") }
+    KevCatalog { version: take_chars(clean(j.text(r, ["catalogVersion"])), 32), released: take_chars(clean(j.text(r, ["dateReleased"])), 40), fetched_at, entries }
+}
+
+/// The ids, for lookups.
+pub fn KevCatalog.ids(c: KevCatalog) -> Set<str> {
+    let out = Set.new<str>()
+    for e in c.entries { let _ = out.insert(e.cve.clone()) }
+    out
+}
+
+/// Whether it should be downloaded again at `now`.
+pub fn KevCatalog.stale(c: KevCatalog, now: i64) -> bool { now - c.fetched_at >= MAX_KEV_AGE || now < c.fetched_at }
+
+/// The kept copy in `dir`.
+pub fn kev_path(dir: str) -> str { std.path.join(dir, KEV_FILE) }
+
+/// The kept copy, `None` when there is none (or it cannot be read).
+pub fn load_kev(dir: str) -> Option<KevCatalog> needs { std.sys.Fs } {
+    let bytes = read_small(kev_path(dir), MAX_KEV_BYTES) ?? return .None
+    let c = match move (try std.json.decode_bytes<KevCatalog>(bytes.view_of())) { .Ok(c) => c, .Err(_) => return .None }
+    let kept: Vec<KevEntry> = []
+    for e in c.entries { if is_cve(e.cve) && kept.len() < MAX_KEV_ENTRIES { kept.push(e.clone()) } }
+    c.entries = kept
+    .Some(c)
+}
+
+/// Keeps `catalog` in `dir`, readable only by the user.
+pub fn save_kev(dir: str, catalog: KevCatalog) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    create_private_dir(dir)?
+    write_private(kev_path(dir), std.bytes.of_str(std.json.encode(catalog)).view_of())?
+}
+
+/// Forgets the kept copy (the setting was turned off).
+pub fn remove_kev(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(kev_path(dir)) }
+
+/// Parses `body`, what [[KEV_URL]] answered (at most [[MAX_KEV_BYTES]], https from [[KEV_HOST]]
+/// only), and keeps it in `dir`. When it is not the catalogue the old copy stays.
+pub fn keep_kev(body: [u8], dir: str, now: i64) -> KevCatalog needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    let c = parse_kev(body, now)?
+    if (try save_kev(dir, c)) is .Err(e) { fail kube.said("Cannot keep the KEV catalogue: ${kube.io_text(e)}") }
+    c
+}

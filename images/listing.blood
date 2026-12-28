@@ -1,0 +1,390 @@
+/// The images of a namespace (or of every namespace the user may read) with their vulnerability
+/// counts, and one image with its full report. Reads only when asked: no watch, nothing kept.
+namespace images
+
+/// Most pods one listing reads.
+pub const MAX_PODS: u64 = 5000
+
+/// Why a local scan's row has no report to read.
+priv const LOCAL_SCAN: str = "a local scan is kept on this computer, not in the cluster"
+
+/// Where reports were left unread because the budget ran out: whether an image there was scanned
+/// is not known.
+priv struct Unread {
+    /// Namespaces read one by one whose reports were not all read.
+    namespaces: Vec<str> = []
+    /// A cluster-wide list that stopped in this namespace: the API lists in namespace order, so it
+    /// and the namespaces after it were not all read (`""`: none was read).
+    from_ns: Option<str> = .None
+}
+
+fn Unread.covers(u: Unread, ns: str) -> bool {
+    if u.namespaces.contains(ns) { return true }
+    match u.from_ns { .Some(f) => ns >= f, .None => false }
+}
+
+fn Unread.is_empty(u: Unread) -> bool { u.namespaces.is_empty() && u.from_ns.is_none() }
+
+fn Unread.place(u: Unread) -> str {
+    match u.from_ns {
+        .Some(f) => if f.is_empty() { "all namespaces" } else { "namespace $f and the ones after it (by name)" }
+        .None => {
+            let list = u.namespaces.clone()
+            list.sort()
+            "namespace${plural_s(list.len())} ${base.join(list, ", ")}"
+        }
+    }
+}
+
+/// What one call may still read, shared by every namespace it reads.
+priv struct Budget {
+    source: ScanSource
+    reports: u64 = MAX_REPORTS
+    pods: u64 = MAX_PODS
+    cut_reports: bool = false
+    cut_pods: bool = false
+    unread: Unread = Unread {}
+}
+
+/// `left_out`: the running images not listed because their reports were not read.
+fn Budget.notes(b: Budget, left_out: u32, mut notes: Vec<str>) {
+    if b.cut_reports { notes.push("Only the first $MAX_REPORTS ${b.source.reports()} were read; narrow with -n.") }
+    if left_out > 0 {
+        let verb = if left_out == 1 { "is" } else { "are" }
+        notes.push("$left_out running image${plural_s(left_out.to_u64())} in ${b.unread.place()} $verb not listed: their reports were not read, so whether they were scanned is not known.")
+    }
+    if b.cut_pods { notes.push("Only the first $MAX_PODS pods were read; narrow with -n.") }
+}
+
+/// The reports of `ns` (`None`: all) were not all read.
+fn Budget.mark_unread(mut b: Budget, ns: Option<str>, last_read: str) {
+    b.cut_reports = true
+    match ns {
+        .Some(n) => if !b.unread.namespaces.contains(n) { b.unread.namespaces.push(n.clone()) }
+        .None => b.unread.from_ns = .Some(last_read.clone())
+    }
+}
+
+/// What the scopes read so far hold.
+priv struct ScopesRead {
+    pods: Vec<PodUse> = []
+    /// The CronJobs of the pods' Jobs.
+    jobs: Map<str, Owner> = Map.new<str, Owner>()
+    reports: Vec<ReportSummary> = []
+}
+
+/// Reads one scope into `into`. False when its reports may not be listed.
+fn read_scope(mut c: kube.Client, ns: Option<str>, mut budget: Budget, mut notes: Vec<str>, triage: Triage, mut into: ScopesRead) -> bool needs { kube.Online } fails { kube.Error } {
+    if budget.reports == 0 {
+        // Nothing of this scope is read: its pods would only be images whose scans are not known.
+        budget.mark_unread(ns, "")
+        return true
+    }
+    let source = budget.source
+    let cap = budget.reports
+    let result = match source {
+        .TrivyOperator => try trivy_summaries(mut c, ns, cap, { id => triage.wants(id) })
+        // Kubescape's summaries count by severity only: no ids to mark, so ignores and KEV apply
+        // once its full report is read.
+        .Kubescape => try kubescape_summaries(mut c, ns, cap)
+        // Its scans are on this computer: nothing to list in the cluster.
+        .LocalScanner => return true
+    }
+    match move result {
+        .Ok(listed) => {
+            if listed.more {
+                let last = ""
+                for r in listed.reports { if r.ns > last { last = r.ns.clone() } }
+                budget.mark_unread(ns, last)
+            }
+            budget.reports = budget.reports - std.num.min(listed.reports.len(), budget.reports)
+            for r in listed.reports { into.reports.push(r.clone()) }
+        }
+        .Err(e) => {
+            if is_forbidden(e) { return false }
+            fail api_error(source.reports(), e)
+        }
+    }
+    if budget.pods == 0 {
+        budget.cut_pods = true
+        return true
+    }
+    let pods: Vec<PodUse> = []
+    match move (try list_bounded(mut c, list_url("v1", "pods", ns), budget.pods, { j, x => pods.push(pod_use(j, x)) })) {
+        .Ok(more) => {
+            budget.cut_pods = budget.cut_pods || more
+            budget.pods = budget.pods - std.num.min(pods.len(), budget.pods)
+            job_owners(mut c, ns, pods, mut into.jobs)
+            for p in pods { into.pods.push(p.clone()) }
+        }
+        .Err(e) => {
+            let place = match ns { .Some(n) => n.clone(), .None => "all namespaces" }
+            notes.push("Cannot read the pods in $place (${e.message()}): only the images the reports name are listed, without the pods that run them.")
+        }
+    }
+    true
+}
+
+/// The namespace asked for, `None` for an empty one.
+fn asked_namespace(args: VulnsArgs) -> Option<str> { if args.ns is .Some(n) { if !n.is_empty() { return .Some(n.clone()) } }; .None }
+
+fn check_args(args: VulnsArgs) fails { kube.Error } { if asked_namespace(args) is .Some(ns) { check_namespace(ns)? } }
+
+/// The images with their vulnerability counts. Asks discovery whether the CRD exists; a caller
+/// that already discovered the kinds uses [[image_vulns_in]].
+pub fn image_vulns(mut c: kube.Client, args: VulnsArgs) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    check_args(args)?
+    let source = match move (try served_source(mut c)) { .Ok(s) => s, .Err(e) => fail api_error("the API groups", e) }
+    read_vulns(mut c, args, source, [], Triage {})?
+}
+
+/// [[image_vulns]] from one `source`, served or not.
+pub fn image_vulns_from(mut c: kube.Client, source: ScanSource, args: VulnsArgs) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    check_args(args)?
+    read_vulns(mut c, args, .Some(source), [], Triage {})?
+}
+
+/// The source a cluster serves, from discovery: the Trivy Operator's reports when it has them, else
+/// Kubescape's; `None` for neither.
+pub fn served_source(mut c: kube.Client) -> Option<ScanSource> needs { kube.Online } fails { kube.Error } {
+    if trivy_served(mut c)? { return .Some(.TrivyOperator) }
+    if kubescape_served(mut c)? { return .Some(.Kubescape) }
+    .None
+}
+
+/// [[image_vulns]] for a caller that has the discovered kinds: whether the CRD exists comes from
+/// them, without another request.
+pub fn image_vulns_in(mut c: kube.Client, kinds: Vec<ServedKind>, args: VulnsArgs) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    check_args(args)?
+    read_vulns(mut c, args, ScanSource.of_kinds(kinds), [], Triage {})?
+}
+
+/// [[image_vulns_in]] for the namespaces the app's picker selected (none: all): one budget, one row
+/// per image across them. With more than one, the namespaces where the reports may not be listed
+/// are skipped and named in `forbidden_namespaces`; when that is all of them, the state is
+/// `Forbidden`. `args.ns` is ignored.
+pub fn image_vulns_in_namespaces(mut c: kube.Client, kinds: Vec<ServedKind>, namespaces: Vec<str>, args: VulnsArgs) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    image_vulns_triaged(mut c, kinds, namespaces, args, Triage {})?
+}
+
+/// [[image_vulns_in_namespaces]] with ignores and KEV applied: the ignored vulnerabilities leave
+/// the counts (into `ignored`), the known exploited ones are counted in `kev`.
+pub fn image_vulns_triaged(mut c: kube.Client, kinds: Vec<ServedKind>, namespaces: Vec<str>, args: VulnsArgs, triage: Triage) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    let list = distinct_namespaces(namespaces)?
+    let one: Option<str> = if list.len() == 1 { .Some(list[0].clone()) } else { .None }
+    let asked = VulnsArgs { ns: one, severity: args.severity, fixable: args.fixable }
+    let several: Vec<str> = if list.len() > 1 { list.clone() } else { [] }
+    let out = read_vulns(mut c, asked, ScanSource.of_kinds(kinds), several, triage)?
+    // Not allowed here: say whether all namespaces would be (one review, only in this case).
+    if out.state == .Forbidden && !list.is_empty() { out.all_namespaces_allowed = can_list(mut c, out.source.group(), out.source.plural(), .None) }
+    out
+}
+
+/// Which scopes to read: `several` namespaces, else `ns` (or all), namespace by namespace when the
+/// cluster-wide list is not allowed. Empty when nothing may be read (the state is set).
+fn scopes_of(mut c: kube.Client, source: ScanSource, ns: Option<str>, several: Vec<str>, mut out: VulnsSummary) -> Vec<Option<str>> needs { kube.Online } {
+    let scopes: Vec<Option<str>> = []
+    if !several.is_empty() {
+        for n in several {
+            if can_list(mut c, source.group(), source.plural(), .Some(n.clone())) {
+                scopes.push(.Some(n.clone()))
+                out.namespaces_read.push(n.clone())
+            } else { out.forbidden_namespaces.push(n.clone()) }
+        }
+        if scopes.is_empty() { out.state = .Forbidden }
+        return scopes
+    }
+    match access_to(mut c, source.group(), source.plural(), ns) {
+        .Scope => scopes.push(ns.clone())
+        .Namespaces { list } => {
+            out.namespaces_read = list.clone()
+            out.notes.push("Not allowed to list ${source.reports()} in all namespaces; read ${base.join(list, ", ")}.")
+            for n in list { scopes.push(.Some(n.clone())) }
+        }
+        .Denied => {
+            out.state = .Forbidden
+            if ns is .Some(n) { out.forbidden_namespaces = [n.clone()] }
+        }
+    }
+    scopes
+}
+
+/// `several`: read these namespaces (more than one) instead of `args.ns`.
+fn read_vulns(mut c: kube.Client, args: VulnsArgs, from_source: Option<ScanSource>, several: Vec<str>, triage: Triage) -> VulnsSummary needs { kube.Online } fails { kube.Error } {
+    let out = VulnsSummary { ns: (args.ns ?? "").clone() }
+    let source = from_source ?? {
+        out.state = .NoOperator
+        return out
+    }
+    out.source = source
+    let scopes = scopes_of(mut c, source, asked_namespace(args), several, mut out)
+    if scopes.is_empty() { return out }
+    let read = ScopesRead {}
+    let forbidden: u64 = 0
+    let budget = Budget { source }
+    for scope in scopes {
+        if !read_scope(mut c, scope, mut budget, mut out.notes, triage, mut read)? {
+            forbidden = forbidden + 1
+            if scope is .Some(n) { out.forbidden_namespaces.push(n.clone()) }
+        }
+    }
+    if forbidden == scopes.len() {
+        out.state = .Forbidden
+        out.notes = []
+        return out
+    }
+    let rows = aggregate(pod_images(read.pods, read.jobs), read.reports)
+    if source == .Kubescape {
+        for i in 0..rows.len() {
+            rows[i].source = source
+            // Its summaries count by severity only.
+            rows[i].fixes_known = !rows[i].scanned
+        }
+    }
+    apply_triage(mut rows, read.reports, triage)
+    let left_out = drop_unread(mut rows, budget.unread)
+    budget.notes(left_out, mut out.notes)
+    for r in rows { if !r.scanned { out.unscanned = out.unscanned + 1 } }
+    if read.reports.is_empty() { out.state = .NoReports }
+    out.images = filter_rows(rows, args)
+    out
+}
+
+/// Ignores and KEV on each scanned row, from the marks of the report that gave its counts; then the
+/// rows sorted again.
+fn apply_triage(mut rows: Vec<ImageVulns>, reports: Vec<ReportSummary>, triage: Triage) {
+    if triage.is_empty() { return }
+    let by_name = Map.new<str, u64>()
+    for i in 0..reports.len() { let _ = by_name.insert("${reports[i].ns}/${reports[i].name}", i) }
+    for i in 0..rows.len() {
+        if !rows[i].scanned { continue }
+        if by_name.lookup("${rows[i].report_namespace}/${rows[i].report_name}") is .Some(at) { triage.apply_row(mut rows[i], reports[at].marks) }
+    }
+    sort_rows(mut rows)
+}
+
+/// Drops the running images without a report that run in a namespace whose reports were not all
+/// read: their report may be among the unread ones. Returns how many were dropped.
+fn drop_unread(mut rows: Vec<ImageVulns>, unread: Unread) -> u32 {
+    if unread.is_empty() { return 0 }
+    let kept: Vec<ImageVulns> = []
+    let dropped: u32 = 0
+    for r in rows {
+        let unknown = false
+        if !r.scanned && r.running { for w in r.workloads { if unread.covers(w.ns) { unknown = true } } }
+        if unknown { dropped = dropped + 1 } else { kept.push(r.clone()) }
+    }
+    rows = kept
+    dropped
+}
+
+/// One image (named as [[row_matches]] takes it) with its newest full report, its vulnerabilities
+/// and fixes after `args`' filters.
+pub fn image_detail(mut c: kube.Client, args: VulnsArgs, image: str) -> ImageDetail needs { kube.Online } fails { kube.Error } {
+    let list = image_vulns(mut c, VulnsArgs { ns: args.ns.clone() })?
+    let place = if list.ns.is_empty() { "all namespaces" } else { list.ns.clone() }
+    if list.state == .NoOperator || list.state == .Forbidden { fail kube.said(state_message(list)) }
+    let found: Vec<ImageVulns> = []
+    for r in list.images { if row_matches(r, image) { found.push(r.clone()) } }
+    if found.is_empty() { fail kube.said("No image ${quoted(image)} runs or was scanned in $place; `nauvi vulns` lists them.") }
+    if found.len() > 1 {
+        let names: Vec<str> = []
+        for r in found { names.push("${r.image} ${r.digest}") }
+        fail kube.said("${quoted(image)} names ${found.len()} images in $place; give the digest: ${base.join(names, ", ")}")
+    }
+    image_detail_of(mut c, found[0], args)?
+}
+
+/// The newest full report of `row` (a row of a listing), with its vulnerabilities and fixes after
+/// `args`' filters: one request, none for an image that was not scanned.
+pub fn image_detail_of(mut c: kube.Client, row: ImageVulns, args: VulnsArgs) -> ImageDetail needs { kube.Online } fails { kube.Error } {
+    image_detail_triaged(mut c, row, args, Triage {})?
+}
+
+/// [[image_detail_of]] with ignores and KEV on the findings. A Kubescape row, whose listing had no
+/// ids, gets them on its counts here.
+pub fn image_detail_triaged(mut c: kube.Client, given: ImageVulns, args: VulnsArgs, triage: Triage) -> ImageDetail needs { kube.Online } fails { kube.Error } {
+    let row = given.clone()
+    if !row.scanned { return ImageDetail { image: row } }
+    // A local row names no report: say so before checking its (empty) name.
+    if row.source == .LocalScanner { fail kube.said(LOCAL_SCAN) }
+    check_namespace(row.report_namespace)?
+    check_object_name(row.report_name)?
+    let all: Vec<Vulnerability> = []
+    let capped = false
+    if row.source == .Kubescape {
+        match move (try kubescape_manifest(mut c, row.report_namespace, row.report_name)) {
+            .Ok(m) => {
+                all = m.0.clone()
+                capped = m.1
+            }
+            .Err(e) => fail api_error("VulnerabilityManifest ${row.report_name}", e)
+        }
+    } else {
+        match move (try trivy_report(mut c, row.report_namespace, row.report_name)) {
+            .Ok(r) => all = r.vulnerabilities.clone()
+            .Err(e) => fail api_error("VulnerabilityReport ${row.report_name}", e)
+        }
+    }
+    triage.mark_kev(mut all)
+    if row.source == .Kubescape { kubescape_row_of(mut row, all, capped, triage) } else if !row.fixes_known {
+        // The full report says which have a fix.
+        row.fixable = counts_of(all).1
+        row.fixes_known = true
+    }
+    let vulnerabilities = filter_vulnerabilities(all, args)
+    let detail = ImageDetail { image: row, fix_groups: fix_groups(vulnerabilities), vulnerabilities }
+    triage.apply_detail(mut detail)
+    detail
+}
+
+/// All counts of `vulns`, and those with a fix.
+fn counts_of(vulns: Vec<Vulnerability>) -> (SeverityCounts, SeverityCounts) {
+    let all = SeverityCounts {}
+    let fixable = SeverityCounts {}
+    for v in vulns {
+        all.add(v.severity)
+        if !v.fixed_version.is_empty() { fixable.add(v.severity) }
+    }
+    (all, fixable)
+}
+
+/// A Kubescape row from its full manifest: counts and fixes rebuilt from `all`, then the ignores
+/// and KEV applied. Always from the manifest, never from the row's counts, so a row that was
+/// already triaged comes out the same.
+///
+/// `capped`: the manifest had more than [[MAX_MATCHES]] matches and `all` is only the first of
+/// them. The counts are then the summary's (with an earlier open's ignores put back), and only the
+/// ignores found in `all` come off them.
+pub fn kubescape_row_of(mut row: ImageVulns, all: Vec<Vulnerability>, capped: bool, triage: Triage) {
+    let found = counts_of(all)
+    if capped {
+        let sum = row.counts
+        for s in SEVERITIES { sum.set(s, add_u32(row.counts.get(s), row.ignored.get(s))) }
+        row.counts = sum
+    } else { row.counts = found.0 }
+    row.fixable = found.1
+    row.fixes_known = true
+    row.ignored = SeverityCounts {}
+    row.kev = 0
+    if !triage.is_empty() { triage.apply_row(mut row, marks_from(all)) }
+}
+
+/// What a command prints, and why it then fails (exit 1), empty when it does not.
+pub struct CommandText { out: str, failure: str }
+
+/// `nauvi vulns`: the list, or one image with `image`, as text or JSON. No Trivy Operator and not
+/// allowed are failures; in JSON the result, with its `state`, is printed first.
+pub fn cli_vulns(mut c: kube.Client, args: VulnsArgs, image: Option<str>, json: bool) -> CommandText needs { kube.Online } fails { kube.Error } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    if image is .Some(name) {
+        let detail = image_detail(mut c, args, name)?
+        return CommandText { out: if json { "${std.json.encode_pretty(detail)}\n" } else { render_detail(detail, now) }, failure: "" }
+    }
+    let list = image_vulns(mut c, args)?
+    let failed = list.state == .NoOperator || list.state == .Forbidden
+    CommandText {
+        out: if json { "${std.json.encode_pretty(list)}\n" } else if failed { "" } else { render_list(list, now) }
+        failure: if failed { state_message(list) } else { "" }
+    }
+}

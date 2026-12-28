@@ -1,0 +1,79 @@
+namespace images
+
+/// A scanned row of `image` used by the (namespace, kind, name) workloads.
+fn used_row(image: str, workloads: Vec<(str, str, str)>) -> ImageVulns {
+    let list: Vec<Workload> = []
+    for w in workloads { list.push(Workload { kind: w.1.clone(), ns: w.0.clone(), name: w.2.clone(), container: "c" }) }
+    ImageVulns { image: image.clone(), running: true, scanned: true, workloads: list }
+}
+
+fn a_rule(scope: IgnoreScope) -> IgnoreRule { IgnoreRule { id: "CVE-2026-1001", scope, reason: "not reachable" } }
+
+test "a trivyignore with reasons and expiry" {
+    let f = parse_trivyignore("# Accept the risk\n# for now\nCVE-2026-1001\n\nCVE-2026-1002 exp:2026-01-01\nGHSA-abcd-efgh-ijkl # vendored, unused\n# orphan comment\n\nnot an id!\nCVE-2026-1003 exp:someday\n", ".trivyignore")
+    assert f.rules.len() == 3
+    assert f.rules[0].id == "CVE-2026-1001" && f.rules[1].id == "CVE-2026-1002" && f.rules[2].id == "GHSA-abcd-efgh-ijkl"
+    assert f.rules[0].reason == "Accept the risk for now" && f.rules[1].reason == "Listed in .trivyignore" && f.rules[2].reason == "vendored, unused"
+    assert f.rules[1].expires == 1767225600
+    for r in f.rules { assert r.from_file && r.scope == .Everywhere }
+    assert f.skipped == [9, 10]
+}
+
+test "every ignore needs a reason and a target" {
+    let r = a_rule(.Image)
+    r.image = "nginx:1.27"
+    assert error_of(try r.checked()) == ""
+    r.reason = "  "
+    assert error_of(try r.checked()).contains("needs a reason")
+    let w = a_rule(.Workload)
+    w.ns = "shop"
+    w.context = "kind"
+    assert error_of(try w.checked()).contains("needs a workload")
+    let bad = a_rule(.Everywhere)
+    bad.id = "CVE 1; rm"
+    assert error_of(try bad.checked()) == "\"CVE 1; rm\" is not a vulnerability id."
+    // A later ignore of the same target replaces the earlier one.
+    let a = a_rule(.Namespace)
+    a.ns = "shop"
+    assert error_of(try a.checked()).contains("needs a cluster")
+    a.context = "kind"
+    let b = a.clone()
+    b.reason = "newer"
+    let img = a_rule(.Image)
+    img.image = "nginx"
+    let kept = normalized_rules([a, img, b, r])
+    assert kept.len() == 2 && kept[1].reason == "newer"
+}
+
+test "scopes and expiry" {
+    let web = used_row("nginx:1.27", [("shop", "Deployment", "web")])
+    let both = used_row("docker.io/library/nginx:1.28", [("shop", "Deployment", "web"), ("blog", "Deployment", "site")])
+    let img = a_rule(.Image)
+    img.image = "nginx:1.26"
+    // Any tag of the repository.
+    assert img.covers(web, "kind") && img.covers(both, "kind") && !img.covers(used_row("redis:7", []), "kind")
+    let ns = a_rule(.Namespace)
+    ns.ns = "shop"
+    ns.context = "kind"
+    // Not in another cluster, nor an image also used in blog.
+    assert ns.covers(web, "kind") && !ns.covers(web, "prod") && !ns.covers(both, "kind")
+    let wl = a_rule(.Workload)
+    wl.ns = "shop"
+    wl.kind = "Deployment"
+    wl.name = "web"
+    assert wl.covers(web, "any") && !wl.covers(both, "any")
+    wl.expires = 100
+    assert wl.active(99) && !wl.active(100) && a_rule(.Everywhere).active(0x7fff_ffff_ffff_ffff)
+}
+
+test "repositories" {
+    for c in [("nginx:1.27", "docker.io/library/nginx"), ("ghcr.io/a/b@sha256:1111", "ghcr.io/a/b"), ("registry.local:5000/app:v1", "registry.local:5000/app")] {
+        std.test.assert_eq(c.0, repository_of(c.0), c.1)
+    }
+}
+
+test "expiry days" {
+    for c in [("2026-01-01", 1767225600i64), ("20260101", 1767225600i64), ("2026-13-01", -1i64), ("2026-1-1", -1i64), ("tomorrow", -1i64), ("", -1i64)] {
+        std.test.assert_eq(c.0, day_start(c.0) ?? -1, c.1)
+    }
+}

@@ -1,0 +1,38 @@
+/// Files only the user can read: the kept scans and the KEV catalogue.
+namespace images
+
+fn exact_mode(path: str, mode: u16) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.stat(path)?.mode & 0o777 } catch { _ => 0 }) == mode }
+
+/// `dir` (and its parents), the last one readable only by the user.
+pub fn create_private_dir(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        if (try std.path.parent(dir)) is .Ok(parent) { if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? } }
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) { if e.kind != .Exists { fail e.clone() } }
+    }
+    let real = std.sys.Fs.resolve(dir)?
+    if exact_mode(real, 0o700) { return }
+    // Blood's std has no chmod: the system's own does it for a folder that was there before.
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "700")
+    std.sys.arg(mut cmd, real)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if !exact_mode(real, 0o700) { fail std.sys.IoError { kind: .Denied, path: dir.clone() } }
+}
+
+/// Writes `bytes` to `path` through a temp file renamed over it, readable only by the user.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600)?
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// The regular file at `path` when it holds at most `max` bytes.
+fn read_small(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match move (try std.sys.Fs.read_regular_bounded(path, max)) { .Ok(b) => .Some(b.view_of().to_vec()), .Err(_) => .None }
+}

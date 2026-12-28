@@ -1,0 +1,208 @@
+/// What the tests share: the fixtures parsed, and a fake API server on 127.0.0.1.
+namespace images
+
+fn js(text: str) -> base.Json { base.Json.parse_text(text) ?? base.Json.empty() }
+
+fn listed_items(text: str) -> (base.Json, Vec<u32>) {
+    let j = js(text)
+    let items = j.items(j.get(j.root(), "items"))
+    (j, items)
+}
+
+fn fixture_pods() -> Vec<PodUse> { pod_uses(PODS_JSON) }
+
+fn pod_uses(text: str) -> Vec<PodUse> {
+    let (j, items) = listed_items(text)
+    let out: Vec<PodUse> = []
+    for x in items { out.push(pod_use(j, x)) }
+    out
+}
+
+fn fixture_reports(wants: str -> bool) -> Vec<ReportSummary> {
+    let (j, items) = listed_items(REPORTS_JSON)
+    let out: Vec<ReportSummary> = []
+    for x in items { out.push(lite_report(j, x, wants)) }
+    out
+}
+
+fn no_owners() -> Map<str, Owner> { Map.new<str, Owner>() }
+
+fn fixture_running() -> Vec<RunningImage> { pod_images(fixture_pods(), no_owners()) }
+
+fn fixture_rows() -> Vec<ImageVulns> { aggregate(fixture_running(), fixture_reports({ _ => false })) }
+
+fn fixture_report() -> FullReport {
+    let j = js(REPORT_WEB_JSON)
+    full_report(j, j.root())
+}
+
+fn a_vuln(id: str, severity: Severity, fixed: str) -> Vulnerability {
+    Vulnerability { id: id.clone(), package: "openssl", installed_version: "1", fixed_version: fixed.clone(), severity }
+}
+
+fn vuln_ids(vulns: Vec<Vulnerability>) -> str {
+    let out: Vec<str> = []
+    for v in vulns { out.push(v.id.clone()) }
+    base.join(out, " ")
+}
+
+fn image_names(rows: Vec<ImageVulns>) -> str {
+    let out: Vec<str> = []
+    for r in rows { out.push(r.image.clone()) }
+    base.join(out, " ")
+}
+
+/// `kind/name[container]` of each.
+fn workload_names(list: Vec<Workload>) -> str {
+    let out: Vec<str> = []
+    for w in list { out.push("${w.kind}/${w.name}[${w.container}]") }
+    base.join(out, " ")
+}
+
+fn error_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+/// How the fake server answers.
+priv enum Fake {
+    /// The Trivy Operator's group with `total` reports in one list.
+    Reports { total: u64 }
+    /// 404 for everything.
+    Nothing
+    /// Kubescape's storage: `total` summaries, with their spec only for `resourceVersion=fullSpec`.
+    Storage { total: u64 }
+    /// A plain CRD: 400 for `resourceVersion=fullSpec`.
+    Crd { total: u64 }
+    /// Empty pages with a continue token, for ever.
+    Endless
+    /// Discovery of Kubescape's group answers 503; the Trivy Operator's is 404.
+    Unavailable
+    /// Only namespaced lists are allowed (not in `deny`): `default` and `ns-0` to `ns-2`, each with
+    /// 900 reports and one pod of an image no report covers.
+    Namespaces { deny: str }
+    /// Pods of `shop` only, and two nodes of different platforms.
+    PodsOnly
+}
+
+fn status_json(code: u16) -> (u16, str) { (code, "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"code\":$code,\"reason\":\"No\",\"message\":\"no\"}") }
+
+/// Items `at` of a list of `total`, a page of what `query` asks for.
+fn page_json(query: str, total: u64, item: u64 -> str) -> (u16, str) {
+    let start = std.num.parse_i64(query_value(query, "continue")) ?? 0
+    let limit = std.num.parse_i64(query_value(query, "limit")) ?? 1
+    let end = std.num.min(start.to_u64() + limit.to_u64(), total)
+    let items: Vec<str> = []
+    for i in start.to_u64()..end { items.push(item(i)) }
+    (200, "{\"metadata\":{\"continue\":\"${if end < total { "$end" } else { "" }}\"},\"items\":[${base.join(items, ",")}]}")
+}
+
+fn query_value(query: str, name: str) -> str {
+    for kv in std.text.split(query, "&") { if (try kv.strip_prefix("$name=")) is .Ok(v) { return v } }
+    ""
+}
+
+fn summary_item(i: u64, full: bool) -> str {
+    let spec = if full { ",\"spec\":{\"severities\":{\"high\":{\"all\":1}},\"vulnerabilitiesRef\":{\"all\":{\"name\":\"m$i\",\"namespace\":\"kubescape\"}}}" } else { "" }
+    "{\"metadata\":{\"name\":\"s$i\",\"namespace\":\"shop\",\"labels\":{\"kubescape.io/workload-kind\":\"deployment\",\"kubescape.io/workload-name\":\"w$i\",\"kubescape.io/workload-namespace\":\"shop\",\"kubescape.io/workload-container-name\":\"app\"}}$spec}"
+}
+
+fn namespaces_answer(deny: str, path: str, query: str, body: str) -> (u16, str) {
+    let parts = std.text.split(path, "/")
+    if path == "/apis/aquasecurity.github.io/v1alpha1" { return (200, "{\"resources\":[{\"name\":\"vulnerabilityreports\"}]}") }
+    if path.ends_with("/selfsubjectaccessreviews") {
+        let j = js(body)
+        let ns = j.text(j.root(), ["spec", "resourceAttributes", "namespace"])
+        return (201, "{\"status\":{\"allowed\":${!ns.is_empty() && ns != deny}}}")
+    }
+    if path == "/api/v1/namespaces" { return (200, "{\"items\":[{\"metadata\":{\"name\":\"ns-0\"}},{\"metadata\":{\"name\":\"ns-1\"}},{\"metadata\":{\"name\":\"ns-2\"}}]}") }
+    if path.ends_with("/vulnerabilityreports") {
+        return page_json(query, 900, { i => "{\"metadata\":{\"name\":\"r$i\",\"namespace\":\"x\"},\"report\":{\"artifact\":{\"repository\":\"${parts[5]}-app$i\",\"tag\":\"1\"},\"summary\":{\"lowCount\":1}}}" })
+    }
+    if path.ends_with("/pods") {
+        return (200, "{\"items\":[{\"metadata\":{\"name\":\"p\",\"namespace\":\"${parts[4]}\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"${parts[4]}-other:1\"}]}}]}")
+    }
+    (200, "{\"items\":[]}")
+}
+
+fn fake_answer(kind: Fake, path: str, query: str, body: str) -> (u16, str) {
+    let full = query_value(query, "resourceVersion") == "fullSpec"
+    match kind {
+        .Nothing => status_json(404)
+        .Endless => (200, "{\"metadata\":{\"continue\":\"more\"},\"items\":[]}")
+        .Unavailable => status_json(if path.contains("aquasecurity") { 404 } else { 503 })
+        .Storage { total } => page_json(query, total, { i => summary_item(i, full) })
+        .Crd { total } => if full { status_json(400) } else { page_json(query, total, { i => summary_item(i, true) }) }
+        .Reports { total } => if path == "/apis/aquasecurity.github.io/v1alpha1" { (200, "{\"resources\":[{\"name\":\"vulnerabilityreports\"}]}") } else {
+            page_json(query, total, { i => "{\"metadata\":{\"name\":\"r$i\",\"namespace\":\"shop\"},\"report\":{\"summary\":{\"highCount\":1},\"vulnerabilities\":[{\"severity\":\"HIGH\",\"fixedVersion\":\"2\"}]}}" })
+        }
+        .Namespaces { deny } => namespaces_answer(deny, path, query, body)
+        .PodsOnly => if path == "/api/v1/namespaces/shop/pods" { (200, PODS_JSON) } else if path == "/api/v1/nodes" {
+            (200, "{\"items\":[{\"metadata\":{\"name\":\"n1\"},\"status\":{\"nodeInfo\":{\"operatingSystem\":\"linux\",\"architecture\":\"amd64\"}}},{\"metadata\":{\"name\":\"n2\"},\"status\":{\"nodeInfo\":{\"operatingSystem\":\"Linux\",\"architecture\":\"ARM64\"}}}]}")
+        } else { status_json(403) }
+    }
+}
+
+fn head_end(rx: std.bytes.Bytes) -> Option<u64> {
+    let v = rx.view_of()
+    for i in 0..v.len() { if i + 4 <= v.len() && v[i] == '\r' && v[i + 1] == '\n' && v[i + 2] == '\r' && v[i + 3] == '\n' { return .Some(i + 4) } }
+    .None
+}
+
+/// Answers one connection until it closes. True when it was asked to stop.
+fn fake_talk(conn: std.os.Fd, kind: Fake, mut seen: Vec<str>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    while true {
+        let head = head_end(rx) ?? {
+            if std.sys.Net.recv(conn, mut rx)? == 0 { return false }
+            continue
+        }
+        let text = std.text.from_utf8_lossy(rx.view_of()[0..head])
+        let words = std.text.split(std.text.lines(text)[0], " ")
+        if words[0] == "STOP" { return true }
+        let length: u64 = 0
+        for l in std.text.lines(text) { if (try std.text.ascii_lower_str(l).strip_prefix("content-length:")) is .Ok(n) { length = (std.num.parse_i64(n.trim()) ?? 0).to_u64() } }
+        while rx.len() < head + length { if std.sys.Net.recv(conn, mut rx)? == 0 { return false } }
+        let body = std.text.from_utf8_lossy(rx.view_of()[head..head + length])
+        rx.consume(head + length)
+        seen.push(words[1].clone())
+        let (path, query) = cut_first(words[1], "?") ?? (words[1].clone(), "")
+        let (code, answer) = fake_answer(kind, path, query, body)
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $code X\r\ncontent-type: application/json\r\ncontent-length: ${answer.len()}\r\n\r\n$answer").view_of())?
+    }
+    false
+}
+
+/// Serves `listener` until it is told to stop: the paths and queries it was asked for.
+fn fake_serve(listener: std.os.Fd, kind: Fake) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    let stop = false
+    while !stop {
+        let conn = match move (try std.sys.Net.accept(listener)) { .Ok(c) => c, .Err(_) => break }
+        stop = fake_talk(conn, kind, mut seen) ?? false
+        std.sys.Net.close_quiet(move conn)
+    }
+    seen
+}
+
+fn fake_stop(port: u16) needs { std.sys.Net } {
+    let conn = match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) { .Ok(c) => c, .Err(_) => return }
+    let _ = try std.sys.Net.send(conn, b"STOP / X\r\n\r\n")
+    std.sys.Net.close_quiet(move conn)
+}
+
+/// A client of the fake server at `port`.
+fn fake_client(port: u16) -> kube.Client needs { std.sys.Fs } {
+    kube.Client.sharing(kube.Target {
+        context: "x", server: "http://127.0.0.1:$port", ns: "default", prefix: "", login: .None, impersonate: []
+        endpoint: kube.Endpoint { host: "127.0.0.1", port, secure: false, server_name: "", ca_pem: [], cert_pem: [], key_pem: [] }
+    }, kube.Logins.new())
+}
+
+fn fake_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+/// Ends a fake server: the paths and queries it was asked for.
+fn fake_end(move c: kube.Client, port: u16, move server: std.tasks.Task<Vec<str>, std.tasks.NoError>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    c.close()
+    fake_stop(port)
+    std.tasks.Task.join_ok(move server)
+}

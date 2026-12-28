@@ -1,0 +1,59 @@
+namespace images
+
+fn a_triage() -> Triage {
+    let kev = Set.new<str>()
+    let _ = kev.insert("CVE-2")
+    let _ = kev.insert("CVE-3")
+    Triage {
+        rules: [
+            IgnoreRule { id: "CVE-1", scope: .Everywhere, reason: "from the file", from_file: true }
+            IgnoreRule { id: "CVE-1", scope: .Workload, ns: "shop", kind: "Deployment", name: "web", reason: "not reachable" }
+            IgnoreRule { id: "CVE-9", scope: .Image, image: "nginx", reason: "expired", expires: 50 }
+        ]
+        kev, context: "kind", now: 100
+    }
+}
+
+fn triage_row() -> ImageVulns {
+    ImageVulns {
+        image: "nginx:1.27", digest: "sha256:1111", running: true, scanned: true, reports: 1
+        counts: SeverityCounts { critical: 2, high: 1 }, fixable: SeverityCounts { critical: 2 }
+        workloads: [Workload { kind: "Deployment", ns: "shop", name: "web", container: "nginx" }]
+    }
+}
+
+test "ignored ones are counted, not hidden" {
+    let t = a_triage()
+    assert t.wants("cve-1") && t.wants("CVE-2") && !t.wants("CVE-9")
+    let r = triage_row()
+    t.apply_row(mut r, marks_from([a_vuln("CVE-1", .Critical, "1.1"), a_vuln("CVE-2", .Critical, "1.1"), a_vuln("CVE-9", .High, "")]))
+    // An expired ignore counts again.
+    assert r.counts.critical == 1 && r.counts.high == 1 && r.fixable.critical == 1
+    assert r.ignored.critical == 1 && r.ignored.total() == 1 && r.kev == 1
+    // The file's ignore and nauvi's own both match: nauvi's reason.
+    assert (t.rule_for("CVE-1", r) ?? IgnoreRule {}).reason == "not reachable"
+}
+
+test "the findings say why" {
+    let by_scanner = a_vuln("CVE-7", .Low, "")
+    by_scanner.exploit.kev = true
+    let d = ImageDetail { image: triage_row(), vulnerabilities: [a_vuln("CVE-1", .Critical, "1.1"), a_vuln("CVE-2", .Critical, "1.1"), by_scanner, a_vuln("CVE-9", .High, "")] }
+    a_triage().apply_detail(mut d)
+    assert vuln_ids(d.vulnerabilities) == "CVE-2 CVE-7 CVE-9"
+    assert d.vulnerabilities[0].exploit.kev && d.vulnerabilities[1].exploit.kev && !d.vulnerabilities[2].exploit.kev
+    assert d.ignored.len() == 1 && d.ignored[0].reason == "not reachable"
+    assert d.fix_groups.len() == 1 && base.join(d.fix_groups[0].ids, " ") == "CVE-2 CVE-7 CVE-9"
+}
+
+test "the key follows the rules and the clock" {
+    let t = a_triage()
+    let later = a_triage()
+    // CVE-9 is active again at 10.
+    later.now = 10
+    assert t.key() != later.key()
+    let same = a_triage()
+    same.now = 200
+    assert t.key() == same.key()
+    let empty = Triage {}
+    assert empty.key() != t.key() && empty.is_empty()
+}

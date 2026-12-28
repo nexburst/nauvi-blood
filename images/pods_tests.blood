@@ -1,0 +1,78 @@
+namespace images
+
+fn use_names(i: RunningImage) -> str {
+    let out: Vec<str> = []
+    for u in i.uses { out.push("${u.owner_kind}/${u.owner_name} ${u.workload.kind}/${u.workload.name}/${u.workload.container}") }
+    base.join(out, ", ")
+}
+
+test "a pending pod joins its image only in its own namespace" {
+    let list = fixture_pods()
+    // A pending nginx pod in another namespace: no digest yet.
+    let other = list[2].clone()
+    other.ns = "elsewhere"
+    other.owner_kind = "Pod"
+    other.kind = "Pod"
+    other.owner_name = "lonely"
+    other.name = "lonely"
+    list.push(other)
+    let nginx: Vec<RunningImage> = []
+    for i in pod_images(list, no_owners()) { if i.reference == "nginx:1.27" { nginx.push(i.clone()) } }
+    assert nginx.len() == 2
+    // The pending pod of the Deployment (shop) joined the digest row.
+    assert nginx[0].digest == "sha256:1111"
+    for u in nginx[0].uses { assert u.workload.ns == "shop" }
+    assert nginx[1].digest == "" && nginx[1].uses[0].workload.name == "lonely"
+}
+
+fn job_pod(name: str, job: str) -> str {
+    "{\"metadata\":{\"name\":\"$name\",\"namespace\":\"demo\",\"ownerReferences\":[{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"name\":\"$job\",\"controller\":true}]},\"spec\":{\"containers\":[{\"name\":\"main\",\"image\":\"alpine:3.20\"}]}}"
+}
+
+test "a job's cron job comes from its owner, not its name" {
+    let pods = pod_uses("{\"items\":[${job_pod("nightly-29384100-x", "nightly-29384100")},${job_pod("nightly-1732700000-y", "nightly-1732700000")}]}")
+    let jobs = no_owners()
+    let _ = jobs.insert(owner_key("demo", "Job", "nightly-29384100"), Owner { kind: "CronJob", name: "nightly" })
+    let uses = pod_images(pods, jobs)[0].uses.clone()
+    assert uses.len() == 2
+    assert uses[0].workload.name == "nightly-29384100" && uses[0].workload.cron_job == "nightly" && uses[0].workload.kind == "Job"
+    assert uses[1].workload.name == "nightly-1732700000" && uses[1].workload.cron_job == "" && uses[1].workload.kind == "Job"
+    // Without the Jobs (not allowed to list them) no Job has one.
+    for u in pod_images(pods, no_owners())[0].uses { assert u.workload.cron_job == "" }
+}
+
+test "digests come from repository image ids only" {
+    for c in [("docker.io/library/nginx@sha256:abc", "sha256:abc"), ("docker-pullable://nginx@sha256:abc", "sha256:abc"), ("sha256:abc", ""), ("", ""), ("nginx@sha256:", "")] {
+        std.test.assert_eq(c.0, image_digest(c.0), c.1)
+    }
+}
+
+test "references normalize like docker" {
+    for r in ["nginx", "nginx:latest", "docker.io/nginx", "index.docker.io/library/nginx:latest", "nginx@sha256:abc"] {
+        std.test.assert_eq(r, normalize(r), "docker.io/library/nginx:latest")
+    }
+    for c in [
+        ("bitnami/redis:7", "docker.io/bitnami/redis:7"), ("localhost:5000/team/app:v2", "localhost:5000/team/app:v2")
+        ("registry.k8s.io/pause:3.9", "registry.k8s.io/pause:3.9"), ("ghcr.io/org/tool", "ghcr.io/org/tool:latest")
+    ] { std.test.assert_eq(c.0, normalize(c.0), c.1) }
+    for c in [("docker.io/library/nginx:1.27", "nginx:1.27"), ("bitnami/redis:7", "bitnami/redis:7"), ("quay.io/a/b:1", "quay.io/a/b:1")] {
+        std.test.assert_eq(c.0, short_reference(c.0), c.1)
+    }
+}
+
+test "the same image in many pods is one entry" {
+    let images = fixture_running()
+    assert images.len() == 3
+    assert images[0].reference == "nginx:1.27" && images[1].reference == "busybox:1.36" && images[2].reference == "redis:7"
+    // Two pods of one Deployment plus a bare pod, by digest.
+    assert images[0].key == "sha256:1111" && images[0].digest == "sha256:1111"
+    assert use_names(images[0]) == "ReplicaSet/web-5f6b7c Deployment/web/nginx, Pod/static Pod/static/nginx"
+    // An init container's image counts; without a digest it is keyed by its reference.
+    assert images[1].key == "docker.io/library/busybox:1.36" && images[1].digest == "" && images[1].uses[0].workload.container == "init"
+    // A StatefulSet keeps its own kind.
+    assert images[2].uses[0].workload.kind == "StatefulSet" && images[2].uses[0].workload.name == "cache"
+}
+
+test "names are quoted like the original" {
+    for c in [("a b", "\"a b\""), ("a\"\\", "\"a\\\"\\\\\""), ("a\nb\t", "\"a\\nb\\t\""), ("\u{202e}x\u{1b}", "\"\\u{202e}x\\u{1b}\"")] { std.test.assert_eq(c.0, quoted(c.0), c.1) }
+}

@@ -1,0 +1,256 @@
+/// Running a scanner: one child process with a timeout, its stdout capped and its stderr's tail
+/// kept, its whole process group killed when it goes on too long, prints too much or the scan is
+/// cancelled. It runs in a folder of nauvi's own, so no `trivy.yaml` / `.grype.yaml` of the current
+/// folder applies.
+namespace images
+
+/// The most a scanner may print on stdout (its JSON report).
+pub const MAX_OUTPUT: u64 = 64 * 1024 * 1024
+/// How much of its stderr is kept (the end of it).
+pub const MAX_STDERR: u64 = 256 * 1024
+/// Give up on one scan after this many seconds.
+pub const SCAN_TIMEOUT: u64 = 15 * 60
+/// How long the rest of its stderr is awaited once the scanner exited.
+priv const STDERR_GRACE: u64 = 5
+/// Give up on `version` after this long.
+priv const VERSION_TIMEOUT: u64 = 30
+priv const RUN_SECOND: u64 = 1_000_000_000
+/// How often the stderr of a scanner that prints nothing on stdout is read.
+priv const RUN_SLICE: u64 = 100_000_000
+
+/// What a finished child printed.
+@derive(Eq)
+pub struct RunOutput { stdout: Vec<u8>, stderr: str }
+
+/// Why a run failed.
+@derive(Eq)
+pub enum RunError {
+    /// The program is not there (any more).
+    NotFound
+    /// It exited unsuccessfully: its status and the end of its stderr.
+    Failed { status: str, stderr: str }
+    /// Its stdout passed the cap.
+    TooLarge { limit: u64 }
+    TimedOut { secs: u64 }
+    Io { why: str }
+}
+
+pub fn RunError.message(e: RunError) -> str {
+    match e {
+        .NotFound => "the program is not there any more"
+        .Failed { status, stderr } => {
+            let last = last_error_line(stderr)
+            if last.is_empty() { "it exited with $status" } else { last }
+        }
+        .TooLarge { limit } => "it printed more than ${limit / (1024 * 1024)} MB, so it was stopped"
+        .TimedOut { secs } => "it did not finish within $secs s"
+        .Io { why } => why.clone()
+    }
+}
+
+/// An exit as Rust's `ExitStatus` words it.
+fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => {
+            let name = match number {
+                1 => " (SIGHUP)", 2 => " (SIGINT)", 3 => " (SIGQUIT)", 4 => " (SIGILL)", 5 => " (SIGTRAP)", 6 => " (SIGABRT)", 8 => " (SIGFPE)"
+                9 => " (SIGKILL)", 11 => " (SIGSEGV)", 13 => " (SIGPIPE)", 14 => " (SIGALRM)", 15 => " (SIGTERM)", _ => ""
+            }
+            "signal: $number$name"
+        }
+        .Unknown => "an unknown status"
+    }
+}
+
+/// This process's environment as `KEY=VALUE`, for the scanner. Read it before a scan goes to a
+/// task of its own: tasks cannot read the environment.
+pub fn own_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for v in std.sys.Env.vars() { out.push("${v.0}=${v.1}") }
+    out
+}
+
+/// `env` with `extra` over it.
+fn env_with(env: Vec<str>, extra: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in env {
+        let replaced = false
+        for x in extra { if v.starts_with("${x.0}=") { replaced = true } }
+        if !replaced { out.push(v.clone()) }
+    }
+    for x in extra { out.push("${x.0}=${x.1}") }
+    out
+}
+
+/// How a child ended, and whether everything that held its stderr is gone.
+priv struct Ended { exit: std.sys.Exit, quiet: bool }
+
+fn run_left(until: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { 0 } else { until - now }
+}
+
+/// Reads what is on stderr within `ns`, keeping the last [[MAX_STDERR]] bytes. True at its end.
+fn read_tail(mut child: std.sys.IoChild, mut tail: std.bytes.Bytes, ns: u64) -> bool {
+    let wait = ns
+    while true {
+        match move (try { child.read_stderr_within(mut tail, wait)? }) { .Ok(0) => return true, .Ok(_) => (), .Err(e) => return e.kind != .TimedOut }
+        if tail.len() > MAX_STDERR { tail.consume(tail.len() - MAX_STDERR) }
+        wait = 0
+    }
+    true
+}
+
+fn follow_child(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut tail: std.bytes.Bytes, limit: u64, secs: u64) -> Ended needs { std.sys.Clock } fails { RunError } {
+    let until = std.sys.Clock.now() + secs * RUN_SECOND
+    let stderr_open = true
+    while true {
+        let left = run_left(until)
+        if left == 0 { fail RunError.TimedOut { secs } }
+        match move (try { child.read_stdout_within(mut out, std.num.min(left, RUN_SLICE))? }) {
+            .Ok(n) => {
+                if n == 0 { break }
+                if out.len() > limit { fail RunError.TooLarge { limit } }
+            }
+            .Err(e) => if e.kind != .TimedOut { fail RunError.Io { why: kube.io_text(e) } }
+        }
+        if stderr_open { stderr_open = !read_tail(mut child, mut tail, 0) }
+    }
+    let exit: Option<std.sys.Exit> = .None
+    while exit.is_none() {
+        let left = run_left(until)
+        if left == 0 { fail RunError.TimedOut { secs } }
+        exit = match move (try { child.wait_within(std.num.min(left, RUN_SLICE))? }) { .Ok(x) => x, .Err(e) => fail RunError.Io { why: kube.io_text(e) } }
+        if stderr_open { stderr_open = !read_tail(mut child, mut tail, 0) }
+    }
+    // Its stderr ends when every process holding it is gone. One it started may still hold it: wait
+    // briefly, then the group is killed.
+    let grace = std.sys.Clock.now() + STDERR_GRACE * RUN_SECOND
+    while stderr_open {
+        if run_left(until) == 0 { fail RunError.TimedOut { secs } }
+        let left = std.num.min(run_left(grace), run_left(until))
+        if left == 0 { break }
+        stderr_open = !read_tail(mut child, mut tail, left)
+    }
+    Ended { exit: exit ?? .Unknown, quiet: !stderr_open }
+}
+
+/// Runs `program` with `args` (no shell, stdin closed) in `work_dir`, with the environment `env`. Its
+/// stdout is capped at `limit`, its stderr's tail at [[MAX_STDERR]]. The child's process group is killed
+/// after `secs`, on a too large output, and when the task is cancelled.
+pub fn run_capped(program: str, args: Vec<str>, work_dir: str, env: Vec<str>, limit: u64, secs: u64) -> RunOutput
+    needs { std.sys.Process, std.sys.Clock } fails { RunError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = work_dir.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = match move (try std.sys.spawn_io(cmd, options)) {
+        .Ok(c) => c
+        .Err(e) => fail if e.kind == .NotFound { RunError.NotFound } else { RunError.Io { why: kube.io_text(e) } }
+    }
+    let out = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    match move (try follow_child(mut child, mut out, mut tail, limit, secs)) {
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+        .Ok(ended) => {
+            if ended.quiet { let _ = try child.close_exit() } else {
+                child.abort()
+                tail.clear()
+            }
+            let stderr = std.text.from_utf8_lossy(tail.view_of())
+            if ended.exit != (std.sys.Exit.Code { code: 0 }) { fail RunError.Failed { status: exit_text(ended.exit), stderr } }
+            RunOutput { stdout: move out.into_vec(), stderr }
+        }
+    }
+}
+
+/// The scanner's last error line, without its time and level columns (`2026-..\tFATAL\tFatal
+/// error\t..`), on one line, at most 600 characters.
+fn last_error_line(stderr: str) -> str {
+    let line = ""
+    let is_error = false
+    for l in std.text.lines(stderr) {
+        if l.trim().is_empty() { continue }
+        let u = std.text.ascii_upper_str(l)
+        let e = u.contains("FATAL") || u.contains("ERROR")
+        if e || !is_error { line = l.clone() }
+        is_error = is_error || e
+    }
+    for level in ["FATAL", "ERROR"] { if cut_first(line, level) is .Some(p) { line = p.1.clone() } }
+    let at: u64 = 0
+    while at < line.len() && (line.byte(at) == ':' || line.byte(at) == ' ' || line.byte(at) == '\t') { at = at + 1 }
+    let t = clean(line[at..])
+    take_chars(t.strip_prefix("Fatal error ") ?? t, 600)
+}
+
+fn has_any(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+/// A failed scan in plain words: a registry this computer cannot reach, a pull that was not
+/// allowed, a digest the registry does not have, a database that is missing while updates are off;
+/// else the scanner's own last error line.
+pub fn failure_text(k: ScannerKind, e: RunError, target: ScanTarget) -> str {
+    let name = k.label()
+    let last = e.message()
+    let lower = match e {
+        .Failed { status: _, stderr } => std.text.ascii_lower_str(stderr)
+        _ => return "$name could not scan ${target.reference}: $last."
+    }
+    let registry = target.registry.clone()
+    if has_any(lower, ["first run cannot skip", "--skip-db-update cannot be specified", "database not found", "db not found"]) {
+        return "$name has no vulnerability database yet and \"Do not update the database\" is on. Download it yourself once (trivy image --download-db-only, or grype db update), or turn the option off. ($last)"
+    }
+    if has_any(lower, ["no such host", "connection refused", "i/o timeout", "network is unreachable", "tls handshake timeout", "context deadline exceeded", "dial tcp", "no route to host"]) {
+        return "This computer cannot reach the registry $registry. The scanner runs here, not in the cluster: check the network, VPN or proxy. ($last)"
+    }
+    if has_any(lower, ["unauthorized", "authentication required", "denied: ", "access denied", "401", "403 forbidden"]) {
+        return "The registry $registry did not let $name pull the image. The scanner uses your own docker login on this computer (docker login $registry); nauvi does not use the cluster's pull secrets. ($last)"
+    }
+    if has_any(lower, ["manifest unknown", "manifest_unknown", "not found"]) {
+        return "The registry $registry has no image ${target.reference}: it may have been deleted, or the node runs a copy that was never pushed there. ($last)"
+    }
+    "$name could not scan ${target.reference}: $last"
+}
+
+fn ask_scanner(k: ScannerKind, path: str, args: Vec<str>, work_dir: str, env: Vec<str>) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { RunError } {
+    run_capped(path, args, work_dir, env_with(env, scanner_env(k, ScanOptions {})), 1024 * 1024, VERSION_TIMEOUT)?.stdout.clone()
+}
+
+/// Asks the scanner at `path` its version (`trivy version --format json`, `grype version -o json`
+/// and `grype db status -o json`). Neither downloads anything. `env`: [[own_env]].
+pub fn scanner_version(k: ScannerKind, path: str, work_dir: str, env: Vec<str>) -> ScannerVersion needs { std.sys.Process, std.sys.Clock } fails { kube.Error } {
+    let args: Vec<str> = if k == .Trivy { ["version", "--format", "json"] } else { ["version", "-o", "json"] }
+    let out = match move (try ask_scanner(k, path, args, work_dir, env)) { .Ok(o) => o, .Err(e) => fail kube.said("${k.binary()} version failed: ${e.message()}") }
+    let read = if k == .Trivy { try parse_trivy_version(out.view_of()) } else { try parse_grype_version(out.view_of()) }
+    let v = match move read { .Ok(v) => v, .Err(e) => fail kube.said("Cannot read the output of ${k.binary()} version: ${e.message()}") }
+    if k == .Grype {
+        if (try ask_scanner(k, path, ["db", "status", "-o", "json"], work_dir, env)) is .Ok(o) { v.db = parse_db_status(o.view_of()) }
+        // Older Grype prints its status only as text (`Built: ..`).
+        if v.db.is_empty() { if (try ask_scanner(k, path, ["db", "status"], work_dir, env)) is .Ok(o) { v.db = parse_db_status_text(o.view_of()) } }
+    }
+    v
+}
+
+/// Scans `target` with the scanner at `path` (of `version`), in `work_dir`, with [[own_env]].
+/// Cancelling the task stops the scanner.
+pub fn scan(k: ScannerKind, path: str, version: str, target: ScanTarget, o: ScanOptions, work_dir: str, env: Vec<str>) -> Vec<Vulnerability>
+    needs { std.sys.Process, std.sys.Clock } fails { kube.Error } {
+    if refused_version(k, version) is .Some(why) { fail kube.said(why) }
+    check_options(k, o)?
+    let out = match move (try run_capped(path, scan_args(k, version, target, o), work_dir, env_with(env, scanner_env(k, o)), MAX_OUTPUT, SCAN_TIMEOUT)) {
+        .Ok(o) => o.stdout.clone()
+        .Err(e) => fail kube.said(if e == RunError.NotFound { not_installed(k) } else { failure_text(k, e, target) })
+    }
+    match move (if k == .Trivy { try parse_trivy_scan(out.view_of()) } else { try parse_grype_scan(out.view_of()) }) {
+        .Ok(v) => v
+        .Err(e) => fail kube.said("Cannot read ${k.label()}'s report: ${e.message()}")
+    }
+}

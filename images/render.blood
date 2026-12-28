@@ -1,0 +1,204 @@
+/// The text of `nauvi vulns` (and of the MCP tool). Every cell is cluster text and goes through
+/// [[clean]], so a report cannot draw on the terminal.
+namespace images
+
+/// Most workloads named in one row of the list.
+priv const MAX_WORKLOADS: u64 = 3
+/// Most vulnerability ids named in one fix group.
+priv const MAX_IDS: u64 = 4
+/// Most characters of a vulnerability's title.
+priv const MAX_TITLE: u64 = 70
+
+fn place_of(s: VulnsSummary) -> str {
+    if !s.ns.is_empty() { "namespace ${s.ns}" } else if !s.namespaces_read.is_empty() { "namespaces ${base.join(s.namespaces_read, ", ")}" } else { "all namespaces" }
+}
+
+/// The plain message of a state that has nothing to list (empty for `Ok`).
+pub fn state_message(s: VulnsSummary) -> str {
+    match s.state {
+        .Ok => ""
+        .NoOperator => "No Trivy Operator in this cluster: it does not serve VulnerabilityReports (aquasecurity.github.io), nor Kubescape's VulnerabilityManifestSummaries. nauvi shows the scans the operator makes; install it to see image vulnerabilities."
+        .NoReports => "No ${s.source.reports()} in ${place_of(s)} yet: ${s.source.maker()} has not scanned these images. It scans new workloads within minutes; check that it watches this namespace."
+        .Forbidden => "Not allowed to list ${s.source.reports()} (${s.source.group()}) in ${place_of(s)}."
+    }
+}
+
+/// `1 critical, 2 high`, or `none`.
+pub fn counts_text(c: SeverityCounts) -> str {
+    let parts: Vec<str> = []
+    for s in SEVERITIES { if c.get(s) > 0 { parts.push("${c.get(s)} ${s.label()}") } }
+    if parts.is_empty() { "none" } else { base.join(parts, ", ") }
+}
+
+fn short_kind(kind: str) -> str {
+    match kind {
+        "Deployment" => "deploy", "StatefulSet" => "sts", "DaemonSet" => "ds", "ReplicaSet" => "rs", "Job" => "job", "CronJob" => "cronjob", "Pod" => "pod"
+        _ => kind.lower()
+    }
+}
+
+/// `deploy/web`, with ` (ns)` when several namespaces are listed.
+fn workload_text(w: Workload, with_namespace: bool) -> str {
+    let s = "${short_kind(w.kind)}/${w.name}"
+    if with_namespace && !w.ns.is_empty() { s.push(" (${w.ns})") }
+    s
+}
+
+/// The workloads of a row, each once (whatever the container), at most three and `+N more`.
+pub fn workloads_cell(workloads: Vec<Workload>, with_namespace: bool) -> str {
+    let names: Vec<str> = []
+    for w in workloads {
+        let t = workload_text(w, with_namespace)
+        if !names.contains(t) { names.push(t) }
+    }
+    if names.is_empty() { return "-" }
+    if names.len() <= MAX_WORKLOADS { return base.join(names, ", ") }
+    let more = names.len() - MAX_WORKLOADS
+    names.truncate(MAX_WORKLOADS)
+    "${base.join(names, ", ")} +$more more"
+}
+
+/// `45s`, `12m`, `6h`, `8d`.
+fn span(secs: i64) -> str {
+    if secs < 60 { return "${std.num.max(secs, 0)}s" }
+    if secs < 3600 { return "${secs / 60}m" }
+    if secs < 86_400 { "${secs / 3600}h" } else { "${secs / 86_400}d" }
+}
+
+fn ago(at: i64, now: i64) -> str { if at > 0 { "${span(now - at)} ago" } else { "unknown" } }
+
+/// Rows of cells as columns padded to the widest cell, two spaces apart, every cell on one line.
+fn align_columns(table: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for r in table {
+        for i in 0..r.len() {
+            let n = base.chars_len(r[i])
+            if i == widths.len() { widths.push(n) } else if n > widths[i] { widths[i] = n }
+        }
+    }
+    let out = ""
+    for r in table {
+        let line = ""
+        for i in 0..r.len() {
+            if i > 0 { line.push("  ") }
+            line.push(base.pad(r[i], widths[i]))
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+    }
+    out
+}
+
+fn clean_row(cells: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cells { out.push(clean(c)) }
+    out
+}
+
+fn several_namespaces(images: Vec<ImageVulns>) -> bool {
+    let first: Option<str> = .None
+    for r in images {
+        for w in r.workloads {
+            match first {
+                .None => first = .Some(w.ns.clone())
+                .Some(f) => if f != w.ns { return true }
+            }
+        }
+    }
+    false
+}
+
+fn plural_s(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+fn note_lines(notes: Vec<str>, mut out: str) {
+    for n in notes {
+        out.push(clean(n))
+        out.push("\n")
+    }
+}
+
+/// The list: one row per image, then a line with the scope and the age of the data, then the notes.
+pub fn render_list(s: VulnsSummary, now: i64) -> str {
+    let out = ""
+    if s.state != .Ok {
+        out.push("${state_message(s)}\n")
+        if s.state == .NoReports && s.unscanned > 0 { out.push("${s.unscanned} running image${plural_s(s.unscanned.to_u64())} not scanned.\n") }
+        note_lines(s.notes, mut out)
+        return out
+    }
+    let oldest: i64 = 0
+    let scanners: Vec<str> = []
+    if s.images.is_empty() {
+        out.push("No images match.\n")
+    } else {
+        let with_ns = several_namespaces(s.images)
+        let table: Vec<Vec<str>> = [["IMAGE", "CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN", "FIXABLE", "SCANNED", "WORKLOADS"]]
+        for r in s.images {
+            let row: Vec<str> = [clean(r.image)]
+            for n in [r.counts.critical, r.counts.high, r.counts.medium, r.counts.low, r.counts.unknown, r.fixable.total()] {
+                row.push(if r.scanned { "$n" } else { "-" })
+            }
+            row.push(if r.scanned { ago(r.scanned_at, now) } else { "not scanned" })
+            row.push(clean(workloads_cell(r.workloads, with_ns)))
+            table.push(row)
+            if !r.scanned { continue }
+            if r.scanned_at > 0 && (oldest == 0 || r.scanned_at < oldest) { oldest = r.scanned_at }
+            if !scanners.contains(r.scanner) { scanners.push(r.scanner.clone()) }
+        }
+        out.push(align_columns(table))
+    }
+    let line = "(${s.images.len()} image${plural_s(s.images.len())} in ${place_of(s)}"
+    if s.unscanned > 0 { line.push(", ${s.unscanned} running not scanned") }
+    scanners.sort()
+    if oldest > 0 { line.push("; from ${s.source.maker()}'s reports (${base.join(scanners, ", ")}), the oldest ${ago(oldest, now)}") }
+    line.push(")")
+    out.push(clean(line))
+    out.push("\n")
+    note_lines(s.notes, mut out)
+    out
+}
+
+fn group_row(g: FixGroup) -> Vec<str> {
+    let fixed = base.join(g.fixed_in, ", ")
+    if g.fixed_in.is_empty() { fixed = "no fix yet" } else if g.fixable < g.counts.total() { fixed.push(" (${g.fixable} of ${g.counts.total()})") }
+    let ids: Vec<str> = []
+    for i in 0..std.num.min(g.ids.len(), MAX_IDS) { ids.push(g.ids[i].clone()) }
+    let named = base.join(ids, ", ")
+    if g.ids.len() > MAX_IDS { named.push(" +${g.ids.len() - MAX_IDS} more") }
+    clean_row([g.package.clone(), g.installed_version.clone(), fixed, counts_text(g.counts), named])
+}
+
+/// One image: what it is, how old its report is, its fixes by package and its vulnerabilities.
+pub fn render_detail(d: ImageDetail, now: i64) -> str {
+    let r = d.image.clone()
+    let used: Vec<str> = []
+    for w in r.workloads { used.push("${workload_text(w, true)} [${w.container}]") }
+    let head: Vec<Vec<str>> = [
+        clean_row(["Image:", r.image.clone()])
+        clean_row(["Digest:", if r.digest.is_empty() { "unknown" } else { r.digest.clone() }])
+        clean_row(["Used by:", base.join(used, ", ")])
+    ]
+    if !r.scanned {
+        head.push(["Scanned:", "not scanned yet"])
+        return align_columns(head)
+    }
+    head.push(clean_row(["Scanned:", "${ago(r.scanned_at, now)} by ${r.scanner} (VulnerabilityReport ${r.report_namespace}/${r.report_name})"]))
+    head.push(["Found:", "${counts_text(r.counts)}; ${r.fixable.total()} with a fix"])
+    let out = align_columns(head)
+    if d.vulnerabilities.is_empty() {
+        out.push("\nNo vulnerabilities match.\n")
+        return out
+    }
+    let fixes: Vec<Vec<str>> = [["PACKAGE", "INSTALLED", "FIXED IN", "VULNERABILITIES", "IDS"]]
+    for g in d.fix_groups { fixes.push(group_row(g)) }
+    out.push("\nFixes by package:\n${align_columns(fixes)}\nVulnerabilities:\n")
+    let table: Vec<Vec<str>> = [["ID", "SEVERITY", "SCORE", "PACKAGE", "FIXED IN", "TITLE"]]
+    for v in d.vulnerabilities {
+        table.push(clean_row([
+            v.id.clone(), v.severity.label(), if v.score > 0.0 { std.text.fmt_f64_fixed_ties_even(v.score, 1) } else { "-" }, v.package.clone()
+            if v.fixed_version.is_empty() { "-" } else { v.fixed_version.clone() }, base.one_line(v.title, MAX_TITLE)
+        ]))
+    }
+    out.push(align_columns(table))
+    out
+}

@@ -1,0 +1,172 @@
+/// The build information a Go binary carries: its main module and version, read from the file's
+/// bytes without running it.
+///
+/// Trivy 0.69.4 to 0.69.6 ran their malicious code whenever the binary ran, even for `trivy
+/// version`, so nauvi must know the version before it runs anything. Go (1.18 and later) writes a
+/// block that starts with [[GO_MAGIC]] at a 16-byte boundary: a 32-byte header, then two strings,
+/// each prefixed by its length as a uvarint: the Go version (`go1.24.1`) and the module info, lines
+/// like
+///
+///     path    github.com/aquasecurity/trivy/cmd/trivy
+///     mod     github.com/aquasecurity/trivy   v0.69.5   h1:..
+///     build   -ldflags="-s -w -X github.com/aquasecurity/trivy/pkg/version/app.ver=0.69.5"
+///
+/// [[GoFinder]] looks for it in the chunks the SHA-256 pass reads anyway and keeps at most
+/// [[MAX_GO_BLOCK]] bytes after a candidate. The same bytes can also sit in the binary's read-only
+/// data: a candidate whose header or strings do not parse is skipped.
+namespace images
+
+/// The start of the block.
+priv const GO_MAGIC: [u8; 14] = [0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', 'i', 'n', 'f', ':']
+/// The header before the strings.
+priv const GO_HEADER: u64 = 32
+/// The block is aligned to this in the file.
+priv const GO_ALIGN: u64 = 16
+/// The most read after a candidate: the header and both strings.
+pub const MAX_GO_BLOCK: u64 = 64 * 1024
+/// Go 1.18+: the strings follow the header (older ones point elsewhere).
+priv const FLAG_INLINE: u8 = 2
+/// The markers around the module info (16 bytes each).
+priv const GO_SENTINEL: u64 = 16
+/// The longest Go version taken (`go1.25.7 X:jsonv2,boringcrypto`).
+priv const MAX_GO_VERSION: u64 = 256
+
+/// What the block says.
+@derive(Eq)
+pub struct BuildInfo {
+    /// `go1.24.1`.
+    go_version: str = ""
+    /// The `path` line: the main package (`../cmd/trivy`).
+    path: str = ""
+    /// The `mod` line: the main module and its version (`v0.69.5`, `(devel)` when Go did not stamp
+    /// one).
+    main_module: str = ""
+    main_version: str = ""
+    /// The `-X name=value` settings of the `-ldflags` build line.
+    ldflags_x: Vec<(str, str)> = []
+}
+
+/// The value of `-X <name>=` (the last one, as the linker takes it).
+pub fn BuildInfo.x(b: BuildInfo, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in b.ldflags_x { if p.0 == name { found = .Some(p.1.clone()) } }
+    found
+}
+
+/// An unsigned LEB128 varint at `at` of `b`: (value, the offset after it).
+fn uvarint(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let v: u64 = 0
+    for i in 0..10 {
+        if at + i >= b.len() { return .None }
+        let byte = b[at + i]
+        // Only the lowest bit of a tenth byte has a place.
+        v = v | ((byte & (if i == 9 { 1u8 } else { 0x7fu8 })).to_u64() << (7 * i))
+        if (byte & 0x80) == 0 { return .Some((v, at + i + 1)) }
+    }
+    .None
+}
+
+/// A length-prefixed string at `at` of `b`: where it starts and ends.
+fn go_string(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let p = uvarint(b, at) ?? return .None
+    if p.0 > b.len() - p.1 { return .None }
+    .Some((p.1, p.1 + p.0))
+}
+
+fn magic_at(b: [u8], at: u64) -> bool {
+    if b[at] != 0xff { return false }
+    for i in 0..GO_MAGIC.len() { if b[at + i] != GO_MAGIC[i] { return false } }
+    true
+}
+
+/// The block at the start of `b`, `None` when it is not one (or an old one without inline
+/// strings).
+fn parse_go_block(b: [u8]) -> Option<BuildInfo> {
+    if b.len() < GO_HEADER || !magic_at(b, 0) || (b[14] != 4 && b[14] != 8) || (b[15] & FLAG_INLINE) == 0 { return .None }
+    let v = go_string(b, GO_HEADER) ?? return .None
+    // Checked on the bytes first: a crafted candidate with a long "version" costs no UTF-8 pass
+    // over it.
+    if v.1 - v.0 > MAX_GO_VERSION || v.1 - v.0 < 2 || b[v.0] != 'g' || b[v.0 + 1] != 'o' { return .None }
+    let go_version = std.text.from_utf8_slice(b[v.0..v.1]) ?? return .None
+    let m = go_string(b, v.1) ?? return .None
+    let from_at = m.0
+    let to = m.1
+    // Go puts 16 bytes (not text) before and after it.
+    if to - from_at > 2 * GO_SENTINEL && b[to - GO_SENTINEL - 1] == '\n' {
+        from_at = from_at + GO_SENTINEL
+        to = to - GO_SENTINEL
+    }
+    let info = BuildInfo { go_version }
+    for line in std.text.lines(std.text.from_utf8_lossy(b[from_at..to])) {
+        let parts = std.text.split(line, "\t")
+        let second = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if parts[0] == "path" { info.path = second } else if parts[0] == "mod" {
+            info.main_module = second
+            info.main_version = if parts.len() > 2 { parts[2].clone() } else { "" }
+        } else if parts[0] == "build" && line.starts_with("build\t-ldflags=") {
+            for x in x_flags(line["build\t-ldflags=".len()..].clone()) { info.ldflags_x.push(x.clone()) }
+        }
+    }
+    .Some(info)
+}
+
+/// The `-X name=value` pairs of an `-ldflags` value (Go quotes it when it has spaces). Both
+/// `-X name=value` and `-X=name=value`.
+fn x_flags(given: str) -> Vec<(str, str)> {
+    let flags = if given.len() >= 2 && given.starts_with("\"") && given.ends_with("\"") { given[1..given.len() - 1].clone() } else { given.clone() }
+    let out: Vec<(str, str)> = []
+    let after_x = false
+    for raw in std.text.split_whitespace(flags) {
+        let w = std.text.trim_bytes(raw, { b => b == '\'' || b == '"' })
+        let pair = if after_x { w.clone() } else { w.strip_prefix("-X=") ?? w.strip_prefix("--X=") ?? "" }
+        let is_x = !after_x && (w == "-X" || w == "--X")
+        after_x = is_x
+        if cut_first(pair, "=") is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Looks for the block in a file read in chunks, in order.
+pub struct GoFinder {
+    /// Bytes not looked at yet, from file offset `base`.
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv base: u64 = 0
+    priv found: Option<BuildInfo> = .None
+}
+
+/// The next bytes of the file.
+pub fn GoFinder.feed(mut f: GoFinder, chunk: [u8]) {
+    if f.found.is_some() { return }
+    f.buf.push_bytes(chunk)
+    f.search(false)
+}
+
+/// The end of the file: what was found, if anything.
+pub fn GoFinder.finish(mut f: GoFinder) -> Option<BuildInfo> {
+    if f.found.is_none() { f.search(true) }
+    f.found.clone()
+}
+
+fn GoFinder.search(mut f: GoFinder, eof: bool) {
+    let len = f.buf.len()
+    // The first aligned offset in `buf`.
+    let i = (GO_ALIGN - f.base % GO_ALIGN) % GO_ALIGN
+    while i + GO_MAGIC.len() <= len {
+        if magic_at(f.buf.view_of(), i) {
+            let end = std.num.min(i + MAX_GO_BLOCK, len)
+            // Wait for the rest of the block.
+            if end - i < MAX_GO_BLOCK && !eof { break }
+            if parse_go_block(f.buf.view_of()[i..end]) is .Some(info) {
+                f.found = .Some(info.clone())
+                f.buf.clear()
+                return
+            }
+        }
+        i = i + GO_ALIGN
+    }
+    // Keep from `i` on: a candidate waiting for its block, or the bytes a magic split across two
+    // chunks may start in.
+    let keep = std.num.min(i, len)
+    f.buf.consume(keep)
+    f.base = f.base + keep
+}
