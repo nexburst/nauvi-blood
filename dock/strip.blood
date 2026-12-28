@@ -16,14 +16,16 @@ fn menu_ids(n: u64) -> Vec<ui.Id> {
     [bar.child("one").child("pod"), bar.child("one").child("container"), box.child("show").child("tail"), box.child("show").child("since"), box.child("around").child("lines"), bar.child("one").child("options"), bar.child("two").child("options")]
 }
 
+/// What opened a menu; `None`: the options.
+fn opener(n: u64, c: front.Ctx, which: Option<Pick>) -> ui.Id {
+    let ids = menu_ids(n)
+    let i: u64 = match which { .Some(p) => match p { .Pod => 0, .Container => 1, .Tail => 2, .Since => 3, .Around => 4 }, .None => if c.rect(ids[5]).is_some() { 5 } else { 6 } }
+    ids[i]
+}
+
 /// Under the button that opened it; `None`: that is not laid out yet.
 fn spot_of(n: u64, c: front.Ctx, which: Option<Pick>) -> Option<look.Spot> {
-    let ids = menu_ids(n)
-    let at = match which {
-        .Some(p) => c.rect(ids[match p { .Pod => 0, .Container => 1, .Tail => 2, .Since => 3, .Around => 4 }])
-        .None => if c.rect(ids[5]).is_some() { c.rect(ids[5]) } else { c.rect(ids[6]) }
-    }
-    let r = at?
+    let r = c.rect(opener(n, c, which))?
     .Some(look.Spot { x: r.x, y: r.y + r.h, w: r.w })
 }
 

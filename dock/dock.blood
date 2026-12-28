@@ -70,6 +70,8 @@ fn State.adopt_log(mut s: State, i: u64, move o: front.Out<LogMsg, LogJob>, mut 
 }
 
 fn State.tell_log(mut s: State, i: u64, move m: LogMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    // What opened a menu has the keys again when that closes.
+    if m is .Shut { out.focus = .Some(opener(s.tabs[i].n, c, s.tabs[i].log[0].pick)) }
     let o = front.Out.new<LogMsg, LogJob>()
     on_log(mut s.tabs[i].log[0], move m, c, mut o)
     s.settle(i, mut o)
