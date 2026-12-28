@@ -1,0 +1,180 @@
+/// What a log tab does off the UI thread: follow, search, save.
+namespace dock
+
+pub enum LogJob {
+    /// Which containers a pod has.
+    Containers { pod: front.Target }
+    /// The state of one, for which run its log is of.
+    Info { pod: front.Target, container: str }
+    Follow { wire: str, pod: Option<front.Target>, workload: Option<front.Target>, all: bool, o: logs.LogOptions }
+    Search { gen: u64, from: u64, fresh: bool, texts: Vec<str>, query: bits.Filter, except: bits.Filter }
+    Save { name: str, text: str }
+}
+
+/// The most bytes of lines said and not taken yet. A tab that takes nothing for [[TAKE_MS]] counts as empty again.
+const WINDOW: u64 = 4_194_304
+const TAKE_MS: u64 = 5_000
+/// Lines waiting between the reader and the batches: when they are too many the read waits, so a flood stays at the API server.
+const QUEUE_LINES: u64 = 2_000
+const BATCH: u64 = 1_000
+const BATCH_MS: u64 = 50
+/// Lines searched at a time, each with its own time limit.
+const CHUNK: u64 = 2_000
+
+pub fn run_log(move job: LogJob, d: desk.Desk, at: front.At, say: (move LogMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        // What went wrong the stream says.
+        .Containers { pod } => say(.Opened { containers: (try containers_of(d, at, pod)).ok() ?? [] })
+        .Info { pod, container } => say(.Info { c: ((try pod_containers(d, at, pod)).ok() ?? []).find({ x => x.name == container }) })
+        .Follow { wire, pod, workload, all, o } => {
+            d.pin(at.place, .LogStream)
+            defer d.unpin(at.place, .LogStream)
+            d.open_wire(wire, .None)
+            defer d.close_wire(wire)
+            let r = if workload is .Some(t) { try merged(d, at, t, true, o, say) } else if pod is .Some(p) { if all { try merged(d, at, p, false, o, say) } else { try single(d, at, p, wire, o, say) } } else { return }
+            if r is .Err(e) { if e is .Net { error: .Cancelled } { return }; say(.Failed { text: if logs.log_unavailable(e) { e.message() } else { "Log stream ended with an error: ${e.message()}" } }) }
+            say(.Done)
+        }
+        .Search { gen, from, fresh, texts, query, except } => {
+            let hits: Vec<Option<Vec<(u32, u32)>>> = []
+            let hidden: Vec<bool> = []
+            let slow: Slow = .No
+            for start in 0..(texts.len() + CHUNK - 1) / CHUNK {
+                if std.tasks.scope_cancelled() { return }
+                let part = texts.slice(start * CHUNK, std.num.min((start + 1) * CHUNK, texts.len()))
+                if !none(except) { for x in search(part, except) ?? { slow = .Except; break } { hidden.push(x.is_some()) } }
+                if none(query) { for _ in 0..part.len() { hits.push(.None) } } else { for x in search(part, query) ?? { slow = .Query; break } { hits.push(x.clone()) } }
+            }
+            say(.Found { gen, from, fresh, hits, hidden, slow })
+        }
+        .Save { name, text } => match move (try save_log(name, text)) {
+            .Ok(path) => say(.Saved { path })
+            .Err(e) => say(.NotSaved { why: e.message() })
+        }
+    }
+}
+
+/// `None`: it took too long.
+fn search(texts: Vec<str>, f: bits.Filter) -> Option<Vec<Option<Vec<(u32, u32)>>>> needs { std.sys.Clock } {
+    let end = kube.deadline_in(bits.SLOW_MS.to_u64())
+    let out: Vec<Option<Vec<(u32, u32)>>> = []
+    for t in texts {
+        out.push(find_hits(f, t))
+        if std.sys.Clock.now() > end { return .None }
+    }
+    .Some(out)
+}
+
+fn pod_containers(d: desk.Desk, at: front.At, pod: front.Target) -> Vec<res.ContainerDetail> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_resource_detail(mut c, pod.kind, pod.ns, pod.name)?.pod.containers.clone()
+}
+
+/// Their names, and whether they are init containers.
+fn containers_of(d: desk.Desk, at: front.At, pod: front.Target) -> Vec<(str, bool)> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_resource_detail(mut c, pod.kind, pod.ns, pod.name)?.pod.log_containers.map({ x => (x.name.clone(), x.init) })
+}
+
+/// One container: the lines go through a bounded queue, and no more than [[WINDOW]] of them are on their way to the tab.
+fn single(d: desk.Desk, at: front.At, pod: front.Target, wire: str, o: logs.LogOptions, say: (move LogMsg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let lines = std.sync.Channel.new<str>(QUEUE_LINES)
+    let r = provide { std.sys.Env.Snapshot } { scope {
+        let reader = fork { try read_pod(d, at, pod, o, lines) }
+        let out: u64 = 0
+        logs.batch_lines(lines, BATCH, BATCH_MS) { move batch =>
+            let bytes: u64 = 0
+            for x in batch { bytes += x.len() + 1 }
+            say(.Lines { lines: batch.map({ x => Line.read(x, 0) }), tags: [], bytes })
+            out += bytes
+            let end = kube.deadline_in(TAKE_MS)
+            while true {
+                for f in d.fed(wire) { if f is .Took { n } { out = if n > out { 0 } else { out - n } } }
+                if out <= WINDOW { break }
+                if std.sys.Clock.now() > end { out = 0; break }
+                if (try std.tasks.sleep(std.time.millis(4))) is .Err(_) { break }
+            }
+        }
+        reader.join_ok()
+    } }
+    lines.release()
+    r?
+}
+
+/// Always closes `lines`.
+fn read_pod(d: desk.Desk, at: front.At, pod: front.Target, o: logs.LogOptions, lines: std.sync.Channel<str>) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    defer lines.close()
+    let c = d.watching(at.place)?
+    defer c.close()
+    logs.stream_pod_logs(mut c, pod.ns, pod.name, o) { line => lines.send(line.clone()) is .Ok(_) }?
+}
+
+/// Every container of a workload's pods, or of one pod.
+fn merged(d: desk.Desk, at: front.At, t: front.Target, workload: bool, o: logs.LogOptions, say: (move LogMsg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.watching(at.place)?
+    defer c.close()
+    let known: Vec<(str, str)> = []
+    if workload { logs.stream_workload_logs(mut c, logs.WorkloadKind.parse(t.kind.kind)?, t.ns, t.name, o, { e => retell(mut known, e, say) })? } else { logs.stream_pod_containers_logs(mut c, t.ns, t.name, o, { e => retell(mut known, e, say) })? }
+}
+
+fn retell(mut known: Vec<(str, str)>, e: logs.WorkloadEvent, say: (move LogMsg) -> ()) {
+    match e {
+        .Lines { lines } => {
+            let fresh = known.len()
+            let bytes: u64 = 0
+            let out: Vec<Line> = []
+            for x in lines {
+                let tag = known.find_index({ k => k.0 == x.pod && k.1 == x.container }) ?? known.len()
+                if tag == known.len() { known.push((x.pod.clone(), x.container.clone())) }
+                out.push(Line.read(x.line, (tag + 1).to_u32()))
+                bytes += x.line.len() + 1
+            }
+            say(.Lines { lines: out, tags: known.slice(fresh, known.len()), bytes })
+        }
+        .Started { pod, container } => say(.Pod { pod: pod.clone(), container: container.clone(), live: true, text: "+ $pod/$container started", bad: false })
+        .Stopped { pod, container, reason } => match reason {
+            .Failed { error } => say(.Pod { pod: pod.clone(), container: container.clone(), live: false, text: "! $pod/$container: $error", bad: true })
+            _ => say(.Pod { pod: pod.clone(), container: container.clone(), live: false, text: "- $pod/$container ${if reason is .Ended { "log ended" } else { "pod deleted" }}", bad: false })
+        }
+        .Truncated { limit, skipped } => say(.Truncated { text: if skipped > 0 { "following $limit containers, $skipped more waiting" } else { "" } })
+    }
+}
+
+// ---- Saving ----
+
+/// A name that is only a name: no path, not hidden, and a log.
+pub fn log_file_name(name: str) -> str {
+    let out = ""
+    for ch in name.chars() { out.push_char(std.text.Char(if ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch == '-' || ch == '.' { ch } else { '_' })) }
+    if out.is_empty() || out.starts_with(".") { out = "log$out" }
+    if out.ends_with(".log") { out } else { "$out.log" }
+}
+
+/// Writes it to Downloads, never over another file.
+fn save_log(name: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let home = std.sys.Env.var(if std.os.windows() { "USERPROFILE" } else { "HOME" }) ?? ""
+    if home.is_empty() { fail kube.said("could not find the home folder to save the logs in") }
+    let dir = std.path.join(home, "Downloads")
+    let file = log_file_name(name)
+    let stem = file[..file.len() - 4].clone()
+    match move (try write_new(dir, stem, text)) { .Ok(p) => p, .Err(e) => fail kube.said("could not save the logs in $dir: ${kube.io_text(e)}") }
+}
+
+fn write_new(dir: str, stem: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let n: u64 = 0
+    while true {
+        let path = std.path.join(dir, if n == 0 { "$stem.log" } else { "$stem ($n).log" })
+        match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)) {
+            .Ok(fd) => {
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+                return path
+            }
+            .Err(e) => { n += 1; if n > 999 || e.kind != .Exists { fail e } }
+        }
+    }
+    ""
+}

@@ -1,0 +1,181 @@
+/// How the dock looks: its edge, the tabs, and the pane of the one shown.
+namespace dock
+
+/// The header and the footer, which stay when the dock is maximized.
+const FRAME: f32 = 67.0
+const STRIP: f32 = 28.0
+
+fn frame_id() -> ui.Id { front.root().child("page").child("part").child("dock").child("frame") }
+
+pub fn pane_id(n: u64) -> ui.Id { frame_id().child("inner").child("body$n").child("in").child("lines") }
+
+/// A size and face, for text that has to be measured.
+fn font(size: f32) -> ui.Font { ui.Font.sized(size, look.REGULAR) }
+
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if s.tabs.is_empty() { return }
+    let t = c.theme
+    let open = s.expanded()
+    let h = if !open { STRIP + 1.0 } else if s.maximized { c.h - FRAME } else { s.tall(c) }
+    v.stack("frame", ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style.plain().with_bg(t.bg_raised)) }) { mut v =>
+        v.col("inner", ui.Box { h: .Fill }) { mut v =>
+            look.rule(mut v, "top", t.border, true)
+            s.strip(c, mut v)
+            if open {
+                look.rule(mut v, "under", t.border, true)
+                let x = s.tabs[s.active]
+                let n = x.n
+                v.col("body$n", ui.Box { h: .Fill }) { mut v =>
+                    if !x.log.is_empty() { v.scope("in", { move m => .Log { n, m: move m } }) { mut v => x.log[0].view(c, mut v, c.w, h - STRIP - 2.0) } }
+                }
+            }
+        }
+        if open && !s.maximized {
+            v.rect("edge", ui.Box { h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { hover_bg: .Some(look.mix(t.accent, 0.4, t.bg_raised)), ..ui.Style.plain() }) })
+            v.on_drag({ e => match e.kind {
+                .Move => .Some(.Drag { dy: e.dy, done: false })
+                .End => .Some(.Drag { dy: e.dy, done: true })
+                _ => Option<Msg>.None
+            } })
+            let now = s.tall(c)
+            v.on_key(.Up, ui.Mods {}, .Drag { dy: -16.0, done: true })
+            v.on_key(.Down, ui.Mods {}, .Drag { dy: 16.0, done: true })
+            v.describe_range(now, MIN_HEIGHT, std.num.max(MIN_HEIGHT, c.h - KEEP_ABOVE), true, true)
+            look.tip(mut v, look.HEIGHT_GRIP)
+        }
+    }
+}
+
+fn State.strip(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let named = label_clusters(s.tabs.map({ x => x.cluster.clone() }), c.cluster)
+    let room = c.w - 62.0
+    let widths = s.tabs.map({ x => tab_width(x, named, c, mut v) })
+    let all: f32 = 23.0
+    for w in widths { all += w }
+    // The tab shown is in sight after it was picked; the wheel moves the others.
+    let most = std.num.max(all - room, 0.0f32)
+    let x = std.num.min(s.slide, most)
+    v.row("strip", ui.Box { h: .Fixed { pt: STRIP } }) { mut v =>
+        v.stack("tabs", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            v.row("row", ui.Box { h: .Fill, pad: ui.Insets { left: -x } }) { mut v =>
+                for i in 0..s.tabs.len() { s.tab(i, widths[i], named, c, mut v) }
+                v.row("new", ui.Box { w: .Fixed { pt: 23.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.New)
+                    v.describe_click_label("New local terminal")
+                    look.tip(mut v, "New local terminal (${front.hint(.NewLocalShell, front.on_mac(), c.settings.k9s_keys)})")
+                    v.text("plus", "+", v.style(ui.Style { hover_color: .Some(t.text), ..look.ink(look.SM, look.REGULAR, t.muted) }))
+                }
+            }
+            if most > 0.0 {
+                v.col("bar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: x / all * room } }) { mut v =>
+                    v.rect("thumb", ui.Box { w: .Fixed { pt: room / all * room }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(t.border_strong), hover_bg: .Some(t.muted), radius: 1.5, ..ui.Style.plain() }) })
+                }
+            }
+            v.on_input({ move e => match e.kind {
+                .Wheel { dx, dy, .. } if most > 0.0 => .Send(.Slide { x: std.num.min(std.num.max(x + if dx != 0.0 { dx } else { dy }, 0.0f32), most) })
+                _ => .Pass
+            } })
+        }
+        v.row("window", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            let big = if s.maximized { "Restore dock" } else { "Maximize dock" }
+            tool(mut v, t, "max", if s.maximized { .Restore } else { .Maximize }, big, big, .Maximize)
+            let show = if s.expanded() { "Hide dock" } else { "Show dock" }
+            tool(mut v, t, "toggle", if s.expanded() { .ChevronDown } else { .ChevronUp }, show, "$show (${front.hint(.ToggleDock, front.on_mac(), c.settings.k9s_keys)})", .Toggle)
+        }
+    }
+}
+
+/// A 24 pt button of the strip.
+fn tool(mut v: ui.View<Msg>, t: look.Theme, key: str, i: look.Icon, name: str, tip: str, move msg: Msg) {
+    let on = v.is_hovered(v.scope_id().child(key))
+    v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(name)
+        look.tip(mut v, tip)
+        look.icon(mut v, "icon", i, 14.0, if on { t.text } else { t.muted })
+    }
+}
+
+const NAME_MOST: f32 = 246.0
+
+/// What the name of a tab takes, cut, and its namespace after it.
+fn names(x: Tab, mut v: ui.View<Msg>) -> (str, str) {
+    let ns = x.spec.ns()
+    let after = if ns.is_empty() { "" } else { " · $ns" }
+    let small = ui.Font.sized(10.5, look.MONO)
+    let title = x.spec.title()
+    let w = v.measure_text(title, font(look.SM))
+    if w >= NAME_MOST - 10.0 { return (look.cut(mut v, title, NAME_MOST, font(look.SM)), "") }
+    (title, if after.is_empty() { after } else { look.cut(mut v, after, NAME_MOST - w, small) })
+}
+
+fn tab_width(x: Tab, named: bool, c: front.Ctx, mut v: ui.View<Msg>) -> f32 {
+    let (name, ns) = names(x, mut v)
+    let w = v.measure_text(name, font(look.SM)) + v.measure_text(ns, ui.Font.sized(10.5, look.MONO))
+    let chip = if named && !(x.spec.pane is .LocalShell { .. }) { chip_width(x, c, mut v) + 8.0 } else { 0.0 }
+    (10.0 + 14.0 + 6.0 + w + 4.0 + 25.0 + 1.0 + chip).ceil()
+}
+
+fn chip_width(x: Tab, c: front.Ctx, mut v: ui.View<Msg>) -> f32 { std.num.min(v.measure_text(c.label(x.cluster), font(look.XS)) + 10.0 + if bits.cluster_color(c, x.cluster).is_some() { 12.0 } else { 0.0 }, 120.0f32) }
+
+fn State.tab(s: State, i: u64, w: f32, named: bool, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let x = s.tabs[i]
+    let n = x.n
+    let on = i == s.active
+    let title = x.spec.title()
+    let id = v.scope_id().child("tab$n")
+    v.col("tab$n", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { bg: if on { .Some(t.bg_hover) } else { .None }, ..ui.Style.plain() }) }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+            if named && !(x.spec.pane is .LocalShell { .. }) {
+                let other = x.cluster != c.cluster
+                let cw = chip_width(x, c, mut v)
+                v.row("chip-at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v =>
+                    let st = ui.Style { bg: .Some(t.bg_hover), radius: 4.0, border_w: if other { 1.0 } else { 0.0 }, border: if other { .Some(t.border) } else { .None }, clip_children: true, pad: ui.Insets.xy(5.0, 0.0), ..ui.Style.plain() }
+                    v.row("chip", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: 14.0 }, align: .Center, style: v.style(st) }) { mut v =>
+                        v.on_click(.Show { n })
+                        bits.cluster_label(c, mut v, "cluster", x.cluster, "Runs on ${bits.cluster_full(c, x.cluster)}", look.ink(look.XS, look.REGULAR, if other { t.text } else { t.muted }))
+                    }
+                }
+            }
+            v.row("label", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
+                let ink = if on { t.text } else { t.muted }
+                look.icon(mut v, "type", if x.spec.is_log() { .Logs } else if x.spec.pane is .AskAi { .. } { .Sparkles } else { .Terminal }, 14.0, ink)
+                let (name, ns) = names(x, mut v)
+                v.row("name", ui.Box { w: .Hug, h: .Hug, align: .Baseline }) { mut v =>
+                    v.text("n", name, v.style(look.ink(look.SM, look.REGULAR, ink)))
+                    if !ns.is_empty() { v.text("ns", ns, v.style(look.ink(10.5, look.MONO, t.muted))) }
+                }
+                v.on_input({ move e => match e.kind {
+                    .Down { button: .Left, clicks } => .Send(if clicks == 2 { .Double { n } } else { .Show { n } })
+                    .Key { key, .. } => if key is .Enter | .Space { .Send(.Show { n }) } else { .Pass }
+                    _ => .Pass
+                } })
+                v.describe_click_label(title)
+                look.tip(mut v, "${x.about()}${if x.spec.is_local() { "" } else { " on ${bits.cluster_full(c, x.cluster)}" }} (double-click to maximize)")
+            }
+            v.row("close", ui.Box { w: .Fixed { pt: 25.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Close { n })
+                v.describe_click_label("Close $title")
+                let over = v.is_hovered(id.child("line").child("close"))
+                look.icon(mut v, "x", .Close, 13.0, if over { t.text } else { t.muted })
+            }
+            look.rule(mut v, "right", t.border, false)
+        }
+        if on { v.rect("on", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(ui.Style.plain().with_bg(t.accent)) }) }
+    }
+}
+
+fn Tab.about(x: Tab) -> str {
+    if !x.log.is_empty() { return x.spec.about(x.log[0].container, x.log[0].since) }
+    x.spec.about("", 0)
+}
+
+/// The menus over the tab shown.
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if !s.expanded() { return }
+    let x = s.tabs[s.active]
+    let n = x.n
+    if !x.log.is_empty() { v.scope("menus$n", { move m => .Log { n, m: move m } }) { mut v => x.log[0].menus(c, mut v) } }
+}

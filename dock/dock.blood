@@ -1,24 +1,209 @@
-/// The dock: logs and terminals in tabs.
+/// The dock: logs and terminals in tabs. A tab runs on the cluster it was opened on, also while the window shows another one or the
+/// dock shows only the names of its tabs.
 namespace dock
 
-pub struct State {}
+pub struct Tab {
+    /// Unique in the window; its nodes and jobs go by it.
+    n: u64
+    spec: Spec
+    /// The id of its cluster.
+    cluster: str
+    /// One of them has one: what the tab shows.
+    log: Vec<Log> = []
+}
 
-pub enum Msg { Nothing }
+pub struct State {
+    tabs: Vec<Tab> = []
+    active: u64 = 0
+    collapsed: bool = false
+    maximized: bool = false
+    /// 0: as the settings say.
+    height: f32 = 0.0
+    /// The height when the drag of the edge began.
+    dragged: Option<f32> = .None
+    /// The tabs are scrolled so far to the right.
+    slide: f32 = 0.0
+    count: u64 = 0
+}
 
-pub enum Job { Nothing }
+pub enum Msg {
+    Show { n: u64 }
+    /// A double click: show it and give the dock the window, or take it back.
+    Double { n: u64 }
+    Close { n: u64 }
+    New
+    Maximize
+    Toggle
+    /// The upper edge, dragged so far.
+    Drag { dy: f32, done: bool }
+    Slide { x: f32 }
+    Log { n: u64, m: LogMsg }
+}
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {}
+pub enum Job { Log { n: u64, j: LogJob } }
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    match move job {
+        .Log { n, j } => run_log(j, d, at, { move m => say(.Log { n, m: move m }) })
+    }
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+fn State.at(s: State, n: u64) -> Option<u64> { s.tabs.find_index({ x => x.n == n }) }
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+fn State.expanded(s: State) -> bool { !s.tabs.is_empty() && !s.collapsed }
+
+fn State.tall(s: State, c: front.Ctx) -> f32 {
+    let h = if s.height > 0.0 { s.height } else if c.settings.dock_height > 0 { c.settings.dock_height.to_f32() } else { DEFAULT_HEIGHT }
+    clamp_height(h, c.h - KEEP_ABOVE)
+}
+
+/// What a tab asks for goes on when the window shows another cluster, and ends with its own.
+fn State.adopt_log(mut s: State, i: u64, move o: front.Out<LogMsg, LogJob>, mut out: front.Out<Msg, Job>) {
+    let (n, id) = (s.tabs[i].n, s.tabs[i].cluster.clone())
+    for k in 0..o.jobs.len() { o.jobs[k].cluster = .Some(id.clone()) }
+    out.adopt("t$n", move o, { move m => .Log { n, m: move m } }, { move j => .Log { n, j: move j } })
+}
+
+fn State.tell_log(mut s: State, i: u64, move m: LogMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let o = front.Out.new<LogMsg, LogJob>()
+    on_log(mut s.tabs[i].log[0], move m, c, mut o)
+    s.settle(i, mut o)
+    s.adopt_log(i, move o, mut out)
+}
+
+/// A tab that wants to stream while too many do says so instead.
+fn State.settle(mut s: State, i: u64, mut o: front.Out<LogMsg, LogJob>) {
+    let starts = o.jobs.any({ j => j.stream == "lines" })
+    if !starts { return }
+    let n: u64 = 0
+    for k in 0..s.tabs.len() { if k != i { for l in s.tabs[k].log { if l.live { n += 1 } } } }
+    if n < MAX_LOG_STREAMS { return }
+    o.stop("lines")
+    s.tabs[i].log[0].live = false
+    s.tabs[i].log[0].say("Could not start log stream: Too many log streams: $MAX_LOG_STREAMS are already open. Close a log tab to open another.", .Bad, mut o)
+}
+
+/// The log on screen catches up; the others only collect.
+fn State.sight(mut s: State, mut out: front.Out<Msg, Job>) {
+    out.want(.DockOpen { on: s.expanded() })
+    out.want(.DockFull { on: s.maximized })
+    let on = s.expanded()
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].log.is_empty() { continue }
+        let hidden = !on || i != s.active
+        if hidden == s.tabs[i].log[0].hidden { continue }
+        s.tabs[i].log[0].hidden = hidden
+        let o = front.Out.new<LogMsg, LogJob>()
+        s.tabs[i].log[0].update(mut o)
+        s.adopt_log(i, move o, mut out)
+    }
+    let ids: Vec<ui.Id> = []
+    if on && !s.tabs[s.active].log.is_empty() { ids.push(pane_id(s.tabs[s.active].n)) }
+    out.want(.Watch { part: "dock", ids: move ids })
+}
+
+/// The window's count of what runs per cluster, without the terminals of this computer.
+fn State.counted(s: State, mut out: front.Out<Msg, Job>) {
+    let list: Vec<(str, u64)> = []
+    for x in s.tabs {
+        if x.spec.is_local() { continue }
+        match list.find_index({ k => k.0 == x.cluster }) { .Some(i) => list[i].1 += 1, .None => list.push((x.cluster.clone(), 1)) }
+    }
+    out.want(.Tabs { list: move list })
+}
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Show { n } => if s.at(n) is .Some(i) { s.active = i; s.collapsed = false; s.sight(mut out) }
+        .Double { n } => if s.at(n) is .Some(i) { s.active = i; s.collapsed = false; s.maximized = !s.maximized; s.sight(mut out) }
+        .Close { n } => s.close(n, mut out)
+        .New => open(mut s, .LocalShell { ns: c.ns() }, c, mut out)
+        .Maximize => { s.maximized = !s.maximized; if s.maximized { s.collapsed = false }; s.sight(mut out) }
+        .Toggle => s.toggle(mut out)
+        .Drag { dy, done } => {
+            let was = s.dragged ?? s.tall(c)
+            s.dragged = if done { .None } else { .Some(was) }
+            s.height = clamp_height(was - dy, c.h - KEEP_ABOVE)
+            if done && s.height != was { out.want(.Settings { patch: desk.SettingsPatch { dock_height: .Some(s.height.to_u32()) } }) }
+        }
+        .Slide { x } => s.slide = std.num.max(x, 0.0f32)
+        .Log { n, m: x } => if s.at(n) is .Some(i) { s.tell_log(i, move x, c, mut out) }
+    }
+}
+
+fn State.toggle(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.tabs.is_empty() { return }
+    s.collapsed = !s.collapsed
+    if s.collapsed { s.maximized = false }
+    s.sight(mut out)
+}
+
+fn State.close(mut s: State, n: u64, mut out: front.Out<Msg, Job>) {
+    let i = s.at(n) ?? return
+    s.active = after_close(s.tabs.len(), s.active, i)
+    let _ = s.tabs.try_remove(i)
+    for x in STREAMS { out.stop("t$n/$x") }
+    if s.tabs.is_empty() { s.maximized = false }
+    s.counted(mut out)
+    s.sight(mut out)
+}
+
+/// The names of everything a tab may have running.
+const STREAMS: [str; 6] = ["pod", "run", "lines", "search", "shell", "look"]
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Gone { cluster } => for n in s.tabs.filter({ x => x.cluster == cluster }).map({ x => x.n }) { s.close(n, mut out) }
+        .Laid => for i in 0..s.tabs.len() {
+            if s.tabs[i].log.is_empty() { continue }
+            if c.rect(pane_id(s.tabs[i].n)) is .Some(r) { s.tabs[i].log[0].geo.w = r.w; s.tabs[i].log[0].geo.h = r.h }
+        }
+        _ => ()
+    }
+}
+
+pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    match k {
+        .ToggleDock => { s.toggle(mut out); true }
+        .NewLocalShell => { open(mut s, .LocalShell { ns: c.ns() }, c, mut out); true }
+        _ => false
+    }
+}
 
 /// Open a tab, or show the one with the same.
-pub fn open(mut _s: State, _pane: front.Pane, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
-
-
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
-
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn open(mut s: State, pane: front.Pane, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let local = pane is .LocalShell { .. } | .AskAi { .. }
+    let spec = Spec { pane: pane.clone(), seq: if local { s.count + 1 } else { 0 }, context: if local { c.context_name(c.cluster) } else { "" } }
+    let id = spec.id()
+    s.collapsed = false
+    match s.tabs.find_index({ x => x.cluster == c.cluster && x.spec.id() == id }) {
+        .Some(i) => {
+            s.active = i
+            // The panel may ask for another container, or its last run.
+            if pane is .PodLogs { container, previous, .. } && (!container.is_empty() || previous) {
+                let o = front.Out.new<LogMsg, LogJob>()
+                s.tabs[i].log[0].ask(container, previous, mut o)
+                s.settle(i, mut o)
+                s.adopt_log(i, move o, mut out)
+            }
+        }
+        .None => {
+            s.count += 1
+            let tab = Tab { n: s.count, spec, cluster: c.cluster.clone() }
+            let i = s.tabs.len()
+            s.active = i
+            if tab.spec.is_log() {
+                tab.log.push(Log.open("log/${c.win}/${s.count}", tab.spec, c))
+                s.tabs.push(move tab)
+                let o = front.Out.new<LogMsg, LogJob>()
+                s.tabs[i].log[0].begin(mut o)
+                s.settle(i, mut o)
+                s.adopt_log(i, move o, mut out)
+            } else { s.tabs.push(move tab) }
+            s.counted(mut out)
+        }
+    }
+    // Logs need room, until the user sized the dock.
+    if s.tabs[s.active].spec.is_log() && c.settings.dock_height == 0 { s.height = log_height(s.tall(c), c.h) }
+    s.sight(mut out)
+}

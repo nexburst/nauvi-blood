@@ -1,0 +1,673 @@
+/// A log tab: the lines it holds, which of them show, and what the user asked about them.
+namespace dock
+
+pub const LOG_LINE: f32 = 18.0
+pub const LOG_LEFT: f32 = 16.0
+const TAB: u64 = 8
+/// Tabs that stream at once.
+pub const MAX_LOG_STREAMS: u64 = 10
+/// How long a new stream has to log before the previous run is offered.
+const QUIET_MS: u64 = 1500
+const TYPING_MS: u64 = 150
+const SAVED_MS: u64 = 10_000
+pub const TAILS: [u64; 5] = [100, 200, 1000, 5000, 0]
+pub const SINCES: [u64; 3] = [0, 300, 3600]
+pub const AROUND: [u64; 6] = [0, 1, 2, 3, 5, 10]
+
+pub struct Line {
+    text: str
+    /// As it was sent, if it had colour codes.
+    raw: str = ""
+    inks: Vec<(u32, u32)> = []
+    level: Level = .None
+    /// How many columns it takes.
+    cols: u32 = 0
+    /// Of [[Log.tags]]; 0: none.
+    tag: u32 = 0
+}
+
+pub fn Line.read(s: str, tag: u32) -> Line {
+    let (text, inks) = read_ansi(s)
+    let (level, cols) = (line_level(text), code.columns(text, 0, text.len(), 0, TAB).to_u32())
+    Line { raw: if text == s { "" } else { s.clone() }, text, inks, level, cols, tag }
+}
+
+pub fn Line.sent(x: Line) -> str { if x.raw.is_empty() { x.text.clone() } else { x.raw.clone() } }
+
+/// How a line shows. Only `Line` and `Context` are of the log.
+@derive(Eq, Copy)
+pub enum How { Line, Context, Sep, Note, Bad }
+
+pub struct Shown {
+    /// Grows down the list.
+    id: u64
+    line: Line
+    how: How = .Line
+    hits: Vec<(u32, u32)> = []
+}
+
+/// Whose lines these are in a merged log.
+pub struct Tag { pod: str, container: str, hits: Option<Vec<(u32, u32)>> = .None }
+
+/// The context lines between two updates: those before the next match, how many follow the last one, whether some were skipped.
+struct Around { pending: Vec<u64> = [], after: u64 = 0, gap: bool = false, shown: bool = false }
+
+@derive(Eq, Copy)
+pub enum Pick { Pod, Container, Tail, Since, Around }
+
+/// A place in a shown line, in bytes of its prefix and text.
+@derive(Eq, Copy)
+pub struct Mark { id: u64, at: u64 }
+
+/// The size of the lines' pane and of a character.
+@derive(Eq, Copy)
+pub struct Geo { w: f32 = 1280.0, h: f32 = 150.0, cw: f32 = 7.224609 }
+
+/// What the search in use was made from.
+@derive(Eq)
+struct Used { text: str = "", regex: bool = false, case: bool = false }
+
+pub struct Log {
+    /// The names of its streams and its wire.
+    wire: str
+    pod: Option<front.Target> = .None
+    workload: Option<front.Target> = .None
+    // What is asked of the cluster.
+    container: str = ""
+    previous: bool = false
+    tail: u64 = 200
+    since: u64 = 0
+    timestamps: bool = false
+    // What it knows of the pod.
+    ready: bool = false
+    containers: Vec<(str, bool)> = []
+    info: Option<res.ContainerDetail> = .None
+    /// What the panel asked for before the pod was read: a container and the run before.
+    asked: Option<(str, bool)> = .None
+    // How it shows.
+    wrap: bool = false
+    follow: bool = true
+    paused: bool = false
+    filter: ui.TextField = ui.TextField {}
+    exclude: ui.TextField = ui.TextField {}
+    jump: ui.TextField = ui.TextField {}
+    regex: bool = false
+    case: bool = false
+    highlight: bool = false
+    around: u64 = 0
+    warn_only: bool = false
+    pod_filter: str = ""
+    /// The searches in use, and what they were made from.
+    query: bits.Filter = .All
+    except: bits.Filter = .All
+    used: Used = Used {}
+    except_used: str = ""
+    error: str = ""
+    except_error: str = ""
+    // The stream.
+    /// Not shown now: its lines wait.
+    hidden: bool = false
+    live: bool = false
+    failed: bool = false
+    quiet: bool = false
+    /// Counts the streams.
+    run: u64 = 0
+    pods: Vec<(str, bool)> = []
+    known: Vec<str> = []
+    truncated: str = ""
+    // The lines: `lines[0]` is number `dropped`, those from `seen` on do not show yet.
+    lines: Vec<Line> = []
+    dropped: u64 = 0
+    seen: u64 = 0
+    tags: Vec<Tag> = [Tag { pod: "", container: "" }]
+    shown: Vec<Shown> = []
+    /// The ids of the shown lines that match.
+    matches: Vec<u64> = []
+    next_id: u64 = 0
+    ctx: Around = Around {}
+    /// All lines have to be looked at again.
+    redo: bool = false
+    /// A search runs, and its number.
+    busy: bool = false
+    gen: u64 = 0
+    // The view of them.
+    geo: Geo = Geo {}
+    y: f32 = 0.0
+    x: f32 = 0.0
+    at_end: bool = true
+    current: Option<u64> = .None
+    jumped: Option<u64> = .None
+    note: str = ""
+    typed: u64 = 0
+    saved: str = ""
+    saves: u64 = 0
+    sel: Option<(Mark, Mark)> = .None
+    /// What the pointer pressed: the two ends of the word or line, and how often it was clicked.
+    drag: Option<(Mark, Mark, u32)> = .None
+    at_x: f32 = 0.0
+    at_y: f32 = 0.0
+    pulls: u64 = 0
+    /// Go one match on or back once the search is done.
+    going: Option<bool> = .None
+    // Its menus.
+    options: Option<look.Spot> = .None
+    pick: Option<(Pick, look.Spot)> = .None
+    lit: u64 = 0
+}
+
+pub enum LogMsg {
+    Opened { containers: Vec<(str, bool)> }
+    Info { c: Option<res.ContainerDetail> }
+    Lines { lines: Vec<Line>, tags: Vec<(str, str)>, bytes: u64 }
+    /// A container of a merged log started or ended, with the line about it.
+    Pod { pod: str, container: str, live: bool, text: str, bad: bool }
+    Truncated { text: str }
+    Failed { text: str }
+    Done
+    Quiet { run: u64 }
+    Found { gen: u64, from: u64, fresh: bool, hits: Vec<Option<Vec<(u32, u32)>>>, hidden: Vec<bool>, slow: Slow }
+    Saved { path: str }
+    NotSaved { why: str }
+    HideSaved { n: u64 }
+    // The toolbar.
+    Filter { change: ui.FieldChange }
+    Exclude { change: ui.FieldChange }
+    Jump { change: ui.FieldChange }
+    Typed { n: u64 }
+    Case
+    Regex
+    Highlight
+    Step { ahead: bool }
+    Previous
+    Follow
+    Timestamps
+    Wrap
+    WarnOnly
+    JumpGo
+    Clear
+    Download
+    Options { at: look.Spot }
+    Open { pick: Pick, at: look.Spot }
+    Choose { i: u64 }
+    Lit { down: bool }
+    /// The menu on top goes away.
+    Shut
+    // The lines.
+    Pane { e: ui.InputEvent, geo: Geo }
+    Pull { n: u64 }
+}
+
+@derive(Eq, Copy)
+pub enum Slow { No, Query, Except }
+
+fn place(list: [u64], x: u64) -> Option<u64> { for i in 0..list.len() { if list[i] == x { return .Some(i) } }; .None }
+
+fn none(f: bits.Filter) -> bool { !(f is .Text { .. } | .Regex { .. }) }
+
+pub fn Log.searching(l: Log) -> bool { !none(l.query) }
+
+pub fn Log.all(l: Log) -> bool { l.workload.is_none() && l.container == ALL_CONTAINERS }
+
+/// The changed options that decide which lines show.
+pub fn Log.options_set(l: Log) -> u64 { (if l.since != 0 { 1 } else { 0 }) + (if none(l.except) { 0 } else { 1 }) + (if l.around > 0 { 1 } else { 0 }) + (if l.warn_only { 1 } else { 0 }) }
+
+/// Lines received, also those that do not show.
+pub fn Log.count(l: Log) -> u64 { l.lines.len() }
+
+pub fn Log.open(wire: str, spec: Spec, c: front.Ctx) -> Log {
+    let d = c.settings.logs
+    let tail = if d.tail == "all" { 0 } else { std.num.parse_u64(d.tail) ?? 200 }
+    let l = Log { wire: wire.clone(), tail: if place(TAILS[..], tail).is_some() { tail } else { 200 }, timestamps: d.timestamps, wrap: d.wrap }
+    match spec.pane {
+        .PodLogs { pod, container, previous } => {
+            l.pod = .Some(pod.clone())
+            l.asked = .Some((container.clone(), previous))
+        }
+        .WorkloadLogs { target } => { l.workload = .Some(target.clone()); l.ready = true }
+        _ => ()
+    }
+    l
+}
+
+/// Starts it: a pod is read first, for its containers.
+pub fn Log.begin(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    if l.ready { l.start(mut out) } else if l.pod is .Some(p) { out.stream("pod", .Containers { pod: p.clone() }) }
+}
+
+/// The panel asks for a container (`""`: the one shown) and a run of it.
+pub fn Log.ask(mut l: Log, container: str, previous: bool, mut out: front.Out<LogMsg, LogJob>) {
+    if !l.ready { l.asked = .Some((container.clone(), previous)); return }
+    let want = if !container.is_empty() { container.clone() } else if !l.container.is_empty() { l.container.clone() } else { l.first_main() }
+    if !l.containers.any({ x => x.0 == want }) { return }
+    l.container = want
+    l.previous = previous
+    l.run_changed(mut out)
+}
+
+fn Log.first_main(l: Log) -> str { for x in l.containers { if !x.1 { return x.0.clone() } }; "" }
+
+/// Another run: a finished one is read once, there is nothing to follow.
+fn Log.run_changed(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    l.follow = !l.previous
+    l.start(mut out)
+}
+
+fn Log.start(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    l.clear()
+    l.paused = false
+    l.pods = []
+    l.known = []
+    l.tags = [Tag { pod: "", container: "" }]
+    l.truncated = ""
+    l.failed = false
+    l.quiet = false
+    l.run += 1
+    if l.all() { l.previous = false }
+    l.live = true
+    out.after(QUIET_MS, .Quiet { run: l.run })
+    out.stream("lines", .Follow { wire: "${l.wire}/${l.run}", pod: l.pod.clone(), workload: l.workload.clone(), all: l.all(), o: logs.LogOptions {
+        container: if l.all() { "" } else { l.container.clone() }, previous: l.previous
+        tail_lines: if l.tail == 0 { .None } else { .Some(l.tail.to_i64()) }, since_seconds: if l.since == 0 { .None } else { .Some(l.since.to_i64()) }
+        timestamps: l.timestamps
+    } })
+    l.read_run(mut out)
+}
+
+/// Which run this is, from the status of the container.
+fn Log.read_run(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    if l.pod is .Some(p) && !l.all() { out.stream("run", .Info { pod: p.clone(), container: if l.container.is_empty() { l.first_main() } else { l.container.clone() } }) }
+    else { l.info = .None; out.stop("run") }
+}
+
+/// Empties the view; the stream goes on.
+fn Log.clear(mut l: Log) {
+    l.dropped += l.lines.len()
+    l.seen = l.dropped
+    l.lines = []
+    l.shown = []
+    l.matches = []
+    l.ctx = Around {}
+    l.current = .None
+    l.jumped = .None
+    l.sel = .None
+    l.drag = .None
+    l.gen += 1
+    l.busy = false
+    l.redo = false
+    l.y = 0.0
+    l.x = 0.0
+    l.at_end = true
+}
+
+/// What stands before a merged line, and its colour.
+pub fn Log.label(l: Log, tag: u32) -> (str, u32) {
+    if tag == 0 { return ("", 0) }
+    let t = l.tags[tag.to_u64()]
+    let two = l.workload.is_some() && l.tags.any({ x => x.pod == t.pod && x.container != t.container })
+    tag_label(t.pod, t.container, l.workload.is_none(), two)
+}
+
+/// A line that is not of the log.
+fn Log.say(mut l: Log, text: str, how: How, mut out: front.Out<LogMsg, LogJob>) {
+    l.update(mut out)
+    let line = Line { text: text.clone(), cols: code.columns(text, 0, text.len(), 0, TAB).to_u32() }
+    l.push(line, how, [])
+}
+
+fn Log.push(mut l: Log, move line: Line, how: How, move hits: Vec<(u32, u32)>) {
+    l.shown.push(Shown { id: l.next_id, line: move line, how, hits: move hits })
+    l.next_id += 1
+}
+
+/// Shows what does not show yet: at once, or after a search off the UI thread.
+pub fn Log.update(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    if l.busy || l.hidden || l.paused && !l.redo { return }
+    let end = l.dropped + l.lines.len()
+    let fresh = l.redo
+    let from = if fresh { l.dropped } else { std.num.max(l.seen, l.dropped) }
+    if from >= end && !fresh { return }
+    l.redo = false
+    l.seen = end
+    if none(l.query) && none(l.except) { l.show(from, end, fresh, [], []); return }
+    for i in 1..l.tags.len() { let p = l.label(i.to_u32()).0; l.tags[i].hits = find_hits(l.query, p) }
+    l.busy = true
+    l.gen += 1
+    let texts: Vec<str> = []
+    for i in from - l.dropped..l.lines.len() { texts.push(l.lines[i].text.clone()) }
+    out.stream("search", .Search { gen: l.gen, from, fresh, texts: move texts, query: l.query.clone(), except: l.except.clone() })
+}
+
+/// Looks at every line again.
+fn Log.rebuild(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    l.redo = true
+    l.busy = false
+    l.gen += 1
+    l.update(mut out)
+}
+
+fn Log.add_context(mut l: Log, seq: u64) { if seq >= l.dropped { let x = l.lines[seq - l.dropped].clone(); l.push(x, .Context, []) } }
+
+/// Lines `from..to`, each with what was found in it and whether the exclude box hides it (both empty: no search).
+fn Log.show(mut l: Log, from: u64, to: u64, fresh: bool, hits: Vec<Option<Vec<(u32, u32)>>>, hidden: Vec<bool>) {
+    if fresh {
+        l.shown = []
+        l.matches = []
+        l.ctx = Around {}
+        l.current = .None
+        l.jumped = .None
+        l.sel = .None
+        l.drag = .None
+        if l.follow { l.at_end = true }
+    }
+    let searching = l.searching()
+    let around = if l.highlight { 0 } else { l.around }
+    for seq in std.num.max(from, l.dropped)..to {
+        let (i, k) = (seq - l.dropped, seq - from)
+        let tag = l.lines[i].tag.to_u64()
+        if tag != 0 && !l.pod_filter.is_empty() && l.tags[tag].pod != l.pod_filter { continue }
+        // Hidden, and no context either: like `grep -C n x | grep -v y`.
+        if k < hidden.len() && hidden[k] || l.warn_only && l.lines[i].level is .None { continue }
+        let hit: Option<Vec<(u32, u32)>> = if k < hits.len() { hits[k].clone() } else { .None }
+        if searching && hit.is_none() && l.tags[tag].hits.is_none() {
+            if l.highlight { let x = l.lines[i].clone(); l.push(x, .Line, []) }
+            else if around > 0 && l.ctx.after > 0 { l.ctx.after -= 1; l.add_context(seq) }
+            else if around > 0 {
+                l.ctx.pending.push(seq)
+                if l.ctx.pending.len() > around { l.ctx.pending.drop_front(1); l.ctx.gap = true }
+            }
+            continue
+        }
+        if searching && around > 0 {
+            if l.ctx.gap && l.ctx.shown { l.push(Line { text: "--", cols: 2 }, .Sep, []) }
+            for s in std.mem.replace<Vec<u64>>(mut l.ctx.pending, []) { l.add_context(s) }
+            l.ctx = Around { after: around, shown: true }
+        }
+        if searching { l.matches.push(l.next_id) }
+        let x = l.lines[i].clone()
+        l.push(x, .Line, hit ?? [])
+    }
+    l.trim()
+}
+
+/// Only the newest lines stay. Without Follow the same ones stay in sight.
+fn Log.trim(mut l: Log) {
+    if l.shown.len() <= LOG_BUFFER_MAX + LOG_BUFFER_MAX / 10 { return }
+    let gone = l.shown.len() - LOG_BUFFER_MAX
+    if !l.follow { l.y = std.num.max(l.y - l.top_of(gone, l.geo), 0.0f32) }
+    l.shown.drop_front(gone)
+    let first = l.shown[0].id
+    let k: u64 = 0
+    while k < l.matches.len() && l.matches[k] < first { k += 1 }
+    l.matches.drop_front(k)
+}
+
+fn Log.took(mut l: Log, move lines: Vec<Line>) {
+    l.lines.append_cloned(lines)
+    if l.lines.len() > LOG_BUFFER_MAX + LOG_BUFFER_MAX / 10 {
+        let gone = l.lines.len() - LOG_BUFFER_MAX
+        l.lines.drop_front(gone)
+        l.dropped += gone
+    }
+}
+
+fn Log.note_pod(mut l: Log, pod: str, container: str, live: bool) {
+    match l.pods.find_index({ x => x.0 == pod }) {
+        .Some(i) => l.pods[i].1 = live
+        .None => { l.pods.push((pod.clone(), live)); l.pods.sort() }
+    }
+    if !container.is_empty() && !l.known.contains(container) { l.known.push(container.clone()); l.known.sort() }
+}
+
+/// Uses what is typed in the two boxes. A wrong regular expression keeps the last good one.
+fn Log.apply(mut l: Log, force: bool, mut out: front.Out<LogMsg, LogJob>) {
+    l.typed += 1
+    let now = Used { text: l.filter.value.clone(), regex: l.regex, case: l.case }
+    let how = now.regex != l.used.regex || now.case != l.used.case
+    let changed = force
+    match move read_query(l.exclude.value, l.regex, l.case) {
+        .Bad { why } => l.except_error = "Invalid exclude regex: $why"
+        f => {
+            changed = changed || l.exclude.value != l.except_used || how && !none(f)
+            l.except_error = ""
+            l.except = f
+            l.except_used = l.exclude.value.clone()
+        }
+    }
+    match move read_query(l.filter.value, l.regex, l.case) {
+        .Bad { why } => l.error = "Invalid regex: $why"
+        f => {
+            changed = changed || now.text != l.used.text || how && !none(f) || !none(f) != l.searching()
+            l.error = ""
+            l.query = f
+            l.used = now
+        }
+    }
+    if changed { l.rebuild(mut out) }
+}
+
+pub fn on_log(mut l: Log, move m: LogMsg, c: front.Ctx, mut out: front.Out<LogMsg, LogJob>) {
+    match move m {
+        .Opened { containers } => {
+            l.containers = move containers
+            l.ready = true
+            let (want, previous) = l.asked.clone() ?? ("", false)
+            let first = l.first_main()
+            let name = if want.is_empty() { first.clone() } else { want }
+            l.container = if l.containers.any({ x => x.0 == name }) { name } else { first }
+            if l.containers.any({ x => x.0 == l.container }) { l.previous = previous }
+            l.asked = .None
+            l.run_changed(mut out)
+        }
+        .Info { c: info } => l.info = move info
+        .Lines { lines, tags, bytes } => {
+            out.feeds.push(("${l.wire}/${l.run}", .Took { n: bytes }))
+            for (pod, container) in tags { l.tags.push(Tag { pod: pod.clone(), container: container.clone() }); l.note_pod(pod, container, true) }
+            l.took(move lines)
+            l.update(mut out)
+        }
+        .Pod { pod, container, live, text, bad } => {
+            if live || l.pods.any({ x => x.0 == pod }) && !bad { l.note_pod(pod, if live { container } else { "" }, live) }
+            l.say(text, if bad { .Bad } else { .Note }, mut out)
+        }
+        .Truncated { text } => l.truncated = move text
+        .Failed { text } => { l.failed = true; l.say(text, .Bad, mut out) }
+        .Done => {
+            l.live = false
+            // A previous run that could not be read has no end to mark.
+            if !(l.previous && l.failed) { l.say(if l.previous { "[end of the previous run]" } else { "[stream ended]" }, .Note, mut out) }
+            l.read_run(mut out)
+        }
+        .Quiet { run } => if run == l.run { l.quiet = true }
+        .Found { gen, from, fresh, hits, hidden, slow } => {
+            if gen != l.gen { return }
+            l.busy = false
+            if slow is .No { l.show(from, from + hits.len(), fresh, hits, hidden); l.go(mut out); l.update(mut out) }
+            else {
+                if slow is .Query { l.error = bits.SLOW; l.query = .All } else { l.except_error = "Exclude: ${bits.SLOW}"; l.except = .All }
+                l.going = .None
+                l.rebuild(mut out)
+            }
+        }
+        .Saved { path } => {
+            l.saved = move path
+            l.saves += 1
+            out.after(SAVED_MS, .HideSaved { n: l.saves })
+        }
+        .NotSaved { why } => l.say("Could not save logs: $why", .Bad, mut out)
+        .HideSaved { n } => if n == l.saves { l.saved = "" }
+        .Filter { change } => { let _ = l.filter.apply_change(change); l.typing(mut out) }
+        .Exclude { change } => { let _ = l.exclude.apply_change(change); l.typing(mut out) }
+        .Jump { change } => { let _ = l.jump.apply_change(change) }
+        .Typed { n } => if n == l.typed { l.apply(false, mut out) }
+        .Case => { l.case = !l.case; l.apply(false, mut out) }
+        .Regex => { l.regex = !l.regex; l.apply(false, mut out) }
+        .Highlight => { l.highlight = !l.highlight; l.apply(true, mut out) }
+        .Step { ahead } => {
+            if l.filter.value != l.used.text { l.apply(false, mut out) }
+            l.going = .Some(ahead)
+            if !l.busy { l.go(mut out) }
+        }
+        .Previous => { l.previous = !l.previous; l.run_changed(mut out) }
+        .Follow => {
+            if l.paused { l.paused = false; l.follow = true; l.rebuild(mut out) }
+            else if l.follow { l.paused = true }
+            else { l.follow = true; l.at_end = true }
+        }
+        .Timestamps => { l.timestamps = !l.timestamps; l.start(mut out) }
+        .Wrap => { l.wrap = !l.wrap; l.x = 0.0; if l.follow { l.at_end = true } }
+        .WarnOnly => { l.warn_only = !l.warn_only; l.rebuild(mut out) }
+        .JumpGo => l.jump_to(c)
+        .Clear => l.clear()
+        .Download => l.save(c, mut out)
+        .Options { at } => { l.options = if l.options.is_some() { .None } else { .Some(at) }; l.pick = .None }
+        .Open { pick, at } => { l.pick = .Some((pick, at)); l.lit = l.picked(pick) }
+        .Lit { down } => {
+            let n = if l.pick is .Some(p) { l.choices(p.0).len() } else { 0 }
+            if n > 0 { l.lit = (l.lit + if down { 1 } else { n - 1 }) % n }
+        }
+        .Choose { i } => l.chose(i, mut out)
+        .Shut => { if l.pick.is_some() { l.pick = .None } else { l.options = .None } }
+        .Pane { e, geo } => { l.geo = geo; l.pointer(e, mut out) }
+        .Pull { n } => if n == l.pulls && l.drag.is_some() { l.pull(mut out) }
+    }
+}
+
+fn Log.typing(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    l.typed += 1
+    out.after(TYPING_MS, .Typed { n: l.typed })
+}
+
+/// What a menu offers.
+pub fn Log.choices(l: Log, p: Pick) -> Vec<str> {
+    match p {
+        .Pod => {
+            let out = ["All pods (${l.pods.len()})"].to_vec()
+            for x in l.pods { out.push("${x.0}${if x.1 { "" } else { " (ended)" }}") }
+            out
+        }
+        .Container => {
+            let out: Vec<str> = []
+            if l.workload.is_some() { out.push("All containers"); for k in l.known { out.push(k.clone()) }; return out }
+            if l.offers_all() { out.push("All containers") }
+            for x in l.containers { out.push("${x.0}${if x.1 { " (init)" } else { "" }}") }
+            out
+        }
+        .Tail => TAILS[..].to_vec().map({ n => if n == 0 { "All lines" } else { "$n lines" } })
+        .Since => ["All time", "Last 5m", "Last 1h"].to_vec()
+        .Around => AROUND[..].to_vec().map({ n => if n == 0 { "No context" } else { "Context ±$n" } })
+    }
+}
+
+/// Merged logs make sense for more than one container that runs.
+fn Log.offers_all(l: Log) -> bool { l.containers.filter({ x => !x.1 }).len() > 1 }
+
+pub fn Log.picked(l: Log, p: Pick) -> u64 {
+    match p {
+        .Pod => match l.pods.find_index({ x => x.0 == l.pod_filter }) { .Some(i) => i + 1, .None => 0 }
+        .Container => {
+            if l.workload.is_some() { return match l.known.find_index({ x => x == l.container }) { .Some(i) => i + 1, .None => 0 } }
+            let first = if l.offers_all() { 1 } else { 0 }
+            match l.containers.find_index({ x => x.0 == l.container }) { .Some(i) => i + first, .None => 0 }
+        }
+        .Tail => place(TAILS[..], l.tail) ?? 0
+        .Since => place(SINCES[..], l.since) ?? 0
+        .Around => place(AROUND[..], l.around) ?? 0
+    }
+}
+
+fn Log.chose(mut l: Log, i: u64, mut out: front.Out<LogMsg, LogJob>) {
+    let .Some((p, _)) = l.pick else { return }
+    let was = l.picked(p)
+    l.pick = .None
+    if i == was { return }
+    match p {
+        .Pod => { l.pod_filter = if i == 0 { "" } else { l.pods[i - 1].0.clone() }; l.rebuild(mut out) }
+        .Container => {
+            l.container = if l.workload.is_some() { if i == 0 { "" } else { l.known[i - 1].clone() } }
+                else { let first = if l.offers_all() { 1 } else { 0 }; if i < first { ALL_CONTAINERS } else { l.containers[i - first].0.clone() } }
+            l.start(mut out)
+        }
+        .Tail => { l.tail = TAILS[i]; l.start(mut out) }
+        .Since => { l.since = SINCES[i]; l.start(mut out) }
+        .Around => { l.around = AROUND[i]; l.apply(true, mut out) }
+    }
+}
+
+/// To the next match or the one before, once the lines are searched.
+fn Log.go(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
+    let ahead = l.going ?? return
+    l.going = .None
+    // One that was trimmed counts as none: from the lines in view.
+    let now = if l.current is .Some(id) && index_of(l.matches, id).is_some() { l.current } else { Option<u64>.None }
+    let (a, b) = l.in_view()
+    let edge: Option<u64> = if l.shown.is_empty() { .None } else { .Some(l.shown[if ahead { a } else { b }].id) }
+    let i = step_match(l.matches, now, ahead, edge) ?? return
+    l.current = .Some(l.matches[i])
+    // Following would move the match out of view with the next lines.
+    l.follow = false
+    if l.index(l.matches[i]) is .Some(k) { l.scroll_to(k, true) }
+    let _ = out.jobs.len()
+}
+
+/// The place of a shown line.
+pub fn Log.index(l: Log, id: u64) -> Option<u64> {
+    if l.shown.is_empty() || id < l.shown[0].id { return .None }
+    let i = id - l.shown[0].id
+    // Ids grow by one, but a merged list may have lost some at the front only.
+    if i < l.shown.len() { .Some(i) } else { .None }
+}
+
+fn Log.jump_to(mut l: Log, c: front.Ctx) {
+    l.note = ""
+    let latest: Option<i64> = .None
+    let own = c.zone
+    let i = l.shown.len()
+    while i > 0 && latest.is_none() { i -= 1; if l.shown[i].how is .Line | .Context { latest = line_time(l.shown[i].line.text, own) } }
+    let shown_zone = if c.settings.time_zone == .Utc { front.Zone {} } else { c.zone.clone() }
+    let .Some(want) = jump_time(l.jump.value, latest, c.now_ms, own, shown_zone) else { l.note = "Not a time: type HH:MM[:SS] or 2026-11-16 10:30"; return }
+    let at: u64 = match find_time(l.shown.len(), want, { k => if l.shown[k].how is .Line | .Context { line_time(l.shown[k].line.text, own) } else { .None } }) {
+        .NoTimes => { l.note = if l.timestamps { "No line here has a time" } else { "The lines have no time: turn on Timestamps" }; return }
+        .AfterLast { index } => { l.note = "Nothing that late: at the newest line"; index }
+        .Line { index, first, at } => {
+            if first && at > want + 1000 { l.note = "Nothing that early: the oldest line is from ${bits.date_time(c, at)}" }
+            index
+        }
+    }
+    l.jumped = .Some(l.shown[at].id)
+    l.scroll_to(at, false)
+}
+
+/// Saves the lines, as the cluster sent them: those that show if something narrows them, else all.
+fn Log.save(mut l: Log, c: front.Ctx, mut out: front.Out<LogMsg, LogJob>) {
+    let what = l.workload.clone() ?? l.pod.clone() ?? return
+    let named = if l.all() { "all" } else if !l.container.is_empty() { l.container.clone() } else if l.workload.is_some() { "all" } else { "pod" }
+    let stamp = iso(c.now_ms).replace(":", "-").replace(".", "-")
+    if l.filter.value != l.used.text || l.exclude.value != l.except_used { l.apply(false, mut out) }
+    let narrowed = l.searching() && !l.highlight || !none(l.except) || l.warn_only || !l.pod_filter.is_empty()
+    let body = ""
+    let n: u64 = 0
+    let range: Option<(i64, i64)> = .None
+    let own = c.zone
+    let labels: Vec<str> = []
+    for i in 0..l.tags.len() { labels.push(if i == 0 { "" } else { "${l.label(i.to_u32()).0} " }) }
+    let all: Vec<Shown> = if narrowed { l.shown.clone() } else { l.lines.map({ x => Shown { id: 0, line: x.clone() } }) }
+    for x in all {
+        if x.how is .Note | .Bad { continue }
+        if !(x.how is .Sep) {
+            n += 1
+            if line_time(x.line.text, own) is .Some(t) { range = .Some((if range is .Some(r) { r.0 } else { t }, t)) }
+        }
+        body.push(labels[x.line.tag.to_u64()])
+        body.push(if x.line.raw.is_empty() { x.line.text } else { x.line.raw })
+        body.push("\n")
+    }
+    let head = log_header(LogHeader {
+        context: c.cluster.clone(), ns: what.ns.clone()
+        workload: if l.workload.is_some() { "${what.kind.kind} ${what.name}" } else { "" }, pod: if l.workload.is_some() { "" } else { what.name.clone() }
+        container: if l.all() { "" } else { l.container.clone() }, previous: l.previous, tail: l.tail, since: l.since
+        search: if l.searching() { l.used.text.clone() } else { "" }, regex: l.used.regex, case: l.used.case, highlight: l.highlight
+        exclude: if none(l.except) { "" } else { l.except_used.clone() }, context_lines: l.around, pod_filter: l.pod_filter.clone(), warn_only: l.warn_only
+        saved: n, buffered: l.lines.len(), range, now_ms: c.now_ms
+    })
+    out.run(.Save { name: "${what.name}_$named${if l.previous { "_previous" } else { "" }}_$stamp.log", text: "$head$body" })
+}

@@ -1,0 +1,351 @@
+/// How a log tab looks. The lines stay dark in both themes.
+namespace dock
+
+const PAPER: u32 = 0x0d1013
+const TYPE: u32 = 0xd6dae0
+
+fn rgb(x: u32) -> ui.Color { ui.Color.from_rgb(x, 1.0) }
+
+/// `.btn` of the toolbar.
+struct Btn { on: bool = false, amber: bool = false, off: bool = false, h: f32 = 24.0, w: f32 = 0.0, mono: bool = false, down: bool = false, count: u64 = 0 }
+
+fn btn(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, tip: str, b: Btn, move msg: LogMsg) {
+    btn_frame(mut v, t, key, label, tip, b)
+    if b.off { let _ = move msg } else { v.on_click(move msg) }
+}
+
+/// Without what a press does: a menu wants to know where it is.
+fn btn_frame(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, tip: str, b: Btn) {
+    let small = b.h < 24.0
+    let over = !b.off && v.is_hovered(v.scope_id().child(key))
+    let ink = if b.on { t.accent } else if b.amber { t.amber } else if over { t.text } else { t.muted }
+    let st = ui.Style {
+        bg: if b.on { .Some(t.accent_soft) } else { .None }, border_w: 1.0, radius: 7.0
+        border: .Some(if b.on { look.mix(t.accent, 0.55, t.bg_raised) } else if b.amber { look.mix(t.amber, 0.55, t.bg_raised) } else if over { t.border_strong } else { t.border })
+        pad: ui.Insets.xy(if small { 7.0 } else { 10.0 }, 0.0), opacity: if b.off { look.faded(t, 0.45) } else { 1.0 }, ..ui.Style.plain()
+    }
+    v.row(key, ui.Box { w: if b.w > 0.0 { .Fixed { pt: b.w } } else { .Hug }, h: .Fixed { pt: b.h }, align: .Center, justify: .Center, gap: 6.0, style: v.style(st) }) { mut v =>
+        v.text("t", label, v.style(look.ink(look.SM, if b.mono { ui.FACE_MONO } else { look.REGULAR }, ink)))
+        if b.count > 0 { v.row("n", ui.Box { w: .Hug, h: .Fixed { pt: 14.0 }, min_w: 14.0, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.accent), radius: 7.0, pad: ui.Insets.xy(4.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("k", "${b.count}", v.style(look.ink(10.5, look.REGULAR, t.on_accent))) } }
+        if b.down { look.icon(mut v, "down", .ChevronDown, 13.0, ink) }
+    }
+    v.describe_click_label(label)
+    look.tip(mut v, tip)
+}
+
+/// Opens a menu at a node, from the pointer or the keyboard.
+fn opens(mut v: ui.View<LogMsg>, send: look.Spot -> LogMsg) {
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(send(look.Spot { x: e.rect.x, y: e.rect.y + e.rect.h, w: e.rect.w }))
+        .Key { key, .. } => if key is .Enter | .Space | .Down { .Send(send(look.Spot { x: e.rect.x, y: e.rect.y + e.rect.h, w: e.rect.w })) } else { .Pass }
+        _ => .Pass
+    } })
+}
+
+/// `.mini` for a choice of a few.
+fn Log.choice(l: Log, mut v: ui.View<LogMsg>, t: look.Theme, key: str, name: str, p: Pick, off: bool) {
+    let all = l.choices(p)
+    let wide: f32 = 0.0
+    for x in all { wide = std.num.max(wide, v.measure_text(x, font(look.SM))) }
+    let w = std.num.min(wide.ceil() + 34.0, 260.0f32)
+    let i = l.picked(p)
+    let now = if i < all.len() { all[i].clone() } else { "" }
+    let st = ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets { left: 10.0, right: 6.0 }, opacity: if off { look.faded(t, 0.45) } else { 1.0 }, ..ui.Style.plain() }
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, style: v.style(st) }) { mut v =>
+        v.text("now", look.cut(mut v, now, w - 32.0, font(look.SM)), v.style(look.ink(look.SM, look.REGULAR, t.text)))
+        look.icon(mut v, "down", .ChevronDown, 13.0, t.text)
+    }
+    if !off { opens(mut v, { at => .Open { pick: p, at } }) }
+    v.describe_click_label("$name: $now")
+    look.tip(mut v, name)
+}
+
+/// `.mini` for text.
+fn field(mut v: ui.View<LogMsg>, t: look.Theme, key: str, hint: str, tip: str, f: ui.TextField, w: f32, bad: bool, send: (move ui.FieldChange) -> LogMsg) {
+    let edge = if bad { t.red } else { t.border }
+    let st = v.style(ui.Style {
+        border_w: 1.0, border: .Some(edge), hover_border: .Some(edge), radius: 6.0, color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent)
+        pad: ui.Insets.xy(6.0, 3.0), font: font(look.SM), ..ui.Style.plain()
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, font: .Some(font(look.SM)), style: st }, send)
+    look.tip(mut v, tip)
+}
+
+fn space(mut v: ui.View<LogMsg>, key: str) { v.rect(key, ui.Box { h: .Fixed { pt: 1.0 } }) }
+
+/// The tab, `w` by `h`.
+pub fn Log.view(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, w: f32, h: f32) {
+    let t = c.theme
+    // What does not fit beside the search goes below it.
+    let two = w < if l.workload.is_some() { 1130.0 } else { 1000.0 }
+    let bar: f32 = if two { 64.0 } else { 34.0 }
+    v.col("bar", ui.Box { h: .Fixed { pt: bar }, gap: 6.0, pad: ui.Insets.xy(16.0, 5.0) }) { mut v =>
+        if two {
+            v.row("one", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0 }) { mut v => l.left(c, mut v, w) }
+            v.row("two", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0 }) { mut v => space(mut v, "gap"); l.right(c, mut v) }
+        } else { v.row("one", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0 }) { mut v => l.left(c, mut v, w); space(mut v, "gap"); l.right(c, mut v) } }
+    }
+    let offer = if l.quiet && l.workload.is_none() && !l.all() { previous_offer(l.info, l.previous, l.count()) } else { Option<bool>.None }
+    if offer is .Some(crashed) {
+        look.rule(mut v, "offer-rule", t.border, true)
+        v.row("offer", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style.plain().with_bg(t.bg_hover)) }) { mut v =>
+            v.text("t", "This run has not logged anything yet.", v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            v.describe_live_polite()
+            btn(mut v, t, "previous", if crashed { "Show the run that crashed" } else { "Show the previous run" }, "", Btn {}, .Previous)
+        }
+    }
+    look.rule(mut v, "lines-rule", t.border, true)
+    l.pane(c, mut v, w, h - bar - 1.0 - if offer.is_some() { 35.0 } else { 0.0 })
+}
+
+fn Log.left(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, w: f32) {
+    let t = c.theme
+    if l.workload.is_some() { l.choice(mut v, t, "pod", "Pod", .Pod, false) }
+    if l.workload.is_some() || !l.containers.is_empty() { l.choice(mut v, t, "container", "Container", .Container, false) }
+    if l.pod.is_some() {
+        let tip = if l.all() { "Pick one container to see its previous logs" } else { "The logs of the run before this one, e.g. the one that crashed" }
+        btn(mut v, t, "previous", "Previous", tip, Btn { on: l.previous, off: l.all() }, .Previous)
+        v.describe_switch(l.previous)
+        let run = if l.all() { "" } else { run_label(l.info, l.previous) }
+        if !run.is_empty() {
+            let st = ui.Style { bg: .Some(t.bg_hover), radius: 9.0, border_w: if l.previous { 1.0 } else { 0.0 }, border: if l.previous { .Some(look.mix(t.amber, 0.7, t.bg_hover)) } else { .None }, pad: ui.Insets.xy(8.0, 0.0), ..ui.Style.plain() }
+            v.row("run", ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, style: v.style(st) }) { mut v => v.text("t", look.cut(mut v, run, 324.0, font(11.5)), v.style(look.ink(11.5, look.REGULAR, t.text))) }
+            look.tip(mut v, run)
+        }
+    }
+    let wide = std.num.min(std.num.max(w * 0.24, 140.0f32), 360.0f32)
+    field(mut v, t, "filter", if l.highlight { "Find in logs…" } else { "Filter logs…" }, "Enter: next match, Shift+Enter: previous", l.filter, wide, !l.error.is_empty(), { move change => .Filter { change: move change } })
+    v.on_key(.Enter, ui.Mods {}, .Step { ahead: true })
+    v.on_key(.Enter, ui.Mods { shift: true }, .Step { ahead: false })
+    btn(mut v, t, "case", "Aa", "Match case", Btn { on: l.case, h: 21.0 }, .Case)
+    v.describe_switch(l.case)
+    btn(mut v, t, "regex", ".*", "Regular expression", Btn { on: l.regex, h: 21.0, mono: true }, .Regex)
+    v.describe_switch(l.regex)
+    btn(mut v, t, "mode", "Highlight", "Highlight the matches and keep the other lines, instead of filtering", Btn { on: l.highlight, h: 21.0 }, .Highlight)
+    v.describe_switch(l.highlight)
+    if l.searching() {
+        let at = if l.current is .Some(id) { index_of(l.matches, id) } else { Option<u64>.None }
+        v.row("count", ui.Box { w: .Hug, h: .Hug, min_w: 72.0, justify: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("n", match_count_label(at, l.matches.len()), v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+        v.describe_live_polite()
+        btn(mut v, t, "up", "↑", "Previous match (Shift+Enter, or N in the log)", Btn { h: 21.0, off: l.matches.is_empty() }, .Step { ahead: false })
+        btn(mut v, t, "down", "↓", "Next match (Enter, or n in the log)", Btn { h: 21.0, off: l.matches.is_empty() }, .Step { ahead: true })
+    }
+    let why = if l.error.is_empty() { l.except_error.clone() } else { l.error.clone() }
+    if !why.is_empty() { v.text("error", look.cut(mut v, why, 240.0, font(look.SM)), v.style(look.ink(look.SM, look.REGULAR, t.red))); v.describe_live_polite(); look.tip(mut v, why) }
+}
+
+fn Log.right(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>) {
+    let t = c.theme
+    v.row("status", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", "${if l.paused { "paused · " } else { "" }}${line_count_label(l.count())}", v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+    if !l.truncated.is_empty() { v.text("truncated", l.truncated, v.style(look.ink(look.SM, look.REGULAR, t.amber))); look.tip(mut v, "At most ${logs.MAX_WORKLOAD_STREAMS} containers are followed at once") }
+    if !l.saved.is_empty() { v.text("saved", look.cut(mut v, saved_label(l.saved), 260.0, font(look.SM)), v.style(look.ink(look.SM, look.REGULAR, t.green))); v.describe_live_polite(); look.tip(mut v, l.saved) }
+    let on = l.follow && !l.paused && !l.previous
+    let tip = if l.previous { "A finished run cannot be followed" } else if l.paused { "Paused: new lines wait. Click to show them and follow the newest" } else if l.follow { "Keeping the newest line in view. Click to pause" } else { "Click to show the newest line and keep it in view" }
+    btn(mut v, t, "follow", if l.previous { "Follow" } else if l.paused { "Paused" } else if l.follow { "Following" } else { "Follow" }, tip, Btn { on, amber: l.paused && !l.previous, off: l.previous, w: 78.0 }, .Follow)
+    let n = l.options_set()
+    btn_frame(mut v, t, "options", "Options", "Lines, time, timestamps, wrap, exclude, level, context, jump to time, clear${if n > 0 { " ($n changed)" } else { "" }}", Btn { on: l.options.is_some() || n > 0, down: true, count: n })
+    opens(mut v, { at => .Options { at } })
+    btn(mut v, t, "download", "Download", "Save these logs, as the cluster sent them, to Downloads", Btn {}, .Download)
+}
+
+// ---- The lines ----
+
+fn Log.pane(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, w: f32, h: f32) {
+    let mono = ui.Font.sized(look.SM, ui.FACE_MONO)
+    let geo = Geo { w, h, cw: v.measure_text("0000000000", mono) / 10.0 }
+    v.stack("lines", ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(rgb(PAPER)), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title("Log lines (n / N: next / previous match)")
+        l.ink(c, mut v, geo)
+    }
+    let dragging = l.drag.is_some()
+    v.on_input({ move e => match e.kind {
+        .Move | .Up { .. } | .Cancel => if dragging { .Send(.Pane { e: move e, geo }) } else { .Pass }
+        .Wheel { .. } => .Send(.Pane { e: move e, geo })
+        .Down { button, .. } => if button is .Left { .Send(.Pane { e: move e, geo }) } else { .Pass }
+        .Key { key, .. } => if l.takes(key, e.mods) { .Send(.Pane { e: move e, geo }) } else { .Pass }
+        _ => .Pass
+    } })
+}
+
+fn Log.ink(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, g: Geo) {
+    if l.shown.is_empty() { return }
+    let y = l.scrolled(g)
+    let per = if l.wrap { g.per_row() } else { 0 }
+    let left = LOG_LEFT - if l.wrap { 0.0 } else { l.x }
+    let (first, row) = l.at_height(y, g)
+    let top = (l.top_of(first, g) - y).round()
+    let _ = row
+    let sel = l.selected()
+    let i = first
+    while i < l.shown.len() && top < g.h {
+        let x = l.shown[i]
+        let (prefix, color) = l.label(x.line.tag)
+        let s = l.full(x.line)
+        let lead = if prefix.is_empty() { 0 } else { prefix.len() + 1 }
+        let rows = if per == 0 { 1 } else { rows_of(x.line, lead, per) }
+        l.line(c, mut v, g, Row { s, lead, prefix_ink: color, top, h: rows.to_f32() * LOG_LINE, left, per, sel }, x)
+        top += rows.to_f32() * LOG_LINE
+        i += 1
+    }
+}
+
+/// One line on screen: its text with the prefix (`lead` bytes with the space), where it lies, and what is selected.
+struct Row { s: str, lead: u64, prefix_ink: u32, top: f32, h: f32, left: f32, per: u64, sel: Option<(Mark, Mark)> }
+
+fn Log.line(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, g: Geo, r: Row, x: Shown) {
+    let t = c.theme
+    let paper = rgb(PAPER)
+    let (now, went) = (l.current == .Some(x.id), l.jumped == .Some(x.id))
+    let ground = if went { look.mix(rgb(0x4f9cf7), 0.12, paper) } else if now { look.mix(rgb(0xd18616), 0.18, paper) } else { paper }
+    if now || went { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, r.top, g.w, r.h), fill: ground }) }
+    let bar: Option<(f32, ui.Color)> = if went { .Some((3.0, t.accent)) } else { match x.line.level { .Error => .Some((2.0, rgb(0xf0646c))), .Warn => .Some((2.0, rgb(0xefb550))), .None => Option<(f32, ui.Color)>.None } }
+    let base = match x.how {
+        .Context => rgb(0x8b929b)
+        .Sep | .Note => t.muted
+        .Bad => rgb(0xffabaf)
+        .Line => if x.line.level is .Error { rgb(0xffabaf) } else { rgb(TYPE) }
+    }
+    // What is marked, in the bytes of the whole row.
+    let marks: Vec<(u64, u64)> = []
+    if x.how is .Line && l.searching() {
+        if x.line.tag > 0 && l.tags[x.line.tag.to_u64()].hits is .Some(h) { for m in h { marks.push((m.0.to_u64(), m.1.to_u64())) } }
+        for m in x.hits { marks.push((r.lead + m.0.to_u64(), r.lead + m.1.to_u64())) }
+    }
+    let picked: Option<(u64, u64)> = match r.sel {
+        .Some((a, b)) => if x.id < a.id || x.id > b.id { .None } else { .Some((if x.id == a.id { std.num.min(a.at, r.s.len()) } else { 0 }, if x.id == b.id { std.num.min(b.at, r.s.len()) } else { r.s.len() + 1 })) }
+        .None => .None
+    }
+    let (from, top) = (0u64, r.top)
+    while true {
+        let to = row_end(r.s, from, r.per)
+        if top + LOG_LINE > 0.0 && top < g.h { l.row(mut v, g, r, x, from, to, top, base, marks, picked, now, ground) }
+        top += LOG_LINE
+        if to >= r.s.len() { break }
+        from = to
+    }
+    if bar is .Some((w, ink)) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, r.top, w, r.h), fill: ink }) }
+}
+
+fn col_x(g: Geo, r: Row, from: u64, at: u64) -> f32 { r.left + code.columns(r.s, from, at, 0, TAB).to_f32() * g.cw }
+
+fn Log.row(_l: Log, mut v: ui.View<LogMsg>, g: Geo, r: Row, x: Shown, from: u64, to: u64, top: f32, base: ui.Color, marks: Vec<(u64, u64)>, picked: Option<(u64, u64)>, now: bool, ground: ui.Color) {
+    for m in marks {
+        let (a, b) = (std.num.max(m.0, from), std.num.min(m.1, to))
+        if a >= b { continue }
+        let (x0, x1) = (col_x(g, r, from, a), col_x(g, r, from, b))
+        if x1 < 0.0 || x0 > g.w { continue }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, top + 2.0, x1 - x0, LOG_LINE - 4.0), fill: rgb(if now { 0xd18616 } else { 0x8a6d00 }), radius: 2.0 })
+    }
+    if picked is .Some((pa, pb)) {
+        let (a, b) = (std.num.max(pa, from), std.num.min(pb, to))
+        // An empty line in the middle shows that it is part of it.
+        let end = if pb > to && to == r.s.len() { g.cw * 0.6 } else { 0.0 }
+        if a < b || end > 0.0 && a <= to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(col_x(g, r, from, a), top, (if b > a { col_x(g, r, from, b) - col_x(g, r, from, a) } else { 0.0 }) + end, LOG_LINE), fill: look.mix(rgb(0x4f9cf7), 0.45, ground) }) }
+    }
+    let at = from
+    let k: u64 = 0
+    while at < to {
+        let (end, ink) = if at < r.lead { (std.num.min(r.lead, to), rgb(r.prefix_ink)) } else {
+            while k < x.line.inks.len() && x.line.inks[k].0.to_u64() + r.lead <= at { k += 1 }
+            let color = if k == 0 { PLAIN } else { x.line.inks[k - 1].1 }
+            (if k < x.line.inks.len() { std.num.min(x.line.inks[k].0.to_u64() + r.lead, to) } else { to }, if color == PLAIN { base } else { rgb(color) })
+        }
+        // The current match is dark on its mark.
+        if now { for m in marks { if at >= m.0 && at < m.1 { end = std.num.min(end, m.1); ink = rgb(PAPER) } else if m.0 > at { end = std.num.min(end, m.0) } } }
+        write(mut v, g, r.s, at, end, code.columns(r.s, from, at, 0, TAB), top, r.left, ink, if at < r.lead { ui.FACE_MONO } else { ui.FACE_MONO })
+        at = end
+    }
+}
+
+/// Text from a column on: signs that take one column each go together, the others each to their own place. Only what is in sight.
+fn write<M>(mut v: ui.View<M>, g: Geo, s: str, from: u64, to: u64, col: u64, y: f32, left: f32, ink: ui.Color, face: u8) {
+    let font = ui.Font.sized(look.SM, face)
+    let lo = std.num.max((0.0 - left) / g.cw - 1.0, 0.0f32).to_u64()
+    let hi = std.num.max((g.w - left) / g.cw + 2.0, 0.0f32).to_u64()
+    let (i, c) = (from, col)
+    while i < to && c <= hi {
+        let j = i
+        while j < to && s.byte(j) >= 32 && s.byte(j) < 127 && (j + 1 == to || s.byte(j + 1) < 128) { j += 1 }
+        let end = if j > i { j } else if s.byte(i) < 128 && (i + 1 == to || s.byte(i + 1) < 128) { i + 1 } else { s.cluster_in(i, to).end }
+        let next = code.columns(s, i, end, c, TAB)
+        let a = if j > i && c < lo { std.num.min(lo - c, end - i) } else { 0 }
+        let b = if j > i { std.num.min(end - i, hi - c) } else { end - i }
+        if b > a && next >= lo && s.byte(i) >= 32 {
+            let _ = v.paint_text(s[i + a..i + b], ui.PaintText { at: ui.Rect.new(left + (c + a).to_f32() * g.cw, y, (b - a + 2).to_f32() * g.cw * 2.0, LOG_LINE), color: ink, font })
+        }
+        c = next
+        i = end
+    }
+}
+
+// ---- The menus ----
+
+pub fn Log.menus(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>) {
+    if l.options is .Some(at) { l.options_menu(c, mut v, at) }
+    if l.pick is .Some((p, at)) {
+        let now = l.picked(p)
+        let all = l.choices(p)
+        let items: Vec<look.Item> = []
+        for i in 0..all.len() { items.push(look.Item { label: all[i].clone(), checked: i == now }) }
+        v.scope("keys", { move m => move m }) { mut v =>
+            v.key(.Down, ui.Mods {}, .Lit { down: true })
+            v.key(.Up, ui.Mods {}, .Lit { down: false })
+            v.key(.Enter, ui.Mods {}, .Choose { i: l.lit })
+            look.menu(mut v, c.theme, "pick", at, ui.Size { w: c.w, h: c.h }, items, .Some(l.lit), .Shut, { i => .Choose { i } })
+        }
+    }
+}
+
+fn tick(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, tip: str, on: bool, msg: LogMsg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+        look.check(mut v, t, "box", label, on, false, msg.clone())
+        v.text("t", label, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        v.on_click(msg.clone())
+        v.decorative()
+    }
+    look.tip(mut v, tip)
+}
+
+fn option_row(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, h: f32, body: (mut ui.View<LogMsg>) -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed { pt: 56.0 }, h: .Hug }) { mut v => if !label.is_empty() { v.text("t", label, v.style(look.ink(look.SM, look.REGULAR, t.muted))) } }
+        body(mut v)
+    }
+}
+
+fn Log.options_menu(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, at: look.Spot) {
+    let t = c.theme
+    let x = std.num.max(at.x + at.w - 300.0, 8.0f32)
+    v.stack("options", ui.Box { h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Shut)
+        v.rect("beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) })
+        v.on_click(.Shut)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: std.num.min(at.y + 4.0, std.num.max(c.h - 240.0, 0.0f32)) }, ..ui.Style.plain() }) }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.xy(13.0, 11.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, ..ui.Style.plain() })
+            v.col("box", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 8.0, style: st }) { mut v =>
+                option_row(mut v, t, "show", "Show", 24.0) { mut v =>
+                    l.choice(mut v, t, "tail", "Tail lines", .Tail, false)
+                    l.choice(mut v, t, "since", "Since", .Since, false)
+                }
+                option_row(mut v, t, "how", "", 19.0) { mut v =>
+                    tick(mut v, t, "timestamps", "Timestamps", "Show each line's time, as Kubernetes recorded it (needed to jump to a time)", l.timestamps, .Timestamps)
+                    tick(mut v, t, "wrap", "Wrap", "Wrap long lines instead of scrolling sideways", l.wrap, .Wrap)
+                }
+                option_row(mut v, t, "exclude", "Exclude", 22.0) { mut v => field(mut v, t, "text", "Exclude…", "Hide the lines that match (like grep -v); uses the Aa and .* toggles", l.exclude, 210.0, !l.except_error.is_empty(), { move change => .Exclude { change: move change } }) }
+                option_row(mut v, t, "level", "Level", 19.0) { mut v => tick(mut v, t, "warn", "Level ≥ warn", "Only the lines whose level (in JSON or logfmt) is warn, error or fatal; hides plain lines", l.warn_only, .WarnOnly) }
+                option_row(mut v, t, "around", "Context", 24.0) { mut v => l.choice(mut v, t, "lines", if l.highlight { "Context lines are for filtering: Highlight keeps every line" } else { "Lines of context before and after each match (like grep -C)" }, .Around, l.highlight) }
+                option_row(mut v, t, "jump", "Jump", 22.0) { mut v =>
+                    field(mut v, t, "time", "Jump to time", "HH:MM[:SS] (${bits.zone_name(c)}) or 2026-11-16 10:30; needs lines with a time (Timestamps)", l.jump, 150.0, false, { move change => .Jump { change: move change } })
+                    v.on_key(.Enter, ui.Mods {}, .JumpGo)
+                    btn(mut v, t, "go", "Go", "Jump to the first line at or after this time", Btn { h: 21.0, off: l.jump.value.trim().is_empty() }, .JumpGo)
+                }
+                if !l.note.is_empty() {
+                    v.row("note", ui.Box { h: .Hug, pad: ui.Insets { left: 64.0 } }) { mut v => v.text_box("t", l.note, .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.amber))) }
+                    v.describe_live_polite()
+                }
+                option_row(mut v, t, "clear", "", 24.0) { mut v => btn(mut v, t, "clear", "Clear", "Empty the view; the stream goes on", Btn {}, .Clear) }
+            }
+        }
+    }
+}
