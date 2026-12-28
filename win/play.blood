@@ -135,6 +135,8 @@ fn key(host: u64, what: str) needs { WakePost } {
         "left" => 63234
         "right" => 63235
         "delete" => 63272
+        "f5" => 63240
+        "f10" => 63245
         "home" => 63273
         "end" => 63275
         "pageup" => 63276
