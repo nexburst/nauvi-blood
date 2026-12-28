@@ -57,26 +57,31 @@ fn load_memory(path: str) -> Memory needs { std.sys.Fs } {
     (try std.json.decode<Memory>(text)).ok() ?? Memory {}
 }
 
-/// Writes pending changes now.
-pub fn Desk.save(d: Desk) needs { std.sys.Fs } {
+/// Writes pending changes now. What went wrong, `""` for nothing; it is tried again with the next change. The original only
+/// logs it, so the user loses their settings without a word (BUGS.md).
+pub fn Desk.save(d: Desk) -> str needs { std.sys.Fs } {
     if d.dir.is_empty() {
         d.settings.with { mut k =>
             k.saved = k.changes
             k.memory_changed = false
         }
-        return
+        return ""
     }
     let pending = d.settings.with { mut k => if k.changes == k.saved { Option<(Settings, u64)>.None } else { Option<(Settings, u64)>.Some((k.now.clone(), k.changes)) } }
+    let bad = ""
     if pending is .Some((s, n)) {
         let path = in_dir(d.dir, "settings.json")
         match try save_settings(path, s) {
             .Ok(_) => ()
-            .Err(e) => d.log(.Warn, "could not save $path: $e")
+            .Err(e) => {
+                bad = "could not save $path: $e"
+                d.log(.Warn, bad)
+            }
         }
-        // Not tried again until the next change, as the original.
         d.settings.with { mut k => k.saved = n }
     }
     d.save_memory()
+    bad
 }
 
 /// Makes the context `id` read-only, protected or normal again, with the file it comes from, so

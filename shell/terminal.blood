@@ -49,11 +49,10 @@ pub fn run_attached(mut p: Process, detach: bool) needs { Terminal } fails { kub
     match detached {
         .Ok(true) => std.sys.Stdio.eprintln("\r\nDetached; the process keeps running.")
         .Err(.Cancelled) => fail kube.Error.Net { error: .Cancelled }
-        // A lost connection ends the session without a word, as in the original; a non-zero exit of
-        // the shell is the user's business.
-        _ => if p.status is .Some(s) {
+        // A non-zero exit of the shell is the user's business. The original says nothing about a lost connection (BUGS.md).
+        r => if p.status is .Some(s) {
             if s.status == "Failure" && s.reason != "NonZeroExitCode" { fail kube.said(if s.message.is_empty() { "session failed" } else { s.message }) }
-        }
+        } else if r is .Err(e) { fail kube.said("the connection to the session was lost: $e") }
     }
 }
 

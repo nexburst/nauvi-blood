@@ -121,8 +121,8 @@ pub fn exec_command(mut c: kube.Client, ns: str, pod: str, container: str, comma
             .Ok(_) => (0i32, "")
         }
     }
-    // Output that is not UTF-8 is dropped whole, as in the original.
+    // The original drops output that is not UTF-8 whole (BUGS.md).
     ExecResult { stdout: text_of(stdout), stderr: text_of(stderr), success: exit_code == 0, exit_code, error }
 }
 
-priv fn text_of(b: std.bytes.Bytes) -> str { std.text.from_utf8(b.view_of().to_vec()) ?? "" }
+priv fn text_of(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }

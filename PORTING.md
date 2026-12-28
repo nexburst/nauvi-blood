@@ -80,3 +80,10 @@ write what you need privately, or say so in your report.
 - `needs { kube.Online }` inside `fork`: wrap the scope in `provide { std.sys.Env.Snapshot } { .. }`. `main` provides `std.sys.Host` and
   `std.tasks.PoolTasks`.
 - Slow commands: split independent parts (tests of several packages, builds) and run them at the same time in one call. No reduced coverage.
+
+## Bugs of the original
+
+The port is 1 to 1 except for bugs. When you find one in the Rust or Svelte code (wrong result, lost data, a leak, a crash, a silent
+failure, a text that says something false), **fix it here and write it down in `BUGS.md`**, in the form at its top. Be sure it is a bug: name the lines in
+the original and how it shows. A choice you would have made differently is not a bug. Where the fix changes the output of a command,
+the parity script gets the case with the reason, so that it stays the only allowed difference there.

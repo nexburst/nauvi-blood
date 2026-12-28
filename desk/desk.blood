@@ -73,7 +73,7 @@ pub fn Desk.take_news(d: Desk, win: u64) -> Vec<News> {
 
 /// Writes what is not saved yet and closes every connection.
 pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
-    d.save()
+    let _ = d.save()
     let Desk { settings, sources, links, news, lines, .. } = d
     let _ = settings.into_inner()
     let _ = sources.into_inner()
