@@ -29,7 +29,9 @@ pub fn Target.is_pod(t: Target) -> bool { t.kind.group.is_empty() && t.kind.kind
 
 /// A port-forward that runs in this window.
 @derive(Eq)
-pub struct Forward { id: str, cluster: str, target: shell.ForwardTarget, remote: str, local: u16, error: str = "" }
+pub struct Forward { id: str, cluster: str, target: shell.ForwardTarget, remote: str, local: u16, error: str = "", https: bool = false }
+
+pub fn Forward.url(f: Forward) -> str { "${if f.https { "https" } else { "http" }}://127.0.0.1:${f.local}" }
 
 /// What the parts read about the window they are in. Only the window changes it.
 pub struct Ctx {
@@ -264,7 +266,8 @@ pub enum Want {
     Act { action: res.ActionId, targets: Vec<Target> }
     /// The dialog that creates objects from YAML.
     Create { yaml: str }
-    /// Ask to forward a port (`""`: choose it).
+    /// Forward a port of an object. `port` is `""` to choose it in the dialog; `8080` or `http` to start at once on any free port
+    /// here, `9000:8080` on port 9000; `-8080` to end the forward of that port.
     AskForward { target: Target, port: str }
     Palette { query: str }
     /// The settings dialog, at a section (`""`: the first).
