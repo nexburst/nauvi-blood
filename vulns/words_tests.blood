@@ -64,6 +64,10 @@ test "images: namespaces left out, and the filter" {
     assert found_in(six(), desk.ImageSecuritySettings { excluded_namespaces: ["team-a"], ..s.clone() }, "") == "nginx:1.27 redis:7.2 busybox:1.36"
     assert found_in(six(), s, "cache") == "redis:7.2"
     assert found_in(six(), s, "NGINX") == "nginx:1.27"
+    // `!text`, "Aa" and ".*", as on every table.
+    assert found_in(six(), s, "!team-a") == "nginx:1.27 redis:7.2 busybox:1.36"
+    let hay = image_rows(six(), s).map({ r => r.hay() })
+    assert matching(hay, bits.Filter.read("NGINX", false, true)).is_empty() && matching(hay, bits.Filter.read("^redis", true, false)) == [2]
 }
 
 test "what to do about a package" {
