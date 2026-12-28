@@ -9,22 +9,17 @@ pub const SLOW: str = "Regex too slow: stopped after 1.5 s on one chunk of lines
 pub enum Filter {
     All
     Text { needle: str, case: bool, not: bool }
-    Regex { p: Rx }
+    Regex { p: code.Pattern }
     /// Not a valid regular expression, and why.
     Bad { why: str }
 }
-
-// ponytail: until package `code` lands its `Pattern`, a regular expression is taken as text.
-struct Rx { s: str, case: bool }
-fn rx_read(s: str, case: bool) -> Option<Rx> { if s.contains("(") && !s.contains(")") { .None } else { .Some(Rx { s: s.clone(), case }) } }
-fn Rx.hit(p: Rx, hay: str) -> bool { has(hay, p.s, p.case) }
 
 fn has(hay: str, needle: str, case: bool) -> bool { if case { hay.contains(needle) } else { (try hay.find_fold_from(needle, 0)) is .Ok(_) } }
 
 pub fn Filter.read(text: str, regex: bool, case: bool) -> Filter {
     if regex {
         if text.is_empty() { return .All }
-        return match move rx_read(text, case) { .Some(p) => .Regex { p: move p }, .None => .Bad { why: regex_wrong(text) } }
+        return match move code.Pattern.read(text, case) { .Some(p) => .Regex { p: move p }, .None => .Bad { why: regex_wrong(text) } }
     }
     let typed = text.trim()
     // A lone "!" is still being typed.
@@ -75,7 +70,7 @@ pub fn Filter.hit(f: Filter, hay: str) -> bool {
     match f {
         .All | .Bad { .. } => true
         .Text { needle, case, not } => has(hay, needle, case) != not
-        .Regex { p } => p.hit(hay)
+        .Regex { p } => p.find(hay, 0).is_some()
     }
 }
 

@@ -13,6 +13,14 @@ test "plain text is trimmed and takes any case, ! turns it around" {
     ] { assert hit(text, false, case, hay) == want }
 }
 
+test "a regular expression matches each field from its start to its end" {
+    let hay = "web-12\nshop\nRunning\n10.0.0.7"
+    for (text, case, want) in [
+        ("^web-\\d+$", false, true), ("^WEB", false, true), ("^WEB", true, false), ("^shop$", true, true), ("^hop", false, false)
+        ("running|failed", false, true), ("^10\\.0", false, true), ("web.shop", false, false), ("", false, true)
+    ] { assert hit(text, true, case, hay) == want }
+}
+
 test "a cut cell is marked when only its hidden part matches" {
     for (text, regex, case, want) in [
         ("burst", false, false, true), ("BURST", false, false, true), ("redis", false, false, false), ("nginx", false, false, false)
