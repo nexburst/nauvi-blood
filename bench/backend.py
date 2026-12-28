@@ -12,7 +12,7 @@ import data, measure
 from server import Server
 
 ROUNDS = int(os.environ.get("ROUNDS", 20))
-BURST = 20000
+BURST = int(os.environ.get("BURST", 20000))
 libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
 
 

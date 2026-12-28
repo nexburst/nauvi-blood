@@ -1,0 +1,10 @@
+parse      pods-100.json         rust      3.62 ms  blood      0.64 ms  blood/rust 0.18 [0.17, 0.18]  rust/rust 0.999  memory     12 /      6 MB
+table      pods-100.json         rust      6.51 ms  blood      1.29 ms  blood/rust 0.20 [0.20, 0.20]  rust/rust 1.001  memory     13 /      7 MB
+wide       pods-100.json         rust      8.20 ms  blood      1.36 ms  blood/rust 0.17 [0.17, 0.17]  rust/rust 1.002  memory     13 /      7 MB
+yaml       pods-100.json         rust     14.29 ms  blood      9.83 ms  blood/rust 0.69 [0.68, 0.69]  rust/rust 0.999  memory     22 /     13 MB
+json       pods-100.json         rust      6.69 ms  blood      6.18 ms  blood/rust 0.92 [0.92, 0.93]  rust/rust 1.000  memory     17 /     13 MB
+problems   pods-100.json         rust      5.96 ms  blood      0.78 ms  blood/rust 0.13 [0.13, 0.13]  rust/rust 0.999  memory     13 /      7 MB
+parse      pods-1000.json        rust     40.25 ms  blood      6.57 ms  blood/rust 0.16 [0.16, 0.16]  rust/rust 1.001  memory     81 /     41 MB
+table      pods-1000.json        rust     71.71 ms  blood     13.17 ms  blood/rust 0.18 [0.18, 0.19]  rust/rust 0.997  memory     84 /     43 MB
+wide       pods-1000.json        rust     88.26 ms  blood     13.72 ms  blood/rust 0.16 [0.15, 0.16]  rust/rust 1.003  memory     83 /     43 MB
+yaml       pods-1000.json        rust    160.25 ms  blood    106.10 ms  blood/rust 0.66 [0.65, 0.67]  rust/rust 0.999  memory    191 /    123 MB

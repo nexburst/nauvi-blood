@@ -1,0 +1,174 @@
+# The same 18 views as ref.mjs, in ours, on the kind cluster. scripts/compare/run.sh prepares it and plays it.
+size 1280 800
+wait 2500
+quiet
+shot SHOT/01-overview.png
+key cmd+k
+text Workloads overview
+quiet
+key enter
+wait 1200
+quiet
+shot SHOT/02-workloads.png
+key cmd+k
+text Applications
+quiet
+key enter
+wait 1200
+quiet
+shot SHOT/03-applications.png
+key cmd+k
+text pods
+quiet
+key enter
+wait 1500
+quiet
+shot SHOT/04-pods.png
+key /
+text web-
+wait 400
+quiet
+key enter
+quiet
+key j
+key shift+f10
+wait 500
+quiet
+shot SHOT/05-row-menu.png
+key escape
+quiet
+key enter
+wait 1200
+quiet
+shot SHOT/06-details.png
+key e
+wait 1200
+quiet
+shot SHOT/07-yaml.png
+key escape
+quiet
+key escape
+quiet
+key /
+key cmd+a
+key backspace
+quiet
+key escape
+quiet
+key cmd+k
+text ns nbd-play
+quiet
+key enter
+wait 800
+quiet
+key /
+key cmd+a
+text mixed
+wait 300
+key enter
+quiet
+key j
+key l
+wait 1500
+quiet
+shot SHOT/08-logs.png
+key /
+key cmd+a
+text endless
+wait 300
+key enter
+quiet
+key j
+key s
+wait 1500
+quiet
+text printf '\033[31mred \033[1;32mbold green \033[0;44mon blue\033[0m \033[38;5;208m208\033[0m\n'
+key enter
+wait 500
+shot SHOT/09-terminal.png
+tap root/page/part/dock/frame/inner/strip/window/hide
+wait 300
+key cmd+k
+text services
+quiet
+key enter
+wait 1200
+quiet
+right 400 137
+quiet
+click 450 213
+quiet
+wait 700
+quiet
+key tab
+quiet
+text 19080
+quiet
+shot SHOT/10-forward-dialog.png
+key enter
+wait 1200
+quiet
+key cmd+k
+text Port forwards
+quiet
+key enter
+wait 700
+quiet
+shot SHOT/11-port-forwards.png
+key cmd+k
+text ns all
+quiet
+key enter
+quiet
+key cmd+k
+text Helm releases
+quiet
+key enter
+wait 1500
+quiet
+tap root/page/main/sheet/view/part/packs/releases/rows/nbh-packs_web
+wait 800
+quiet
+shot SHOT/12-helm-release.png
+key escape
+quiet
+key cmd+k
+text Image security
+quiet
+key enter
+wait 2000
+quiet
+shot SHOT/13-image-security.png
+click 377 19
+wait 1500
+quiet
+shot SHOT/14-catalog.png
+key cmd+,
+wait 300
+quiet
+shot SHOT/15-settings.png
+key escape
+quiet
+key cmd+k
+wait 300
+quiet
+shot SHOT/16-palette.png
+key escape
+quiet
+key cmd+k
+text deployments
+quiet
+key enter
+wait 1200
+quiet
+key j
+key cmd+backspace
+wait 700
+quiet
+shot SHOT/17-delete.png
+key escape
+quiet
+tap root/page/main/sheet/part/sheet/bar/create/in/create
+wait 700
+quiet
+shot SHOT/18-create.png
