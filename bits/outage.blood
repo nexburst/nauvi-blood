@@ -114,7 +114,13 @@ pub fn out_of_reach<Msg>(c: front.Ctx, mut v: ui.View<Msg>, move retry: Msg, mov
                     let failed = std.num.parse_u64(x[..x.find(" ") ?? 0]) ?? 0
                     v.text("retrying", "Retrying (attempt ${failed + 1})…", small)
                 }
-                if !o.detail.is_empty() { v.text("detail", o.detail, small) }
+                // Line by line: a text of several keeps the font's own pitch.
+                if !o.detail.is_empty() {
+                    v.col("detail", ui.Box { h: .Hug, align: .Center }) { mut v =>
+                        let i: u64 = 0
+                        for x in look.fold(mut v, o.detail, 488.0, ui.Font.sized(12.0, look.MONO)).split("\n") { v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => v.text("t", x, small) }; i += 1 }
+                    }
+                }
             }
             v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
                 look.button(mut v, t, "retry", "Retry now", "", look.ButtonSpec { kind: .Primary, h: 30.0, wide: true }, move retry)
