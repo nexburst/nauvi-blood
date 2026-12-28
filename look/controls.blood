@@ -244,12 +244,12 @@ pub fn at_press<Msg>(mut v: ui.View<Msg>, send: Spot -> Msg) {
 /// `.row-list`: a card whose rows are split by hairlines (draw them with [[rule]]).
 pub fn card<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, body: (mut ui.View<Msg>) -> ()) {
     let st = v.style(ui.Style { bg: .Some(t.bg_card), border_w: 1.0, border: .Some(t.border), radius: 10.0, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.35 } else { 0.07 }, clip_children: true, ..ui.Style.plain() })
-    v.col(key, ui.Box { style: st }) { mut v => body(mut v) }
+    v.col(key, ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v => body(mut v) }
 }
 
 /// `.sec-head`: the head of a section, with how many of its things need a look.
 pub fn section<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, title: str, count: str) {
-    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
         v.text("title", title, v.style(ink(LG, SEMIBOLD, t.text)))
         v.describe_heading()
         if !count.is_empty() { pill(mut v, t, "count", count, t.red) }
