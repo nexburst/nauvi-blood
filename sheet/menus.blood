@@ -179,6 +179,7 @@ fn draw_menu(m: Menu, c: front.Ctx, mut v: ui.View<Msg>) {
                 gap(mut v, "g1", 4.0)
                 for i in 0..m.items.len() { menu_entry(m, i, inner, t, mut v) }
             }
+            v.describe_pane_title(m.title)
         }
     }
 }

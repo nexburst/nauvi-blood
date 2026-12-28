@@ -141,6 +141,7 @@ fn bulk(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
         }
         look.button(mut v, t, "clear", "Clear", "", look.ButtonSpec { h: 24.0 }, .Unmark)
     }
+    v.describe_pane_title("Selection")
 }
 
 fn header(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
@@ -252,9 +253,9 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
             for x in 0..l.cols.len() { cell(s, c, l.cols[x], l.w[x].to_f32(), r, base_bg, focused, mut v) }
             v.row("acts", ui.Box { w: .Fixed { pt: ((quick_of(s.how.kind.resource).len().to_i64() + 1) * ACT_W).to_f32() }, h: .Fill, align: .Center, justify: .End }) { mut v =>
                 v.row("quick", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(on_row(focused && s.by_key)) }) { mut v =>
-                    for q in quick_of(s.how.kind.resource) { row_button(mut v, "q:${q.2}", q.2, h, t.bg_hover, .Quick { key: key.clone(), verb: q.0 }) { mut v => look.icon(mut v, "i", q.1, 15.0, t.muted) } }
+                    for q in quick_of(s.how.kind.resource) { row_button(mut v, "q:${q.2}", q.2, r.name, h, t.bg_hover, .Quick { key: key.clone(), verb: q.0 }) { mut v => look.icon(mut v, "i", q.1, 15.0, t.muted) } }
                 }
-                dots(mut v, key, h, far, t)
+                dots(mut v, key, r.name, h, far, t)
             }
         }
     }
@@ -276,20 +277,21 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
 /// Seen while the pointer is over the row, or always.
 fn on_row(always: bool) -> ui.Style { ui.Style { opacity: if always { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true, ..ui.Style.plain() } }
 
-fn row_button(mut v: ui.View<Msg>, key: str, name: str, h: f32, hover: ui.Color, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
+fn row_button(mut v: ui.View<Msg>, key: str, name: str, of: str, h: f32, hover: ui.Color, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
     v.row(key, ui.Box { w: .Fixed { pt: ACT_W.to_f32() }, h: .Fixed { pt: std.num.min(h - 1.0, 24.0) }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
         v.on_click(move msg)
-        v.describe_click_label(name)
+        v.describe_click_label("$name of $of")
         body(mut v)
     }
     look.tip(mut v, name)
 }
 
 /// The ⋮ button: the row's menu under it.
-fn dots(mut v: ui.View<Msg>, key: str, h: f32, far: f32, t: look.Theme) {
+fn dots(mut v: ui.View<Msg>, key: str, name: str, h: f32, far: f32, t: look.Theme) {
     v.row("dots", ui.Box { w: .Fixed { pt: ACT_W.to_f32() }, h: .Fixed { pt: std.num.min(h - 1.0, 24.0) }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
         v.canvas_static("d", ui.Size { w: 14.0, h: 14.0 }) { mut g => for y in [3.06f32, 7.0, 10.94] { g.line(ui.canvas.Pt.new(7.0, y), ui.canvas.Pt.new(7.02, y), ui.canvas.StrokeStyle { width: 2.46, ink: t.muted, caps: ui.CAP_ROUND }) } }
     }
+    v.describe_click_label("Actions for $name")
     let k = key.clone()
     v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h, at_end: true }), .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
     look.tip(mut v, "Actions (Shift+F10)")

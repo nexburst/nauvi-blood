@@ -373,7 +373,7 @@ fn under(s: State, c: front.Ctx, p: Piece, mut v: ui.View<Msg>) -> Option<(f32, 
 }
 
 /// A frame at `x`, `y`, and all around it a place to press to shut it.
-fn float(mut v: ui.View<Msg>, t: look.Theme, key: str, x: f32, y: f32, w: f32, h: Option<f32>, move shut: Msg, body: (mut ui.View<Msg>) -> ()) {
+fn float(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, x: f32, y: f32, w: f32, h: Option<f32>, move shut: Msg, body: (mut ui.View<Msg>) -> ()) {
     v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, shut.clone())
         v.rect("beside", ui.Box { h: .Fill })
@@ -383,6 +383,7 @@ fn float(mut v: ui.View<Msg>, t: look.Theme, key: str, x: f32, y: f32, w: f32, h
             let st = v.style(ui.Style { fade_enter: true, pad: ui.Insets.all(8.0), ..popover(t) })
             if h is .Some(most) { v.scroll("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: most }, gap: 2.0, style: st }) { mut v => body(mut v) } }
             else { v.col("box", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, style: st }) { mut v => body(mut v) } }
+            v.describe_pane_title(name)
         }
     }
 }
@@ -410,6 +411,7 @@ fn offers(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
         v.scroll("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { fade_enter: true, pad: ui.Insets.all(4.0), ..popover(t) }) }) { mut v =>
             for i in 0..list.len() { offer(i, list[i].0, list[i].1, s.bar.lit is .Some(n) && n == i, w - 10.0, t, mut v) }
         }
+        v.describe_pane_title("Saved searches")
     }
 }
 
@@ -454,7 +456,7 @@ fn picker(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
     let .Some((x, _, y)) = under(s, c, .Spaces, mut v) else { return }
     let list = options(s, c)
     let full = c.selected.len() >= MAX_NAMESPACES
-    float(mut v, t, "picker", x, y, 260.0, .None, .Bar { m: .Picker { on: false } }) { mut v =>
+    float(mut v, t, "picker", "Namespaces", x, y, 260.0, .None, .Bar { m: .Picker { on: false } }) { mut v =>
         look.input(mut v, t, "query", if c.namespaces_forbidden { "Type a namespace…" } else { "Search…" }, s.bar.query, .Fill, LINE_H, { move change => .Bar { m: .PickType { change: move change } } })
         v.on_key(.Enter, ui.Mods {}, .Bar { m: .PickEnter })
         v.on_key(.Down, ui.Mods {}, .Bar { m: .PickArrow { down: true } })
@@ -484,7 +486,7 @@ fn chooser(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
     let x = std.num.max(8.0f32, right - 260.0)
     let shut: Msg = .Bar { m: .Chooser { on: false } }
     if s.bar.draft is .Some(d) {
-        float(mut v, t, "chooser", x, y, 260.0, .None, move shut) { mut v => draft(s, d, c, t, mut v) }
+        float(mut v, t, "chooser", "Columns", x, y, 260.0, .None, move shut) { mut v => draft(s, d, c, t, mut v) }
         return
     }
     let (listed, more) = chooser_lists(s, c)
@@ -493,7 +495,7 @@ fn chooser(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
     let changed = columns_changed(k, choices(s))
     let rows = listed.len() + more.len()
     let need: f32 = 18.0 + rows.to_f32() * COL_ROW + if more.is_empty() { 0.0 } else { 31.0 } + if find { 34.0 } else { 0.0 } + if rows == 0 { 28.0 } else { 0.0 } + 50.0
-    float(mut v, t, "chooser", x, y, 260.0, .Some(std.num.min(need, c.h * 0.7)), move shut) { mut v =>
+    float(mut v, t, "chooser", "Columns", x, y, 260.0, .Some(std.num.min(need, c.h * 0.7)), move shut) { mut v =>
         if find {
             look.input(mut v, t, "find", "Find a column", s.bar.find, .Fill, LINE_H, { move change => .Bar { m: .FindType { change: move change } } })
             v.on_key(.Escape, ui.Mods {}, .Bar { m: .Chooser { on: false } })
@@ -606,7 +608,7 @@ fn named(mut v: ui.View<Msg>, key: str, text: str, t: look.Theme) { v.text(key, 
 fn consent(s: State, c: front.Ctx, p: tags.TagCheckPlan, t: look.Theme, mut v: ui.View<Msg>) {
     let .Some((_, right, y)) = under(s, c, .Check, mut v) else { return }
     let names = p.hosts.map({ h => tags.shown_registry(h) })
-    float(mut v, t, "consent", std.num.max(8.0f32, right - 320.0), y + 2.0, 320.0, .None, .Check { m: .Allow { always: .None } }) { mut v =>
+    float(mut v, t, "consent", "Check for updates", std.num.max(8.0f32, right - 320.0), y + 2.0, 320.0, .None, .Check { m: .Allow { always: .None } }) { mut v =>
         let ink = v.style(look.ink(look.SM, look.REGULAR, t.text))
         if names.len() <= 2 { v.text_box("ask", "This asks ${front.join_names(names)} for ${if names.len() == 1 { "its" } else { "their" }} tags, from your computer.", .Fill, .Hug, ink) } else {
             v.text_box("ask", "This asks these ${names.len()} registries for their tags, from your computer:", .Fill, .Hug, ink)
