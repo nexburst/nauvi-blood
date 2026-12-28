@@ -65,6 +65,12 @@ fn slide(mut v: ui.View<Msg>, key: str, b: ui.Box, y: f32, roll: f32 -> Msg, bod
 
 fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, ink: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(look.ink(size, look.REGULAR, ink))) }
 
+/// A paragraph with the line height a browser gives the size.
+fn para(mut v: ui.View<Msg>, key: str, s: str, size: f32, ink: ui.Color) {
+    let line = (size * 1.21).round()
+    v.text_box(key, s, .Fill, .Hug, v.style(ui.Style { font: ui.Font { line_height: line, trim_line_height: false, ..ui.Font.sized(size, look.REGULAR) }, color: .Some(ink), ..ui.Style.plain() }))
+}
+
 fn room(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed { pt }, .Fixed { pt }) }
 
 /// Text that does something: underlined by the accent alone, as the original's `.link`.

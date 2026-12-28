@@ -1,0 +1,459 @@
+/// The settings dialog while it is open: what it asked for, what its controls do. Every change is saved at once.
+namespace prefs
+
+const SECTION_KEY: str = "nauvi.settings.section"
+
+/// The ignore file and the list of known exploited vulnerabilities, as they are on disk; `kev_at` is 0 without the list.
+pub struct Lists { rules: u64 = 0, skipped: Vec<u32> = [], error: str = "", kev: str = "", kev_count: u64 = 0, kev_at: i64 = 0 }
+
+pub struct Page {
+    section: str = "appearance"
+    find: ui.TextField = ui.TextField {}
+    /// The fieldsets whose details are shown.
+    open: Vec<str> = []
+    fields: std.Map<str, ui.TextField> = std.Map.new()
+    /// The menu of choices that is open, and the line the keyboard is on.
+    pick: str = ""
+    lit: u64 = 0
+    watched: Vec<ui.Id> = []
+    /// What was copied a moment ago.
+    copied: str = ""
+    auto: Option<bool> = .None
+    auto_error: str = ""
+    auto_busy: bool = false
+    prom: Option<insight.PrometheusDetection> = .None
+    prom_error: str = ""
+    prom_denied: str = ""
+    prom_busy: bool = false
+    repos: Vec<helm.HelmRepo> = []
+    repos_known: bool = false
+    repos_error: str = ""
+    repo_busy: bool = false
+    repo_notes: Vec<str> = []
+    /// The repository whose Remove was pressed once.
+    confirming: str = ""
+    skill_errors: std.Map<str, str> = std.Map.new()
+    scanner: Option<desk.ScannerStatus> = .None
+    scanner_error: str = ""
+    scanner_busy: bool = false
+    lists: Option<Lists> = .None
+    kev_busy: bool = false
+    kev_error: str = ""
+    /// Seconds: when it was opened.
+    now: i64 = 0
+}
+
+@derive(Eq)
+pub enum ScannerAsk { Look, Approve { path: str, sha256: str }, Forget }
+
+@derive(Eq)
+pub enum RepoAsk { List, Add { name: str, url: str }, Remove { name: str }, Update { names: Vec<str> } }
+
+pub enum PageMsg {
+    Close
+    Section { id: str }
+    Find { change: ui.FieldChange }
+    Details { title: str }
+    Field { key: str, change: ui.FieldChange }
+    /// Enter, or the field was left.
+    Save { key: str }
+    /// The arrows in a field for a number.
+    Step { key: str, by: f64 }
+    Pick { key: str }
+    PickStep { by: i64 }
+    PickAt { i: u64 }
+    PickClose
+    Set { p: desk.SettingsPatch }
+    CheckUpdates
+    ThisCluster
+    InstallPrometheus
+    Copy { id: str, text: str }
+    Uncopy { id: str }
+    Autostart { on: bool }
+    AutostartIs { on: Option<bool>, error: str }
+    Prom { again: bool }
+    PromIs { found: Option<insight.PrometheusDetection>, denied: str, error: str }
+    Repo { ask: RepoAsk }
+    RepoIs { list: Vec<helm.HelmRepo>, error: str, done: str, notes: Vec<str>, added: bool }
+    RemoveSkill { id: str }
+    SkillGone { id: str, error: str }
+    Source { source: desk.VulnSource }
+    ScannerKind { k: images.ScannerKind }
+    Scanner { what: ScannerAsk }
+    ScannerIs { k: images.ScannerKind, status: Option<desk.ScannerStatus>, error: str }
+    ListsAgain
+    ListsAre { lists: Lists }
+    StopIgnoring { r: images.IgnoreRule }
+    KevOn { on: bool }
+    Kev { again: bool }
+    KevIs { lists: Lists, error: str }
+}
+
+pub enum PageJob {
+    Autostart { on: Option<bool> }
+    Prom { again: bool }
+    Repos { ask: RepoAsk }
+    RemoveSkill { id: str }
+    Scanner { k: images.ScannerKind, what: ScannerAsk }
+    Lists
+    Kev { again: bool }
+}
+
+fn paged(j: PageJob) -> front.Started<Msg, Job> { front.Started { cluster: .Some(""), job: .Page { j: j.clone() } } }
+
+fn Page.text(p: Page, key: str) -> str { p.fields.lookup(key).map({ move f => f.value.clone() }) ?? "" }
+
+fn Page.put(mut p: Page, key: str, text: str) {
+    let f = ui.TextField {}
+    f.set(text)
+    p.fields.insert(key.clone(), f)
+}
+
+fn run_page(move job: PageJob, d: desk.Desk, at: front.At, say: (move PageMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Autostart { on } => {
+            let error = ""
+            if on is .Some(x) { if (try set_autostart(x)) is .Err(e) { error = e.message() } }
+            // What the system has, also when the change failed.
+            match try autostart_on() {
+                .Ok(is) => say(.AutostartIs { on: .Some(is), error })
+                .Err(e) => say(.AutostartIs { on: .None, error: if error.is_empty() { e.message() } else { error } })
+            }
+        }
+        .Prom { again } => match move (try look_for_prometheus(d, at.place, again)) {
+            .Ok((found, denied)) => say(.PromIs { found: .Some(found), denied, error: "" })
+            .Err(e) => say(.PromIs { found: .None, denied: "", error: e.message() })
+        }
+        .Repos { ask } => {
+            let (done, notes, added): (str, Vec<str>, bool) = ("", [], false)
+            match move (try change_repos(ask)) {
+                .Ok((said, failed)) => { done = said; notes = failed; added = ask is .Add { .. } }
+                .Err(e) => notes = [e.message()]
+            }
+            match move (try helm.list_repos()) {
+                .Ok(list) => say(.RepoIs { list, error: "", done, notes, added })
+                .Err(e) => say(.RepoIs { list: [], error: e.message(), done, notes, added })
+            }
+        }
+        .RemoveSkill { id } => say(.SkillGone { id, error: match try remove_ai_skill(id) { .Ok(_) => "", .Err(e) => e.message() } })
+        .Scanner { k, what } => {
+            let got = try { match what {
+                .Look => d.scanner_status(k, false)
+                .Approve { path, sha256 } => d.approve_scanner(k, path, sha256)?
+                .Forget => d.forget_scanner(k)?
+            } }
+            match move got {
+                .Ok(s) => say(.ScannerIs { k, status: .Some(s), error: "" })
+                .Err(e) => say(.ScannerIs { k, status: .None, error: e.message() })
+            }
+        }
+        .Lists => say(.ListsAre { lists: read_lists(d) })
+        .Kev { again } => {
+            let error = match try d.update_kev(again) { .Ok(_) => "", .Err(e) => e.message() }
+            say(.KevIs { lists: read_lists(d), error })
+        }
+    }
+}
+
+/// The Prometheus in use, and why the user may not install one where there is none.
+fn look_for_prometheus(d: desk.Desk, at: desk.Place, again: bool) -> (insight.PrometheusDetection, str) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    let found = d.prometheus(at, mut c, again)
+    if found.target.is_some() || found.from_settings { return (found, "") }
+    // Unknown: the dialog checks again, and its dry run asks the API server.
+    let denied = match try helm.metrics_addon_access(mut c, .Prometheus, helm.metrics_addon(.Prometheus).ns) { .Ok(a) => if a.allowed { "" } else { a.reason.clone() }, .Err(_) => "" }
+    (found, denied)
+}
+
+/// What was done, and a line for each repository that could not be updated.
+fn change_repos(ask: RepoAsk) -> (str, Vec<str>) needs { kube.Online } fails { kube.Error } {
+    match ask {
+        .List => ("", [])
+        .Add { name, url } => (helm.add_repo(name, url)?, [])
+        .Remove { name } => (helm.remove_repo(name)?, [])
+        .Update { names } => {
+            let r = helm.update_repos(names)?
+            (if r.updated.is_empty() { "" } else { "Updated ${if r.updated.len() == 1 { "repository" } else { "repositories" }} ${base.join(r.updated, ", ")}" }, r.failed)
+        }
+    }
+}
+
+fn read_lists(d: desk.Desk) -> Lists needs { std.sys.Fs, std.sys.Env } {
+    let s = d.settings().image_security
+    let out = Lists {}
+    if !s.ignore_file.is_empty() {
+        match try desk.read_ignore_file(s.ignore_file) {
+            .Ok(f) => { out.rules = f.rules.len(); out.skipped = f.skipped.clone() }
+            .Err(e) => out.error = e.message()
+        }
+    }
+    let dir = d.kev_dir()
+    if dir.is_empty() { return out }
+    // Turned off: nothing of it is kept.
+    if !s.kev_download { images.remove_kev(dir) } else if images.load_kev(dir) is .Some(k) {
+        out.kev = k.version.clone()
+        out.kev_count = k.entries.len()
+        out.kev_at = k.fetched_at
+    }
+    out
+}
+
+fn page_id() -> ui.Id { overlay_id("settings").child("body") }
+
+pub fn preferences(mut s: State, section: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.close_all()
+    let p = Page { now: c.now_ms / 1000 }
+    let kept = if section.is_empty() { c.memory.lookup(SECTION_KEY) ?? "" } else { section }
+    if sections().any({ x => x.0 == kept }) { p.section = kept }
+    let st = c.settings.clone()
+    let sec = st.image_security.clone()
+    for (key, text) in [
+        ("term-font", "${st.terminal_font_size}"), ("editor-font", "${st.editor_font_size}"), ("prom", st.context(c.cluster).prometheus.clone()), ("ai-command", st.ask_ai_command.clone())
+        ("excluded", base.join(sec.excluded_namespaces, ", ")), ("db-repo", sec.db_repository.clone()), ("server", sec.server_url.clone()), ("ignore", sec.ignore_file.clone()), ("repo-name", ""), ("repo-url", "")
+    ] { p.put(key, text) }
+    p.prom_busy = true
+    out.keep(paged(.Autostart { on: .None }))
+    if !c.cluster.is_empty() { out.run(.Page { j: .Prom { again: false } }) }
+    out.keep(paged(.Repos { ask: .List }))
+    out.keep(paged(.Lists))
+    s.look_for_ai(mut out)
+    s.page = .Some(p)
+    if sec.source.uses_local() { s.on_page(.Scanner { what: .Look }, c, mut out) }
+    out.focus = .Some(overlay_id("settings").child("head").child("x"))
+    s.watch_page(c, mut out)
+}
+
+/// Which programs Ask AI can start: read again when the settings open and after its command changes.
+fn State.look_for_ai(mut _s: State, mut out: front.Out<Msg, Job>) { out.keep(front.Started { cluster: .Some(""), job: .FindAi }) }
+
+/// The nodes whose places matter: the pane and the fieldsets for the list on the left, the choices for their menus.
+fn State.watch_page(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(p) = s.page.clone() else { return }
+    let list = pane_id(p)
+    let ids: Vec<ui.Id> = [list]
+    let sets = shown_sets(s, p, c)
+    for i in 0..sets.len() {
+        let at = list.child("all").child("set$i")
+        ids.push(at)
+        for r in 0..sets[i].rows.len() { if sets[i].rows[r].ctl() is .Pick { key, .. } { ids.push(at.child("r$r").child(key)) } }
+    }
+    if ids == p.watched { return }
+    p.watched = ids.clone()
+    s.page = .Some(p)
+    out.want(.Watch { part: "prefs", ids })
+}
+
+fn Row.ctl(r: Row) -> Ctl { match r { .Setting { ctl, .. } => ctl.clone(), .Line { ctl, .. } => ctl.clone(), _ => .None } }
+
+/// The sections on the page: the one chosen, all, or those that have the searched text anywhere.
+fn shown_sets(s: State, p: Page, c: front.Ctx) -> Vec<Fieldset> {
+    let needle = p.find.value.trim().lower()
+    fieldsets(s, p, c).filter({ f => if needle.is_empty() { p.section == "all" || p.section == f.section } else { f.words().lower().contains(needle) } })
+}
+
+fn Page.pick_msg(p: Page, sets: Vec<Fieldset>, i: u64) -> Option<Msg> {
+    for f in sets { for r in f.rows { if r.ctl() is .Pick { key, list, .. } && key == p.pick && i < list.len() && !list[i].off { return .Some(list[i].msg.clone()) } } }
+    .None
+}
+
+fn State.on_page(mut s: State, move m: PageMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(p) = s.page.clone() else { return }
+    let sec = c.settings.image_security.clone()
+    match move m {
+        .Close => {
+            s.page = .None
+            out.focus = .Some(ui.Id.none())
+            out.want(.Watch { part: "prefs", ids: [] })
+            return
+        }
+        .Section { id } => {
+            p.section = id.clone()
+            p.find.set("")
+            out.want(.Remember { key: SECTION_KEY, value: id })
+        }
+        .Find { change } => { let _ = p.find.apply_change(change) }
+        .Details { title } => if p.open.contains(title) { p.open = p.open.filter({ x => x != title }) } else { p.open.push(title) }
+        .Field { key, change } => if p.fields.lookup(key) is .Some(f) {
+            let g = f.clone()
+            let _ = g.apply_change(change)
+            p.fields.insert(key, g)
+        }
+        .Step { key, by } => {
+            let n = (try std.num.parse_f64(p.text(key).trim())).ok() ?? 12.0
+            p.put(key, "${std.num.max(8.0f64, std.num.min(32.0f64, n + by)).round().to_i64()}")
+            s.page = .Some(p)
+            s.on_page(.Save { key }, c, mut out)
+            return
+        }
+        .Save { key } => if p.save(key, c, mut out) { () }
+        .Pick { key } => {
+            if p.pick == key {
+                s.on_page(.PickAt { i: p.lit }, c, mut out)
+                return
+            }
+            p.pick = key.clone()
+            for f in shown_sets(s, p, c) { for r in f.rows { if r.ctl() is .Pick { key: k, at, .. } && k == key { p.lit = at } } }
+        }
+        .PickStep { by } => {
+            for f in shown_sets(s, p, c) {
+                for r in f.rows {
+                    if r.ctl() is .Pick { key, list, .. } && key == p.pick {
+                        let i = p.lit.to_i64() + by
+                        while i >= 0 && i < list.len().to_i64() && list[i.to_u64()].off { i = i + by }
+                        if i >= 0 && i < list.len().to_i64() { p.lit = i.to_u64() }
+                    }
+                }
+            }
+        }
+        .PickAt { i } => {
+            let send = p.pick_msg(shown_sets(s, p, c), i)
+            p.pick = ""
+            s.page = .Some(p)
+            if send is .Some(x) { on(mut s, x.clone(), c, mut out) }
+            s.watch_page(c, mut out)
+            return
+        }
+        .PickClose => p.pick = ""
+        .Set { p: change } => patch(mut out, change)
+        .CheckUpdates => s.check_updates(c, false, false, mut out)
+        .ThisCluster => {
+            s.on_page(.Close, c, mut out)
+            out.want(.ClusterSettings { id: c.cluster.clone() })
+            return
+        }
+        .InstallPrometheus => {
+            s.on_page(.Close, c, mut out)
+            out.want(.InstallMetrics { addon: "prometheus" })
+            return
+        }
+        .Copy { id, text } => {
+            out.want(.Copy { text, what: "" })
+            p.copied = id.clone()
+            out.after(2000, .Page { m: .Uncopy { id } })
+        }
+        .Uncopy { id } => if p.copied == id { p.copied = "" }
+        .Autostart { on: want } => if !p.auto_busy {
+            p.auto_busy = true
+            out.keep(paged(.Autostart { on: .Some(want) }))
+        }
+        .AutostartIs { on: is, error } => { p.auto = is; p.auto_error = error; p.auto_busy = false }
+        .Prom { again } => {
+            p.prom_busy = true
+            out.run(.Page { j: .Prom { again } })
+        }
+        .PromIs { found, denied, error } => { p.prom = found; p.prom_denied = denied; p.prom_error = error; p.prom_busy = false }
+        .Repo { ask } => {
+            if p.repo_busy { return }
+            if ask is .Remove { name } && p.confirming != name { p.confirming = name.clone() } else {
+                p.confirming = ""
+                p.repo_busy = true
+                p.repo_notes = []
+                out.keep(paged(.Repos { ask }))
+            }
+        }
+        .RepoIs { list, error, done, notes, added } => {
+            p.repos = list
+            p.repos_known = true
+            p.repos_error = error
+            p.repo_busy = false
+            p.repo_notes = notes
+            if added { p.put("repo-name", ""); p.put("repo-url", "") }
+            if !done.is_empty() { out.want(.Notice { level: .Success, text: done, actions: [] }) }
+        }
+        .RemoveSkill { id } => { let _ = p.skill_errors.remove(id); out.keep(paged(.RemoveSkill { id })) }
+        .SkillGone { id, error } => {
+            if !error.is_empty() { p.skill_errors.insert(id, error) }
+            s.look_for_ai(mut out)
+        }
+        .Source { source } => {
+            sec.source = source
+            patch(mut out, desk.SettingsPatch { image_security: .Some(sec) })
+            if source.uses_local() { out.after(0, .Page { m: .Scanner { what: .Look } }) }
+        }
+        .ScannerKind { k } => {
+            sec.scanner = k
+            patch(mut out, desk.SettingsPatch { image_security: .Some(sec) })
+            out.after(0, .Page { m: .Scanner { what: .Look } })
+        }
+        .Scanner { what } => {
+            p.scanner_busy = true
+            if what is .Look { p.scanner_error = "" }
+            out.keep(paged(.Scanner { k: sec.scanner, what }))
+        }
+        // An answer about the scanner chosen before is no longer asked for.
+        .ScannerIs { k, status, error } => if k == sec.scanner {
+            p.scanner_busy = false
+            p.scanner_error = error
+            if status.is_some() { p.scanner = status }
+        }
+        .ListsAgain => out.keep(paged(.Lists))
+        .ListsAre { lists } => p.lists = .Some(lists)
+        .StopIgnoring { r } => {
+            sec.ignores = sec.ignores.filter({ x => !x.same_target(r) })
+            patch(mut out, desk.SettingsPatch { image_security: .Some(sec) })
+        }
+        .KevOn { on: want } => {
+            sec.kev_download = want
+            p.kev_error = ""
+            patch(mut out, desk.SettingsPatch { image_security: .Some(sec) })
+            out.after(0, .Page { m: if want { .Kev { again: false } } else { .ListsAgain } })
+        }
+        .Kev { again } => if !p.kev_busy {
+            p.kev_busy = true
+            p.kev_error = ""
+            out.keep(paged(.Kev { again }))
+        }
+        .KevIs { lists, error } => {
+            p.kev_busy = false
+            p.kev_error = error.clone()
+            p.lists = .Some(lists)
+            // The findings are marked anew.
+            if error.is_empty() && c.view == "image-security" { out.want(.Refresh) }
+        }
+    }
+    s.page = .Some(p)
+    s.watch_page(c, mut out)
+}
+
+/// Saves what a field holds, if it changed. True when it did.
+fn Page.save(mut p: Page, key: str, c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    let text = p.text(key).trim().clone()
+    let st = c.settings
+    if key == "term-font" || key == "editor-font" {
+        let n = (try std.num.parse_f64(text)).ok() ?? 0.0
+        // A bad one: the default.
+        let size = if n > 0.0 { std.num.max(8.0f64, std.num.min(32.0f64, n)).round().to_u32() } else { 12u32 }
+        p.put(key, "$size")
+        if key == "term-font" {
+            if size == st.terminal_font_size { return false }
+            patch(mut out, desk.SettingsPatch { terminal_font_size: .Some(size) })
+        } else {
+            if size == st.editor_font_size { return false }
+            patch(mut out, desk.SettingsPatch { editor_font_size: .Some(size) })
+        }
+        return true
+    }
+    if key == "prom" {
+        let own = st.context(c.cluster)
+        if c.cluster.is_empty() || !prometheus_error(text).is_empty() || text == own.prometheus { return false }
+        own.prometheus = text
+        patch(mut out, desk.SettingsPatch { contexts: [(c.cluster.clone(), own)] })
+        // Detected again once the setting is there.
+        out.after(0, .Page { m: .Prom { again: false } })
+        return true
+    }
+    if key == "ai-command" {
+        if text == st.ask_ai_command { return false }
+        patch(mut out, desk.SettingsPatch { ask_ai_command: .Some(text) })
+        out.after(0, .FindAi)
+        return true
+    }
+    if key == "repo-name" || key == "repo-url" { return false }
+    let sec = st.image_security.clone()
+    if key == "excluded" { sec.excluded_namespaces = name_list(text) } else if key == "db-repo" { sec.db_repository = text } else if key == "server" { sec.server_url = text } else { sec.ignore_file = text }
+    if sec == st.image_security { return false }
+    patch(mut out, desk.SettingsPatch { image_security: .Some(sec) })
+    if key == "ignore" { out.after(0, .Page { m: .ListsAgain }) }
+    true
+}

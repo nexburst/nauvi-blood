@@ -260,14 +260,14 @@ fn find_ai(s: desk.Settings) -> AiSetup needs { std.sys.Fs, std.sys.Env } {
     let out = AiSetup {}
     for k in contexts.known_clis() {
         match contexts.find_program(k.id, path) {
-            .Some(p) => out.found.push(AiProgram { id: k.id.clone(), label: k.label.clone(), path: p.clone(), skill: contexts.home_for_cli(k.id).map({ h => h.id.clone() }) ?? "" })
+            .Some(p) => out.found.push(AiProgram { id: k.id.clone(), label: k.label.clone(), path: p.clone(), skill: contexts.home_for_cli(k.id).map({ move h => h.id.clone() }) ?? "" })
             .None => out.missing.push(k.clone())
         }
     }
     if !s.ask_ai_command.is_empty() {
         match try custom_ai(s.ask_ai_command, path) {
             .Ok(p) => out.found.push(AiProgram { id: contexts.CUSTOM_CLI, label: "Custom command", path: p.clone() })
-            .Err(e) => out.custom_error = e.text.clone()
+            .Err(e) => out.custom_error = e.message()
         }
     }
     out.chosen = if out.found.any({ x => x.id == s.ask_ai_cli }) { s.ask_ai_cli.clone() } else if out.found.is_empty() { "" } else { out.found[0].id.clone() }

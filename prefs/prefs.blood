@@ -12,6 +12,9 @@ pub struct State {
     tips: bool = false
     up: Updates = Updates {}
     facts: Option<Facts> = .None
+    page: Option<Page> = .None
+    /// The programs Ask AI can start, once looked for.
+    ai: Option<AiSetup> = .None
     /// The first tick has asked for what every run starts with.
     started: bool = false
 }
@@ -31,6 +34,9 @@ pub enum Msg {
     Facts { f: Facts }
     LogFolder { dir: str }
     Settings { section: str }
+    Page { m: PageMsg }
+    FindAi
+    AiIs { a: AiSetup }
 }
 
 pub enum Job {
@@ -42,6 +48,8 @@ pub enum Job {
     /// What a run starts with: the facts for About, as the first line of the log, and the entry of start at login for this program.
     Start { main: bool }
     LogFolder
+    Page { j: PageJob }
+    FindAi
 }
 
 pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
@@ -77,6 +85,8 @@ pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) nee
             let _ = try std.sys.Fs.make_dir_all(dir)
             say(.LogFolder { dir })
         }
+        .Page { j } => run_page(move j, d, at, { move m => say(.Page { m: move m }) })
+        .FindAi => say(.AiIs { a: find_ai(d.settings()) })
     }
 }
 
@@ -112,6 +122,7 @@ fn may_list(d: desk.Desk, at: desk.Place, k: res.ResourceKind) -> bool needs { k
 fn State.close_all(mut s: State) {
     s.palette = .None
     s.help = false
+    s.page = .None
 }
 
 fn patch(mut out: front.Out<Msg, Job>, move p: desk.SettingsPatch) { out.want(.Settings { patch: p }) }
@@ -146,6 +157,9 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         .Facts { f } => s.facts = .Some(f)
         .LogFolder { dir } => out.want(.Browse { url: dir })
         .Settings { section } => preferences(mut s, section, c, mut out)
+        .Page { m: x } => s.on_page(move x, c, mut out)
+        .FindAi => s.look_for_ai(mut out)
+        .AiIs { a } => s.ai = .Some(a)
     }
 }
 
@@ -189,15 +203,13 @@ pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut out: fron
         .Palette => if s.palette.is_some() { on(mut s, .Palette { m: .Close }, c, mut out) } else { s.open_palette("", c, mut out) }
         .CommandMode => s.open_palette(":", c, mut out)
         .Help => on(mut s, .Help { on: !s.help }, c, mut out)
-        .Settings => preferences(mut s, "", c, mut out)
+        .Settings => if s.page.is_none() { preferences(mut s, "", c, mut out) }
         _ => return false
     }
     true
 }
 
 pub fn palette(mut s: State, query: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { s.open_palette(query, c, mut out) }
-
-pub fn preferences(mut _s: State, _section: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
 pub fn ask_ai(mut _s: State, _target: Option<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
@@ -221,6 +233,7 @@ pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
 pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     if c.bell { draw_notes(c, mut v) }
+    if s.page is .Some(p) { draw_settings(s, p, c, mut v) }
     if s.help { draw_help(s, c, mut v) }
     if s.palette is .Some(p) { draw_palette(p, c, mut v) }
 }

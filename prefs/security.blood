@@ -1,0 +1,157 @@
+/// Settings, Image security: what is read, the scanner on this computer, the ignores and the list of known exploited vulnerabilities.
+namespace prefs
+
+const KEV_WORDS: str = "Known to be exploited in the wild"
+
+fn scans_text(s: desk.VulnSource) -> str {
+    if !s.uses_local() { return "nauvi scans nothing and downloads nothing itself." }
+    let what = if s == .ClusterThenLocal { "an image the reports do not cover" } else { "an image" }
+    "nauvi scans $what only when you ask, with the Trivy or Grype on this computer, and never downloads a scanner or a database."
+}
+
+/// `2026-11-25T06:13:33Z` as `2026-11-25`; anything else as it is.
+fn db_date(s: str) -> str {
+    if s.len() < 10 { return s.clone() }
+    for i in 0..10 { if if i == 4 || i == 7 { s.byte(i) != '-' } else { s.byte(i) < '0' || s.byte(i) > '9' } { return s.clone() } }
+    s[..10].clone()
+}
+
+fn scanner_text(s: desk.ScannerStatus) -> str {
+    let name = s.scanner.label()
+    match s.state {
+        .Unapproved => "$name found at ${s.path}${if s.from == "PATH" { " (on PATH)" } else { " (from ${s.from})" }}. nauvi runs it only once you approve it."
+        .Ready => "$name ${s.version} at ${s.path}. ${if s.message.is_empty() { "" } else { "${s.message} " }}${if s.db.is_empty() { "It has no database yet: it downloads one on its first scan." } else { "Its database was built ${db_date(s.db)}." }}"
+        .Broken => "$name at ${if s.path.is_empty() { "?" } else { s.path }} did not answer: ${s.message}"
+        .NotInstalled | .Changed | .Refused => s.message.clone()
+    }
+}
+
+fn hours_label(h: u32) -> str {
+    if h % 24 == 0 { if h == 24 { "1 day" } else { "${h / 24} days" } } else if h == 1 { "1 hour" } else { "$h hours" }
+}
+
+/// "3 days ago".
+fn ago_text(secs: i64) -> str {
+    for (size, name) in [(31_536_000i64, "year"), (2_592_000, "month"), (86_400, "day"), (3600, "hour"), (60, "minute")] {
+        if secs >= size { let n = secs / size; return "$n $name${if n == 1 { "" } else { "s" }} ago" }
+    }
+    "just now"
+}
+
+fn day_text(secs: i64) -> str {
+    let d = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let month = std.text.parse_u64(d[5..7]) ?? 1
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"]
+    "${std.text.parse_u64(d[8..10]) ?? 1} ${names[month - 1]} ${d[..4]}"
+}
+
+/// "until 3 Mar 2027", "expired on 1 Jan 2026"; `""` for never.
+fn expiry_text(expires: i64, now: i64) -> str { if expires == 0 { "" } else if expires <= now { "expired on ${day_text(expires)}" } else { "until ${day_text(expires)}" } }
+
+/// What an ignore covers.
+fn scope_text(r: images.IgnoreRule) -> str {
+    match r.scope {
+        .Image => "every ${images.repository_of(r.image)} image"
+        .Workload => "${r.kind} ${r.name} in ${r.ns}"
+        .Namespace => "namespace ${r.ns}"
+        _ => "everywhere"
+    }
+}
+
+/// The names in a list typed with commas or spaces, each once.
+fn name_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.replace(",", " ").replace("\t", " ").split(" ") { if !w.is_empty() && !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+fn with_images(s: desk.ImageSecuritySettings, change: (mut desk.ImageSecuritySettings) -> ()) -> Msg {
+    let out = s.clone()
+    change(mut out)
+    set(desk.SettingsPatch { image_security: .Some(out) })
+}
+
+fn security(p: Page, c: front.Ctx) -> Fieldset {
+    let s = c.settings.image_security
+    let rows: Vec<Row> = [
+        .Choice { label: "Show image vulnerabilities from the Trivy Operator", name: "Show image vulnerabilities", on: s.enabled, msg: with_images(s, { mut x => x.enabled = !x.enabled }) }
+        muted("Off unless you turn it on. nauvi then reads the VulnerabilityReports the Trivy Operator keeps in the cluster, with your own access, when something shows them: the Image security view, the Overview, a pod or workload panel or the Vulns column. They share one read, kept until \"Read the reports again after\" below, with no watch. While it is off, nothing is read. ${scans_text(s.source)}")
+    ]
+    if !c.cluster.is_empty() {
+        let name = c.label(c.cluster)
+        rows.push(.Status { text: "$name: ${if c.settings.image_security_enabled(c.cluster) { "on" } else { "off" }}", ink: .Muted, list: [Btn { label: "Settings for $name…", msg: page(.ThisCluster) }] })
+    }
+    let least: Vec<Opt> = []
+    let at: u64 = 0
+    let grades: Vec<(str, images.Severity)> = [("Critical only", .Critical), ("High and critical", .High), ("Medium and worse", .Medium), ("Low and worse", .Low), ("All", .Unknown)]
+    for (label, x) in grades {
+        if x == s.min_severity { at = least.len() }
+        least.push(Opt { label: label.clone(), msg: with_images(s, { mut y => y.min_severity = x }) })
+    }
+    rows.push(.Line { label: "Count", ctl: .Pick { key: "count", name: "Least severity to count", list: least, at } })
+    rows.push(.Choice { label: "Only vulnerabilities that have a fix", name: "Only vulnerabilities with a fix", on: s.only_fixable, msg: with_images(s, { mut x => x.only_fixable = !x.only_fixable }) })
+    rows.push(.Line { label: "Leave out namespaces", ctl: .Field { key: "excluded", name: "Namespaces to leave out", hint: "kube-system, monitoring", w: 260.0, unit: "" } })
+    let (hours, hour) = numbers(s.cache_ttl_hours, [1, 6, 12, 24, 72, 168], true, hours_label, { n => with_images(s, { mut x => x.cache_ttl_hours = n }) })
+    rows.push(.Line { label: "Read the reports again after", ctl: .Pick { key: "ttl", name: "Read the reports again after", list: hours, at: hour } })
+    rows.push(muted("Until then the view shows what it read last; Refresh reads the reports again. Images whose reports are more than 7 days old are marked as old scans."))
+    scanner_rows(p, s, mut rows)
+    triage_rows(p, s, c.now_ms / 1000, mut rows)
+    Fieldset { section: "image-security", title: "Image security", tight: true, rows }
+}
+
+fn scanner_rows(p: Page, s: desk.ImageSecuritySettings, mut rows: Vec<Row>) {
+    let list: Vec<Opt> = []
+    let at: u64 = 0
+    let sources: Vec<(str, desk.VulnSource)> = [("Trivy Operator reports in the cluster", .Cluster), ("A scanner on this computer", .Local), ("Cluster reports, then this computer for the rest", .ClusterThenLocal)]
+    for (label, x) in sources {
+        if x == s.source { at = list.len() }
+        list.push(Opt { label: label.clone(), msg: page(.Source { source: x }) })
+    }
+    rows.push(.Line { label: "Source", ctl: .Pick { key: "source", name: "Where vulnerabilities come from", list, at } })
+    if !s.source.uses_local() { return }
+    rows.push(.Line { label: "Scanner", ctl: .Pick { key: "scanner", name: "Scanner on this computer", at: if s.scanner == .Trivy { 0 } else { 1 }, list: [Opt { label: "Trivy", msg: page(.ScannerKind { k: .Trivy }) }, Opt { label: "Grype", msg: page(.ScannerKind { k: .Grype }) }] } })
+    let again = Btn { label: "Check again", msg: page(.Scanner { what: .Look }) }
+    if !p.scanner_error.is_empty() {
+        rows.push(.Text { text: p.scanner_error.clone(), ink: .Red })
+        rows.push(.Buttons { list: [again] })
+    } else if p.scanner is .Some(x) && x.scanner == s.scanner {
+        rows.push(.Text { text: scanner_text(x), ink: if x.state is .Refused | .Broken { .Red } else { .Muted } })
+        if !x.file.is_empty() && x.state != .NotInstalled {
+            rows.push(.Status { text: "`${x.file}`", ink: .Muted, list: if x.sha256.is_empty() { [] } else { [Btn { label: if p.copied == "sha" { "Copied" } else { "Copy SHA-256" }, name: "Copy the full SHA-256", tip: "SHA-256 ${x.sha256}", msg: page(.Copy { id: "sha", text: x.sha256.clone() }) }] } })
+        }
+        rows.push(.Buttons { list: match x.state {
+            .Unapproved | .Changed => [Btn { label: "Approve ${x.path}", kind: .Primary, off: p.scanner_busy, msg: page(.Scanner { what: .Approve { path: x.path.clone(), sha256: x.sha256.clone() } }) }]
+            .Ready => [Btn { label: "Forget approval", msg: page(.Scanner { what: .Forget }) }, again]
+            _ => [again]
+        } })
+    } else { rows.push(muted("Looking for ${s.scanner.label()}…")) }
+    if s.scanner == .Trivy {
+        rows.push(.Line { label: "Database repository", ctl: .Field { key: "db-repo", name: "Trivy database repository", hint: "Trivy's default", w: 260.0, unit: "" } })
+        rows.push(.Line { label: "Trivy server", ctl: .Field { key: "server", name: "Trivy server URL", hint: "none: scan on this computer", w: 260.0, unit: "" } })
+    }
+    rows.push(.Choice { label: "Do not let the scanner update its database", name: "Do not update the scanner's database", on: s.skip_db_update, msg: with_images(s, { mut x => x.skip_db_update = !x.skip_db_update }) })
+    rows.push(muted("nauvi never downloads a scanner or a vulnerability database. The scanner runs on this computer, pulls each image by digest from its registry with your own docker login, and may update its own database unless you turn that off. A scan starts only when you click Scan."))
+}
+
+fn triage_rows(p: Page, s: desk.ImageSecuritySettings, now: i64, mut rows: Vec<Row>) {
+    rows.push(.Head { text: "Ignores", top: 16.0 })
+    rows.push(.Line { label: "Ignore file", ctl: .Field { key: "ignore", name: "Ignore file", hint: "/path/to/.trivyignore", w: 260.0, unit: "" } })
+    rows.push(muted("A .trivyignore: one vulnerability id per line, with exp:YYYY-MM-DD to end it and a # comment as its reason. Its ids are ignored in every image."))
+    if !s.ignore_file.is_empty() && p.lists is .Some(l) {
+        if !l.error.is_empty() { rows.push(.Text { text: l.error.clone(), ink: .Red }) } else {
+            let lines: Vec<str> = []
+            for n in l.skipped { lines.push("$n") }
+            rows.push(muted("${l.rules} ${if l.rules == 1 { "ignore" } else { "ignores" }} read.${if lines.is_empty() { "" } else { " Not understood: ${if lines.len() == 1 { "line" } else { "lines" }} ${base.join(lines, ", ")}." }}"))
+        }
+    }
+    if s.ignores.is_empty() { rows.push(muted("No ignores of your own. Add one from an image's findings: each needs a reason, and can end on a date.")) }
+    for r in s.ignores { rows.push(.Rule { r: r.clone(), active: r.active(now) }) }
+    rows.push(.Head { text: KEV_WORDS, top: 8.0 })
+    rows.push(.Choice { label: "Download CISA's list of known exploited vulnerabilities", name: "Download the list of known exploited vulnerabilities", on: s.kev_download, msg: page(.KevOn { on: !s.kev_download }) })
+    rows.push(muted("Off unless you turn it on. nauvi then downloads one file, ${images.KEV_URL}, over https, and again once a day while image security is shown. Nothing about your clusters or images is sent. Findings on the list are marked \"${KEV_WORDS.lower()}\" and shown in red. Grype marks them itself, without this."))
+    if s.kev_download {
+        let kept = if p.kev_busy { "Downloading…" } else if p.lists is .Some(l) && l.kev_at > 0 { "Catalogue ${if l.kev.is_empty() { "of unknown date" } else { l.kev }}, ${l.kev_count} vulnerabilities, downloaded ${ago_text(now - l.kev_at)}." } else { "Not downloaded yet." }
+        rows.push(.Status { text: kept, ink: .Muted, list: [Btn { label: "Download now", off: p.kev_busy, msg: page(.Kev { again: true }) }] })
+        if !p.kev_error.is_empty() { rows.push(.Text { text: p.kev_error.clone(), ink: .Red }) }
+    }
+}
