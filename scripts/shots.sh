@@ -3,7 +3,7 @@
 # OUT/contact-sheet.png with all of them. Needs ffmpeg for the sheet.
 [ $# = 2 ] || { sed -n 2,3p "$0"; exit 2; }
 kc=$(realpath "$1") out=$2; cd "$(dirname "$0")/.." && mkdir -p "$out" && out=$(realpath "$out") || exit 1
-for z in 760x560 1024x700 1440x900 1920x1080; do for th in dark light; do
+for z in 760x480 1024x700 1440x900 1920x1080; do for th in dark light; do
     n=$th-$z d=$(mktemp -d)
     mkdir "$d/cfg"; printf '{"version":1,"theme":"%s","welcomed":true,"check_updates":false}' $th > "$d/cfg/settings.json"
     printf 'size %s\nquiet\nwait 800\nquiet\nshot %s-1-overview.png\nkey 2\nquiet\nshot %s-2-pods.png\nkey enter\nkey down\nkey enter\nquiet\nwait 500\nquiet\nshot %s-3-pod.png\n' "${z/x/ }" "$out/$n" "$out/$n" "$out/$n" > "$d/steps"

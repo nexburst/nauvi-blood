@@ -346,6 +346,7 @@ The desktop app, by part:
 - Logs: a flood of lines waits at its source, so nothing is skipped and there is no "skipped" line; only the text colours of ANSI codes are shown.
 - Port-forwards: an address of this machine with letters outside ASCII is refused.
 - Tables: the stripe of a row stays at the left when it scrolls sideways; the dialogs for paths are the app's own; a file cannot be dropped into Create.
+- Small windows: the window does not get smaller than 760 x 480, and under 1,000 points the panel gives way to the table (bug 29 in `BUGS.md`).
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
 - Windows and Linux: the app was only built and run on macOS on Apple silicon. The command line also builds for Linux on ARM (`scripts/linux.sh`); a dozen commands gave the same output there. Windows was not tried.
