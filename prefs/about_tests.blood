@@ -72,3 +72,45 @@ test "start at login: the entry is written, written again and taken away" { prov
     } catch { _ => ("", true) }
     assert got.0.contains("/opt/nauvi") && !got.0.contains("/usr/bin/nauvi") && !got.1
 } }
+
+const AN_HOUR: i64 = 3_600_000
+
+/// Whether a check was asked at `hour`, and answers it.
+fn asked(mut s: State, mut c: front.Ctx, hour: i64, wake: bool, answer: Option<Checked>) -> bool {
+    c.now_ms = 1_000_000 + hour * AN_HOUR
+    let out = front.Out.new<Msg, Job>()
+    s.tick_updates(c, wake, mut out)
+    let did = !out.jobs.is_empty()
+    if did { s.checked(true, answer.clone(), if answer.is_none() { "Could not check for updates: offline" } else { "" }, c) }
+    let _ = move out
+    did
+}
+
+test "the automatic check: on start, every 12 hours and on a wake, while the setting is on" {
+    let c = front.Ctx {}
+    c.settings.check_updates = true
+    let s = State {}
+    let newer: Option<Checked> = .Some(.Available { version: "9.0.0" })
+    assert asked(mut s, mut c, 0, false, .Some(.UpToDate)) && s.up.offered() == ""
+    assert !asked(mut s, mut c, 10, false, newer) && !asked(mut s, mut c, 11, true, newer)
+    // Offline: quiet, and the next one tries again.
+    assert asked(mut s, mut c, 13, false, .None) && !s.up.announce && s.up.offered() == ""
+    assert asked(mut s, mut c, 26, false, newer) && s.up.offered() == "9.0.0"
+    s.up.dismissed = "9.0.0"
+    assert asked(mut s, mut c, 39, false, newer) && s.up.offered() == ""
+    assert asked(mut s, mut c, 52, false, .Some(.Available { version: "9.1.0" })) && s.up.offered() == "9.1.0"
+    // The machine slept.
+    assert asked(mut s, mut c, 72, true, .Some(.UpToDate)) && !asked(mut s, mut c, 72, true, .Some(.UpToDate))
+    c.settings.check_updates = false
+    assert !asked(mut s, mut c, 130, true, newer)
+    c.settings.check_updates = true
+    assert asked(mut s, mut c, 131, false, newer)
+    // Off and on again soon after a check waits.
+    c.settings.check_updates = false
+    let _ = asked(mut s, mut c, 132, false, newer)
+    c.settings.check_updates = true
+    assert !asked(mut s, mut c, 133, false, newer) && asked(mut s, mut c, 146, false, newer)
+    c.main = false
+    let other = State {}
+    assert !asked(mut other, mut c, 0, true, newer)
+}
