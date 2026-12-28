@@ -227,7 +227,7 @@ fn State.tabs(s: State) -> Vec<(Tab, str)> {
 /// What the listing of image vulnerabilities says of the workload's images.
 fn State.images_found(s: State) -> Vec<bits.Found> { if s.of is .Some(t) { if has_template(t.kind) { return s.found.of_workload(t.kind.kind, t.ns, t.name) } }; [] }
 
-fn find(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) { if c.settings.image_security.enabled { out.run(s.ask(.Findings { kinds: c.kinds.clone(), namespaces: c.selected.clone() })) } }
+fn find(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) { if c.settings.image_security_enabled(c.cluster) { out.run(s.ask(.Findings { kinds: c.kinds.clone(), namespaces: c.selected.clone() })) } }
 
 fn around(mut s: State, mut out: front.Out<Msg, Job>) {
     if s.around.asking { s.around.again = true; return }
@@ -450,7 +450,7 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
         .Target => if c.opened != s.opened || c.target != s.of { open(mut s, c, mut out) }
         .Kinds => if s.of.is_some() && s.refused.is_empty() && s.found.images.is_empty() { if s.of is .Some(t) { if has_findings(t.kind) { find(s, c, mut out) } } }
         .Settings => if s.of is .Some(t) {
-            if !c.settings.image_security.enabled { s.found = no_findings() } else if has_findings(t.kind) { find(s, c, mut out) }
+            if !c.settings.image_security_enabled(c.cluster) { s.found = no_findings() } else if has_findings(t.kind) { find(s, c, mut out) }
             if s.tab == .Security && s.images_found().is_empty() { pick(mut s, .Overview, c, mut out) }
             // Metrics were shown again.
             if s.tab == .Overview && has_usage(t.kind) && !c.own().hide_metrics && s.usage.data.is_none() { poll(mut s, mut out) }
