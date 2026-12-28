@@ -177,7 +177,7 @@ fn deploy_preview(b: Deploy, c: front.Ctx, mut v: ui.View<Msg>, w: f32, room: f3
             v.on_click(dep(.Notes))
             v.describe_switch(b.notes)
             v.describe_click_label("Notes")
-            v.row("mark", ui.Box { w: .Fixed { pt: 11.0 }, h: .Hug }) { mut v => v.text("t", if b.notes { "▼" } else { "▶" }, v.style(look.ink(8.0, look.REGULAR, t.text))) }
+            v.row("mark", ui.Box { w: .Fixed { pt: 11.0 }, h: .Hug }) { mut v => v.text("t", if b.notes { "▼" } else { "▶" }, v.style(look.ink(12.0, look.REGULAR, t.text))) }
             v.text("t", "Notes", v.style(inked(look.BASE, look.REGULAR, t.text)))
         }
         if b.notes { v.scroll("text", ui.Box { h: .Fixed { pt: notes_h } }) { mut v => written(mut v, t, "t", p.notes, w) } }

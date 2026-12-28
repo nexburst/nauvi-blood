@@ -248,6 +248,6 @@ fn pods_by_namespace(p: insight.PodCounts, t: look.Theme, mut v: ui.View<Msg>, w
 
 /// Before the first summary, or while the cluster cannot be reached.
 fn nothing_yet(c: front.Ctx, namespaces: Vec<str>, mut v: ui.View<Msg>) {
-    if c.adrift() { bits.out_of_reach(c, mut v, .Want { w: .RetryNow }, .Want { w: .ClusterSettings { id: c.cluster.clone() } }); return }
+    if c.adrift() { v.col("lost", ui.Box { h: .Fill, pad: ui.Insets { top: 20.0 } }) { mut v => bits.out_of_reach(c, mut v, .Want { w: .RetryNow }, .Want { w: .ClusterSettings { id: c.cluster.clone() } }) }; return }
     v.col("overview", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0 } }) { mut v => deck(mut v, c, kicker(c.label(c.cluster), namespaces), "Loading the first summary…", true, true, c.room.w - 48.0) }
 }
