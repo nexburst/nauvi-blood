@@ -40,4 +40,6 @@ Leave the kubeconfig out to skip the cases on a real cluster.
   the next request, and the port reads the list into one large block where the original makes many small ones. It does not grow with more changes
   (measured up to 150,000), and with 10,000 pods the order is the other way round.
 - `backend_bench.rs` and `core_bench.rs` call the original's own library, built with its own release profile (full LTO, one codegen unit).
+- The app (layer 4) moves more from one run to another than the rest: the same build of the port took 582 ms of CPU to start in one run and 732 ms in
+  another a few hours later, 113 and 138 MB, while the original stayed within 10%. Compare only what one run measured side by side.
 - One machine, macOS on Apple silicon. Nothing here says how either does on Linux or Windows.

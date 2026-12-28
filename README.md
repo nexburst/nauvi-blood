@@ -73,17 +73,17 @@ This port, in nearly everything measured, on one Apple M2 Pro. Medians; Rust aga
 | `nauvi get pods` on a real cluster of 18 pods | 25.5 ms | 17.8 ms | 1.4× faster |
 | Size of the command line | 19.7 MB | 5.1 MB | 3.9× smaller |
 | Backend: 20,000 changes among 1,000 pods | 1,311 ms | 457 ms | 2.9× faster |
-| App: start until its window shows | 303 ms | 219 ms | 1.4× faster |
-| App: 20,000 changes, until still again | 2,167 ms | 1,109 ms | 2.0× faster |
-| App: memory with 1,000 pods | 169 MB | 113 MB | a third less |
+| App: start until its window shows | 308 ms | 240 ms | 1.3× faster |
+| App: 20,000 changes, until still again | 2,136 ms | 1,109 ms | 1.9× faster |
+| App: memory with 1,000 pods | 156 MB | 129 MB | a sixth less |
 | Size of the app | 76 MB | 18 MB | 4.2× smaller |
 
 Where it loses:
 
 | | Rust | Blood | |
 |---|--:|--:|---|
-| App: start until nothing moves, 1,000 pods | 1,160 ms | 1,535 ms | 1.3× slower |
-| App: CPU per second at rest, 10,000 pods | 7.8 ms | 12.2 ms | 1.6× more |
+| App: start until nothing moves, 1,000 pods | 1,181 ms | 1,267 ms | 1.1× slower |
+| App: CPU per second at rest, 10,000 pods | 8.1 ms | 11.4 ms | 1.4× more |
 | Backend: memory after 20,000 changes, 1,000 pods | 11.9 MB | 26.3 MB | 2.2× more |
 | Core: memory to read a kubeconfig of 300 contexts | 6.8 MB | 8.2 MB | 1.2× more |
 | 100 port-forwards to a server without multiplexing | 41 MB | 191 MB | 4.7× more |

@@ -145,19 +145,19 @@ The bundle is 76 MB in Rust and 18 MB in Blood. Memory and CPU count WebKit's pr
 
 | | Rust | Blood | Blood ÷ Rust | Better | Rust ÷ Rust |
 |---|--:|--:|--:|---|--:|
-| 1000 pods: start until the window is on the screen | 303 ms | 219 ms | 0.72 (0.68 to 0.76) | Blood | 1.01 |
-| 1000 pods: start until all is still | 1,160 ms | 1,535 ms | 1.32 (1.04 to 1.40) | Rust | 0.99 |
-| 1000 pods: CPU until then | 1,270 ms | 582 ms | 0.46 (0.43 to 0.48) | Blood | 1.00 |
-| 1000 pods: memory then | 169 MB | 113 MB | 0.67 (0.63 to 0.72) | Blood | 1.00 |
-| 1000 pods: CPU per second at rest | 8.87 ms | 12.1 ms | 1.37 (0.81 to 1.55) | even | 0.98 |
-| 1000 pods: 20,000 changes | 2,167 ms | 1,109 ms | 0.51 (0.50 to 0.53) | Blood | 0.97 |
-| 1000 pods: CPU for them | 1,698 ms | 695 ms | 0.41 (0.40 to 0.41) | Blood | 0.99 |
-| 1000 pods: memory after them | 171 MB | 114 MB | 0.67 (0.61 to 0.71) | Blood | 1.00 |
-| 10000 pods: start until the window is on the screen | 309 ms | 226 ms | 0.73 (0.70 to 0.77) | Blood | 1.00 |
-| 10000 pods: start until all is still | 1,976 ms | 1,555 ms | 0.79 (0.66 to 0.82) | Blood | 1.03 |
-| 10000 pods: CPU until then | 1,995 ms | 752 ms | 0.38 (0.37 to 0.38) | Blood | 1.02 |
-| 10000 pods: memory then | 203 MB | 153 MB | 0.75 (0.72 to 0.80) | Blood | 0.94 |
-| 10000 pods: CPU per second at rest | 7.79 ms | 12.2 ms | 1.56 (1.46 to 3.21) | Rust | 1.07 |
-| 10000 pods: 20,000 changes | 2,230 ms | 1,119 ms | 0.50 (0.49 to 0.53) | Blood | 0.99 |
-| 10000 pods: CPU for them | 1,756 ms | 746 ms | 0.43 (0.41 to 0.43) | Blood | 1.02 |
-| 10000 pods: memory after them | 204 MB | 162 MB | 0.79 (0.68 to 0.88) | Blood | 1.01 |
+| 1000 pods: start until the window is on the screen | 308 ms | 240 ms | 0.78 (0.74 to 0.82) | Blood | 1.00 |
+| 1000 pods: start until all is still | 1,181 ms | 1,267 ms | 1.07 (1.02 to 1.09) | even | 1.00 |
+| 1000 pods: CPU until then | 1,305 ms | 729 ms | 0.56 (0.55 to 0.58) | Blood | 0.99 |
+| 1000 pods: memory then | 156 MB | 129 MB | 0.82 (0.76 to 0.86) | Blood | 1.05 |
+| 1000 pods: CPU per second at rest | 9.48 ms | 12.9 ms | 1.36 (1.02 to 1.75) | even | 1.07 |
+| 1000 pods: 20,000 changes | 2,136 ms | 1,109 ms | 0.52 (0.51 to 0.60) | Blood | 1.00 |
+| 1000 pods: CPU for them | 1,704 ms | 704 ms | 0.41 (0.40 to 0.42) | Blood | 1.00 |
+| 1000 pods: memory after them | 173 MB | 130 MB | 0.75 (0.74 to 0.79) | Blood | 0.99 |
+| 10000 pods: start until the window is on the screen | 307 ms | 240 ms | 0.78 (0.72 to 0.81) | Blood | 0.99 |
+| 10000 pods: start until all is still | 1,924 ms | 1,244 ms | 0.65 (0.53 to 0.66) | Blood | 1.00 |
+| 10000 pods: CPU until then | 2,002 ms | 926 ms | 0.46 (0.45 to 0.47) | Blood | 1.00 |
+| 10000 pods: memory then | 201 MB | 170 MB | 0.85 (0.82 to 0.93) | Blood | 1.02 |
+| 10000 pods: CPU per second at rest | 8.14 ms | 11.4 ms | 1.41 (0.91 to 1.57) | even | 1.04 |
+| 10000 pods: 20,000 changes | 2,225 ms | 1,116 ms | 0.50 (0.43 to 0.56) | Blood | 0.97 |
+| 10000 pods: CPU for them | 1,796 ms | 762 ms | 0.42 (0.41 to 0.43) | Blood | 0.98 |
+| 10000 pods: memory after them | 223 MB | 183 MB | 0.82 (0.78 to 0.90) | Blood | 1.09 |
