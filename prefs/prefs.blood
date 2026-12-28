@@ -1,32 +1,226 @@
 /// Settings, shortcuts help, the command palette, Ask AI, updates, notifications.
 namespace prefs
 
-pub struct State {}
+pub struct State {
+    palette: Option<Palette> = .None
+    /// The entries run last, newest first, of this run of the app.
+    recent: Vec<str> = []
+    /// The last table shown: the palette offers to search it.
+    last_kind: str = ""
+    help: bool = false
+    help_y: f32 = 0.0
+    tips: bool = false
+    up: Updates = Updates {}
+    facts: Option<Facts> = .None
+    /// The first tick has asked for what every run starts with.
+    started: bool = false
+}
 
-pub enum Msg { Nothing }
+pub enum Msg {
+    Want { w: front.Want }
+    Palette { m: PaletteMsg }
+    Access { reasons: std.Map<str, str> }
+    Described { target: front.Target, text: str, error: str }
+    Found { kind: res.ResourceKind, text: str, everywhere: bool }
+    Help { on: bool }
+    HelpRoll { y: f32 }
+    HideTips
+    OpenNote { id: u64 }
+    Checked { startup: bool, found: Option<Checked>, error: str }
+    DismissUpdate
+    Facts { f: Facts }
+    LogFolder { dir: str }
+    Settings { section: str }
+}
 
-pub enum Job { Nothing }
+pub enum Job {
+    /// Which entries (id, action) the user may run on these.
+    Access { targets: Vec<front.Target>, asked: Vec<(str, str)> }
+    Describe { target: front.Target }
+    MayList { kind: res.ResourceKind, text: str }
+    Check { startup: bool }
+    /// What a run starts with: the facts for About, as the first line of the log, and the entry of start at login for this program.
+    Start { main: bool }
+    LogFolder
+}
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Access { targets, asked } => say(.Access { reasons: refusals(d, at.place, targets, asked) ?? std.Map.new() })
+        .Describe { target } => match move (try describe(d, at.place, target)) {
+            .Ok(text) => say(.Described { target, text, error: "" })
+            .Err(e) => say(.Described { target, text: "", error: e.message() })
+        }
+        .MayList { kind, text } => {
+            let everywhere = may_list(d, at.place, kind) ?? true
+            say(.Found { kind, text, everywhere })
+        }
+        .Check { startup } => match move (try check_release()) {
+            .Ok(found) => say(.Checked { startup, found: .Some(found), error: "" })
+            .Err(e) => say(.Checked { startup, found: .None, error: e.message() })
+        }
+        .Start { main } => {
+            let f = read_facts()
+            d.log(.Info, f.line())
+            say(.Facts { f })
+            if main {
+                match try autostart_on() {
+                    .Ok(true) => if (try set_autostart(true)) is .Err(e) { d.log(.Warn, "start at login: could not rewrite the entry: ${e.message()}") }
+                    .Ok(false) => ()
+                    .Err(e) => d.log(.Warn, "start at login: could not read the entry: ${e.message()}")
+                }
+            }
+        }
+        .LogFolder => {
+            let dir = d.log_dir()
+            // It is there from the first line on.
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            say(.LogFolder { dir })
+        }
+    }
+}
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+/// Why the user may not run each of these, by entry.
+fn refusals(d: desk.Desk, at: desk.Place, targets: Vec<front.Target>, asked: Vec<(str, str)>) -> std.Map<str, str> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let ids: Vec<str> = []
+    for (_, a) in asked { if !ids.contains(a) { ids.push(a.clone()) } }
+    let out: std.Map<str, str> = std.Map.new()
+    let spaces: Vec<str> = []
+    for t in targets { if !spaces.contains(t.ns) { spaces.push(t.ns.clone()) } }
+    for ns in spaces {
+        for x in d.check_actions(at, targets[0].kind, ns, ids)? {
+            if x.allowed { continue }
+            for (id, a) in asked { if a == x.id && out.lookup(id).is_none() { out.insert(id.clone(), x.reason.clone()) } }
+        }
+    }
+    out
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+fn describe(d: desk.Desk, at: desk.Place, t: front.Target) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    res.describe_text(mut c, t.kind, t.ns, t.name)?
+}
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+fn may_list(d: desk.Desk, at: desk.Place, k: res.ResourceKind) -> bool needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    let a = res.check_access(mut c, [k.resource.clone()], .None)
+    a.is_empty() || a[0].allowed
+}
 
-pub fn palette(mut _s: State, _query: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+fn State.close_all(mut s: State) {
+    s.palette = .None
+    s.help = false
+}
+
+fn patch(mut out: front.Out<Msg, Job>, move p: desk.SettingsPatch) { out.want(.Settings { patch: p }) }
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Want { w } => out.want(move w)
+        .Palette { m: x } => s.on_palette(move x, c, mut out)
+        .Access { reasons } => s.settle_palette(reasons, c, mut out)
+        .Described { target, text, error } => {
+            let what = "${target.kind.kind} ${target.name}"
+            if error.is_empty() { out.want(.Copy { text, what: "the describe of $what" }) } else { out.want(.Notice { level: .Error, text: "Could not describe $what: $error", actions: [] }) }
+        }
+        .Found { kind, text, everywhere } => find_in(kind, text, everywhere, mut out)
+        .Help { on: open } => {
+            s.close_all()
+            s.help = open
+            s.help_y = 0.0
+            out.focus = .Some(if open { overlay_id("keys").child("head").child("x") } else { ui.Id.none() })
+        }
+        .HelpRoll { y } => s.help_y = y
+        .HideTips => {
+            s.tips = false
+            patch(mut out, move desk.SettingsPatch { tips_left: .Some(0) })
+        }
+        .OpenNote { id } => open_note(c, id, mut out)
+        .Checked { startup, found, error } => s.checked(startup, found, error, c)
+        .DismissUpdate => {
+            if s.up.found is .Some(.Available { version }) { s.up.dismissed = version.clone() }
+            s.up.announce = false
+        }
+        .Facts { f } => s.facts = .Some(f)
+        .LogFolder { dir } => out.want(.Browse { url: dir })
+        .Settings { section } => preferences(mut s, section, c, mut out)
+    }
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Tick => {
+            if !c.ready { return }
+            if !s.started {
+                s.started = true
+                out.keep(front.Started { cluster: .Some(""), job: .Start { main: c.main } })
+                if c.main && c.settings.tips_left > 0 {
+                    s.tips = true
+                    patch(mut out, move desk.SettingsPatch { tips_left: .Some(c.settings.tips_left - 1) })
+                }
+            }
+            s.tick_updates(c, false, mut out)
+        }
+        .Wake => s.tick_updates(c, true, mut out)
+        // The palette is about the cluster it was opened on.
+        .Cluster => s.palette = .None
+        .View => if c.kind() is .Some(k) { s.last_kind = k.id.clone() }
+        .Namespaces => s.rebuild(c)
+        .Rows => {
+            s.rebuild(c)
+            s.check_palette(c, mut out)
+        }
+        _ => ()
+    }
+}
+
+fn State.rebuild(mut s: State, c: front.Ctx) {
+    if s.palette is .Some(p) {
+        let q = p.clone()
+        q.build(c, s.recent)
+        s.palette = .Some(q)
+    }
+}
+
+pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    match k {
+        .Palette => if s.palette.is_some() { on(mut s, .Palette { m: .Close }, c, mut out) } else { s.open_palette("", c, mut out) }
+        .CommandMode => s.open_palette(":", c, mut out)
+        .Help => on(mut s, .Help { on: !s.help }, c, mut out)
+        .Settings => preferences(mut s, "", c, mut out)
+        _ => return false
+    }
+    true
+}
+
+pub fn palette(mut s: State, query: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { s.open_palette(query, c, mut out) }
 
 pub fn preferences(mut _s: State, _section: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
 pub fn ask_ai(mut _s: State, _target: Option<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
-pub fn help(mut _s: State, _item: front.HelpItem, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub fn help(mut s: State, item: front.HelpItem, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match item {
+        .Documentation => out.want(.Browse { url: docs_url(desk.VERSION, "") })
+        .ReportBug => out.want(.Browse { url: bug_report_url(s.facts ?? Facts { os: "unknown", arch: "unknown" }) })
+        .LogFolder => out.keep(front.Started { cluster: .Some(""), job: .LogFolder })
+        .About => preferences(mut s, "about", c, mut out)
+    }
+}
 
-pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn banner(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if s.tips { draw_tips(c, mut v) }
+    update_banner(s.up, c.theme, mut v)
+}
 
 pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
 pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if c.bell { draw_notes(c, mut v) }
+    if s.help { draw_help(s, c, mut v) }
+    if s.palette is .Some(p) { draw_palette(p, c, mut v) }
+}

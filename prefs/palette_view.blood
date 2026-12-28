@@ -1,0 +1,259 @@
+/// The command palette on screen.
+namespace prefs
+
+pub struct Palette {
+    field: ui.TextField = ui.TextField {}
+    /// The entries; those from `base` on search for what is typed.
+    all: Vec<Entry> = []
+    base: u64 = 0
+    hits: Vec<Hit> = []
+    lit: u64 = 0
+    y: f32 = 0.0
+    /// Why the user may not, by entry, once `checked`.
+    reasons: std.Map<str, str> = std.Map.new()
+    checked: bool = false
+    /// Enter was pressed before the answer.
+    waiting: bool = false
+    /// The kind of the view it was opened from.
+    last: str = ""
+}
+
+const ROW_H: f32 = 30.0
+const GROUP_H: f32 = 25.0
+const REASON_H: f32 = 23.0
+
+fn Palette.apart(p: Palette, i: u64) -> bool { i == 0 || p.hits[i - 1].kin != p.hits[i].kin }
+
+fn Palette.reason(p: Palette, i: u64) -> str { p.reasons.lookup(p.all[p.hits[i].ix].id) ?? "" }
+
+/// How high the entries before `i` are.
+fn Palette.above(p: Palette, i: u64) -> f32 {
+    let h: f32 = 0.0
+    for n in 0..i { h = h + ROW_H + if p.apart(n) { GROUP_H } else { 0.0 } + if p.reason(n).is_empty() { 0.0 } else { REASON_H } }
+    h
+}
+
+fn Palette.height(p: Palette) -> f32 { if p.hits.is_empty() { 45.0 } else { p.above(p.hits.len()) + 6.0 } }
+
+fn Palette.box_h(p: Palette, c: front.Ctx) -> f32 { std.num.min(p.height(), c.h * 0.5) }
+
+fn Palette.scroll(mut p: Palette, c: front.Ctx, y: f32) { p.y = std.num.max(0.0f32, std.num.min(y, p.height() - p.box_h(c))) }
+
+/// Keeps the marked entry in view, with the head of its group.
+fn Palette.follow(mut p: Palette, c: front.Ctx) {
+    if p.hits.is_empty() { p.y = 0.0; return }
+    let (top, end, h) = (p.above(p.lit), p.above(p.lit + 1), p.box_h(c))
+    if top < p.y { p.scroll(c, top) } else if end > p.y + h { p.scroll(c, end - h) }
+}
+
+fn Palette.find(mut p: Palette, c: front.Ctx, recent: Vec<str>) {
+    p.all.truncate(p.base)
+    let hits = rank(p.all, p.field.value, recent)
+    for e in search_entries(c, p.field.value, p.last) { p.all.push(e.clone()) }
+    p.hits = with_search(move hits, p.all, p.base)
+    p.lit = 0
+    p.y = 0.0
+}
+
+/// The entries again: the namespaces or the table have answered.
+fn Palette.build(mut p: Palette, c: front.Ctx, recent: Vec<str>) {
+    let at = if p.lit < p.hits.len() { p.all[p.hits[p.lit].ix].id.clone() } else { "" }
+    p.all = entries(c)
+    p.base = p.all.len()
+    p.find(c, recent)
+    p.mark(at)
+    p.follow(c)
+}
+
+fn Palette.mark(mut p: Palette, id: str) { if p.hits.find_index({ h => p.all[h.ix].id == id }) is .Some(i) { p.lit = i } }
+
+fn State.open_palette(mut s: State, query: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.close_all()
+    let p = Palette { last: if c.kind() is .Some(k) { k.id.clone() } else { s.last_kind.clone() } }
+    p.field.set(query)
+    p.field.select(query.len(), query.len())
+    p.build(c, s.recent)
+    s.palette = .Some(p)
+    out.focus = .Some(overlay_id("palette").child("find").child("query"))
+    out.want(.AskRows)
+    out.want(.NamespacesAgain)
+}
+
+/// Ask which of the actions the user may run, for the rows the table has at hand.
+fn State.check_palette(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(p) = s.palette.clone() else { return }
+    let asked: Vec<(str, str)> = []
+    for e in p.all { if !e.access.is_empty() { asked.push((e.id.clone(), e.access.clone())) } }
+    let rows = c.rows ?? front.Rows {}
+    if asked.is_empty() || rows.targets.is_empty() { s.settle_palette(std.Map.new(), c, mut out) } else { out.stream("access", .Access { targets: rows.targets.clone(), asked }) }
+}
+
+fn State.settle_palette(mut s: State, reasons: std.Map<str, str>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(old) = s.palette else { return }
+    let p = old.clone()
+    p.reasons = reasons.clone()
+    p.checked = true
+    let go = p.waiting
+    p.waiting = false
+    p.follow(c)
+    s.palette = .Some(p)
+    if go { s.run_entry(c, mut out) }
+}
+
+fn State.run_entry(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(p) = s.palette.clone() else { return }
+    if p.lit >= p.hits.len() || !p.reason(p.lit).is_empty() { return }
+    let e = p.all[p.hits[p.lit].ix].clone()
+    if !e.access.is_empty() && !p.checked {
+        let q = p.clone()
+        q.waiting = true
+        s.palette = .Some(q)
+        return
+    }
+    s.recent = push_recent(s.recent, e.id)
+    s.palette = .None
+    out.focus = .Some(ui.Id.none())
+    match e.act {
+        .Want { w } => out.want(w.clone())
+        .CheckUpdates => s.check_updates(c, false, true, mut out)
+        .Again { query } => s.open_palette(query, c, mut out)
+        .CopyDescribe { target } => out.run(.Describe { target: target.clone() })
+        .Find { kind, text } => if !kind.resource.namespaced || c.selected.is_empty() { find_in(kind, text, !c.denied.contains(kind.id), mut out) } else { out.run(.MayList { kind: kind.clone(), text: text.clone() }) }
+    }
+}
+
+/// The table of a kind with a filter: of all namespaces where the user may list them, else of those shown.
+fn find_in(kind: res.ResourceKind, text: str, everywhere: bool, mut out: front.Out<Msg, Job>) {
+    if everywhere { out.want(.Namespaces { list: [] }) }
+    out.want(.Go { view: kind.id.clone() })
+    out.want(.Search { text: text.clone() })
+}
+
+pub enum PaletteMsg {
+    Typed { change: ui.FieldChange }
+    Step { by: i64, stop: bool }
+    Tab { back: bool }
+    Over { i: u64 }
+    Run { i: u64 }
+    Enter
+    Roll { dy: f32 }
+    Close
+}
+
+fn State.on_palette(mut s: State, move m: PaletteMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(old) = s.palette else { return }
+    let p = old.clone()
+    let n = p.hits.len()
+    match move m {
+        .Typed { change } => {
+            let was = p.field.value.clone()
+            let _ = p.field.apply_change(change)
+            if p.field.value != was { p.find(c, s.recent) }
+        }
+        .Step { by, stop } => if n > 0 {
+            let to = p.lit.to_i64() + by
+            let last = n.to_i64() - 1
+            p.lit = (if to < 0 { if stop { 0 } else { last } } else if to > last { if stop { last } else { 0 } } else { to }).to_u64()
+            p.follow(c)
+        }
+        .Tab { back } => if n > 0 {
+            let done: Option<str> = if back { .None } else { completed(p.field.value, p.all[p.hits[p.lit].ix]) }
+            if done is .Some(q) {
+                let id = p.all[p.hits[p.lit].ix].id.clone()
+                p.field.set(q)
+                p.field.select(q.len(), q.len())
+                p.find(c, s.recent)
+                p.mark(id)
+            } else { p.lit = (p.lit + if back { n - 1 } else { 1 }) % n }
+            p.follow(c)
+        }
+        .Over { i } => { if i == p.lit || i >= n { return }; p.lit = i }
+        .Run { i } => {
+            if i >= n { return }
+            p.lit = i
+            s.palette = .Some(p)
+            s.run_entry(c, mut out)
+            return
+        }
+        .Enter => { s.run_entry(c, mut out); return }
+        .Roll { dy } => p.scroll(c, p.y - dy)
+        .Close => {
+            s.palette = .None
+            out.focus = .Some(ui.Id.none())
+            return
+        }
+    }
+    s.palette = .Some(p)
+}
+
+fn draw_palette(p: Palette, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(560.0f32, c.w - 32.0)
+    overlay(mut v, t, "palette", w, .Hug, .Some(c.h * 0.12), "Command palette", .Palette { m: .Close }) { mut v =>
+        v.col("find", ui.Box { h: .Hug, pad: ui.Insets.all(10.0) }) { mut v =>
+            let font = ui.Font.sized(look.MD, look.REGULAR)
+            let st = v.style(ui.Style {
+                bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.accent), radius: 7.0, color: .Some(if p.field.value.is_empty() { t.muted } else { t.text })
+                caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 0.0), font, ..ui.Style.plain()
+            })
+            v.text_field("query", "Go to…   > actions   ns namespaces   ctx contexts", p.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, font: .Some(font), style: st }, { move change => .Palette { m: .Typed { change: move change } } })
+            v.on_key(.Down, ui.Mods {}, .Palette { m: .Step { by: 1, stop: false } })
+            v.on_key(.Up, ui.Mods {}, .Palette { m: .Step { by: -1, stop: false } })
+            v.on_key(.PageDown, ui.Mods {}, .Palette { m: .Step { by: 8, stop: true } })
+            v.on_key(.PageUp, ui.Mods {}, .Palette { m: .Step { by: -8, stop: true } })
+            v.on_key(.Tab, ui.Mods {}, .Palette { m: .Tab { back: false } })
+            v.on_key(.Tab, ui.Mods { shift: true }, .Palette { m: .Tab { back: true } })
+            v.on_key(.Enter, ui.Mods {}, .Palette { m: .Enter })
+            v.on_key(.Escape, ui.Mods {}, .Palette { m: .Close })
+        }
+        slide(mut v, "list", ui.Box { h: .Fixed { pt: p.box_h(c) }, style: v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() }) }, p.y, { dy => .Palette { m: .Roll { dy } } }) { mut v =>
+            if p.hits.is_empty() { v.row("none", ui.Box { h: .Hug, pad: ui.Insets.all(10.0) }) { mut v => v.text("t", "No matches", v.style(look.ink(look.BASE, look.REGULAR, t.muted))) } }
+            for i in 0..p.hits.len() { palette_row(p, i, w - 34.0, t, mut v) }
+        }
+        look.rule(mut v, "line", t.border, true)
+        v.row("legend", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 14.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            for (k, what) in [("↵", "open"), ("↑↓", "move"), ("Tab", "complete"), ("Esc", "close")] {
+                v.row(what, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    key_cap(mut v, "k", k, 10.5, ui.Insets.xy(5.0, 0.0), t.border, .None, t.muted)
+                    v.text("t", what, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                }
+            }
+        }
+    }
+}
+
+fn palette_row(p: Palette, i: u64, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let e = p.all[p.hits[i].ix].clone()
+    let kin = p.hits[i].kin
+    let why = p.reason(i)
+    if p.apart(i) {
+        v.row("group$i", ui.Box { h: .Fixed { pt: GROUP_H }, pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0 } }) { mut v => v.text("t", kin.head(), v.style(look.ink(look.XS, look.SEMIBOLD, t.muted))) }
+    }
+    let st = v.style(ui.Style { bg: if i == p.lit { .Some(t.bg_hover) } else { .None }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() })
+    v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H + if why.is_empty() { 0.0 } else { REASON_H } }, style: st }) { mut v =>
+        v.on_input({ move ev => match ev.kind {
+            .Move { .. } => .Send(.Palette { m: .Over { i } })
+            .Up { .. } => .Send(.Palette { m: .Run { i } })
+            _ => .Pass
+        } })
+        v.describe_click_label(if why.is_empty() { e.label } else { "${e.label}: $why" })
+        v.row("line", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, gap: 8.0 }) { mut v =>
+            let small = ui.Font.sized(look.SM, look.REGULAR)
+            let tag = if kin == .Recent { recent_tag(e.kin) } else { "" }
+            let end = (if tag.is_empty() { 0.0f32 } else { v.measure_text(tag, small) + 8.0 }) + if e.keys.is_empty() { 0.0 } else { v.measure_text(e.keys, ui.Font.sized(10.5, look.MONO)) + 20.0 }
+            let more = if e.detail.is_empty() { 0.0f32 } else { v.measure_text(e.detail, small) + 8.0 }
+            let font = ui.Font.sized(look.BASE, look.REGULAR)
+            let label = look.cut(mut v, base.single_line(e.label), std.num.max(80.0f32, w - end - more), font)
+            let used = v.measure_text(label, font)
+            v.text("label", label, v.style(look.ink(look.BASE, look.REGULAR, if why.is_empty() { t.text } else { t.muted })))
+            if !e.detail.is_empty() { v.text("detail", look.cut(mut v, base.single_line(e.detail), std.num.max(0.0f32, w - end - used - 8.0), small), v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+            v.space()
+            if !tag.is_empty() { v.text("tag", tag, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+            if !e.keys.is_empty() { key_cap(mut v, "keys", e.keys, 10.5, ui.Insets.xy(5.0, 0.0), t.border, .None, t.muted) }
+        }
+        if !why.is_empty() { v.text("why", look.cut(mut v, base.single_line(why), w, ui.Font.sized(look.XS, look.REGULAR)), v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+    }
+}
+
+/// What a recent entry is, after its name.
+fn recent_tag(k: Kin) -> str { match k { .Command => "Command", .Action => "Action", .Kind => "Kind", .Namespace => "Namespace", .Context => "Context", .Window => "Window", .Object => "Object", _ => k.head() } }

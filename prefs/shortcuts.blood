@@ -1,0 +1,123 @@
+/// `?`: every shortcut, from the keymap.
+namespace prefs
+
+struct KeyLine { label: str, keys: Vec<str>, h: f32 = 0.0 }
+
+struct KeyGroup { name: str, lines: Vec<KeyLine>, h: f32 = 0.0 }
+
+fn key_groups(mac: bool, k9s: bool) -> Vec<KeyGroup> {
+    let out: Vec<KeyGroup> = []
+    for g in [front.Group.General, .Table, .Panel, .Terminal] {
+        let lines: Vec<KeyLine> = []
+        for b in front.keymap() { if b.group == g { let keys = b.shown(mac, k9s); if !keys.is_empty() { lines.push(KeyLine { label: b.label.clone(), keys }) } } }
+        out.push(KeyGroup { name: g.name(), lines })
+    }
+    out
+}
+
+/// After which group the second column starts, so that the higher one is as low as can be.
+fn split_at(heights: Vec<f32>) -> u64 {
+    let (best, at) = (1_000_000.0f32, heights.len())
+    for i in 1..heights.len() + 1 {
+        let (a, b) = (0.0f32, 0.0f32)
+        for n in 0..heights.len() { if n < i { a = a + heights[n] } else { b = b + heights[n] } }
+        let most = std.num.max(a, b)
+        if most < best { best = most; at = i }
+    }
+    at
+}
+
+const KEY_FONT: f32 = 12.0
+
+/// The keys of a line, wrapped into `w` points: how many in each row, and how wide the widest one is.
+fn key_rows(mut v: ui.View<Msg>, keys: Vec<str>, w: f32) -> (Vec<u64>, f32) {
+    let rows: Vec<u64> = []
+    let (n, x, most) = (0u64, 0.0f32, 0.0f32)
+    let or = v.measure_text("or", ui.Font.sized(look.XS, look.REGULAR))
+    for i in 0..keys.len() {
+        let k = v.measure_text(keys[i], ui.Font.sized(KEY_FONT, look.MONO)) + 14.0 + if i > 0 { or + 8.0 } else { 0.0 }
+        if n > 0 && x + k > w { rows.push(n); n = 0; x = 0.0 }
+        n = n + 1
+        x = x + k
+        most = std.num.max(most, x)
+    }
+    if n > 0 { rows.push(n) }
+    (rows, most)
+}
+
+fn draw_help(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(960.0f32, c.w - 32.0)
+    let two = w - 40.0 >= 832.0
+    let col = if two { (std.num.min(w - 40.0, 912.0f32) - 32.0) / 2.0 } else { w - 40.0 }
+    let groups = key_groups(front.on_mac(), c.settings.k9s_keys)
+    let heights: Vec<f32> = []
+    for i in 0..groups.len() {
+        let h: f32 = 41.0
+        for n in 0..groups[i].lines.len() {
+            let l = groups[i].lines[n].clone()
+            let (rows, wide) = key_rows(mut v, l.keys, col * 0.42)
+            let text = (v.measure_text(l.label, ui.Font.sized(look.BASE, look.REGULAR)) / (col - wide - 16.0)).ceil() * 18.0
+            groups[i].lines[n].h = std.num.max(text, rows.len().to_f32() * 23.0 - 4.0) + 6.0
+            h = h + groups[i].lines[n].h
+        }
+        groups[i].h = h
+        heights.push(h)
+    }
+    let split = if two { split_at(heights) } else { groups.len() }
+    let (a, b) = (0.0f32, 0.0f32)
+    for i in 0..heights.len() { if i < split { a = a + heights[i] } else { b = b + heights[i] } }
+    let tall = std.num.max(a, b) + 12.0
+    let view = std.num.min(tall, c.h - 64.0 - 32.0 - 28.0 - 32.0)
+    overlay(mut v, t, "keys", w, .Hug, .None, "Keyboard shortcuts", .Help { on: false }) { mut v =>
+        room(mut v, "top", 16.0)
+        head(mut v, t, "Keyboard shortcuts", ui.Insets.xy(20.0, 0.0), .Help { on: false })
+        let y = std.num.min(s.help_y, std.num.max(0.0f32, tall - view))
+        v.stack("body", ui.Box { h: .Fixed { pt: view } }) { mut v =>
+            slide(mut v, "scroll", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(20.0, 0.0), ..ui.Style.plain() }) }, y, { dy => .HelpRoll { y: std.num.max(0.0f32, std.num.min(y - dy, tall - view)) } }) { mut v =>
+                room(mut v, "lead", 12.0)
+                v.row("columns", ui.Box { h: .Hug, gap: 32.0 }) { mut v =>
+                    v.col("one", ui.Box { w: .Fixed { pt: col }, h: .Hug }) { mut v => for i in 0..split { key_group(groups[i], col, t, mut v) } }
+                    if split < groups.len() { v.col("two", ui.Box { w: .Fixed { pt: col }, h: .Hug }) { mut v => for i in split..groups.len() { key_group(groups[i], col, t, mut v) } } }
+                }
+            }
+            if tall - view - y > 1.0 {
+                v.col("fade", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.rect("f", ui.Box { h: .Fixed { pt: 24.0 }, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: t.bg_raised.with_alpha(0.0), to: t.bg_raised }), ..ui.Style.plain() }) })
+                }
+            }
+        }
+        v.row("note", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 16.0 } }) { mut v =>
+            v.text("t", "Shortcuts are off while typing in a field, the YAML editor or the terminal. k9s keys are ${if c.settings.k9s_keys { "on" } else { "off" }}: ", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            link(mut v, t, "settings", "Settings → Keyboard", look.SM, false, .Settings { section: "keyboard" })
+            v.text("dot", ".", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        }
+    }
+}
+
+fn key_group(g: KeyGroup, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    v.col(g.name, ui.Box { h: .Fixed { pt: g.h } }) { mut v =>
+        v.text("name", g.name, v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+        v.describe_heading()
+        room(mut v, "gap", 6.0)
+        for i in 0..g.lines.len() {
+            let l = g.lines[i].clone()
+            let (rows, _) = key_rows(mut v, l.keys, w * 0.42)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: l.h }, gap: 16.0 }) { mut v =>
+                v.text_box("label", l.label, .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+                v.col("keys", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 4.0 }) { mut v =>
+                    let at: u64 = 0
+                    for r in 0..rows.len() {
+                        v.row_ix(r, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                            for k in at..at + rows[r] {
+                                if k > 0 { v.text("or$k", "or", v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+                                key_cap(mut v, "k$k", l.keys[k], KEY_FONT, ui.Insets.xy(6.0, 1.0), t.border, .Some(t.bg), t.text)
+                            }
+                        }
+                        at = at + rows[r]
+                    }
+                }
+            }
+        }
+    }
+}

@@ -199,7 +199,7 @@ fn want(w: front.Want) -> Act { .Want { w: w.clone() } }
 /// `ns/name` of an object, for the detail of an action.
 fn target_label(t: front.Target) -> str { t.key() }
 
-fn is_workload_kind(r: res.ResourceRef) -> bool { r.group == "apps" && ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"].contains(r.kind) || r.group == "batch" && r.kind == "Job" }
+fn is_workload_kind(r: res.ResourceRef) -> bool { r.group == "apps" && (r.kind == "Deployment" || r.kind == "StatefulSet" || r.kind == "DaemonSet" || r.kind == "ReplicaSet") || r.group == "batch" && r.kind == "Job" }
 
 fn go(id: str, label: str, view: str, terms: Vec<str>) -> Entry { Entry { id: id.clone(), kin: .Command, label: label.clone(), terms: terms.clone(), act: want(.Go { view: view.clone() }) } }
 
@@ -296,7 +296,7 @@ fn search_entries(c: front.Ctx, raw: str, last: str) -> Vec<Entry> {
     let (reach, text) = read_query(raw)
     let out: Vec<Entry> = []
     if reach != .All || text.is_empty() { return out }
-    for id in ["v1/pods", last] {
+    for id in ["v1/pods", last.clone()] {
         if c.kinds.find({ k => k.id == id }) is .Some(k) && c.can_open(k) && !out.any({ e => e.id == "search:$id" }) {
             out.push(Entry { id: "search:$id", kin: .Search, label: "Search ${k.label.lower()} for \"$text\"", detail: "all namespaces", act: .Find { kind: k.clone(), text: text.clone() } })
         }

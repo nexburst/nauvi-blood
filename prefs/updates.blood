@@ -1,0 +1,114 @@
+/// Newer releases: a check of the release's `latest.json` on start, every 12 hours and on a wake, and what the banner says. This port
+/// downloads and installs nothing: the button opens the release page.
+namespace prefs
+
+const RELEASES_URL: str = "https://github.com/nexburst/nauvi/releases"
+/// Points a run that plays a script at a `latest.json` file of its own.
+const ENDPOINT_ENV: str = "NAUVI_UPDATE_ENDPOINT"
+/// Where GitHub keeps what a release link leads to.
+const RELEASE_HOSTS: [str; 3] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
+const LATEST_MAX: u64 = 1024 * 1024
+const CHECK_EVERY_MS: i64 = 12 * 3_600_000
+
+@derive(Eq)
+pub enum Checked {
+    /// No check ran, with why.
+    Skipped { why: str }
+    UpToDate
+    Available { version: str }
+}
+
+/// `next`: when the next automatic check is due (0: none asked yet); `last`: when one last asked GitHub (0: never).
+pub struct Updates { found: Option<Checked> = .None, checking: bool = false, error: str = "", announce: bool = false, dismissed: str = "", last: i64 = 0, next: i64 = 0, on: bool = false }
+
+fn release_page(version: str) -> str { "$RELEASES_URL/tag/v${version.strip_prefix("v") ?? version}" }
+
+fn Checked.summary(k: Checked) -> str {
+    match k {
+        .Available { version } => "nauvi $version is available (you have ${desk.VERSION})."
+        .UpToDate => "nauvi ${desk.VERSION} is the latest version."
+        .Skipped { why } => why.clone()
+    }
+}
+
+/// The version the banner offers: a newer one that was not closed.
+fn Updates.offered(u: Updates) -> str { if u.found is .Some(.Available { version }) && version != u.dismissed { version.clone() } else { "" } }
+
+/// Twelve hours, up to one earlier or later, so that the running copies do not all ask at once. `dice` is anything from 0 to 1.
+fn next_check_in(every: i64, dice: f64) -> i64 { every + std.f64.round((dice * 2.0 - 1.0) * (every / 12).to_f64()).to_i64() }
+
+/// No check yet, or the last one is that old.
+fn due_on_wake(last: i64, now: i64, every: i64) -> bool { last == 0 || now - last >= every }
+
+@derive(std.Json)
+struct Latest { version: str }
+
+/// Asks for the latest release. A run that plays a script only reads the file it is given.
+fn check_release() -> Checked needs { kube.Online } fails { kube.Error } {
+    let body: Vec<u8> = []
+    if std.os.args().contains("--play") {
+        let file = std.sys.Env.var(ENDPOINT_ENV) ?? ""
+        if file.is_empty() { return .Skipped { why: "Development builds do not check for updates. Set $ENDPOINT_ENV to a latest.json URL to test the check." } }
+        body = try { std.sys.Fs.read(file)? } catch { e => fail kube.said("Could not check for updates: $e") }
+    } else { body = try { tags.fetch_https("$RELEASES_URL/latest/download/latest.json", RELEASE_HOSTS.to_vec(), LATEST_MAX, 20)? } catch { e => fail kube.said("Could not check for updates: ${e.message()}") } }
+    let latest = try { std.json.decode<Latest>(std.text.from_utf8(body)?)? } catch { _ => fail kube.said("Could not check for updates: the release's latest.json is not readable") }
+    match tags.is_newer(desk.VERSION, latest.version) {
+        .Some(true) => .Available { version: latest.version.strip_prefix("v") ?? latest.version }
+        .Some(false) => .UpToDate
+        .None => fail kube.said("Could not check for updates: ${kube.debug_text(latest.version)} is not a version")
+    }
+}
+
+/// `startup`: one that runs by itself, which stays quiet when it fails; `announce`: its result shows in the banner too.
+fn State.check_updates(mut s: State, c: front.Ctx, startup: bool, announce: bool, mut out: front.Out<Msg, Job>) {
+    if s.up.checking { return }
+    s.up.checking = true
+    s.up.announce = announce
+    s.up.error = ""
+    if startup { s.up.next = c.now_ms + next_check_in(CHECK_EVERY_MS, (c.now_ms % 9973).to_f64() / 9973.0) } else { s.up.dismissed = "" }
+    out.keep(front.Started { cluster: .Some(""), job: .Check { startup } })
+}
+
+fn State.checked(mut s: State, startup: bool, found: Option<Checked>, error: str, c: front.Ctx) {
+    s.up.checking = false
+    if !(found is .Some(.Skipped { .. })) { s.up.last = c.now_ms }
+    if found.is_some() { s.up.found = found.clone() }
+    s.up.error = error.clone()
+    // No network is no news.
+    if startup && !error.is_empty() { s.up.announce = false }
+}
+
+/// The automatic check, in the main window while the setting is on.
+fn State.tick_updates(mut s: State, c: front.Ctx, wake: bool, mut out: front.Out<Msg, Job>) {
+    if !c.main { return }
+    if !c.settings.check_updates { s.up.on = false; return }
+    let first = !s.up.on
+    s.up.on = true
+    if if first || wake { due_on_wake(s.up.last, c.now_ms, CHECK_EVERY_MS) } else { c.now_ms >= s.up.next } { s.check_updates(c, true, false, mut out) } else if first { s.up.next = c.now_ms + CHECK_EVERY_MS }
+}
+
+fn update_banner(u: Updates, t: look.Theme, mut v: ui.View<Msg>) {
+    let version = u.offered()
+    let said = if !version.is_empty() { "" } else if u.announce && !u.checking { if !u.error.is_empty() { u.error.clone() } else if u.found is .Some(k) { k.summary() } else { "" } } else { "" }
+    if version.is_empty() && said.is_empty() { return }
+    let bad = version.is_empty() && !u.error.is_empty()
+    let ink = if bad { t.error_text } else { t.text }
+    v.col("update", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0 } }) { mut v =>
+        v.row("card", ui.Box { h: .Hug, align: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else { t.border }), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+            if version.is_empty() { say(mut v, "text", base.multi_line(said), look.BASE, ink) } else {
+                v.text("text", "nauvi $version is available —", v.style(look.ink(look.BASE, look.REGULAR, ink)))
+                v.describe_live_polite()
+                link(mut v, t, "notes", "Release notes", look.BASE, false, .Want { w: .Browse { url: release_page(version) } })
+                v.text("dot", "·", v.style(look.ink(look.BASE, look.REGULAR, ink)))
+                link(mut v, t, "page", "Download from the release page", look.BASE, false, .Want { w: .Browse { url: release_page(version) } })
+                room(mut v, "g", 7.0)
+                say(mut v, "how", "nauvi does not update itself yet: install the new version over this one.", look.SM, t.muted)
+            }
+            v.row("x", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+                v.on_click(.DismissUpdate)
+                v.describe_click_label(if version.is_empty() { "Dismiss" } else { "Dismiss update" })
+                look.icon(mut v, "icon", .Close, 12.0, ink)
+            }
+        }
+    }
+}
