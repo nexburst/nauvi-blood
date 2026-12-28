@@ -337,7 +337,7 @@ fn panel_edge() -> ui.Id { front.root().child("page").child("main").child("edge"
 
 fn view_node() -> ui.Id { front.root().child("page").child("main").child("sheet").child("view") }
 
-/// What a node is described with: its tip ([[look.tip]]).
+/// The tip a node was given ([[look.tip]]). Its name for screen readers is none.
 fn described(s: ui.Scene<Root>, id: ui.Id) -> str {
     if id.is_none() { return "" }
     let node = s.slab.v.decl.find(id) ?? return ""
@@ -345,15 +345,12 @@ fn described(s: ui.Scene<Root>, id: ui.Id) -> str {
     if s.slab.v.decl.marks.any({ m => m.node == node && m.field_label.is_some() }) { return "" }
     // What a field holds is no tip.
     if s.slab.v.fields.any({ f => f.node == node }) { return "" }
-    let out = ""
     for m in s.slab.v.decl.marks {
-        if m.node != node || m.value_len == 0 { continue }
+        if m.node != node || m.value_len == 0 || m.extra != 0 { continue }
         let at = m.value_at.to_u64()
-        // The tip given to it ([[look.tip]]), or else its name.
-        if m.extra == 0 || m.extra == ui.engine.MARK_CLICK_LABEL && out.is_empty() { out = std.text.from_utf8_lossy(s.slab.v.decl.bytes.view_of()[at..at + m.value_len.to_u64()]) }
-        if m.extra == 0 { return out }
+        return std.text.from_utf8_lossy(s.slab.v.decl.bytes.view_of()[at..at + m.value_len.to_u64()])
     }
-    out
+    ""
 }
 
 fn Running.end(move t: Running) needs { std.tasks.Tasks } {

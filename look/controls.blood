@@ -231,7 +231,7 @@ fn item<Msg>(mut v: ui.View<Msg>, t: Theme, i: u64, it: Item, lit: bool, move ms
     }
 }
 
-/// Call right after a node or first inside a container: a press on it sends the spot just below it, for a [[menu]].
+/// Call right after a node (not inside it): a press on it sends the spot just below it, for a [[menu]].
 pub fn at_press<Msg>(mut v: ui.View<Msg>, send: Spot -> Msg) {
     v.on_input({ move e =>
         match e.kind {

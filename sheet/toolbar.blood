@@ -324,10 +324,10 @@ fn filter(s: State, c: front.Ctx, a: At, t: look.Theme, mut v: ui.View<Msg>) {
         if !s.bar.field.value.is_empty() {
             v.row("end", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 11.0 } }) { mut v =>
                 v.row("clear", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center }) { mut v =>
-                    // Not a stop for Tab, as in a search field: the keyboard stays where it is.
-                    v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.Bar { m: .Clear }), _ => .Pass } })
                     v.canvas_static("x", ui.Size { w: 8.0, h: 8.0 }) { mut g => for (a, b) in [(1.0f32, 7.0f32), (7.0, 1.0)] { g.line(ui.canvas.Pt.new(a, 1.0), ui.canvas.Pt.new(b, 7.0), ui.canvas.StrokeStyle { width: 2.2, ink: t.text }) } }
                 }
+                // Not a stop for Tab, as in a search field: the keyboard stays where it is.
+                v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => .Send(.Bar { m: .Clear }), _ => .Pass } })
             }
         }
     }

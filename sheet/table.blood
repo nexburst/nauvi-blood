@@ -218,10 +218,10 @@ fn grid(s: State, c: front.Ctx, l: Laid, side: f32, mut v: ui.View<Msg>) {
     let at = s.roll.at(s.rows.len(), h, list_h(s, c))
     // The engine gives the wheel to the topmost node with an input of its own only: a cell or a row that has one hands it on.
     v.list("rows", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }, at) { mut v =>
-        v.on_input({ move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
         let open = match c.target { .Some(t) => if t.kind.group == s.how.kind.resource.group && t.kind.kind == s.how.kind.resource.kind { t.key() } else { "" }, .None => "" }
         for i in at.first..at.end { row(s, c, l, i, h, side, open, mut v) }
     }
+    v.on_input({ move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, far }), _ => .Pass } })
 }
 
 fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mut v: ui.View<Msg>) {

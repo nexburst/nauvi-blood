@@ -231,12 +231,8 @@ fn palette_row(p: Palette, i: u64, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
     }
     let st = v.style(ui.Style { bg: if i == p.lit { .Some(t.bg_hover) } else { .None }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() })
     v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H + if why.is_empty() { 0.0 } else { REASON_H } }, style: st }) { mut v =>
-        v.on_input({ move ev => match ev.kind {
-            .Move { .. } => .Send(.Palette { m: .Over { i } })
-            .Up { .. } => .Send(.Palette { m: .Run { i } })
-            _ => .Pass
-        } })
         v.describe_click_label(if why.is_empty() { e.label } else { "${e.label}: $why" })
+        look.tip(mut v, why)
         v.row("line", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, gap: 8.0 }) { mut v =>
             let small = ui.Font.sized(look.SM, look.REGULAR)
             let tag = if kin == .Recent { recent_tag(e.kin) } else { "" }
@@ -253,6 +249,15 @@ fn palette_row(p: Palette, i: u64, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
         }
         if !why.is_empty() { v.text("why", look.cut(mut v, base.single_line(why), w, ui.Font.sized(look.XS, look.REGULAR)), v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
     }
+    v.on_input({ move ev => match ev.kind {
+        .Move { .. } => .Send(.Palette { m: .Over { i } })
+        // Only who took the press gets its end.
+        .Down { button: .Left, .. } => .Take
+        .Up { .. } => if ev.x >= 0.0 && ev.y >= 0.0 && ev.x < ev.rect.w && ev.y < ev.rect.h { .Send(.Palette { m: .Run { i } }) } else { .Pass }
+        // The wheel comes to the row, not to the list round it.
+        .Wheel { dy, .. } => .Send(.Palette { m: .Roll { dy: -dy } })
+        _ => .Pass
+    } })
 }
 
 /// What a recent entry is, after its name.
