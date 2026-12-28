@@ -1,0 +1,320 @@
+/// What the panel does off the window's thread.
+namespace panel
+
+/// The object, and which opening of the panel asks: what an older one still says is dropped.
+pub struct Job { turn: u64, t: front.Target, ask: Ask }
+
+pub enum Ask {
+    /// The object now, then whenever it changes.
+    Live
+    Related
+    Access { ids: Vec<str> }
+    Env { container: str, gen: u64 }
+    RevealEnv { container: str, gen: u64, row: str, group: i32, index: u32, value: res.EnvValue }
+    Data
+    /// A hidden value, for `to`.
+    Value { key: str, to: For }
+    /// `rv`: the version that was read, `""` for the latest.
+    Patch { changes: Vec<res.DataChange>, rv: str }
+    Yaml { reveal: bool, latest: bool }
+    /// `text` over `base`, which was version `rv`; `dry` only tests it.
+    Apply { text: str, base: str, rv: str, dry: bool }
+    Usage { range: insight.UsageRange }
+    Ports
+    Images
+    /// The newer tags of an image. `ask`: only when its registry may be asked, else the hosts to ask about come back.
+    Tags { key: str, image: str, image_id: str, again: bool, ask: bool, allow: Vec<str> }
+    /// The object whose template sets the image of a pod's container.
+    Owner { edit: ImageEdit, key: str }
+    Findings { kinds: Vec<res.ResourceKind>, namespaces: Vec<str> }
+}
+
+@derive(Eq, Copy)
+pub enum For { Show, Copy, Edit }
+
+pub enum Got {
+    Detail { d: res.ResourceDetail }
+    LoadError { why: str, gone: bool }
+    Deleted
+    WatchError { why: str }
+    Related { r: Result<res.Related, str> }
+    Access { list: Vec<res.ActionAccess> }
+    Env { container: str, gen: u64, r: Result<res.ContainerEnv, str> }
+    EnvValue { container: str, gen: u64, row: str, name: str, r: Result<str, str> }
+    Data { r: Result<res.DataEntries, str>, then: AfterData }
+    Value { key: str, to: For, r: Result<res.RevealedValue, str> }
+    Patched { r: Result<res.ApplyOutcome, str>, keys: Vec<str> }
+    Yaml { r: Result<str, str>, latest: bool }
+    Applied { r: Result<res.ApplyOutcome, str>, moved: Option<Moved>, dry: bool }
+    Usage { r: Result<bits.UsageView, str>, range: insight.UsageRange }
+    Ports { r: Result<Vec<shell.ServicePortInfo>, str> }
+    Images { r: Result<Vec<tags.ContainerImage>, str> }
+    Consent { key: str, hosts: Vec<str> }
+    Tags { key: str, r: Result<tags.TagReport, str> }
+    Owner { edit: ImageEdit, key: str, r: Result<tags.WorkloadName, str> }
+    Findings { list: Vec<images.ImageVulns> }
+}
+
+/// Why the data was read.
+@derive(Eq, Copy)
+pub enum AfterData { Load, Saved, SaveOver }
+
+/// The edit, moved onto a newer version of the object: `base` is that version, `changed` what changed there.
+@derive(Eq)
+pub struct Moved { base: str, text: str, rv: str, changed: Vec<str> }
+
+/// "Use this tag": a container's image, changed in the YAML of `target`.
+@derive(Eq)
+pub struct ImageEdit { target: front.Target, container: str, init: bool, image: str }
+
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    let Job { turn, t, ask } = job
+    work(t, move ask, d, at, { move g => say(.Got { turn, g: move g }) })
+}
+
+fn why<T>(move r: Result<T, kube.Error>) -> Result<T, str> { match move r { .Ok(x) => .Ok(x), .Err(e) => .Err(e.message()) } }
+
+fn work(t: front.Target, move ask: Ask, d: desk.Desk, at: front.At, say: (move Got) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move ask {
+        .Live => live(t, d, at, say)
+        .Related => say(.Related { r: why(try related(t, d, at)) })
+        // What cannot be asked counts as allowed: the API server has the last word.
+        .Access { ids } => say(.Access { list: (try d.check_actions(at.place, t.kind, t.ns, ids)).ok() ?? [] })
+        .Env { container, gen } => say(.Env { container: container.clone(), gen, r: why(try env_of(t, container, d, at)) })
+        .RevealEnv { container, gen, row, group, index, value } => say(.EnvValue { container: container.clone(), gen, row, name: value.name.clone(), r: why(try env_value(t, container, group, index, value, d, at)) })
+        .Data => say(.Data { r: why(try data_of(t, d, at)), then: .Load })
+        .Value { key, to } => say(.Value { key: key.clone(), to, r: why(try value_of(t, key, d, at)) })
+        .Patch { changes, rv } => patch(t, changes, rv, d, at, say)
+        .Yaml { reveal, latest } => say(.Yaml { r: why(try yaml_of(t, reveal, d, at)), latest })
+        .Apply { text, base, rv, dry } => {
+            let moved: Option<Moved> = .None
+            let r = why(try apply(t, text, base, rv, dry, mut moved, d, at))
+            say(.Applied { r: move r, moved: move moved, dry })
+        }
+        .Usage { range } => say(.Usage { r: why(try usage_of(t, range, d, at)), range })
+        .Ports => say(.Ports { r: why(try ports_of(t, d, at)) })
+        .Images => say(.Images { r: why(try images_of(t, d, at)) })
+        .Tags { key, image, image_id, again, ask, allow } => {
+            d.allow_hosts(allow)
+            if ask {
+                let plan = tags.plan_check([image.clone()], { h => d.may_ask(h) })
+                if !plan.needs_consent.is_empty() { say(.Consent { key, hosts: plan.hosts.clone() }); return }
+            }
+            say(.Tags { key, r: why(try tags_of(image, image_id, again, d)) })
+        }
+        .Owner { edit, key } => say(.Owner { key, r: why(try owner_of(t, d, at)), edit: move edit })
+        .Findings { kinds, namespaces } => say(.Findings { list: (try findings(kinds, namespaces, d, at)).ok() ?? [] })
+    }
+}
+
+fn live(t: front.Target, d: desk.Desk, at: front.At, say: (move Got) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move (try first(t, d, at)) {
+        .Ok(x) => say(.Detail { d: move x })
+        .Err(e) => say(.LoadError { why: e.message(), gone: e.message().ends_with("\"${t.name}\" not found") })
+    }
+    if (try follow(t, d, at, say)) is .Err(e) { say(.WatchError { why: "Live updates could not start: ${e.message()}" }) }
+}
+
+fn first(t: front.Target, d: desk.Desk, at: front.At) -> res.ResourceDetail needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_resource_detail(mut c, t.kind, t.ns, t.name)?
+}
+
+fn follow(t: front.Target, d: desk.Desk, at: front.At, say: (move Got) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let prober = d.prober(at.place)?
+    defer prober.release()
+    let c = d.watching(at.place)?
+    defer c.close()
+    let r = try res.run_detail_watch(c, prober, t.kind, t.ns, t.name, res.DETAIL_FLUSH_MS, { s => match s {
+        .Detail { detail } => say(.Detail { d: detail.clone() })
+        .Deleted => say(.Deleted)
+        .Error { error } => say(.WatchError { why: error.clone() })
+    } })
+    if r is .Err(e) { if !(e is .Cancelled) { fail kube.said("$e") } }
+}
+
+fn related(t: front.Target, d: desk.Desk, at: front.At) -> res.Related needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_related(mut c, t.kind, t.ns, t.name)?
+}
+
+fn env_of(t: front.Target, container: str, d: desk.Desk, at: front.At) -> res.ContainerEnv needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_pod_env(mut c, t.ns, t.name, container)?
+}
+
+fn secret_ref() -> res.ResourceRef { res.ResourceRef { group: "", version: "v1", kind: "Secret", plural: "secrets", namespaced: true } }
+
+/// A key of a Secret through its own reveal; anything else that looks like a secret by the row's place in the pod's spec, as a name can
+/// be there twice.
+fn env_value(t: front.Target, container: str, group: i32, index: u32, r: res.EnvValue, d: desk.Desk, at: front.At) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    if r.kind != .Secret { return res.reveal_pod_env_value(mut c, t.ns, t.name, container, group, index, r.name)? }
+    let v = res.reveal_data_value(mut c, secret_ref(), t.ns, r.object, r.key)?
+    if v.binary { "${v.value} (base64)" } else { v.value.clone() }
+}
+
+fn data_of(t: front.Target, d: desk.Desk, at: front.At) -> res.DataEntries needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_data_entries(mut c, t.kind, t.ns, t.name)?
+}
+
+fn value_of(t: front.Target, key: str, d: desk.Desk, at: front.At) -> res.RevealedValue needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.reveal_data_value(mut c, t.kind, t.ns, t.name, key)?
+}
+
+/// Saves the edited keys, over the version that was read or (`rv` empty) over the latest: keys someone else changed stay.
+fn patch(t: front.Target, changes: Vec<res.DataChange>, rv: str, d: desk.Desk, at: front.At, say: (move Got) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    let version = rv.clone()
+    if version.is_empty() {
+        match move (try data_of(t, d, at)) {
+            .Ok(x) => { version = x.resource_version.clone(); say(.Data { r: .Ok(move x), then: .SaveOver }) }
+            .Err(e) => { say(.Data { r: .Err(e.message()), then: .SaveOver }); return }
+        }
+    }
+    let r = try patched(t, changes, version, d, at)
+    let saved = r is .Ok(.Applied { .. })
+    say(.Patched { r: why(move r), keys: changes.map({ c => c.key.clone() }) })
+    if saved { say(.Data { r: why(try data_of(t, d, at)), then: .Saved }) }
+}
+
+fn patched(t: front.Target, changes: Vec<res.DataChange>, rv: str, d: desk.Desk, at: front.At) -> res.ApplyOutcome needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, .Change, at.confirm)?
+    let c = d.client(at.place)?
+    defer c.close()
+    res.patch_data(mut c, t.kind, t.ns, t.name, changes, rv)?
+}
+
+fn yaml_of(t: front.Target, reveal: bool, d: desk.Desk, at: front.At) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_resource_yaml(mut c, t.kind, t.ns, t.name, reveal)?
+}
+
+/// How often a review takes the server's newer version in a row.
+const REBASES: u64 = 3
+
+/// Saves or tests the edit. A newer version on the server that changed other fields comes back with the edit moved onto it: a test goes
+/// on from there, a save stops, as what is saved must have been seen.
+fn apply(t: front.Target, text: str, base: str, rv: str, dry: bool, mut moved: Option<Moved>, d: desk.Desk, at: front.At) -> res.ApplyOutcome needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, if dry { .DryRun } else { .Change }, at.confirm)?
+    let c = d.client(at.place)?
+    defer c.close()
+    let (now, old, version) = (text.clone(), base.clone(), rv.clone())
+    let tries: u64 = 0
+    loop () {
+        let r = res.apply_resource_yaml_with(mut c, t.kind, t.ns, t.name, now, res.ApplyOptions { dry_run: dry, resource_version: version.clone(), base_yaml: .Some(old.clone()) })?
+        if tries >= REBASES { return r }
+        let .Rebased { yaml, latest, resource_version, changed } = r else { return r }
+        moved = .Some(Moved { base: latest.clone(), text: yaml.clone(), rv: resource_version.clone(), changed: changed.clone() })
+        now = yaml.clone()
+        old = latest.clone()
+        version = resource_version.clone()
+        if !dry { return r }
+        tries += 1
+    }
+}
+
+fn ports_of(t: front.Target, d: desk.Desk, at: front.At) -> Vec<shell.ServicePortInfo> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    shell.service_ports(mut c, t.ns, t.name)?
+}
+
+fn images_of(t: front.Target, d: desk.Desk, at: front.At) -> Vec<tags.ContainerImage> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let j = res.get_resource(mut c, t.kind, t.ns, t.name)?
+    tags.workload_images(j, j.root())
+}
+
+fn tags_of(image: str, image_id: str, again: bool, d: desk.Desk) -> tags.TagReport needs { kube.Online } fails { kube.Error } {
+    // ponytail: two questions at once keep the answers of the one that ends last; the other is asked again.
+    let cache = d.tag_cache()
+    let r = cache.report(image, image_id, again)?
+    d.keep_tags(move cache)
+    r
+}
+
+fn owner_of(t: front.Target, d: desk.Desk, at: front.At) -> tags.WorkloadName needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    tags.pod_template_owner(mut c, t.ns, t.name)?
+}
+
+fn findings(kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, d: desk.Desk, at: front.At) -> Vec<images.ImageVulns> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let l = d.image_reports(at.place, mut c, kinds, namespaces, false)?
+    if l.state == .Ok { l.images.clone() } else { [] }
+}
+
+// ---- Usage ----
+
+/// The use of a pod, of a node, or of a workload's pods summed: from Prometheus when a range is asked for and it has samples, else what
+/// the app kept from metrics-server, with a note why. The object is sampled here when no table did lately.
+fn usage_of(t: front.Target, range: insight.UsageRange, d: desk.Desk, at: front.At) -> bits.UsageView needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    if d.settings().context(at.place.cluster).hide_metrics { return bits.UsageView { note: "Metrics are hidden for this cluster." } }
+    let c = d.client(at.place)?
+    defer c.close()
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let node = t.kind.is("", "Node")
+    let workload: Option<logs.WorkloadKind> = if is_workload(t.kind) { .Some(logs.WorkloadKind.parse(t.kind.kind)?) } else { .None }
+    let keys: Vec<str> = [if node { t.name.clone() } else { insight.pod_key(t.ns, t.name) }]
+    let out = bits.UsageView {}
+    if workload is .Some(k) {
+        let pods = match move (try insight.workload_pods(mut c, k, t.ns, t.name)) {
+            .Ok(p) => p
+            .Err(e) => fail kube.said("Could not find the pods of ${t.kind.kind} ${t.ns}/${t.name}: ${e.message()}")
+        }
+        keys = pods.names.map({ n => insight.pod_key(t.ns, n) })
+        out.reference = pods.reference
+    }
+    let stale = false
+    d.learned(at.place, { mut l => for k in keys { if l.usage.last_sample(!node, k) is .Some(at) { stale = stale || now >= at + insight.MIN_SPACING_MS } else { stale = true } } })
+    if stale { sample(t, node, workload.is_some(), keys, now, mut c, d, at) }
+    // Without access to the object the chart just has no reference lines.
+    if workload.is_none() { out.reference = (try insight.get_usage_reference(mut c, if node { Option<str>.None } else { .Some(t.ns.clone()) }, t.name)).ok() ?? insight.UsageReference {} }
+    let prom = d.prometheus(at.place, mut c, false)
+    if prom.target is .Some(p) { out.prometheus = p.label() }
+    if range != .Live {
+        if prom.target is .Some(p) {
+            let ns: Option<str> = if node { .None } else { .Some(t.ns.clone()) }
+            let got = if workload is .Some(k) { try insight.prometheus_workload_usage(mut c, p, k, t.ns, t.name, range, now / 1000) } else { try insight.prometheus_usage(mut c, p, ns, t.name, range, now / 1000) }
+            match move got {
+                .Ok(h) => {
+                    if !h.samples.is_empty() {
+                        out.history = h
+                        out.from_prometheus = true
+                        out.range = range
+                        return out
+                    }
+                    out.note = "Prometheus at ${out.prometheus} has no CPU and memory samples for ${if workload.is_some() { "the pods of this ${t.kind.kind}" } else if node { "this node" } else { "this pod" }} in the last ${range.label()}."
+                }
+                .Err(e) => out.note = e.message()
+            }
+        } else { out.note = prom.note.clone() }
+    }
+    d.learned(at.place, { mut l => out.history = if workload.is_some() { insight.sum_views(keys.map({ k => l.usage.view(true, k) })) } else { l.usage.view(!node, keys[0]) } })
+    out
+}
+
+/// Best effort, as for the tables: no sample yet is fine.
+fn sample(t: front.Target, node: bool, workload: bool, keys: Vec<str>, now: u64, mut c: kube.Client, d: desk.Desk, at: front.At) needs { kube.Online, std.tasks.Tasks } {
+    if node {
+        if (try insight.get_one_node_metrics(mut c, t.name)).ok() is .Some(.Some(u)) { let one: Vec<insight.NodeUsage> = [u.clone()]; d.learned(at.place, { mut l => l.usage.record_nodes(now, one) }) }
+        return
+    }
+    let all: Vec<insight.PodUsage> = []
+    if workload {
+        if !keys.is_empty() && (try insight.get_pod_metrics(mut c, .Some(t.ns.clone()))).ok() is .Some(.Some(list)) { all = list.filter({ u => keys.contains(insight.pod_key(u.ns, u.name)) }) }
+    } else if (try insight.get_one_pod_metrics(mut c, t.ns, t.name)).ok() is .Some(.Some(u)) { all.push(u.clone()) }
+    if !all.is_empty() { d.learned(at.place, { mut l => l.usage.record_pods(now, all) }) }
+}

@@ -1,0 +1,270 @@
+/// The keys of a Secret or ConfigMap: reveal, copy, edit, add and remove them, saved as a patch of the changed keys only. The values of
+/// a Secret are read one at a time when asked for, and live only here while the tab is open.
+namespace panel
+
+struct DataBox {
+    entries: Vec<res.DataEntry> = []
+    rv: str = ""
+    immutable: bool = false
+    loaded: bool = false
+    error: str = ""
+    /// The values read of a Secret, until its tab or the panel closes.
+    revealed: Map<str, res.RevealedValue> = Map.new()
+    edits: Map<str, Edit> = Map.new()
+    /// The keys open for editing.
+    boxes: Map<str, code.State> = Map.new()
+    busy: bool = false
+    status: str = ""
+    problem: str = ""
+    conflict: bool = false
+    /// The "Add key" form.
+    adding: bool = false
+    key: ui.TextField = ui.TextField {}
+    value: code.State = data_editor("")
+    /// The edits come from before the tab was left: they are over the version read then.
+    kept: bool = false
+}
+
+pub enum DataMsg {
+    Reveal { key: str }
+    Hide { key: str }
+    HideAll
+    Copy { key: str }
+    Edit { key: str }
+    Remove { key: str }
+    Undo { key: str }
+    Code { key: str, m: code.Msg }
+    Adding { on: bool }
+    Key { change: ui.FieldChange }
+    Value { m: code.Msg }
+    Add
+    Discard
+    Save
+    SaveOver
+    Reload
+    /// Reload, and lose the edits.
+    Lose
+    /// The user did not allow the save on a protected cluster.
+    Refused
+}
+
+fn data_editor(text: str) -> code.State {
+    let s = code.State.of(text)
+    s.plain = true
+    s
+}
+
+fn DataBox.dirty(b: DataBox) -> bool { !b.edits.is_empty() }
+
+/// Gives up the edits.
+fn DataBox.drop(mut b: DataBox) {
+    b.edits = Map.new()
+    b.boxes = Map.new()
+    b.form(false)
+    b.kept = false
+}
+
+fn DataBox.form(mut b: DataBox, on: bool) {
+    b.adding = on
+    b.key = ui.TextField {}
+    b.value = data_editor("")
+}
+
+fn DataBox.clear(mut b: DataBox) {
+    b.status = ""
+    b.problem = ""
+    b.conflict = false
+}
+
+/// The tab is left: only the edits stay, with the version they are for.
+fn DataBox.rest(mut b: DataBox) {
+    let edits = move std.mem.replace(mut b.edits, Map.new())
+    let boxes = move std.mem.replace(mut b.boxes, Map.new())
+    let kept = !edits.is_empty()
+    boxes.retain({ k, _ => edits.lookup(k).is_some() })
+    b = DataBox { edits: move edits, boxes: move boxes, rv: if kept { b.rv.clone() } else { "" }, kept }
+}
+
+fn DataBox.entry(b: DataBox, key: str) -> Option<res.DataEntry> { b.entries.find({ e => e.key == key }) }
+
+/// The value to show and edit, text or base64 if binary; `None` while it is hidden.
+fn DataBox.shown(b: DataBox, e: res.DataEntry) -> Option<res.RevealedValue> {
+    if e.hidden { b.revealed.lookup(e.key) } else { .Some(res.RevealedValue { value: e.value.clone(), binary: e.binary }) }
+}
+
+fn data_encoding(e: res.DataEntry) -> res.DataEncoding { if e.binary { .Base64 } else { .Text } }
+
+/// The names a new key cannot have.
+fn DataBox.taken(b: DataBox) -> Vec<str> {
+    let out = b.entries.map({ e => e.key.clone() })
+    for (k, _) in b.edits.entries() { out.push(k.clone()) }
+    out
+}
+
+/// The keys that do not exist yet, by name.
+fn DataBox.added(b: DataBox) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, e) in b.edits.entries() { if e.added { out.push(k.clone()) } }
+    out.sort()
+    out
+}
+
+/// The binary values that are not base64 any more.
+fn DataBox.invalid(b: DataBox) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, e) in b.edits.entries() { if !e.delete && e.encoding == .Base64 && !is_base64(e.value) { out.push(k.clone()) } }
+    out.sort()
+    out
+}
+
+/// Why nothing can be changed, `""` if it can.
+fn State.data_locked(s: State) -> str {
+    let what = if s.of is .Some(t) { t.kind.kind.clone() } else { "" }
+    if s.deleted { return "" }
+    if s.data.immutable { "This $what is immutable: its data cannot change." } else { s.refused.lookup("edit") ?? "" }
+}
+
+fn on_data(mut s: State, move m: DataMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let locked = s.deleted || !s.data_locked().is_empty()
+    match move m {
+        .Reveal { key } => { s.data.clear(); out.run(s.ask(.Value { key: move key, to: .Show })) }
+        .Hide { key } => {
+            let _ = s.data.revealed.remove(key)
+            if s.data.edits.lookup(key).is_none() { let _ = s.data.boxes.remove(key) }
+        }
+        .HideAll => {
+            s.data.revealed = Map.new()
+            let edits = s.data.edits.clone()
+            s.data.boxes.retain({ k, _ => edits.lookup(k).is_some() })
+        }
+        .Copy { key } => {
+            s.data.clear()
+            let .Some(e) = s.data.entry(key) else { return }
+            if s.data.shown(e) is .Some(v) { copied(mut s, key, v.value, mut out) } else { out.run(s.ask(.Value { key: move key, to: .Copy })) }
+        }
+        .Edit { key } => {
+            s.data.clear()
+            let .Some(e) = s.data.entry(key) else { return }
+            if s.data.shown(e) is .Some(v) { edit_key(mut s, key, v, mut out) } else { out.run(s.ask(.Value { key: move key, to: .Edit })) }
+        }
+        .Remove { key } => {
+            s.data.clear()
+            let .Some(e) = s.data.entry(key) else { return }
+            s.data.edits.insert(move key, Edit { field: e.field, value: "", encoding: data_encoding(e), delete: true })
+        }
+        .Undo { key } => { let _ = s.data.edits.remove(key); let _ = s.data.boxes.remove(key) }
+        .Code { key, m } => {
+            let .Some(b) = s.data.boxes.remove(key) else { return }
+            let rev = b.rev
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut b, move m, c, mut o)
+            data_out(move o, .Some(key.clone()), mut out)
+            if b.rev != rev { typed_value(mut s, key, b.text()) }
+            s.data.boxes.insert(move key, move b)
+        }
+        .Adding { on } => { s.data.form(on); if on { out.focus = .Some(data_id().child("add").child("key")) } }
+        .Key { change } => { let _ = s.data.key.apply_change(change) }
+        .Value { m } => {
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.data.value, move m, c, mut o)
+            data_out(move o, .None, mut out)
+        }
+        .Add => {
+            let key = s.data.key.value.clone()
+            if key.is_empty() || !key_error(key, s.data.taken()).is_empty() { return }
+            let text = s.data.value.text()
+            s.data.edits.insert(key.clone(), Edit { field: .Data, value: text.clone(), encoding: .Text, added: true })
+            s.data.boxes.insert(move key, data_editor(text))
+            s.data.form(false)
+        }
+        .Discard => s.data.drop()
+        .Save => if !locked { save_data(mut s, s.data.rv.clone(), mut out) }
+        // Only the edited keys are sent, so the others changed meanwhile stay.
+        .SaveOver => if !locked { save_data(mut s, "", mut out) }
+        .Reload => if s.data.dirty() { s.asked = .Some(.Data); out.focus = .Some(keep_id()) } else { s.data.clear(); out.run(s.ask(.Data)) }
+        .Lose => { s.data.drop(); s.data.clear(); out.run(s.ask(.Data)) }
+        .Refused => { s.data.busy = false; s.data.status = ""; s.data.problem = "Could not save: $NOT_CONFIRMED" }
+    }
+}
+
+fn typed_value(mut s: State, key: str, text: str) {
+    if s.data.entry(key) is .Some(e) {
+        let old: Option<str> = if s.data.shown(e) is .Some(v) { .Some(v.value.clone()) } else { .None }
+        set_value(mut s.data.edits, key, e.field, text, data_encoding(e), old)
+    } else { set_value(mut s.data.edits, key, .Data, text, .Text, .None) }
+}
+
+/// What a save says that the user did not allow on a protected cluster.
+const NOT_CONFIRMED: str = "Cancelled: nothing was changed"
+
+fn data_out(move o: front.Out<code.Msg, code.Job>, key: Option<str>, mut out: front.Out<Msg, Job>) {
+    out.adopt("value", move o, { move m => .Data { m: match key { .Some(k) => .Code { key: k.clone(), m: move m }, .None => .Value { m: move m } } } }, { move _j => Job { turn: 0, t: front.Target { kind: secret_ref(), ns: "", name: "" }, ask: .Related } })
+}
+
+fn copied(mut s: State, key: str, value: str, mut out: front.Out<Msg, Job>) {
+    out.want(.Copy { text: value.clone(), what: "" })
+    s.data.status = "Copied the value of \"$key\"."
+}
+
+fn edit_key(mut s: State, key: str, v: res.RevealedValue, mut out: front.Out<Msg, Job>) {
+    s.data.boxes.insert(key.clone(), data_editor(v.value))
+    let _ = out
+}
+
+fn save_data(mut s: State, rv: str, mut out: front.Out<Msg, Job>) {
+    let Some(t) = s.of.clone() else { return }
+    s.data.clear()
+    let bad = s.data.invalid()
+    if !bad.is_empty() { s.data.problem = "Not valid base64: ${base.join(bad, ", ")}."; return }
+    s.data.busy = true
+    s.data.status = "Saving…"
+    out.change("Save the edited data of ${t.kind.kind} ${base.single_line(t.key())}", s.ask(.Patch { changes: changes_of(s.data.edits), rv: rv.clone() }), .Data { m: .Refused })
+}
+
+fn got_data(mut s: State, move r: Result<res.DataEntries, str>, then: AfterData) {
+    match move r {
+        .Err(e) => {
+            s.data.error = e.clone()
+            if then == .SaveOver { s.data.busy = false; s.data.status = "" }
+        }
+        .Ok(d) => {
+            s.data.error = ""
+            s.data.loaded = true
+            if !(s.data.kept && then == .Load) { s.data.rv = d.resource_version.clone() }
+            s.data.kept = false
+            s.data.immutable = d.immutable
+            let keys = d.entries.map({ e => e.key.clone() })
+            s.data.revealed.retain({ k, _ => keys.contains(k) })
+            s.data.entries = d.entries.clone()
+        }
+    }
+    if then == .Saved { s.data.busy = false; s.data.status = "Saved." }
+}
+
+fn got_value(mut s: State, key: str, to: For, move r: Result<res.RevealedValue, str>, mut out: front.Out<Msg, Job>) {
+    match move r {
+        .Err(e) => {
+            s.data.problem = "Could not read \"$key\": $e"
+            // The key may be gone meanwhile.
+            out.run(s.ask(.Data))
+        }
+        // It is copied without showing it.
+        .Ok(v) => match to {
+            .Copy => copied(mut s, key, v.value, mut out)
+            .Show => { s.data.revealed.insert(key.clone(), move v) }
+            .Edit => { edit_key(mut s, key, v, mut out); s.data.revealed.insert(key.clone(), move v) }
+        }
+    }
+}
+
+fn got_patched(mut s: State, move r: Result<res.ApplyOutcome, str>, keys: Vec<str>) {
+    match move r {
+        .Ok(.Applied { .. }) => {
+            // The changed keys are hidden again; that it is saved is said once the data is read.
+            for k in keys { let _ = s.data.revealed.remove(k) }
+            s.data.drop()
+        }
+        .Ok(_) => { s.data.busy = false; s.data.status = ""; s.data.conflict = true }
+        .Err(e) => { s.data.busy = false; s.data.status = ""; s.data.problem = "Could not save: $e" }
+    }
+}

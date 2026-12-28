@@ -151,7 +151,7 @@ pub fn draw_diff(d: Diff, c: front.Ctx, mut v: ui.View<DiffMsg>, key: str, name:
                 v.stack("ink", ui.Box { w: .Fixed { pt: half }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
                     let end = if d.split && tall - top < h { tall - top } else { h }
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(3.0, 0.0, 1.0, end), fill: t.border })
-                    let p = Pen { t, font, cw, lh, x: 0.0, gutter: 4.0, bg: t.code_bg, wide: half, tab: 2 }
+                    let p = Pen { t, font, cw, lh, x: 0.0, gutter: 4.0, bg: t.code_bg, wide: half, tab: 2, plain: false }
                     for z in all {
                         if z.y + z.h < top || z.y > top + h { continue }
                         match z.what {

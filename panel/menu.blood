@@ -1,0 +1,92 @@
+/// The menu under More: the actions that have no button, in groups, with why one is not offered. While it is open it has the keyboard.
+namespace panel
+
+const MENU_ROW: f32 = 28.0
+const MENU_MAX: f32 = 320.0
+
+/// The keyboard moves on by `by`, over the entries not offered and around the ends; `None`: to the first or the last.
+fn step(mut s: State, by: Option<i64>, last: bool, c: front.Ctx) {
+    let off = s.menu(c).map({ a => !s.denied(a, c).is_empty() })
+    let n = off.len()
+    if !off.contains(false) { return }
+    let forth = if by is .Some(b) { b > 0 } else { !last }
+    let i = if by.is_some() { s.lit } else if last { 0 } else { n - 1 }
+    for _ in 0..n {
+        i = if forth { (i + 1) % n } else { (i + n - 1) % n }
+        if !off[i] { break }
+    }
+    s.lit = i
+}
+
+fn apart(list: Vec<Action>, i: u64) -> bool { i > 0 && list[i].part != list[i - 1].part }
+
+fn draw_menu(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>) {
+    let th = c.theme
+    let list = s.menu(c)
+    let why = list.map({ a => s.denied(a, c) })
+    let small = ui.Font.sized(look.XS, look.REGULAR)
+    let title = base.single_line(t.key())
+    let w: f32 = v.measure_text(title, small) + 30.0
+    for a in list { w = std.num.max(w, v.measure_text(a.label, ui.Font.sized(look.BASE, look.REGULAR)) + if a.act is .AskAi | .AddAi { 51.0 } else { 30.0 }) }
+    w = std.num.min(std.num.max(w.ceil(), 170.0f32), MENU_MAX)
+    let inner = w - 30.0
+    let h: f32 = 38.0
+    for i in 0..list.len() {
+        h = h + MENU_ROW + if apart(list, i) { 9.0 } else { 0.0 }
+        if !why[i].is_empty() { h = h + wrapped(mut v, [Bit { s: why[i].clone(), ink: th.muted, size: look.XS }], inner).len().to_f32() * 13.0 + 6.0 }
+    }
+    let at = c.rect(more_id()) ?? ui.Rect { x: c.w - 60.0, y: 90.0, w: 48.0, h: 28.0 }
+    let shown = std.num.min(h, c.h - 8.0)
+    let x = std.num.max(4.0f32, std.num.min(at.x + at.w - w, c.w - w - 4.0))
+    let y = std.num.max(4.0f32, std.num.min(at.y + at.h + 4.0, c.h - shown - 4.0))
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Shut)
+        v.key(.Tab, ui.Mods {}, .Shut)
+        v.key(.Down, ui.Mods {}, .Step { by: .Some(1), last: false })
+        v.key(.Up, ui.Mods {}, .Step { by: .Some(-1), last: false })
+        v.key(.Home, ui.Mods {}, .Step { by: .None, last: false })
+        v.key(.End, ui.Mods {}, .Step { by: .None, last: true })
+        v.key(.Enter, ui.Mods {}, .Choose { i: s.lit })
+        v.key(.Space, ui.Mods {}, .Choose { i: s.lit })
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_input({ move e => match e.kind { .Down { .. } => .Send(.Shut), _ => .Pass } })
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let frame = ui.Style { overlay: true, blocks_input: true, fade_enter: true, bg: .Some(th.bg_raised), border_w: 1.0, border: .Some(th.border), radius: 8.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if th.dark { 0.45 } else { 0.2 }, clip_children: true, ..ui.Style.plain() }
+            v.scroll("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: shown }, pad: ui.Insets.all(5.0), style: v.style(frame) }) { mut v =>
+                v.col("title", ui.Box { h: .Fixed { pt: 23.0 }, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0 } }) { mut v => v.text("t", look.cut(mut v, title, inner, small), v.style(look.ink(look.XS, look.REGULAR, th.muted))) }
+                look.rule(mut v, "under", th.border, true)
+                gap(mut v, "g1", 4.0)
+                for i in 0..list.len() {
+                    if apart(list, i) { v.col("apart$i", ui.Box { h: .Fixed { pt: 9.0 }, justify: .Center }) { mut v => look.rule(mut v, "line", th.border, true) } }
+                    let off = !why[i].is_empty()
+                    let ink = if off { look.mix(th.muted, 0.6, th.bg_raised) } else if list[i].part == .Danger { th.error_text } else { th.text }
+                    let st = ui.Style { bg: if !off && i == s.lit { .Some(th.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(th.bg_hover) }, radius: 4.0, ..ui.Style.plain() }
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW }, align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0), style: v.style(st) }) { mut v =>
+                        if !off { v.on_click(.Choose { i }) }
+                        if list[i].act is .AskAi | .AddAi { action_icon(mut v, list[i].act, if off { ink } else { th.accent }) }
+                        v.text("label", list[i].label, v.style(look.ink(look.BASE, look.REGULAR, ink)))
+                    }
+                    if off { v.col("why$i", ui.Box { h: .Hug, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 6.0 } }) { mut v => para(mut v, "t", why[i], look.XS, look.REGULAR, th.muted, inner) } }
+                }
+            }
+        }
+    }
+}
+
+fn keep_id() -> ui.Id { front.root().child("part").child("panel").child("discard").child("place").child("dialog").child("buttons").child("keep") }
+
+/// What floats over the window: More, and the question before edits are dropped.
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let Some(t) = s.of else { return }
+    if s.more { draw_menu(s, t, c, mut v) }
+    if s.asked.is_none() { return }
+    look.dialog(mut v, c.theme, "discard", "Discard changes?", 400.0, .Dropped { yes: false }) { mut v =>
+        para(mut v, "t", "You have edits that are not saved. They will be lost.", look.BASE, look.REGULAR, c.theme.text, 360.0)
+        gap(mut v, "g", 14.0)
+        v.row("buttons", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            look.button(mut v, c.theme, "keep", "Keep editing", "", look.ButtonSpec {}, .Dropped { yes: false })
+            look.button(mut v, c.theme, "drop", "Discard changes", "", look.ButtonSpec { kind: .DangerFill }, .Dropped { yes: true })
+        }
+    }
+}

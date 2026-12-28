@@ -1,0 +1,342 @@
+/// What the panel of a pod has more: why it fails, its containers with their environment, its port-forwards.
+namespace panel
+
+fn pod_why_box(s: State, y: PodWhy, d: res.ResourceDetail, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    let inner = w - 28.0
+    let bg = look.mix(t.red, 0.06, t.bg_raised)
+    let frame = ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(look.mix(t.red, 0.35, t.border)), radius: 8.0, clip_children: true, ..ui.Style.plain() }
+    v.stack("why", ui.Box { h: .Hug, style: v.style(frame) }) { mut v =>
+        v.col("in", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: 15.0, top: 11.0, right: 13.0, bottom: 11.0 } }) { mut v =>
+            v.row("title", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+                look.icon(mut v, "icon", .Error, 15.0, t.red)
+                v.text("t", "Why it's failing", v.style(look.ink(look.SM, look.SEMIBOLD, t.red)))
+                v.describe_heading()
+            }
+            para(mut v, "headline", y.headline, look.BASE, look.SEMIBOLD, t.text, inner)
+            let facts: Vec<str> = []
+            if !y.container.is_empty() { facts.push("Container ${y.container}") }
+            if !y.reason.is_empty() { facts.push(y.reason.clone()) }
+            if !facts.is_empty() { muted(mut v, t, "facts", base.join(facts, " · "), inner) }
+            if !y.last_run.is_empty() { para(mut v, "last", y.last_run, look.SM, look.REGULAR, t.text, inner) }
+            if !y.termination.is_empty() {
+                v.col("end", ui.Box { h: .Hug, max_h: 73.0, pad: ui.Insets.xy(9.0, 7.0), style: v.style(code_frame(t, t.bg, 6.0)) }) { mut v =>
+                    look.tip(mut v, y.termination)
+                    flow(mut v, "t", [Bit { s: y.termination.clone(), ink: t.text, face: look.MONO, size: look.XS }], inner - 18.0, 4)
+                }
+            }
+            if !y.detail.is_empty() {
+                // The raw message the headline sums up.
+                v.col("detail", ui.Box { h: .Hug }) { mut v =>
+                    look.tip(mut v, y.detail)
+                    flow(mut v, "t", [Bit { s: y.detail.clone(), ink: t.muted, face: look.MONO, size: look.XS }], inner, 2)
+                }
+            }
+            if y.warning is .Some(e) {
+                let line = event_headline(e.reason, e.message)
+                let same = !line.is_empty() && y.headline.lower().contains(line.lower())
+                v.row("warning", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                    v.col("i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 1.0 } }) { mut v => look.icon(mut v, "icon", .Warning, 13.0, t.amber) }
+                    v.col("t", ui.Box { h: .Hug }) { mut v =>
+                        look.tip(mut v, e.reason)
+                        flow(mut v, "t", [
+                            Bit { s: reason_words(e.reason, e.message), ink: t.text, face: look.BOLD }
+                            Bit { s: if same { "" } else { ": $line" }, ink: t.text }
+                            Bit { s: " · ${bits.event_times(e.count, e.time, c.now_ms, e.age)}", ink: t.muted }
+                        ], inner - 19.0, 0)
+                    }
+                }
+            }
+            v.row("actions", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                look.button(mut v, t, "logs", "Logs", "", look.ButtonSpec { icon: .Some(.Logs), disabled: s.deleted }, .Logs { container: y.container.clone(), previous: false })
+                if y.previous {
+                    look.button(mut v, t, "previous", "Previous logs", "", look.ButtonSpec { disabled: s.deleted }, .Logs { container: y.container.clone(), previous: true })
+                    look.tip(mut v, "The run before the current one")
+                }
+                if !d.events.is_empty() {
+                    v.space()
+                    link(mut v, t, "events", "Events (${d.events.len()}) ↓", "", "", look.SM, .ToEvents)
+                }
+            }
+        }
+        v.rect("edge", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.red)) })
+    }
+    gap(mut v, "why-gap", 12.0)
+}
+
+// ---- Containers ----
+
+/// Longer than this, a command or its arguments start folded to one line.
+const LONG_LINE: u64 = 72
+const SHOWN_MOUNTS: u64 = 3
+
+fn kind_word(k: res.ContainerKind) -> str { match k { .Init => "init", .Ephemeral => "ephemeral", .Regular => "" } }
+
+fn container_card(s: State, x: res.ContainerDetail, c: front.Ctx, mut v: ui.View<Msg>, wide: f32) {
+    let t = c.theme
+    let w = wide - 22.0
+    let key = "container ${kind_word(x.kind)}/${x.name}"
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets.xy(11.0, 9.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title("Container ${x.name}")
+        v.row("head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("name", look.cut(mut v, x.name, w - 130.0, ui.Font.sized(look.BASE, look.SEMIBOLD)), v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
+            if x.kind != .Regular { v.row("kind", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(5.0, 1.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 4.0, ..ui.Style.plain() }) }) { mut v => v.text("t", kind_word(x.kind), v.style(look.ink(look.SM, look.REGULAR, t.muted))) } }
+            v.space()
+            v.text("ready", if x.ready { "ready" } else { "not ready" }, v.style(look.ink(look.SM, look.REGULAR, if x.ready { t.green } else { t.amber })))
+        }
+        gap(mut v, "g1", 2.0)
+        state_line(mut v, t, "state", x.state, look.SEMIBOLD, w)
+        if !x.state.message.is_empty() { gap(mut v, "g2", 2.0); muted(mut v, t, "message", x.state.message, w) }
+        v.col("summary", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            summary(s, x, key, c, mut v, w)
+        }
+        if !x.ports.is_empty() {
+            h4(mut v, t, "ports", "Ports")
+            for i in 0..x.ports.len() {
+                let p = x.ports[i].clone()
+                v.row("port$i", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+                    v.text("t", "${p.port}/${p.protocol}", v.style(look.ink(look.SM, look.MONO, t.text)))
+                    if !p.name.is_empty() { v.text("name", p.name, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+                    if p.protocol == "TCP" { small(mut v, t, "forward", "Forward", Small { disabled: s.deleted, name: "Forward port ${p.port}" }, .Forward { port: "${p.port}", local: "" }) }
+                }
+            }
+        }
+        if !x.probes.is_empty() {
+            h4(mut v, t, "probes", "Probes")
+            for i in 0..x.probes.len() { v.col("probe$i", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => flow(mut v, "t", [Bit { s: "${x.probes[i].kind}  ", ink: t.muted }, Bit { s: x.probes[i].summary.clone(), ink: t.text, face: look.MONO }], w, 0) } }
+        }
+        if !x.mounts.is_empty() {
+            let open = s.unfolded.contains("$key mounts")
+            gap(mut v, "g3", 6.0)
+            fold(mut v, t, "mounts", "Mounts (${x.mounts.len()})", open, look.SM, .Fold { key: "$key mounts" })
+            if open {
+                for i in 0..x.mounts.len() {
+                    let m = x.mounts[i].clone()
+                    let from = "from ${m.name}${if m.sub_path.is_empty() { "" } else { "/${m.sub_path}" }}${if m.source.is_empty() { "" } else { " · ${m.source}" }}${if m.read_only { " (ro)" } else { "" }}"
+                    v.col("mount$i", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => flow(mut v, "t", [Bit { s: "${m.path}  ", ink: t.text, face: look.MONO }, Bit { s: from, ink: t.muted }], w, 0) }
+                }
+            }
+        }
+        if !x.env.is_empty() {
+            let open = s.envs.lookup(x.name)
+            gap(mut v, "g4", 6.0)
+            fold(mut v, t, "env", env_title(x.env, s.env_counts.lookup(x.name)), open.is_some(), look.SM, .Env { container: x.name.clone(), m: .Toggle })
+            if open is .Some(b) { env_list(b, x, c, mut v, w) }
+        }
+    }
+    gap(mut v, "after $key", 8.0)
+}
+
+fn h4(mut v: ui.View<Msg>, t: look.Theme, key: str, title: str) {
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets { top: 8.0, bottom: 2.0 } }) { mut v => v.text("t", title, v.style(look.ink(look.SM, look.BOLD, t.text))) }
+}
+
+/// "CrashLoopBackOff (exit 1) · 2m ago" in the colour of the state.
+fn state_line(mut v: ui.View<Msg>, t: look.Theme, key: str, x: res.StateInfo, face: u8, w: f32) {
+    let since = state_since(x)
+    flow(mut v, key, [Bit { s: state_text(x), ink: state_tone(x).color(t), face }, Bit { s: if since.is_empty() { "" } else { " · $since" }, ink: t.muted, face }], w, 0)
+}
+
+fn row_of(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, w: f32, value: (mut ui.View<Msg>, f32) -> ()) { pair(mut v, t, key, label, look.SM, 80.0, 10.0, w, value) }
+
+fn summary(s: State, x: res.ContainerDetail, key: str, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    row_of(mut v, t, "image", "Image", w) { mut v, w => token(mut v, "t", x.image, if x.image_id.is_empty() { x.image.clone() } else { "${x.image}\n${x.image_id}" }, look.SM, look.MONO, t.text, w) }
+    row_of(mut v, t, "tags", "", w) { mut v, w => tag_box(s, TagOf { key: key.clone(), label: x.name.clone(), container: x.name.clone(), init: x.kind == .Init, image: x.image.clone(), image_id: x.image_id.clone(), use: x.kind != .Ephemeral }, t, mut v, w) }
+    if s.of is .Some(o) && s.found.of_container(o.ns, x.image, x.image_id) is .Some(f) {
+        let y = bits.verdict(f, s.found.settings)
+        row_of(mut v, t, "vulns", "Vulns", w) { mut v, w =>
+            v.row("line", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                v.rect("edge", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(alarm_color(y.alarm, t))) })
+                para(mut v, "t", y.text, look.SM, look.REGULAR, t.text, w - 11.0 - 52.0)
+                if f.scanned { link(mut v, t, "details", "Details", "", "", look.SM, .Findings { image: f.image.clone() }) }
+            }
+        }
+    }
+    if !x.command.is_empty() { long_value(s, key, "command", "Command", shell_join(x.command), t, mut v, w) }
+    if !x.args.is_empty() { long_value(s, key, "args", "Args", shell_join(x.args), t, mut v, w) }
+    if x.secrets_hidden { row_of(mut v, t, "masked", "", w) { mut v, w => para(mut v, "t", "Values that look like secrets are hidden (••••).", look.XS, look.REGULAR, t.muted, w) } }
+    if !x.requests.items.is_empty() || !x.limits.items.is_empty() {
+        row_of(mut v, t, "requests", "Requests", w) { mut v, w => para(mut v, "t", quantities_text(x.requests), look.SM, look.REGULAR, t.text, w) }
+        row_of(mut v, t, "limits", "Limits", w) { mut v, w => para(mut v, "t", quantities_text(x.limits), look.SM, look.REGULAR, t.text, w) }
+    }
+    if !x.env.is_empty() { row_of(mut v, t, "env", "Env", w) { mut v, w => para(mut v, "t", env_summary(x.env), look.SM, look.REGULAR, t.text, w) } }
+    if !x.mounts.is_empty() {
+        row_of(mut v, t, "mounts", "Mounts", w) { mut v, w =>
+            v.col("list", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                for i in 0..x.mounts.len() {
+                    if i == SHOWN_MOUNTS { break }
+                    v.col_ix(i, ui.Box { h: .Hug }) { mut v =>
+                        look.tip(mut v, "volume ${x.mounts[i].name}")
+                        para(mut v, "t", mount_text(x.mounts[i]), look.SM, look.MONO, t.text, w)
+                    }
+                }
+                if x.mounts.len() > SHOWN_MOUNTS { muted(mut v, t, "more", "+${x.mounts.len() - SHOWN_MOUNTS} more below", w) }
+            }
+        }
+    }
+    row_of(mut v, t, "restarts", "Restarts", w) { mut v, w => para(mut v, "t", "${x.restarts}", look.SM, look.REGULAR, t.text, w) }
+    if !x.last_state.state.is_empty() { row_of(mut v, t, "last", "Last state", w) { mut v, w => state_line(mut v, t, "t", x.last_state, look.REGULAR, w) } }
+}
+
+fn alarm_color(a: bits.Alarm, t: look.Theme) -> ui.Color { match a { .Critical => t.red, .High => t.amber, .Neutral => t.border_strong } }
+
+/// A line of a shell: folded to one line while it is long.
+fn long_value(s: State, key: str, id: str, label: str, text: str, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
+    let long = base.chars_len(text) > LONG_LINE
+    let open = s.unfolded.contains("$key $id")
+    row_of(mut v, t, id, label, w) { mut v, w =>
+        v.row("line", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            let room = if long { w - 34.0 } else { w }
+            if long && !open { token(mut v, "t", text, text, look.SM, look.MONO, t.text, room) } else { para(mut v, "t", text, look.SM, look.MONO, t.text, room) }
+            if long { link(mut v, t, "more", if open { "less" } else { "more" }, "${if open { "Fold" } else { "Show all of" }} $id", "", look.SM, .Fold { key: "$key $id" }) }
+        }
+    }
+}
+
+// ---- The environment ----
+
+/// Which row of which group: `-1` for the container's own.
+struct EnvRow { row: str, group: i32, index: u32, r: res.EnvValue }
+
+fn env_list(b: EnvBox, x: res.ContainerDetail, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let t = c.theme
+    v.col("list", ui.Box { h: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        let Some(e) = b.data else {
+            if b.loading { muted(mut v, t, "wait", "Loading values…", w); return }
+            wrong(mut v, t, "error", "Could not load the values: ${b.error}", w)
+            for i in 0..x.env.len() { flow(mut v, "n$i", [Bit { s: "${visible_text(x.env[i].name)}  ", ink: t.text, face: look.MONO }, Bit { s: visible_text(env_source_text(x.env[i].source)), ink: t.muted }], w, 0) }
+            link(mut v, t, "again", "Try again", "", "", look.XS, .Env { container: x.name.clone(), m: .Reload })
+            return
+        }
+        // One width of names for the whole list, so that the values line up.
+        let names: f32 = 0.0
+        let font = ui.Font.sized(look.SM, look.MONO_SEMIBOLD)
+        for g in e.from { for r in g.rows { names = std.num.max(names, v.measure_text(visible_text(r.name), font) + 8.0) } }
+        for r in e.env { names = std.num.max(names, v.measure_text(visible_text(r.name), font)) }
+        names = std.num.min(names.ceil() + 1.0, (w * 0.4).round())
+        for n in 0..e.from.len() {
+            let g = e.from[n].clone()
+            v.row("group$n", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 4.0, bottom: 6.0 } }) { mut v =>
+                v.rect("edge", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.border)) })
+                let w = w - 8.0
+                v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+                    para(mut v, "title", visible_text(env_group_title(g)), look.SM, look.SEMIBOLD, t.muted, w)
+                    gap(mut v, "g", 2.0)
+                    if !g.error.is_empty() { para(mut v, "error", visible_text(g.error), look.XS, look.REGULAR, t.error_text, w) }
+                    else if g.rows.is_empty() { muted(mut v, t, "none", "No keys.", w) }
+                    for i in 0..g.rows.len() { env_row(b, EnvRow { row: "$n/$i", group: n.to_i32(), index: i.to_u32(), r: g.rows[i].clone() }, x.name, i + 1 == g.rows.len(), c, mut v, names - 8.0, w) }
+                }
+            }
+        }
+        for i in 0..e.env.len() { env_row(b, EnvRow { row: "env/$i", group: -1, index: i.to_u32(), r: e.env[i].clone() }, x.name, i + 1 == e.env.len(), c, mut v, names, w) }
+        v.row("foot", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            if !b.status.is_empty() { v.text("status", b.status, v.style(look.ink(look.SM, look.REGULAR, t.muted))); v.describe_live_polite() }
+            if b.loading { v.text("wait", "Reload", v.style(look.ink(look.XS, look.REGULAR, t.muted))) } else { link(mut v, t, "again", "Reload", "", "", look.XS, .Env { container: x.name.clone(), m: .Reload }) }
+        }
+    }
+}
+
+fn env_row(b: EnvBox, x: EnvRow, container: str, last: bool, c: front.Ctx, mut v: ui.View<Msg>, names: f32, w: f32) {
+    let t = c.theme
+    let r = x.r
+    let name = visible_text(r.name)
+    let shown = b.revealed.lookup(x.row)
+    let text = visible_text(shown ?? env_shown_value(r))
+    let long = base.chars_len(text) > LONG_VALUE
+    let open = b.unfolded.contains(x.row)
+    let source = visible_text(env_row_source(r, x.group >= 0))
+    let fade = if r.overridden { 0.7f32 } else { 1.0f32 }
+    v.row("row ${x.row}", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+        v.describe_pane_title(name)
+        let on = v.hover_within(v.scope_id())
+        v.col("name", ui.Box { w: .Fixed { pt: names }, h: .Hug, style: v.style(ui.Style { opacity: fade, ..ui.Style.plain() }) }) { mut v =>
+            if r.overridden { look.tip(mut v, "Overridden by a later variable of the same name") }
+            para(mut v, "t", name, look.SM, look.MONO_SEMIBOLD, t.text, names)
+            if r.overridden { strike(mut v, name, ui.Font.sized(look.SM, look.MONO_SEMIBOLD), names, t.text) }
+        }
+        let copy = (!r.hidden || shown.is_some()) && r.kind != .Resource && !text.is_empty()
+        let tools: f32 = if !r.error.is_empty() { 0.0 } else { (if long { 28.0 } else { 0.0 }) + (if r.hidden { if shown.is_some() { 30.0 } else { 40.0 } } else { 0.0 }) + (if copy { 32.0 } else { 0.0 }) }
+        let room = w - names - 10.0 - if tools > 0.0 { tools + 10.0 } else { 0.0 }
+        v.col("cell", ui.Box { w: .Fixed { pt: room }, h: .Hug }) { mut v =>
+            if !r.error.is_empty() { para(mut v, "error", visible_text(r.error), look.SM, look.REGULAR, t.error_text, room) } else {
+                let quiet = r.hidden && shown.is_none() || !r.hidden && (r.kind == .Resource || r.kind == .Field && r.value.is_empty())
+                let ink = if quiet { t.muted } else { t.text }
+                if long && !open { token(mut v, "value", text, if shown.is_none() { text } else { "" }, look.SM, look.MONO, ink, room) } else { para(mut v, "value", text, look.SM, look.MONO, ink, room) }
+            }
+            if !source.is_empty() { para(mut v, "source", source, look.XS, look.REGULAR, t.muted, room) }
+            if r.overridden { para(mut v, "gone", "(overridden)", look.XS, look.REGULAR, t.muted, room) }
+            if b.errors.lookup(x.row) is .Some(e) { para(mut v, "why", visible_text(e), look.XS, look.REGULAR, t.error_text, room) }
+        }
+        if tools > 0.0 {
+            v.space()
+            v.row("tools", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                if long { link(mut v, t, "fold", if open { "less" } else { "more" }, "${if open { "Fold" } else { "Show all of" }} $name", "", look.XS, .Env { container: container.clone(), m: .Fold { row: x.row.clone() } }) }
+                if r.hidden {
+                    if shown.is_none() { link(mut v, t, "reveal", "Reveal", "Reveal $name", "Reveal this value", look.XS, .Env { container: container.clone(), m: .Reveal { row: x.row.clone(), group: x.group, index: x.index, value: r.clone() } }) }
+                    else { link(mut v, t, "hide", "Hide", "Hide $name", "", look.XS, .Env { container: container.clone(), m: .Hide { row: x.row.clone() } }) }
+                }
+                // Copy shows on the row under the pointer; the keyboard reaches it always.
+                if copy {
+                    v.row("copy", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, ..ui.Style.plain() }) }) { mut v =>
+                        link(mut v, t, "b", "Copy", "Copy $name", "Copy the value", look.XS, .Env { container: container.clone(), m: .Copy { row: x.row.clone(), value: r.clone() } })
+                    }
+                }
+            }
+        }
+    }
+    if !last { look.rule(mut v, "line ${x.row}", t.border, true) }
+}
+
+/// A line through a name on one line.
+fn strike(mut v: ui.View<Msg>, s: str, font: ui.Font, w: f32, ink: ui.Color) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0, std.num.min(v.measure_text(s, font), w), 1.0), fill: ink }) }
+
+// ---- Port-forwards ----
+
+fn forward_to(f: shell.ForwardTarget, t: front.Target) -> bool {
+    let kind = match f.kind { .Pod => "Pod", .Service => "Service", .Deployment => "Deployment", .StatefulSet => "StatefulSet", .ReplicaSet => "ReplicaSet", .DaemonSet => "DaemonSet" }
+    f.r#namespace == t.ns && f.name == t.name && kind == t.kind.kind && t.kind.group == if f.kind == .Pod || f.kind == .Service { "" } else { "apps" }
+}
+
+/// The pod's own row for a port-forward, and those that run. They go on after the panel closes.
+fn pod_ports(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
+    let th = c.theme
+    look.rule(mut v, "forward-line", th.border, true)
+    v.row("forward", ui.Box { h: .Hug, align: .Center, gap: 12.0, pad: ui.Insets.xy(PAD, 10.0) }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t", "Port forward", v.style(look.ink(look.BASE, look.BOLD, th.text))); v.describe_heading() }
+        field(mut v, th, "port", "port", s.remote, .Fixed { pt: 72.0 }, look.REGULAR) { move x => .Remote { change: move x } }
+        v.on_key(.Enter, ui.Mods {}, .ForwardTyped)
+        field(mut v, th, "local", "local", s.local, .Fixed { pt: 72.0 }, look.REGULAR) { move x => .Local { change: move x } }
+        v.on_key(.Enter, ui.Mods {}, .ForwardTyped)
+        look.button(mut v, th, "go", "Forward", "", look.ButtonSpec { disabled: s.deleted }, .ForwardTyped)
+    }
+    let list = mine(t, c)
+    if !s.port_error.is_empty() { v.col("forward-error", ui.Box { h: .Hug, pad: ui.Insets { left: PAD, right: PAD, bottom: 10.0 } }) { mut v => muted(mut v, th, "t", s.port_error, w - 2.0 * PAD) } }
+    if list.is_empty() { return }
+    v.col("forwards", ui.Box { h: .Hug, pad: ui.Insets { left: PAD, right: PAD, bottom: 10.0 } }) { mut v =>
+        for i in 0..list.len() {
+            let f = list[i].clone()
+            v.row_ix(i, ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+                v.col("what", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    para(mut v, "t", "${f.url()} → ${f.remote}", look.SM, look.MONO, th.text, w - 2.0 * PAD - 120.0)
+                    if !f.error.is_empty() { wrong(mut v, th, "error", f.error, w - 2.0 * PAD - 120.0) }
+                }
+                look.button(mut v, th, "open", "Open", "", look.ButtonSpec {}, .Browse { url: f.url() })
+                v.describe_pane_title("Open ${f.url()}")
+                look.button(mut v, th, "stop", "Stop", "", look.ButtonSpec {}, .Unforward { port: f.remote.clone() })
+                v.describe_pane_title("Stop ${f.url()}")
+            }
+        }
+        v.row("note", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            v.text("t", "Forwards keep running after you close this panel.", v.style(look.ink(look.SM, look.REGULAR, th.muted)))
+            link(mut v, th, "all", "All port forwards", "", "", look.SM, .View { id: front.FORWARDS })
+        }
+    }
+}
+
+/// A small field; its hint is also its name.
+fn field(mut v: ui.View<Msg>, t: look.Theme, key: str, hint: str, f: ui.TextField, w: ui.Sizing, face: u8, send: (move ui.FieldChange) -> Msg) {
+    let font = ui.Font.sized(look.SM, face)
+    let st = v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(8.0, 0.0), font, ..ui.Style.plain() })
+    v.text_field(key, hint, f, ui.FieldSpec { w, h: .Fixed { pt: 25.0 }, font: .Some(font), style: st }, send)
+}
