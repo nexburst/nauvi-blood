@@ -27,6 +27,8 @@ pub enum SourceMsg {
     Failed { error: str }
     Answer { allow: bool }
     Answered { error: str }
+    /// Only where the form can be put away.
+    Cancel
 }
 
 pub enum SourceJob {
@@ -58,7 +60,7 @@ pub fn source_run(move j: SourceJob, d: desk.Desk, say: (move SourceMsg) -> ()) 
 
 fn SourceForm.can_add(f: SourceForm) -> bool { !f.busy && !(if f.paste { f.yaml.text() } else { f.path.value.clone() }).trim().is_empty() }
 
-fn SourceForm.on(mut f: SourceForm, move m: SourceMsg, c: front.Ctx, mut out: front.Out<SourceMsg, SourceJob>) {
+pub fn SourceForm.on(mut f: SourceForm, move m: SourceMsg, c: front.Ctx, mut out: front.Out<SourceMsg, SourceJob>) {
     match move m {
         .Paste { on } => f.paste = on
         .Path { change } => { let _ = f.path.apply_change(change) }
@@ -84,6 +86,7 @@ fn SourceForm.on(mut f: SourceForm, move m: SourceMsg, c: front.Ctx, mut out: fr
             f.ask = []
         }
         .Answered { error } => { f.error = error; out.want(.Contexts) }
+        .Cancel => ()
     }
 }
 
@@ -106,7 +109,7 @@ fn form_field(mut v: ui.View<SourceMsg>, t: look.Theme, key: str, name: str, hin
     v.on_key(.Enter, ui.Mods {}, .Add)
 }
 
-fn draw_form(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
+pub fn draw_form(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32, cancel: bool) {
     let t = c.theme
     let inner = w - 26.0
     v.col("add", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.all(13.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>
@@ -125,12 +128,15 @@ fn draw_form(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
             form_field(mut v, t, "path-field", "Kubeconfig file or folder", "~/.kube/work.yaml or ~/.kube/clusters/", f.path, .Fixed { pt: std.num.min(520.0f32, inner) }, { move change => .Path { change } })
             wrapped(mut v, "hint", "A folder brings in every kubeconfig file in it, including files added to it later. nauvi only reads them.", look.SM, t.muted)
         }
-        v.row("buttons", ui.Box { h: .Hug }) { mut v => look.button(mut v, t, "add", if f.paste { "Save and add" } else { "Add" }, "", look.ButtonSpec { kind: .Primary, h: 24.0, disabled: !f.can_add() }, .Add) }
+        v.row("buttons", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            look.button(mut v, t, "add", if f.paste { "Save and add" } else { "Add" }, "", look.ButtonSpec { kind: .Primary, h: 24.0, disabled: !f.can_add() }, .Add)
+            if cancel { look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 24.0 }, .Cancel) }
+        }
     }
 }
 
 /// Asks before the login commands of an added kubeconfig run: each as it is, and who uses it.
-fn draw_ask(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
+pub fn draw_ask(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) {
     let t = c.theme
     let many = f.ask.len() > 1
     v.col("ask", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(13.0, 11.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, ..ui.Style.plain() }) }) { mut v =>

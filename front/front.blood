@@ -337,6 +337,8 @@ pub enum Want {
     Verdict { text: str }
     /// From the dock: it takes the place of everything between the header and the footer.
     DockFull { on: bool }
+    /// Ask before a cluster is hidden in nauvi, and what runs there stops.
+    Hide { id: str }
 }
 
 @derive(Eq, Copy)

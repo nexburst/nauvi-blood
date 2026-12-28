@@ -24,7 +24,7 @@ o += ["/// Offers a shortcut to the parts until one takes it.", "fn key_parts(mu
 o += [f"    if key_{p}(mut s, k, ix, c, mut out) {{ return true }}" for p in PARTS] + ["    false", "}", ""]
 ASK = [("dock", "open", "pane: front.Pane", "pane"), ("act", "ask", "action: res.ActionId, targets: Vec<front.Target>", "action, targets"), ("act", "create", "yaml: str", "yaml"),
        ("fwd", "ask", "target: front.Target, port: str", "target, port"), ("prefs", "palette", "query: str", "query"), ("prefs", "preferences", "section: str", "section"),
-       ("prefs", "ask_ai", "target: Option<front.Target>", "target"), ("prefs", "help", "item: front.HelpItem", "item"), ("fleet", "settings", "id: str", "id"),
+       ("prefs", "ask_ai", "target: Option<front.Target>", "target"), ("prefs", "help", "item: front.HelpItem", "item"), ("fleet", "settings", "id: str", "id"), ("rail", "hide", "id: str", "id"),
        ("packs", "install_metrics", "addon: str", "addon")]
 for p, f, sig, args in ASK:
     o += [f"fn {p}_{f}(mut s: Parts, {sig}, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {{"] + A(p, f"{p}.{f}(mut s.{p}, {args}, c, mut o)") + ["}", ""]

@@ -44,6 +44,9 @@ fn State.ask(mut s: State, c: front.Ctx, move kind: DialogKind, mut out: front.O
     s.dialog = .Some(d)
 }
 
+/// The question before a cluster is hidden, from elsewhere.
+pub fn hide(mut s: State, id: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { s.ask(c, .Hide { id: id.clone() }, mut out) }
+
 /// The clusters among `ids` this window holds a connection to: it closes before they go.
 fn State.held(s: State, c: front.Ctx, ids: Vec<str>) -> Vec<str> { ids.filter({ i => i != c.cluster && (s.node(i).state != .Idle || c.connected.contains(i)) }) }
 

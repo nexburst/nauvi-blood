@@ -368,6 +368,12 @@ fn fleet_settings(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMs
     out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
 }
 
+fn rail_hide(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<rail.Msg, rail.Job>()
+    rail.hide(mut s.rail, id, c, mut o)
+    out.adopt("rail", move o, { move m => .Rail { m: move m } }, { move j => .Rail { j: move j } })
+}
+
 fn packs_install_metrics(mut s: Parts, addon: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
     let o = front.Out.new<packs.Msg, packs.Job>()
     packs.install_metrics(mut s.packs, addon, c, mut o)

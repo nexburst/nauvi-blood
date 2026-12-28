@@ -210,7 +210,7 @@ fn add_card(f: SourceForm, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
     let t = c.theme
     bits.code_text(mut v, "intro", "A file or a folder of them, or paste one. nauvi only reads them.", w, look.SM, t.muted, 18.0, false)
     gap(mut v, "g1", 10.0)
-    v.scope("form", { move m => .Hello { m: .Source { m: move m } } }) { mut v => draw_form(f, c, mut v, w) }
+    v.scope("form", { move m => .Hello { m: .Source { m: move m } } }) { mut v => draw_form(f, c, mut v, w, false) }
     gap(mut v, "g2", 12.0)
     bits.code_text(mut v, "tools", "Or let your cluster's tool write `~/.kube/config`, for example `kind create cluster`, `aws eks update-kubeconfig`, `gcloud container clusters get-credentials` or `az aks get-credentials`.", w, look.SM, t.muted, 18.0, false)
     added_card(f, c, mut v, w)

@@ -366,6 +366,7 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         }
         .DockOpen { on } => w.c.dock_open = on
         .DockFull { on } => w.c.dock_full = on
+        .Hide { id } => w.ask(d, { mut p, c, mut o => rail_hide(mut p, id, c, mut o) })
         .Press { command } => w.key(d, command, 0)
         .NamespacesAgain => w.only("namespaces", .Namespaces)
         .KindsAgain => w.only("kinds", .Kinds)
