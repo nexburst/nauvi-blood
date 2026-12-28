@@ -70,7 +70,14 @@ fn sonar(s: Option<front.Seen>, t: look.Theme, on: ui.Color, size: f32, mut v: u
         // The water is lighter in the middle.
         for i in 0..8u64 { disc(mut c, 100.0 * k, 100.0 * k, (96.0 - i.to_f32() * 11.0) * k, look.mix(t.accent, 0.02 + i.to_f32() * 0.016, on)) }
         circle(mut c, 100.0 * k, 100.0 * k, 96.0 * k, 1.0 * k, look.mix(t.accent, 0.3, t.border))
-        for f in RINGS { c.arc(pt(0.0, 0.0, k, o), 92.0 * f * k, 0.0, TURN, ui.canvas.StrokeStyle { width: 0.8 * k, ink: t.border_strong, dash_period: 5.0 * k, dash_duty: 0.4 }) }
+        for f in RINGS {
+            // Dashes of 2 with 3 between them.
+            let n = std.f32.floor(TURN * 92.0 * f / 5.0)
+            for i in 0..n.to_u64() {
+                let a = i.to_f32() * TURN / n
+                c.arc(pt(0.0, 0.0, k, o), 92.0 * f * k, a, a + 0.4 * TURN / n, ui.canvas.StrokeStyle { width: 0.8 * k, ink: t.border_strong })
+            }
+        }
         let faint = ui.canvas.StrokeStyle { width: 0.6 * k, ink: t.border }
         c.line(pt(-92.0, 0.0, k, o), pt(92.0, 0.0, k, o), faint)
         c.line(pt(0.0, -92.0, k, o), pt(0.0, 92.0, k, o), faint)
