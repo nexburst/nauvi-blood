@@ -1,0 +1,70 @@
+/// What was learned of a cluster and is shared by the parts: how much its pods and nodes used, what the user may do, where its
+/// Prometheus is. And of the image registries, which are the same for every cluster.
+namespace desk
+
+pub struct Learned {
+    usage: insight.UsageHistory = insight.UsageHistory {}
+    access: res.AccessCache = res.AccessCache {}
+    /// Its Prometheus, for which setting, and when it was found (monotonic ms).
+    prometheus: Option<(insight.PrometheusDetection, str, u64)> = .None
+}
+
+/// `clusters` by window and context.
+struct Shared {
+    clusters: Vec<(Place, Learned)> = []
+    tags: tags.TagCache
+    /// Registries the user allowed for this run of the app.
+    hosts: std.Set<str> = std.Set.new()
+}
+
+const PROMETHEUS_FOUND_MS: u64 = 600_000
+const PROMETHEUS_NONE_MS: u64 = 120_000
+
+/// Reads or changes what is known of a cluster. For a moment only: never ask the network inside.
+pub fn Desk.learned<R>(d: Desk, at: Place, f: (mut Learned) -> R) -> R {
+    d.shared.with { mut s =>
+        let i = s.clusters.find_index({ (c: (Place, Learned)) -> bool => c.0 == at }) ?? s.clusters.len()
+        if i == s.clusters.len() { s.clusters.push((at.clone(), Learned {})) }
+        f(mut s.clusters[i].1)
+    }
+}
+
+/// Another connection may be another user's.
+fn Desk.forget(d: Desk, at: Place) { d.shared.with { mut s => s.clusters.retain({ (c: (Place, Learned)) -> bool => c.0 != at }) } }
+
+/// Whether the user may run each of the actions `ids` (`logs`, `shell` and `edit` too), with the reason if not: a read-only
+/// context's before RBAC's. What the API server does not say counts as allowed.
+pub fn Desk.check_actions(d: Desk, at: Place, r: res.ResourceRef, ns: str, ids: Vec<str>) -> Vec<res.ActionAccess> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    // ponytail: two checks at once ask twice and the later one's answers stay.
+    let cache = d.learned(at, { mut l => l.access.clone() })
+    let out = res.check_actions(mut c, mut cache, r, ns, ids)
+    d.learned(at, { mut l => l.access = cache.clone() })
+    let mode = d.settings.with { mut k => k.now.context_mode(at.cluster) }
+    let name = if mode == .ReadOnly { match d.catalog().find(at.cluster) { .Some(x) => x.context, .None => at.cluster.clone() } } else { "" }
+    shell.apply_to_access(mode, name, out)
+}
+
+/// The Prometheus of the cluster, as its settings say or as found; `again` looks for it anew.
+pub fn Desk.prometheus(d: Desk, at: Place, mut c: kube.Client, again: bool) -> insight.PrometheusDetection needs { kube.Online } {
+    let setting = d.settings().context(at.cluster).prometheus
+    let now = now_ms()
+    if !again && d.learned(at, { mut l => l.prometheus.clone() }) is .Some(known) {
+        let (found, of, when) = known
+        if of == setting && now < when + if found.target.is_some() { PROMETHEUS_FOUND_MS } else { PROMETHEUS_NONE_MS } { return found }
+    }
+    let found = insight.resolve_prometheus(mut c, setting)
+    d.learned(at, { mut l => l.prometheus = .Some((found.clone(), setting.clone(), now)) })
+    found
+}
+
+/// The registries that may be asked for tags: all of them with the setting, else those allowed in this run.
+pub fn Desk.may_ask(d: Desk, host: str) -> bool { d.settings().registry_tags || d.shared.with { mut s => s.hosts.contains(host) } }
+
+pub fn Desk.allow_hosts(d: Desk, hosts: Vec<str>) { d.shared.with { mut s => for h in hosts { let _ = s.hosts.insert(std.text.lower(h.trim())) } } }
+
+/// The tags read in the last ten minutes: take them, ask with them, and give them back.
+pub fn Desk.tag_cache(d: Desk) -> tags.TagCache { d.shared.with { mut s => s.tags.clone() } }
+
+pub fn Desk.keep_tags(d: Desk, move cache: tags.TagCache) { d.shared.with { mut s => s.tags = cache.clone() } }
