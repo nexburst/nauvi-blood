@@ -47,9 +47,9 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 
 | Part | How it was compared | Result |
 |---|---|---|
-| Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 745 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
+| Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 746 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
 | MCP server | `scripts/mcp.sh`: raw protocol lines, every tool, 30 calls at once, write tools under each mode | 609 comparisons and a burst of 30 calls, no difference |
-| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,080 pass |
+| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,081 pass |
 | Desktop app | every one of the original's 145 backend commands has its place here ([PARITY.md](PARITY.md)); its views next to the original's | [docs/compare](docs/compare/README.md) |
 
 [PARITY.md](PARITY.md) says where every module went and **lists what still differs**. The most visible: the app is a native window instead of a
@@ -66,13 +66,13 @@ This port, in nearly everything measured, on one Apple M2 Pro. Medians; Rust aga
 
 | | Rust | Blood | |
 |---|--:|--:|---|
-| Core: read 1,000 pods from JSON | 39.0 ms | 6.45 ms | 6.0× faster |
-| Core: the table of 1,000 pods | 69.6 ms | 12.8 ms | 5.4× faster |
-| `nauvi get pods`, 1,000 pods | 93.3 ms | 23.7 ms | 3.9× faster |
-| `nauvi get pods -o json`, 1,000 pods | 106 ms | 83.2 ms | 1.3× faster |
-| `nauvi get pods` on a real cluster of 18 pods | 25.6 ms | 18.1 ms | 1.4× faster |
+| Core: read 1,000 pods from JSON | 40.4 ms | 7.31 ms | 5.5× faster |
+| Core: the table of 1,000 pods | 71.5 ms | 13.9 ms | 5.1× faster |
+| `nauvi get pods`, 1,000 pods | 95.6 ms | 24.2 ms | 4.0× faster |
+| `nauvi get pods -o json`, 1,000 pods | 109 ms | 86.8 ms | 1.3× faster |
+| `nauvi get pods` on a real cluster of 18 pods | 25.5 ms | 17.8 ms | 1.4× faster |
 | Size of the command line | 19.7 MB | 5.1 MB | 3.9× smaller |
-| Backend: 20,000 changes among 1,000 pods | 1,259 ms | 457 ms | 2.8× faster |
+| Backend: 20,000 changes among 1,000 pods | 1,311 ms | 457 ms | 2.9× faster |
 | App: start until its window shows | 303 ms | 219 ms | 1.4× faster |
 | App: 20,000 changes, until still again | 2,167 ms | 1,109 ms | 2.0× faster |
 | App: memory with 1,000 pods | 169 MB | 113 MB | a third less |
@@ -84,7 +84,7 @@ Where it loses:
 |---|--:|--:|---|
 | App: start until nothing moves, 1,000 pods | 1,160 ms | 1,535 ms | 1.3× slower |
 | App: CPU per second at rest, 10,000 pods | 7.8 ms | 12.2 ms | 1.6× more |
-| Backend: memory after 20,000 changes, 1,000 pods | 11.8 MB | 26.2 MB | 2.2× more |
+| Backend: memory after 20,000 changes, 1,000 pods | 11.9 MB | 26.3 MB | 2.2× more |
 | Core: memory to read a kubeconfig of 300 contexts | 6.8 MB | 8.2 MB | 1.2× more |
 | 100 port-forwards to a server without multiplexing | 41 MB | 191 MB | 4.7× more |
 
@@ -99,7 +99,7 @@ work that a native window does not have.
 ```sh
 scripts/blood test                 # everything; scripts/blood test PACKAGE for one
 scripts/blood check PACKAGE
-scripts/parity.sh 'get pods'       # against the original, on the cluster of scripts/setup.sh; without an argument, all 745 cases
+scripts/parity.sh 'get pods'       # against the original, on the cluster of scripts/setup.sh; without an argument, all 746 cases
 scripts/mcp.sh                     # the MCP server against the original
 scripts/shots.sh .100x/kind.kubeconfig OUT                  # pictures of the app at four sizes
 target/nauvi-desktop --kubeconfig KIND --config-dir SCRATCH --play play/sheet.txt    # drives the app without a window and takes pictures
