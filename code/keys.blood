@@ -446,7 +446,6 @@ fn keys_closing(b: u8) -> u8 { match b { 40 => 41, 91 => 93, 123 => 125, 34 => 3
 /// Typed text: brackets and quotes come in pairs, and a closing one goes over the one put in before.
 fn State.typed(mut s: State, text: str, ns: u64) {
     if s.read_only || text.is_empty() { return }
-    if s.marked is .Some((a, b)) { s.marked = .None; s.sels = Sels { list: [Sel { anchor: a, head: b }] } }
     else if text.len() == 1 && s.typed_pair(text.byte(0), ns) { return }
     s.each(.Type, ns) { x => (Change { from: x.from(), to: x.to(), text: text.clone() }, Sel.at(x.from() + text.len())) }
     if text == "]" || text == "}" { s.settle_closing(ns) }

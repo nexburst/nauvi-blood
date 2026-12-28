@@ -1,0 +1,356 @@
+/// How an editor looks: only the rows in view are drawn, each character on its place of a grid.
+namespace code
+
+/// What an editor is drawn with.
+struct Pen { t: look.Theme, font: ui.Font, cw: f32, lh: f32, x: f32, gutter: f32, bg: ui.Color, wide: f32, tab: u64 }
+
+/// The editor, `w` by `h`; `name` is what a screen reader calls it.
+pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, name: str, w: f32, h: f32) {
+    let t = c.theme
+    let size = c.settings.editor_font_size.to_f32()
+    let font = ui.Font.sized(size, ui.FACE_MONO)
+    let cw = v.measure_text("0000000000", font) / 10.0
+    let lh = size * 1.5
+    let foot = s.foot(w)
+    let tall = h - foot
+    v.col(key, ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(t.code_bg), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        let id = v.scope_id().child("text")
+        let geo = Geo { w, h: tall, cw, lh, id, find: v.scope_id().child("below").child("foot").child("one").child("find"), line: v.scope_id().child("below").child("foot").child("line") }
+        v.stack("text", ui.Box { h: .Fixed { pt: tall }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+            v.describe_pane_title(name)
+            s.sheet(Pen { t, font, cw, lh, x: 0.0, gutter: s.numbers(cw) + FOLD_W + 1.0, bg: t.code_bg, wide: w, tab: s.unit }, mut v, tall)
+        }
+        let top = s.y <= 0.0
+        let end = s.y + tall >= s.row_count().to_f32() * lh + 8.0
+        v.on_input({ move e => match e.kind {
+            .Move => if s.drag is .No { .Pass } else { .Send(.In { e: move e, geo }) }
+            .Leave | .KeyUp { .. } | .Mods => .Pass
+            // At its end the wheel scrolls what is around.
+            .Wheel { dx, dy, .. } => if dx == 0.0 && (dy < 0.0 && top || dy > 0.0 && end) { .Pass } else { .Send(.In { e: move e, geo }) }
+            .Key { key, .. } => if key is .Space || command_of(key, e.mods, front.on_mac()) is .Some(_) { .Send(.In { e: move e, geo }) } else { .Pass }
+            .Down { button, .. } => if button is .Left { .Send(.In { e: move e, geo }) } else { .Pass }
+            _ => .Send(.In { e: move e, geo })
+        } })
+        if foot > 0.0 {
+            v.stack("below", ui.Box { h: .Fixed { pt: foot } }) { mut v =>
+                s.draw_foot(t, mut v, w, foot)
+                v.row("corner", ui.Box { justify: .End, pad: ui.Insets { right: 1.0, top: 1.0 } }) { mut v => foot_close(mut v, t) }
+            }
+        }
+    }
+}
+
+fn State.sheet<M>(s: State, p: Pen, mut v: ui.View<M>, tall: f32) {
+    let t = p.t
+    let total = s.row_count()
+    // The window may have grown since the last message.
+    let most = total.to_f32() * p.lh + 8.0 - tall
+    let y = if s.y > most { if most > 0.0 { most } else { 0.0 } } else { s.y }
+    let first = std.num.max((y - 4.0) / p.lh, 0.0f32).to_u64()
+    let last = first + (tall / p.lh).to_u64() + 2
+    if last > total { last = total }
+    let left = p.gutter + 6.0 - s.x
+    v.stack("ink", ui.Box { h: .Fill }) { mut v =>
+        let active: Vec<u64> = []
+        for x in s.sels.list { active.push(s.row_of(s.text.line_at(x.head))) }
+        for r in first..last {
+            let at = r.to_f32() * p.lh + 4.0 - y
+            let line = s.row_line(r)
+            let bg = t.code_bg
+            if active.contains(r) { bg = t.code_active_line; let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.gutter, at, p.wide, p.lh), fill: bg }) }
+            if s.error == .Some(s.text.from(line)) {
+                bg = look.mix(ui.Color.srgb(229u8, 72u8, 77u8, 1.0), 0.18, bg)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.gutter, at, p.wide, p.lh), fill: bg })
+            }
+            s.paint_marks(p, mut v, r, at, left, bg)
+        }
+        for r in first..last { s.paint_row(p, mut v, r, r.to_f32() * p.lh + 4.0 - y, left) }
+        if s.focused && !s.dim || !s.marked.is_empty() {
+            for x in s.sels.list {
+                let r = s.row_of(s.text.line_at(x.head))
+                if r < first || r >= last { continue }
+                let at = r.to_f32() * p.lh + 4.0 - y
+                let cx = left + s.column(x.head).to_f32() * p.cw
+                if !s.marked.is_empty() {
+                    let wide = columns(s.marked, 0, s.marked.len(), 0, s.unit).to_f32() * p.cw
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx, at + 1.0, wide, p.lh - 2.0), fill: t.bg_hover })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx, at + p.lh - 2.0, wide, 1.0), fill: t.code_text })
+                    p.write(mut v, s.marked, cx, at, t.code_text, p.font)
+                    cx += wide
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx - 0.6, at + 2.0, 1.2, p.lh - 4.0), fill: t.code_text })
+            }
+        }
+    }
+    v.stack("gutter", ui.Box { w: .Fixed { pt: p.gutter }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.code_bg), ..ui.Style.plain() }) }) { mut v =>
+        let right = p.gutter - FOLD_W - 1.0
+        for r in first..last {
+            let at = r.to_f32() * p.lh + 4.0 - y
+            let on = false
+            for x in s.sels.list { on = on || s.row_of(s.text.line_at(x.head)) == r }
+            if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, at, p.gutter - 1.0, p.lh), fill: t.code_active_gutter }) }
+            let line = s.row_line(r)
+            let n = "${line + 1}"
+            let ink = if on { t.code_text } else { t.muted }
+            p.write(mut v, n, right - 3.0 - n.len().to_f32() * p.cw, at, ink, p.font)
+            let folded = false
+            for f in s.folds { folded = folded || s.text.line_at(f.0) == line }
+            if folded { fold_sign(mut v, right + FOLD_W / 2.0, at + p.lh / 2.0, ink, true) }
+            else if can_fold(s.text, s.lex, line) { fold_sign(mut v, right + FOLD_W / 2.0, at + p.lh / 2.0, ink, false) }
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.gutter - 1.0, 0.0, 1.0, tall), fill: t.border })
+    }
+}
+
+/// `⌄` and `›` of the fold column.
+fn fold_sign<M>(mut v: ui.View<M>, x: f32, y: f32, ink: ui.Color, shut: bool) {
+    let font = ui.Font { align: .Center, ..ui.Font.sized(12.0, look.REGULAR) }
+    let _ = v.paint_text(if shut { "›" } else { "⌄" }, ui.PaintText { at: ui.Rect.new(x - 8.0, y - 9.0, 16.0, 18.0), color: ink, font })
+}
+
+fn Pen.write<M>(p: Pen, mut v: ui.View<M>, s: str, x: f32, y: f32, color: ui.Color, font: ui.Font) {
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect.new(x, y, (s.len() + 2).to_f32() * p.cw * 2.0, p.lh), color, font })
+}
+
+const AMBER_MARK: f32 = 0.25
+
+/// Everything behind the letters of a row.
+fn State.paint_marks<M>(s: State, p: Pen, mut v: ui.View<M>, row: u64, y: f32, left: f32, bg: ui.Color) {
+    let parts = s.row_parts(row)
+    let (from, to) = (parts[0].0, parts[parts.len() - 1].1)
+    let blue = ui.Color.srgb(79u8, 156u8, 247u8, 1.0)
+    let main = s.sels.list[s.sels.main]
+    for x in s.sels.list {
+        if x.empty() || x.to() < from || x.from() > to { continue }
+        if x.to() == from && x.from() < from { continue }
+        let (starts, ends) = (x.from() >= from, x.to() <= to)
+        let x0 = if starts { left + s.column(x.from()).to_f32() * p.cw } else { left }
+        let x1 = if ends { left + s.column(x.to()).to_f32() * p.cw } else { std.num.max(p.wide - 2.0, left) }
+        let (y0, y1) = (if starts { y + 2.0 } else { y }, if ends || x.to() == to + 1 { y + p.lh - 2.0 } else { y + p.lh })
+        if x1 > x0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, y0, x1 - x0, y1 - y0), fill: look.mix(blue, 0.3, bg) }) }
+    }
+    if s.find.open && s.find.ready() is .Some(q) {
+        // Two hundred matches on one row are more than fit.
+        for (a, b) in q.all(s.text, from, to, 200) {
+            if a > to { break }
+            let e = if b > to { to } else { b }
+            let on = a == main.from() && b == main.to()
+            let amber = ui.Color.srgb(245u8, 165u8, 36u8, 1.0)
+            s.mark(p, mut v, a, e, y, left, look.mix(amber, if on { 0.5 } else { AMBER_MARK }, bg), .Some(p.t.amber))
+        }
+    } else if s.sels.list.len() == 1 && !main.empty() && main.to() - main.from() <= 200 {
+        let q = Query { text: s.text.s[main.from()..main.to()].clone(), case: true, word: false, re: .None }
+        for (a, b) in q.all(s.text, from, to, 100) { if a != main.from() { s.mark(p, mut v, a, b, y, left, look.mix(blue, 0.15, bg), .None) } }
+    }
+    for x in s.sels.list {
+        if !x.empty() { continue }
+        let .Some((a, b)) = s.brackets(x.head) else { continue }
+        let fill = look.mix(if b is .Some(_) { ui.Color.srgb(63u8, 178u8, 127u8, 1.0) } else { ui.Color.srgb(229u8, 72u8, 77u8, 1.0) }, 0.25, bg)
+        if a >= from && a < to { s.mark(p, mut v, a, a + 1, y, left, fill, .None) }
+        if b is .Some(o) && o >= from && o < to { s.mark(p, mut v, o, o + 1, y, left, fill, .None) }
+    }
+}
+
+/// The bracket beside a caret and its other half, `None` for one without.
+fn State.brackets(s: State, head: u64) -> Option<(u64, Option<u64>)> {
+    for back in [true, false] {
+        if back && head == 0 || !back && head >= s.text.s.len() { continue }
+        let at = if back { head - 1 } else { head }
+        if !nest_bracket(s.text.s.byte(at)) { continue }
+        if pair_of(s.text, s.lex, at) is .Some((other, ok)) { return .Some((at, if ok { other } else { .None })) }
+    }
+    .None
+}
+
+fn State.mark<M>(s: State, p: Pen, mut v: ui.View<M>, a: u64, b: u64, y: f32, left: f32, fill: ui.Color, line: Option<ui.Color>) {
+    let (c0, c1) = (s.column(a), s.column(b))
+    let at = ui.Rect.new(left + c0.to_f32() * p.cw, y + 2.0, (c1 - c0).to_f32() * p.cw, p.lh - 4.0)
+    if line is .Some(color) {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x - 1.0, at.y - 1.0, at.w + 2.0, at.h + 2.0), fill, border_w: 1.0, border_color: color })
+    } else { let _ = v.paint_rect(ui.PaintRect { at, fill }) }
+}
+
+fn State.paint_row<M>(s: State, p: Pen, mut v: ui.View<M>, row: u64, y: f32, left: f32) {
+    let col: u64 = 0
+    let parts = s.row_parts(row)
+    for i in 0..parts.len() {
+        let (a, b) = parts[i]
+        col = write_part(p, mut v, s.text, s.lex, a, b, col, y, left)
+        if i + 1 < parts.len() {
+            let x = left + col.to_f32() * p.cw
+            let h = p.lh - 2.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 1.0, y + 1.0, 11.2, h), fill: p.t.bg_hover, radius: 2.4, border_w: 1.0, border_color: p.t.border })
+            p.write(mut v, "…", x + 1.0 + (11.2 - p.cw) / 2.0, y, p.t.muted, p.font)
+            col += FOLD_MARK
+        }
+    }
+}
+
+/// Writes a piece of a line from a column on, in its colours, and says at which column it ends.
+fn write_part<M>(p: Pen, mut v: ui.View<M>, t: Text, lex: Vec<Lex>, a: u64, b: u64, col: u64, y: f32, left: f32) -> u64 {
+    if a == b { return col }
+    let line = t.line_at(a)
+    let base = t.from(line)
+    let runs: Vec<Run> = []
+    let _ = scan(t.line(line), lex[line], mut runs)
+    // Only the columns in view: a line can be very long.
+    let lo = std.num.max((p.gutter - left) / p.cw - 1.0, 0.0f32).to_u64()
+    let hi = std.num.max((p.wide - left) / p.cw + 2.0, 0.0f32).to_u64()
+    let at = a
+    let c = col
+    for r in runs {
+        let (from, to) = (if base + r.from < a { a } else { base + r.from }, if base + r.to > b { b } else { base + r.to })
+        if to <= from { continue }
+        if at < from { c = columns(t.s, at, from, c, p.tab) }
+        let color = match r.ink { .Plain => p.t.code_text, .Key => p.t.syn_key, .Quoted => p.t.syn_string, .Comment => p.t.syn_comment, .Word => p.t.syn_keyword, .Sign => p.t.syn_punct }
+        let font = if r.ink is .Comment { ui.Font.sized(p.font.size_pt, look.CODE_ITALIC) } else { p.font }
+        c = write_run(p, mut v, t.s, from, to, c, y, left, color, font, lo, hi)
+        at = to
+        if c > hi { break }
+    }
+    if at < b { c = columns(t.s, at, b, c, p.tab) }
+    c
+}
+
+/// One colour: signs that take one column each go together, the others each to their own place.
+fn write_run<M>(p: Pen, mut v: ui.View<M>, s: str, from: u64, to: u64, col: u64, y: f32, left: f32, color: ui.Color, font: ui.Font, lo: u64, hi: u64) -> u64 {
+    let i = from
+    let c = col
+    while i < to {
+        let j = i
+        while j < to && s.byte(j) >= 32 && s.byte(j) < 127 && (j + 1 == to || s.byte(j + 1) < 128) { j += 1 }
+        if j > i {
+            let n = j - i
+            let skip = if c < lo { if lo - c < n { lo - c } else { n } } else { 0 }
+            let end = if c + n > hi { if hi > c + skip { hi - c } else { skip } } else { n }
+            if end > skip { p.write(mut v, s[i + skip..i + end], left + (c + skip).to_f32() * p.cw, y, color, font) }
+            c += n
+            i = j
+            continue
+        }
+        let b = s.byte(i)
+        let end = if b < 128 && (i + 1 == to || s.byte(i + 1) < 128) { i + 1 } else { s.cluster_in(i, to).end }
+        let next = columns(s, i, end, c, p.tab)
+        if c >= lo && c <= hi && b != 9 {
+            let odd = hidden_sign(s, i)
+            p.write(mut v, if odd { "•" } else { s[i..end] }, left + c.to_f32() * p.cw, y, if odd { RED } else { color }, font)
+        }
+        c = next
+        i = end
+    }
+    c
+}
+
+const RED: ui.Color = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+
+/// Signs CodeMirror shows as a red dot: control characters and spaces and marks one cannot see.
+fn hidden_sign(s: str, i: u64) -> bool {
+    let b = s.byte(i)
+    if b < 128 { return b < 32 && b != 9 || b == 127 }
+    let c = s.scalar_at(i)
+    c >= 0x80 && c <= 0x9f || c == 0xad || c == 0x61c || c == 0x200b || c == 0x200e || c == 0x200f || c == 0x2028 || c == 0x2029 || c == 0x202d || c == 0x202e || c == 0x2066 || c == 0x2067 || c == 0x2069 || c == 0xfeff || c >= 0xfff9 && c <= 0xfffc
+}
+
+// The search, and the question for a line, below the text.
+
+const LABEL: f32 = 9.6
+const CHECKS: [f32; 3] = [68.8, 47.3, 52.3]
+
+/// How the search is laid out: whether its check boxes need a row of their own, from the first of them that does not fit.
+fn foot_break(w: f32) -> u64 {
+    let x: f32 = 7.0 + 146.2 + 55.9 + 78.6 + 45.2
+    for i in 0..3u64 {
+        if x + CHECKS[i] > w - 7.0 { return i }
+        x += CHECKS[i] + 5.8
+    }
+    3
+}
+
+fn State.foot(s: State, w: f32) -> f32 {
+    if s.find.line.is_some() { return 31.0 }
+    if !s.find.open { return 0.0 }
+    34.0 + (if foot_break(w) < 3 { 15.3 } else { 0.0 }) + (if s.read_only { 0.0 } else { 28.2 })
+}
+
+fn State.draw_foot(s: State, t: look.Theme, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), clip_children: true, ..ui.Style.plain() })
+    if s.find.line is .Some(f) {
+        v.row("foot", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 6.0, pad: ui.Insets { left: 7.0, right: 5.0 }, style: st }) { mut v =>
+            v.text("ask", "Go to line:", v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            foot_field(mut v, t, "line", "Go to line", f, 139.0, { move change => .Line { change: move change } })
+            v.on_key(.Enter, ui.Mods {}, .GoLine)
+            v.on_key(.Escape, ui.Mods {}, .Shut)
+            foot_button(mut v, t, "go", "go", .GoLine)
+        }
+        return
+    }
+    let brk = foot_break(w)
+    v.col("foot", ui.Box { h: .Fixed { pt: h }, pad: ui.Insets { left: 6.0, top: 4.4 }, style: st }) { mut v =>
+        v.row("one", ui.Box { h: .Fixed { pt: 28.6 }, gap: 7.2 }) { mut v =>
+            foot_field(mut v, t, "find", "Find", s.find.query, 139.0, { move change => .Query { change: move change } })
+            v.on_key(.Enter, ui.Mods {}, .Do { cmd: .FindNext { back: false } })
+            v.on_key(.Enter, ui.Mods { shift: true }, .Do { cmd: .FindNext { back: true } })
+            foot_keys(mut v)
+            foot_button(mut v, t, "next", "next", .Do { cmd: .FindNext { back: false } })
+            foot_button(mut v, t, "previous", "previous", .Do { cmd: .FindNext { back: true } })
+            foot_button(mut v, t, "all", "all", .All)
+            for i in 0..brk { s.foot_check(t, mut v, i) }
+        }
+        if brk < 3 { v.row("two", ui.Box { h: .Fixed { pt: 15.3 }, gap: 5.8 }) { mut v => for i in brk..3 { s.foot_check(t, mut v, i) } } }
+        if !s.read_only {
+            v.row("three", ui.Box { h: .Fixed { pt: 20.8 }, gap: 7.2 }) { mut v =>
+                foot_field(mut v, t, "with", "Replace", s.find.with, 139.0, { move change => .With { change: move change } })
+                v.on_key(.Enter, ui.Mods {}, .Replace)
+                foot_keys(mut v)
+                foot_button(mut v, t, "replace", "replace", .Replace)
+                foot_button(mut v, t, "replace-all", "replace all", .ReplaceAll)
+            }
+        }
+    }
+}
+
+/// The keys of the editor that also work in the fields of its search.
+fn foot_keys(mut v: ui.View<Msg>) {
+    v.on_key(.Escape, ui.Mods {}, .Shut)
+    let main = if front.on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    v.on_key(.Char { ch: 102 }, main, .Do { cmd: .FindOpen })
+    v.on_key(.Char { ch: 103 }, main, .Do { cmd: .FindNext { back: false } })
+    v.on_key(.Char { ch: 103 }, ui.Mods { shift: true, ..main }, .Do { cmd: .FindNext { back: true } })
+    v.on_key(.F { n: 3 }, ui.Mods {}, .Do { cmd: .FindNext { back: false } })
+    v.on_key(.F { n: 3 }, ui.Mods { shift: true }, .Do { cmd: .FindNext { back: true } })
+}
+
+fn foot_flag(i: u64) -> Msg { match i { 0 => .Case, 1 => .Regexp, _ => .Word } }
+
+fn State.foot_check(s: State, t: look.Theme, mut v: ui.View<Msg>, i: u64) {
+    let (label, on) = match i { 0 => ("match case", s.find.case), 1 => ("regexp", s.find.regexp), _ => ("by word", s.find.word) }
+    v.row(label, ui.Box { w: .Hug, h: .Fixed { pt: 15.0 }, gap: 1.5 }) { mut v =>
+        v.on_click(foot_flag(i))
+        look.check(mut v, t, "box", label, on, false, foot_flag(i))
+        v.col("low", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v => v.text("label", label, v.style(look.ink(LABEL, look.REGULAR, t.text))) }
+    }
+}
+
+fn foot_field(mut v: ui.View<Msg>, t: look.Theme, key: str, hint: str, f: ui.TextField, w: f32, send: (move ui.FieldChange) -> Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0)
+        color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.text), font: ui.Font.sized(look.SM, look.REGULAR), ..ui.Style.plain()
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 20.8 }, font: .Some(ui.Font.sized(look.SM, look.REGULAR)), style: st }, send)
+}
+
+fn foot_button(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(t.bg_hover), border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(12.0, 0.0), ..ui.Style.plain() })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.8 }, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, v.style(look.ink(look.SM, look.REGULAR, t.text)))
+    }
+}
+
+fn foot_close(mut v: ui.View<Msg>, t: look.Theme) {
+    v.row("close", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 15.0 }, justify: .Center }) { mut v =>
+        v.on_click(.Shut)
+        v.describe_pane_title("close")
+        v.text("x", "×", v.style(look.ink(look.SM, look.REGULAR, t.text)))
+    }
+}

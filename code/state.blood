@@ -59,17 +59,25 @@ pub struct State {
     read_only: bool = false
     /// Where the line marked as wrong starts.
     error: Option<u64> = .None
-    /// Text an input method has not finished yet.
-    marked: Option<(u64, u64)> = .None
+    /// Text an input method has not finished yet: shown at the caret, not in the text.
+    marked: str = ""
+    /// The caret blinks: hidden now, and which timer still counts.
+    dim: bool = false
+    beat: u64 = 0
     x: f32 = 0.0
     y: f32 = 0.0
     geo: Geo = Geo {}
     focused: bool = false
     drag: Drag = .No
+    /// Where the pointer is while it selects.
+    at: Spot = Spot {}
     find: Find = Find {}
     /// The last line copied without a selection: pasted as a line of its own.
     linewise: str = ""
 }
+
+@derive(Copy)
+pub struct Spot { x: f32 = 0.0, y: f32 = 0.0 }
 
 /// What moving the pointer does since the button went down.
 enum Drag {
@@ -77,7 +85,7 @@ enum Drag {
     /// Selects from here, by character, word or line; `keep` is what was selected before.
     Text { at: u64, clicks: u32, left: bool, keep: Sels, extend: bool, add: bool }
     /// A rectangle from a line and column.
-    Rect { line: u64, col: f32, keep: Sels }
+    Rect { row: u64, col: f32 }
 }
 
 /// An editor that shows a text.
@@ -109,8 +117,7 @@ pub fn State.mark_line(mut s: State, line: Option<u64>) {
     let .Some(n) = line else { return }
     if n < 1 || n > s.text.lines() { return }
     s.error = .Some(s.text.from(n - 1))
-    s.y = s.row_of(n - 1).to_f32() * s.geo.lh + 4.0 - (s.geo.h - s.geo.lh) / 2.0
-    s.hold()
+    s.center(n - 1)
 }
 
 /// The line (from 1) the caret is on.
@@ -373,12 +380,17 @@ fn State.widest(s: State) -> u64 {
     columns(s.text.s, s.text.from(line), s.text.to(line), 0, s.unit)
 }
 
-fn State.gutter(s: State) -> f32 {
+fn State.gutter(s: State) -> f32 { s.numbers(s.geo.cw) + FOLD_W + 1.0 }
+
+/// The column of the line numbers, for characters `cw` wide.
+fn State.numbers(s: State, cw: f32) -> f32 {
     let digits: u64 = 1
     let n = s.text.lines()
     while n >= 10 { digits += 1; n = n / 10 }
-    8.0 + digits.to_f32() * s.geo.cw + 9.2 + 1.0
+    8.0 + digits.to_f32() * cw
 }
+
+const FOLD_W: f32 = 9.2
 
 /// Keep the scroll inside the text.
 fn State.hold(mut s: State) {
