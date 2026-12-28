@@ -73,6 +73,10 @@ pub struct Ctx {
     /// The filter shared by the tables, and the status they are narrowed to.
     search: str = ""
     only: str = ""
+    /// The Helm release to show, only while [[Event.View]] is told for [[Want.Release]]: namespace and name.
+    release: Option<(str, str)> = .None
+    /// What the last "Check for updates" of a cluster found, by id ([[Want.TagNews]]).
+    tag_news: std.Map<str, str> = std.Map.new()
     /// The object in the panel, the tab it opens on, and how often one was opened.
     target: Option<Target> = .None
     tab: str = ""
@@ -221,6 +225,10 @@ pub enum Want {
     /// Open an object in the panel beside its table, on this tab (`""` for the first), going to its kind's view if needed.
     Open { target: Target, tab: str }
     ClosePanel
+    /// Show a Helm release in its view.
+    Release { ns: str, name: str }
+    /// From the tables, after "Check for updates": `bits.overview_line` over the workloads checked. The Workloads overview shows it.
+    TagNews { text: str }
     Wide { on: bool }
     /// Show only these namespaces; none means all.
     Namespaces { list: Vec<str> }

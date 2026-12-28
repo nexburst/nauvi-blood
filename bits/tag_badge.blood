@@ -79,6 +79,22 @@ pub fn check_note(asked: u64, failed: u64, skipped: u64) -> str {
     out
 }
 
+/// The Workloads overview's line after a check: for each workload its steps, and whether an image could not be checked. `""` before
+/// one, and with nothing newer and nothing failed.
+pub fn overview_line(workloads: Vec<(Vec<Step>, bool)>) -> str {
+    let parts: Vec<str> = []
+    let all = workloads.len()
+    for s in [Step.Patch, .Minor, .Major] {
+        let n = workloads.filter({ (w: (Vec<Step>, bool)) -> bool => w.0.contains(s) }).len()
+        if n == 0 { continue }
+        parts.push(if parts.is_empty() { "$n workload${if n == 1 { " has" } else { "s have" }} newer ${s.name()} tags" } else { "$n newer ${s.name()}" })
+    }
+    let failed = workloads.filter({ (w: (Vec<Step>, bool)) -> bool => w.1 }).len()
+    if parts.is_empty() && failed < all { parts.push("No newer tags for the $all workload${if all == 1 { "" } else { "s" }} checked") }
+    if failed > 0 { parts.push("$failed could not be checked") }
+    base.join(parts, " · ")
+}
+
 /// The registries still to answer, by the names the user knows, sorted.
 pub fn waiting_on(images: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []

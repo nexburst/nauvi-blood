@@ -305,6 +305,10 @@ test "the badge of newer tags" {
     let digest = "sha256:${"b".repeat(64)}"
     let quiet = tag_badge(["$MONGO@$digest"], found) ?? TagBadge { text: "", step: .None, tip: "" }
     assert quiet.text == "?" && quiet.step.is_none() && quiet.tip.contains("Docker Hub did not answer")
+    let none: Vec<Step> = []
+    let checked: Vec<(Vec<Step>, bool)> = [([.Patch], false), ([.Patch, .Major], false), (none.clone(), true), (none.clone(), false)]
+    assert overview_line(checked) == "2 workloads have newer patch tags · 1 newer major · 1 could not be checked"
+    assert overview_line([([.Minor], false)]) == "1 workload has newer minor tags" && overview_line([(none, false)]) == "No newer tags for the 1 workload checked" && overview_line([]) == ""
     assert check_note(6, 1, 0) == "Checked 6 images, 1 could not be checked" && check_note(50, 0, 3) == "Checked 50 images, 3 more not asked (at most 50 per check)"
     assert waiting_on(["mongo:7", "ghcr.io/a/b:1", "docker.io/library/nginx:1", "ghcr.io/c:2"]) == ["Docker Hub", "ghcr.io"]
     assert check_label(0, 0) == "Checking…" && check_label(12, 31) == "Checking 12/31…"

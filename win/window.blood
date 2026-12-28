@@ -220,7 +220,7 @@ fn Win.status(mut w: Win, ok: Option<bool>, text: str) {
 /// What a want would throw away edits for.
 fn Win.leaves(w: Win, x: front.Want) -> bool {
     match x {
-        .Go { .. } | .GoOnly { .. } | .ClosePanel | .Cluster { .. } | .Reconnect { .. } => true
+        .Go { .. } | .GoOnly { .. } | .Release { .. } | .ClosePanel | .Cluster { .. } | .Reconnect { .. } => true
         .Open { target, .. } => if w.c.target is .Some(t) { !t.same(target) } else { true }
         _ => false
     }
@@ -236,6 +236,12 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .Go { view } => w.go(d, view, "")
         .GoOnly { view, status } => w.go(d, view, status)
         .Open { target, tab } => w.open(d, move target, tab)
+        .Release { ns, name } => {
+            w.c.release = .Some((ns, name))
+            w.go(d, front.HELM, "")
+            w.c.release = .None
+        }
+        .TagNews { text } => if text.is_empty() { let _ = w.c.tag_news.shift_remove(w.c.cluster) } else { w.c.tag_news.insert(w.c.cluster.clone(), move text) }
         .ClosePanel => if w.c.target.is_some() {
             w.c.target = .None
             w.c.wide = false
