@@ -1,0 +1,141 @@
+namespace insight
+
+priv const MI: u64 = 1_048_576
+
+test "pod metrics keep their containers" {
+    let j = js("{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\"},\"containers\":[{\"name\":\"app\",\"usage\":{\"cpu\":\"120m\",\"memory\":\"64Mi\"}},{\"name\":\"proxy\",\"usage\":{\"cpu\":\"3000000n\",\"memory\":\"1Mi\"}}]}")
+    let u = pod_usage(j, j.root())
+    std.test.assert_eq("pod", std.json.encode(u), "{\"namespace\":\"demo\",\"name\":\"web\",\"cpu_millicores\":123,\"memory_bytes\":${65 * MI},\"containers\":[{\"name\":\"app\",\"cpu_millicores\":120,\"memory_bytes\":${64 * MI}},{\"name\":\"proxy\",\"cpu_millicores\":3,\"memory_bytes\":$MI}]}")
+}
+
+@timeout(ms: 20000)
+test "metrics: nodes with capacity, totals, and a cluster without the API" {
+    let routes: Vec<Route> = [
+        Route { part: "/apis/metrics.k8s.io/v1beta1/nodes/n1", body: "{\"metadata\":{\"name\":\"n1\"},\"usage\":{\"cpu\":\"250m\",\"memory\":\"1Gi\"}}" }
+        Route { part: "/apis/metrics.k8s.io/v1beta1/nodes", body: "{\"items\":[{\"metadata\":{\"name\":\"n1\"},\"usage\":{\"cpu\":\"250m\",\"memory\":\"1Gi\"}},{\"metadata\":{\"name\":\"n2\"},\"usage\":{\"cpu\":\"1\",\"memory\":\"1Ki\"}}]}" }
+        Route { part: "/api/v1/nodes/n1", body: "{\"metadata\":{\"name\":\"n1\"},\"status\":{\"capacity\":{\"cpu\":\"4\",\"memory\":\"8Gi\"}}}" }
+        Route { part: "/api/v1/nodes", body: "{\"items\":[{\"metadata\":{\"name\":\"n1\"},\"status\":{\"capacity\":{\"cpu\":\"4\",\"memory\":\"8Gi\"}}}]}" }
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } { with_server(routes) { mut c =>
+        let nodes = get_node_metrics(mut c) ?? .None
+        std.test.assert_eq("table", top_nodes_table(nodes ?? []), "NAME  CPU     MEMORY\nn1    250m/4  1Gi/8Gi\nn2    1       1Ki\n")
+        assert (get_node_usage_total(mut c) ?? .None) == .Some((1250, 1024 * MI + 1024))
+        let one = (get_one_node_metrics(mut c, "n1") ?? .None) ?? NodeUsage { name: "", cpu_millicores: 0, memory_bytes: 0 }
+        assert one.cpu_capacity_millicores == 4000 && one.name == "n1"
+        assert (get_pod_metrics(mut c, .None) ?? .Some([])) == .None
+        assert (get_one_pod_metrics(mut c, "demo", "web") ?? .Some(pod_of("x", 1, 1))) == .None
+    }? }
+}
+
+test "pod requests and limits are summed" {
+    let j = js("{\"spec\":{\"containers\":[{\"name\":\"app\",\"resources\":{\"requests\":{\"cpu\":\"250m\",\"memory\":\"64Mi\"},\"limits\":{\"cpu\":\"1\",\"memory\":\"128Mi\"}}},{\"name\":\"proxy\",\"resources\":{\"requests\":{\"cpu\":\"0.1\",\"memory\":\"32Mi\"},\"limits\":{\"cpu\":\"500m\",\"memory\":\"0.25Gi\"}}}],\"initContainers\":[{\"name\":\"migrate\",\"resources\":{\"requests\":{\"cpu\":\"4\"}}},{\"name\":\"log\",\"restartPolicy\":\"Always\",\"resources\":{\"requests\":{\"cpu\":\"50m\",\"memory\":\"16Mi\"},\"limits\":{\"cpu\":\"50m\",\"memory\":\"16Mi\"}}}]}}")
+    assert pod_reference(j, j.root()) == UsageReference { cpu_request: 400, cpu_limit: 1550, memory_request: 112 * MI, memory_limit: 400 * MI }
+}
+
+test "one container without a limit makes the pod unbounded" {
+    let j = js("{\"spec\":{\"containers\":[{\"name\":\"a\",\"resources\":{\"requests\":{\"memory\":\"64Mi\"},\"limits\":{\"memory\":\"128Mi\",\"cpu\":\"1\"}}},{\"name\":\"b\",\"resources\":{\"limits\":{\"cpu\":\"1\"}}}]}}")
+    assert pod_reference(j, j.root()) == UsageReference { memory_request: 64 * MI, cpu_limit: 2000 }
+    let none = js("{}")
+    assert pod_reference(none, none.root()) == UsageReference {}
+    let node = js("{\"status\":{\"allocatable\":{\"cpu\":\"3800m\",\"memory\":\"7Gi\"}}}")
+    assert node_reference(node, node.root()) == UsageReference { cpu_allocatable: 3800, memory_allocatable: 7168 * MI }
+}
+
+fn pod_of(name: str, cpu: u64, memory: u64) -> PodUsage {
+    PodUsage { ns: "demo", name: name.clone(), cpu_millicores: cpu, memory_bytes: memory, containers: [
+        ContainerUsage { name: "sidecar", cpu_millicores: 1, memory_bytes: 1 }
+        ContainerUsage { name: "app", cpu_millicores: cpu - 1, memory_bytes: memory - 1 }
+    ] }
+}
+
+fn at(t: u64, cpu: u64, memory: u64) -> UsageSample { UsageSample { t, cpu_millicores: cpu, memory_bytes: memory } }
+
+test "history records pods with their containers" {
+    let h = UsageHistory.new()
+    h.record_pods(1_000_000, [pod_of("web", 100, 1000)])
+    h.record_pods(1_020_000, [pod_of("web", 200, 2000)])
+    let v = h.view(true, "demo/web")
+    assert v.since == 1_000_000 && v.samples == [at(1_000_000, 100, 1000), at(1_020_000, 200, 2000)]
+    assert v.containers.len() == 2 && v.containers[0].name == "app" && v.containers[0].samples[1] == at(1_020_000, 199, 1999)
+    assert h.view(true, "demo/other") == SeriesView {}
+    // Too close to the last one.
+    h.record_pods(1_023_000, [pod_of("web", 999, 9999)])
+    let v = h.view(true, "demo/web")
+    assert v.samples.len() == 2 && v.containers[0].samples.len() == 2 && h.last_sample(true, "demo/web") == .Some(1_020_000)
+}
+
+test "history drops old samples and gone pods" {
+    let h = UsageHistory.new()
+    let t: u64 = 10_000_000
+    h.record_pods(t, [pod_of("gone", 5, 5), pod_of("web", 5, 5)])
+    for _ in 0..400 {
+        t = t + 15_000
+        h.record_pods(t, [pod_of("web", 10, 10)])
+    }
+    assert h.len() == 1
+    let v = h.view(true, "demo/web")
+    assert v.samples.len() <= MAX_SAMPLES && v.since >= t - HISTORY_WINDOW_MS && v.samples[v.samples.len() - 1].t == t
+    let ring: Vec<UsageSample> = []
+    for i in 0..2 * MAX_SAMPLES { let _ = add_sample(mut ring, at(i * MIN_SPACING_MS, i, i)) }
+    assert ring.len() == MAX_SAMPLES && ring[0].cpu_millicores == MAX_SAMPLES
+}
+
+test "history of nodes, and sparks" {
+    let h = UsageHistory.new()
+    let node = NodeUsage { name: "n1", cpu_millicores: 500, cpu_capacity_millicores: 4000, memory_bytes: 10, memory_capacity_bytes: 100 }
+    h.record_nodes(1_000_000, [node.clone()])
+    std.test.assert_eq("sparks", std.json.encode(h.node_sparks([node.clone()])), "{\"n1\":{\"cpu\":[500],\"memory\":[10]}}")
+    assert h.since(false, ["n1", "n2"]) == 1_000_000 && h.since(true, ["demo/web"]) == 0
+    h.record_pods(1_000_000, [pod_of("web", 100, 1000)])
+    std.test.assert_eq("pod sparks", std.json.encode(h.pod_sparks([pod_of("web", 1, 1), pod_of("no", 1, 1)])), "{\"demo/web\":{\"cpu\":[100],\"memory\":[1000]}}")
+    h.clear()
+    assert h.len() == 0
+}
+
+test "downsampling averages buckets" {
+    let s: Vec<UsageSample> = []
+    for i in 0..10 { s.push(at(i, i * 10, i)) }
+    assert downsample(s, 10) == s && downsample(s, 0).is_empty()
+    let d = downsample(s, 5)
+    assert d.len() == 5 && d[0] == at(1, 5, 0) && d[4] == at(9, 85, 8)
+    // Uneven: 10 into buckets of 3, 3 and 4.
+    assert downsample(s, 3) == [at(2, 10, 1), at(5, 40, 4), at(9, 75, 7)]
+}
+
+test "pods sampled together add up" {
+    let sum = sum_series([[at(100_000, 10, 1), at(120_000, 20, 2)], [at(100_000, 5, 10), at(120_000, 5, 20)]], HOLD_MS)
+    assert sum == [at(100_000, 15, 11), at(120_000, 25, 22)]
+}
+
+test "pods sampled apart are held and gone pods stop" {
+    // b was sampled 5 s after a by another poll; c ended at 100 s.
+    let a: Vec<UsageSample> = [at(100_000, 10, 0), at(120_000, 10, 0), at(160_000, 10, 0)]
+    let sum = sum_series([a.clone(), [at(105_000, 1, 0), at(125_000, 1, 0)], [at(100_000, 100, 0)]], HOLD_MS)
+    assert sum == [at(105_000, 111, 0), at(125_000, 111, 0), at(160_000, 10, 0)]
+    assert sum_series([], HOLD_MS).is_empty()
+    let view = sum_views([SeriesView { since: 1, samples: a }])
+    assert view.since == 100_000 && view.samples.len() == 3
+}
+
+priv fn pod_json(phase: str, limits: str) -> str { "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"requests\":{\"cpu\":\"100m\",\"memory\":\"64Mi\"}$limits}}]},\"status\":{\"phase\":\"$phase\"}}" }
+
+test "a workload's reference sums unfinished pods" {
+    let limited = ",\"limits\":{\"cpu\":\"200m\",\"memory\":\"128Mi\"}"
+    let j = js("[${pod_json("Running", limited)},${pod_json("Pending", limited)},${pod_json("Succeeded", "")}]")
+    assert workload_reference(j, j.items(j.root())) == UsageReference { cpu_request: 200, memory_request: 128 * MI, cpu_limit: 400, memory_limit: 256 * MI }
+    // One running pod without a limit: the workload has none.
+    let j = js("[${pod_json("Running", limited)},${pod_json("Running", "")}]")
+    assert workload_reference(j, j.items(j.root())) == UsageReference { cpu_request: 200, memory_request: 128 * MI }
+}
+
+test "workload queries match the pods by name" {
+    std.test.assert_eq("deploy", pod_name_pattern(.Deployment, "web"), "web-[a-z0-9]+-[a-z0-9]+")
+    std.test.assert_eq("sts", pod_name_pattern(.StatefulSet, "db"), "db-[0-9]+")
+    std.test.assert_eq("job", pod_name_pattern(.Job, "a.b"), "a\\.b-[a-z0-9]+")
+    let (cpu, memory) = workload_queries("demo", .Deployment, "web", 30)
+    let sel = "{namespace=\"demo\",pod=~\"web-[a-z0-9]+-[a-z0-9]+\",container!=\"\",container!=\"POD\"}"
+    std.test.assert_eq("cpu", cpu, "sum(rate(container_cpu_usage_seconds_total$sel[120s]))")
+    std.test.assert_eq("memory", memory, "sum(container_memory_working_set_bytes$sel)")
+    // A dot is escaped for the regex, then the backslash for PromQL.
+    assert workload_queries("demo", .Job, "a.b", 30).1.contains("pod=~\"a\\\\.b-[a-z0-9]+\"")
+}

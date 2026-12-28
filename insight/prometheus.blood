@@ -1,0 +1,418 @@
+/// Usage history from Prometheus: finds a Prometheus Service in the cluster and runs `query_range`
+/// through the API server's service proxy, so no port-forward or extra login is needed.
+///
+/// The queries read the kubelet's cAdvisor metrics, which every common setup scrapes, per container
+/// for pods and of the root cgroup (`id="/"`) for nodes.
+namespace insight
+
+/// Service names that are Prometheus, best first.
+pub const PROMETHEUS_SERVICE_NAMES: [str; 4] = ["prometheus-k8s", "kube-prometheus-stack-prometheus", "prometheus-operated", "prometheus-server"]
+
+/// A Service with this label is taken when none has a well-known name.
+pub const PROMETHEUS_LABEL: str = "app.kubernetes.io/name=prometheus"
+
+/// Tried one by one when Services may not be listed across the cluster.
+priv const USUAL_NAMESPACES: [str; 3] = ["monitoring", "prometheus", "kube-prometheus-stack"]
+
+/// The Settings value that turns Prometheus off for a context.
+pub const PROMETHEUS_OFF: str = "off"
+
+/// A Prometheus Service and the name or number of its port.
+@derive(Eq)
+pub struct PrometheusTarget {
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    port: str
+}
+
+/// A Settings value: `namespace/service:port`, or `namespace/service` for port 9090.
+pub fn PrometheusTarget.parse(s: str) -> Option<PrometheusTarget> {
+    let t = s.trim()
+    let slash = t.find("/") ?? return .None
+    let rest = t[slash + 1..]
+    let colon = rest.find(":") ?? rest.len()
+    let port = if colon < rest.len() { rest[colon + 1..].clone() } else { "9090" }
+    if !plain_name(t[0..slash]) || !plain_name(rest[0..colon]) || !plain_name(port) { return .None }
+    .Some(PrometheusTarget { ns: t[0..slash].clone(), name: rest[0..colon].clone(), port })
+}
+
+priv fn plain_name(v: str) -> bool {
+    for i in 0..v.len() { if !std.text.is_ascii_alnum(v.byte(i)) && v.byte(i) != '-' && v.byte(i) != '.' { return false } }
+    !v.is_empty()
+}
+
+/// `namespace/service:port`, as Settings takes it.
+pub fn PrometheusTarget.label(t: PrometheusTarget) -> str { "${t.ns}/${t.name}:${t.port}" }
+
+/// The API server's path that leads to `path` on this Service.
+pub fn PrometheusTarget.proxy_path(t: PrometheusTarget, path: str) -> str { "/api/v1/namespaces/${t.ns}/services/${t.name}:${t.port}/proxy$path" }
+
+/// The port to use: the one named like Prometheus' web port, else 9090, else the first.
+priv fn service_port(j: base.Json, svc: u32) -> Option<str> {
+    let ports = j.items(j.at(svc, ["spec", "ports"]))
+    if ports.is_empty() { return .None }
+    let best = ports.find({ p => j.is(j.get(p, "name"), "web") || j.is(j.get(p, "name"), "http-web") || j.is(j.get(p, "name"), "http") })
+        ?? ports.find({ p => j.int_or(p, ["port"], 0) == 9090 }) ?? ports[0]
+    let name = j.text(best, ["name"])
+    .Some(if name.is_empty() { "${j.int_or(best, ["port"], 0)}" } else { name })
+}
+
+/// A Service that may be Prometheus, and how good a guess it is (lower is better).
+struct Candidate { rank: (u64, bool, str), target: PrometheusTarget }
+
+/// `svc` when its name or label says that it is Prometheus.
+fn candidate(j: base.Json, svc: u32) -> Option<Candidate> {
+    let name = j.text(svc, ["metadata", "name"])
+    let ns = j.text(svc, ["metadata", "namespace"])
+    let known = PROMETHEUS_SERVICE_NAMES.len()
+    let place = known + 1
+    if j.text(svc, ["metadata", "labels", "app.kubernetes.io/name"]) == "prometheus" { place = known }
+    for i in 0..known { if PROMETHEUS_SERVICE_NAMES[i] == name { place = i } }
+    if place > known { return .None }
+    let port = service_port(j, svc) ?? return .None
+    .Some(Candidate { rank: (place, ns != "monitoring", ns.clone()), target: PrometheusTarget { ns, name, port } })
+}
+
+/// The best of them: a well-known name first, then the label; `monitoring` before other namespaces.
+fn pick_prometheus(found: Vec<Candidate>) -> Option<PrometheusTarget> {
+    if found.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..found.len() { if found[i].rank < found[best].rank { best = i } }
+    .Some(found[best].target.clone())
+}
+
+/// What [[resolve_prometheus]] found, and why not when it found nothing.
+@derive(Eq)
+pub struct PrometheusDetection {
+    target: Option<PrometheusTarget> = .None
+    /// The target comes from Settings, not from a search.
+    from_settings: bool = false
+    /// Why there is no target.
+    note: str = ""
+}
+
+/// What the app shows about Prometheus in Settings.
+@derive(Eq, std.Json)
+pub struct PrometheusStatus {
+    /// `namespace/service:port`, or `""` when there is none.
+    target: str
+    from_settings: bool
+    note: str
+}
+
+pub fn PrometheusDetection.status(d: PrometheusDetection) -> PrometheusStatus {
+    PrometheusStatus { target: match d.target { .Some(t) => t.label(), .None => "" }, from_settings: d.from_settings, note: d.note.clone() }
+}
+
+/// Looks for a Prometheus Service by the well-known names and the label across the cluster. For a
+/// user who may not do that, tries the well-known names in the usual namespaces.
+pub fn detect_prometheus(mut c: kube.Client) -> PrometheusDetection needs { kube.Online } {
+    match move (try list_candidates(mut c)) {
+        .Ok(found) => match pick_prometheus(found) {
+            .Some(t) => PrometheusDetection { target: .Some(t.clone()) }
+            .None => PrometheusDetection { note: "No Prometheus Service found (looked for ${base.join(PROMETHEUS_SERVICE_NAMES.to_vec(), ", ")} and the label $PROMETHEUS_LABEL)." }
+        }
+        .Err(e) => {
+            if !res.is_forbidden(e) { return PrometheusDetection { note: "Could not look for Prometheus: ${e.message()}" } }
+            match pick_prometheus(usual_candidates(mut c)) {
+                .Some(t) => PrometheusDetection { target: .Some(t.clone()) }
+                .None => PrometheusDetection { note: "Not allowed to list Services across the cluster, and no Prometheus in ${base.join(USUAL_NAMESPACES.to_vec(), ", ")}. Set its Service in Settings." }
+            }
+        }
+    }
+}
+
+priv fn list_candidates(mut c: kube.Client) -> Vec<Candidate> needs { kube.Online } fails { kube.Error } {
+    let queries: Vec<str> = PROMETHEUS_SERVICE_NAMES.to_vec().map({ n => "fieldSelector=${kube.quote("metadata.name=$n")}" })
+    queries.push("labelSelector=${kube.quote(PROMETHEUS_LABEL)}")
+    let out: Vec<Candidate> = []
+    for q in queries {
+        let j = c.get("/api/v1/services?$q")?
+        for s in j.items(j.get(j.root(), "items")) { if candidate(j, s) is .Some(x) { out.push(x.clone()) } }
+    }
+    out
+}
+
+priv fn usual_candidates(mut c: kube.Client) -> Vec<Candidate> needs { kube.Online } {
+    let out: Vec<Candidate> = []
+    for ns in USUAL_NAMESPACES {
+        for name in PROMETHEUS_SERVICE_NAMES {
+            if move (try c.get("/api/v1/namespaces/$ns/services/$name")) is .Ok(j) { if candidate(j, j.root()) is .Some(x) { out.push(x.clone()) } }
+        }
+    }
+    out
+}
+
+/// The Prometheus to use, given the context's Settings value: `""` looks for one, [[PROMETHEUS_OFF]]
+/// turns it off, anything else names the Service.
+pub fn resolve_prometheus(mut c: kube.Client, setting: str) -> PrometheusDetection needs { kube.Online } {
+    let s = setting.trim()
+    if s.is_empty() { return detect_prometheus(mut c) }
+    if std.text.lower(s) == PROMETHEUS_OFF { return PrometheusDetection { note: "Prometheus is turned off for this context in Settings." } }
+    match PrometheusTarget.parse(s) {
+        .Some(t) => PrometheusDetection { target: .Some(t.clone()), from_settings: true }
+        .None => PrometheusDetection { note: "The Prometheus Service in Settings, \"$s\", is not namespace/service:port." }
+    }
+}
+
+/// How far back a chart goes. `live` is the metrics-server history the app collects (30 minutes).
+@derive(Eq, Copy, std.Json)
+pub enum UsageRange {
+    @std.Json(rename: "live")
+    Live
+    @std.Json(rename: "1h")
+    Hour
+    @std.Json(rename: "6h")
+    SixHours
+    @std.Json(rename: "24h")
+    Day
+}
+
+/// Seconds covered and between points (120 points each); `None` for `live`.
+pub fn UsageRange.span(r: UsageRange) -> Option<(u64, u64)> {
+    match r { .Live => .None, .Hour => .Some((3600, 30)), .SixHours => .Some((21_600, 180)), .Day => .Some((86_400, 720)) }
+}
+
+pub fn UsageRange.label(r: UsageRange) -> str { match r { .Live => "live", .Hour => "1h", .SixHours => "6h", .Day => "24h" } }
+
+/// The window of a `rate()`: two steps, and at least 2 minutes so that it spans several scrapes.
+fn rate_window(step: u64) -> str { "${if step < 60 { 120 } else { 2 * step }}s" }
+
+/// A label value for PromQL.
+fn prom_quote(v: str) -> str { "\"${v.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The CPU (cores) and memory (bytes) queries per container of one pod.
+pub fn pod_queries(ns: str, pod: str, step: u64) -> (str, str) {
+    let sel = "{namespace=${prom_quote(ns)},pod=${prom_quote(pod)},container!=\"\",container!=\"POD\"}"
+    ("sum by (container) (rate(container_cpu_usage_seconds_total$sel[${rate_window(step)}]))", "sum by (container) (container_memory_working_set_bytes$sel)")
+}
+
+/// The CPU and memory queries of one node's root cgroup. The node is the `node` label
+/// (kube-prometheus) or `instance` (the prometheus-community chart).
+pub fn node_queries(node: str, step: u64) -> (str, str) {
+    let w = rate_window(step)
+    let n = prom_quote(node)
+    let cpu = "container_cpu_usage_seconds_total{id=\"/\""
+    let memory = "container_memory_working_set_bytes{id=\"/\""
+    ("sum(rate($cpu,node=$n}[$w])) or sum(rate($cpu,instance=$n}[$w]))", "sum($memory,node=$n}) or sum($memory,instance=$n})")
+}
+
+/// Epoch ms and value.
+@derive(Eq, Copy)
+pub struct PromPoint { t: u64, v: f64 }
+
+/// One series of a `query_range` result, without points that are not finite numbers.
+pub struct PromSeries { labels: Map<str, str>, points: Vec<PromPoint> }
+
+/// The answer to a query as JSON; `None` when it is not one.
+priv fn prom_answer(body: str) -> Option<base.Json> {
+    let j = match move (try base.Json.parse_text(body)) { .Ok(j) => j, .Err(_) => return .None }
+    let root = j.root()
+    if j.kind(root) != .Object || j.kind(j.get(root, "status")) != .Text { return .None }
+    for k in ["errorType", "error"] { if j.get(root, k) != base.NONE && j.kind(j.get(root, k)) != .Text { return .None } }
+    .Some(j)
+}
+
+pub fn parse_query_range(body: str) -> Vec<PromSeries> fails { kube.Error } {
+    let bad = "Prometheus sent something that is not a query result"
+    let j = prom_answer(body) ?? fail kube.said(bad)
+    let data = j.get(j.root(), "data")
+    let kind = j.get(data, "resultType")
+    if j.has(data) && j.kind(kind) != .Text { fail kube.said(bad) }
+    let out: Vec<PromSeries> = []
+    for m in j.items(j.get(data, "result")) {
+        if j.kind(m) != .Object { fail kube.said(bad) }
+        let s = PromSeries { labels: [], points: [] }
+        let metric = j.get(m, "metric")
+        let l = j.first(metric)
+        while l != base.NONE {
+            if j.kind(l) != .Text { fail kube.said(bad) }
+            s.labels.insert(j.key(l), j.str_of(l))
+            l = j.step(metric, l)
+        }
+        for p in j.items(j.get(m, "values")) {
+            if j.len(p) != 2 || j.kind(j.item(p, 1)) != .Text { fail kube.said(bad) }
+            let t = j.float(j.item(p, 0), []) ?? fail kube.said(bad)
+            let v = std.num.parse_f64(j.str_of(j.item(p, 1))) ?? continue
+            if std.f64.is_finite(v) { s.points.push(PromPoint { t: std.f64.max(std.f64.round(t * 1000.0), 0.0).to_u64(), v }) }
+        }
+        out.push(s)
+    }
+    if !j.is(j.get(j.root(), "status"), "success") {
+        let what = j.text(j.root(), ["errorType"])
+        fail kube.said("Prometheus could not run the query (${if what.is_empty() { "error" } else { what }}): ${j.text(j.root(), ["error"])}")
+    }
+    if !j.has(data) { fail kube.said("Prometheus sent a result without data") }
+    if !j.is(kind, "matrix") { fail kube.said("Prometheus sent a ${j.str_of(kind)} instead of a range (matrix)") }
+    out
+}
+
+/// CPU and memory at one time, as far as known.
+@derive(Copy)
+priv struct PromCell { cpu: Option<f64> = .None, memory: Option<f64> = .None }
+
+priv fn plus(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match b { .Some(y) => .Some((a ?? 0.0) + y), .None => a }
+}
+
+priv fn add_cell(mut points: std.BTreeMap<u64, PromCell>, t: u64, c: PromCell) {
+    let old = points.get_cloned(t) ?? PromCell {}
+    points.insert(t, PromCell { cpu: plus(old.cpu, c.cpu), memory: plus(old.memory, c.memory) })
+}
+
+/// The points that have both values.
+priv fn cell_samples(points: std.BTreeMap<u64, PromCell>) -> Vec<UsageSample> {
+    let out: Vec<UsageSample> = []
+    for (t, c) in points.entries_cloned() {
+        let cpu = c.cpu ?? continue
+        let memory = c.memory ?? continue
+        out.push(UsageSample { t, cpu_millicores: std.f64.max(std.f64.round(cpu * 1000.0), 0.0).to_u64(), memory_bytes: std.f64.max(std.f64.round(memory), 0.0).to_u64() })
+    }
+    out
+}
+
+/// CPU (cores) and memory (bytes) results as one view. With `by_container` each series is a container
+/// (its label) and the total their sum; else there is only the total.
+pub fn to_series_view(cpu: Vec<PromSeries>, memory: Vec<PromSeries>, by_container: bool) -> SeriesView {
+    let per: std.BTreeMap<str, std.BTreeMap<u64, PromCell>> = std.BTreeMap.new()
+    for which in [true, false] {
+        for s in if which { cpu } else { memory } {
+            let name = if by_container { s.labels.lookup("container") ?? "" } else { "" }
+            let points: std.BTreeMap<u64, PromCell> = per.remove(name) ?? std.BTreeMap.new()
+            for p in s.points { add_cell(mut points, p.t, if which { PromCell { cpu: .Some(p.v) } } else { PromCell { memory: .Some(p.v) } }) }
+            per.insert(name, points)
+        }
+    }
+    let total: std.BTreeMap<u64, PromCell> = std.BTreeMap.new()
+    let out = SeriesView {}
+    per.for_each({ name, points =>
+        for (t, c) in points.entries_cloned() { add_cell(mut total, t, c) }
+        let samples = cell_samples(points)
+        if !name.is_empty() && !samples.is_empty() { out.containers.push(ContainerSeries { name: name.clone(), samples }) }
+    })
+    out.samples = cell_samples(total)
+    if !out.samples.is_empty() { out.since = out.samples[0].t }
+    out
+}
+
+/// The `query_range` path on the API server. `start` and `end` are epoch seconds.
+pub fn query_range_path(target: PrometheusTarget, query: str, start: u64, end: u64, step: u64) -> str {
+    target.proxy_path("/api/v1/query_range?query=${prom_percent(query)}&start=$start&end=$end&step=$step")
+}
+
+/// Everything but letters, digits and `-_.~` percent-encoded.
+priv fn prom_percent(v: str) -> str {
+    let out = kube.quote(v)
+    for (c, code) in [("!", "%21"), ("*", "%2A"), ("'", "%27"), ("(", "%28"), (")", "%29")] { out = out.replace(c, code) }
+    out
+}
+
+/// Runs one `query_range` through the service proxy.
+pub fn query_range(mut c: kube.Client, target: PrometheusTarget, query: str, start: u64, end: u64, step: u64) -> Vec<PromSeries> needs { kube.Online } fails { kube.Error } {
+    let r = match move (try c.ask(kube.Request { path: query_range_path(target, query, start, end, step) })) { .Ok(r) => r, .Err(e) => fail kube.said(proxy_error(target, e)) }
+    parse_query_range(std.text.from_utf8_lossy(r.body.view_of()))?
+}
+
+/// A plain reason for a failed proxy request.
+fn proxy_error(target: PrometheusTarget, e: kube.Error) -> str {
+    let at = "Prometheus at ${target.label()}"
+    let status = match e { .Api { status } => status.clone(), _ => return "Could not reach $at: ${e.message()}" }
+    // An answer that is not a Kubernetes Status may be Prometheus' own error, perhaps quoted.
+    let text: str = if status.message.is_empty() { status.body.trim().clone() } else { status.message.trim().clone() }
+    if move (try base.Json.parse_text(text)) is .Ok(j) { if j.kind(j.root()) == .Text { text = j.str_of(j.root()) } }
+    if prom_answer(text) is .Some(j) { if j.is(j.get(j.root(), "status"), "error") { return "$at rejected the query: ${j.text(j.root(), ["error"])}" } }
+    match status.code {
+        403 => "Not allowed to reach $at through the API server's service proxy (needs get on services/proxy in ${target.ns})."
+        404 => "$at was not found: the Service, its port or the query API is missing."
+        // The API server says this both for a missing Service and for one without ready pods.
+        503 => "$at is not available: the Service is missing or has no ready pod (${text.trim()})."
+        code => "$at failed (HTTP $code): ${first_chars(text, 200)}"
+    }
+}
+
+priv fn first_chars(s: str, max: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..max {
+        if end >= s.len() { break }
+        end = end + 1
+        while end < s.len() && s.byte(end) & 0xc0 == 0x80 { end = end + 1 }
+    }
+    s[0..end].clone()
+}
+
+/// The CPU and memory history of a pod (`ns` set) or node over `range`, ending at `now_secs`.
+pub fn prometheus_usage(mut c: kube.Client, target: PrometheusTarget, ns: Option<str>, name: str, range: UsageRange, now_secs: u64) -> SeriesView needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let step = range_step(range)?
+    let (cpu, memory) = match ns { .Some(n) => pod_queries(n, name, step), .None => node_queries(name, step) }
+    query_usage(mut c, target, cpu, memory, range, now_secs, ns is .Some(_))?
+}
+
+fn range_step(range: UsageRange) -> u64 fails { kube.Error } {
+    match range.span() { .Some((_, step)) => step, .None => fail kube.said("The live range comes from metrics-server, not Prometheus") }
+}
+
+/// Runs a CPU (cores) and a memory (bytes) query over `range`, ending at `now_secs`.
+fn query_usage(mut c: kube.Client, target: PrometheusTarget, cpu: str, memory: str, range: UsageRange, now_secs: u64, by_container: bool) -> SeriesView
+    needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let step = range_step(range)?
+    // On a 30 s grid, so polls close together ask the same thing. Not on the step's own grid: at 24h
+    // that could leave out the last 12 minutes.
+    let end = now_secs - now_secs % 30
+    let start = end.saturating_sub(step * 120)
+    let (a, b) = query_both(mut c, target, cpu, memory, start, end, step, ".")?
+    to_series_view(a, b, by_container)
+}
+
+/// How long both queries may take.
+const PROM_TIMEOUT_MS: u64 = 15_000
+
+/// Two queries at once. `stop` ends the message of a timeout.
+fn query_both(mut c: kube.Client, target: PrometheusTarget, qa: str, qb: str, start: u64, end: u64, step: u64, stop: str) -> (Vec<PromSeries>, Vec<PromSeries>)
+    needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let until = kube.deadline_in(PROM_TIMEOUT_MS)
+    let kept = c.give_up_at
+    c.give_up_at = until
+    let twins = std.sync.Channel.unbounded<kube.Client>()
+    let twin = c.twin()
+    twin.give_up_at = until
+    match move twins.send(twin) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => item.close() }
+    let got = provide { std.sys.Env.Snapshot } { scope {
+        let token = std.tasks.scope_token()
+        let other = fork { query_on(twins, target, qb, start, end, step) }
+        let a = try query_range(mut c, target, qa, start, end, step)
+        // The first failure ends both.
+        if a is .Err(_) { token.cancel() }
+        let b = other.join_ok()
+        (a, b)
+    } }
+    c.give_up_at = kept
+    twins.close_drain({ move t => t.close() })
+    let (a, b) = got
+    let late = std.sys.Clock.now() >= until && (a is .Err(_) || b is .Err(_))
+    if late { fail kube.said("Prometheus at ${target.label()} did not answer within 15 s$stop") }
+    (a?, b?)
+}
+
+priv fn query_on(twins: std.sync.Channel<kube.Client>, target: PrometheusTarget, query: str, start: u64, end: u64, step: u64) -> Result<Vec<PromSeries>, kube.Error> needs { kube.Online } {
+    let c = match move twins.try_recv() { .Ok(c) => c, .Err(_) => return .Err(kube.said("cancelled")) }
+    let r = try query_range(mut c, target, query, start, end, step)
+    c.close()
+    r
+}
+
+/// How far back the overview's chart goes.
+pub const CLUSTER_USAGE_RANGE: UsageRange = .Hour
+
+/// The CPU and memory of all nodes' root cgroups. `max by (node, instance)` first, so a node scraped
+/// by two jobs counts once.
+pub fn cluster_queries(step: u64) -> (str, str) {
+    ("sum(max by (node, instance) (rate(container_cpu_usage_seconds_total{id=\"/\"}[${rate_window(step)}])))",
+        "sum(max by (node, instance) (container_memory_working_set_bytes{id=\"/\"}))")
+}
+
+/// The cluster's CPU and memory use over the last hour; no samples if Prometheus has none.
+pub fn prometheus_cluster_usage(mut c: kube.Client, target: PrometheusTarget, now_secs: u64) -> SeriesView needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let (cpu, memory) = cluster_queries(range_step(CLUSTER_USAGE_RANGE)?)
+    query_usage(mut c, target, cpu, memory, CLUSTER_USAGE_RANGE, now_secs, false)?
+}

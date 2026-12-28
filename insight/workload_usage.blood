@@ -1,0 +1,97 @@
+/// CPU and memory of a whole workload: its pods' use summed, from the history the app keeps or from
+/// Prometheus, with their requests and limits summed as reference lines.
+///
+/// The pods are the ones the workload's label selector matches now. Prometheus goes further back than
+/// those pods, so there they are matched by the names the workload gives them.
+namespace insight
+
+/// A sample of a pod counts towards a later point for this long, so pods sampled at slightly
+/// different times still add up.
+pub const HOLD_MS: u64 = 30_000
+
+/// A workload's pods, as the charts need them.
+pub struct WorkloadPods { names: Vec<str>, reference: UsageReference }
+
+/// The pods of a workload: what its label selector matches now.
+pub fn workload_pods(mut c: kube.Client, kind: logs.WorkloadKind, ns: str, name: str) -> WorkloadPods needs { kube.Online } fails { kube.Error } {
+    let selector = logs.workload_selector(mut c, kind, ns, name)?
+    let j = c.get("/api/v1/namespaces/${kube.quote(ns)}/pods?labelSelector=${kube.quote(selector)}")?
+    let pods = j.items(j.get(j.root(), "items"))
+    WorkloadPods { names: pods.map({ p => j.text(p, ["metadata", "name"]) }), reference: workload_reference(j, pods) }
+}
+
+/// The requests and limits of the unfinished pods, summed. One pod without a limit leaves the
+/// workload without one.
+pub fn workload_reference(j: base.Json, pods: Vec<u32>) -> UsageReference {
+    let out = UsageReference {}
+    let (cpu_bound, memory_bound) = (true, true)
+    for p in pods {
+        let phase = j.text(p, ["status", "phase"])
+        if phase == "Succeeded" || phase == "Failed" { continue }
+        let r = pod_reference(j, p)
+        out.cpu_request = out.cpu_request + r.cpu_request
+        out.memory_request = out.memory_request + r.memory_request
+        out.cpu_limit = out.cpu_limit + r.cpu_limit
+        out.memory_limit = out.memory_limit + r.memory_limit
+        cpu_bound = cpu_bound && r.cpu_limit > 0
+        memory_bound = memory_bound && r.memory_limit > 0
+    }
+    if !cpu_bound { out.cpu_limit = 0 }
+    if !memory_bound { out.memory_limit = 0 }
+    out
+}
+
+/// The sum of several pods' samples, oldest first: a point per [[MIN_SPACING_MS]] slot any pod has a
+/// sample in, at its newest sample. Each pod adds its newest sample up to the end of the slot unless
+/// it is more than `hold_ms` older, so a pod that is gone stops counting.
+pub fn sum_series(series: Vec<Vec<UsageSample>>, hold_ms: u64) -> Vec<UsageSample> {
+    let newest: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for samples in series {
+        for s in samples {
+            let slot = s.t / MIN_SPACING_MS
+            if s.t >= (newest.get_cloned(slot) ?? 0) { newest.insert(slot, s.t) }
+        }
+    }
+    let out: Vec<UsageSample> = []
+    for (slot, t) in newest.entries_cloned() {
+        let end = (slot + 1) * MIN_SPACING_MS - 1
+        let sum = UsageSample { t, cpu_millicores: 0, memory_bytes: 0 }
+        for samples in series {
+            let i = std.slice.partition_point(samples.view_of(), { s => s.t <= end })
+            if i == 0 || end - samples[i - 1].t > hold_ms { continue }
+            sum.cpu_millicores = sum.cpu_millicores + samples[i - 1].cpu_millicores
+            sum.memory_bytes = sum.memory_bytes + samples[i - 1].memory_bytes
+        }
+        out.push(sum)
+    }
+    out
+}
+
+/// The sum of several pods' histories, without lines per container.
+pub fn sum_views(views: Vec<SeriesView>) -> SeriesView {
+    let samples = sum_series(views.map({ v => v.samples.clone() }), HOLD_MS)
+    SeriesView { since: if samples.is_empty() { 0 } else { samples[0].t }, samples }
+}
+
+/// An (anchored) regex of the names a workload gives its pods.
+pub fn pod_name_pattern(kind: logs.WorkloadKind, name: str) -> str {
+    let name = name.replace(".", "\\.")
+    match kind {
+        .Deployment => "$name-[a-z0-9]+-[a-z0-9]+"
+        .StatefulSet => "$name-[0-9]+"
+        _ => "$name-[a-z0-9]+"
+    }
+}
+
+/// The CPU (cores) and memory (bytes) queries of a workload's pods, summed.
+pub fn workload_queries(ns: str, kind: logs.WorkloadKind, name: str, step: u64) -> (str, str) {
+    let sel = "{namespace=${prom_quote(ns)},pod=~${prom_quote(pod_name_pattern(kind, name))},container!=\"\",container!=\"POD\"}"
+    ("sum(rate(container_cpu_usage_seconds_total$sel[${rate_window(step)}]))", "sum(container_memory_working_set_bytes$sel)")
+}
+
+/// A workload's summed history from Prometheus over `range`, ending at `now_secs`.
+pub fn prometheus_workload_usage(mut c: kube.Client, target: PrometheusTarget, kind: logs.WorkloadKind, ns: str, name: str, range: UsageRange, now_secs: u64) -> SeriesView
+    needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let (cpu, memory) = workload_queries(ns, kind, name, range_step(range)?)
+    query_usage(mut c, target, cpu, memory, range, now_secs, false)?
+}

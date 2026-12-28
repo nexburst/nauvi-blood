@@ -1,0 +1,76 @@
+/// The same helpers as in logs.
+namespace insight
+
+fn js(text: str) -> base.Json { base.Json.parse_text(text) ?? base.Json.empty() }
+
+fn error_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn local_client(port: u16) -> kube.Client needs { std.sys.Fs } {
+    kube.Client.sharing(kube.Target {
+        context: "t", server: "http://127.0.0.1:$port", ns: "default", prefix: "", login: .None, impersonate: []
+        endpoint: kube.Endpoint { host: "127.0.0.1", port, secure: false, server_name: "127.0.0.1", ca_pem: [], cert_pem: [], key_pem: [] }
+    }, kube.Logins.new())
+}
+
+/// What a server answers a request whose path holds `part`. A body that ends in `~` leaves the answer
+/// open until the client closes.
+struct Route { part: str, code: u16 = 200, body: str }
+
+/// An API server on 127.0.0.1 that answers with the first route that fits, one request per
+/// connection. `work` gets a client of it.
+@inline
+fn with_server(routes: Vec<Route>, work: (mut kube.Client) -> ()) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    scope {
+        let token = std.tasks.scope_token()
+        let server = fork { serve(listener, routes) }
+        let c = local_client(port)
+        work(mut c)
+        c.close()
+        token.cancel()
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+fn serve(listener: std.os.Fd, routes: Vec<Route>) needs { std.sys.Net, std.tasks.Tasks } {
+    let conns = std.sync.Channel.unbounded<std.os.Fd>()
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while !std.tasks.scope_cancelled() {
+            match move (try std.sys.Net.accept(listener)) {
+                .Err(_) => break
+                .Ok(fd) => {
+                    match move conns.send(fd) { .Ok(_) => (), .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Net.close_quiet(move item) }
+                    running.push(fork { match move conns.try_recv() { .Ok(fd) => serve_one(move fd, routes), .Err(_) => () } })
+                }
+            }
+        }
+        for t in move running { t.join_ok() }
+    }
+    conns.close_drain({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+fn serve_one(move fd: std.os.Fd, routes: Vec<Route>) needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut rx) ?? 0) > 0 {
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if !text.contains("\r\n\r\n") { continue }
+        let path = std.text.split(text, " ")[1].clone()
+        let (code, body): (u16, str) = (404, "{\"kind\":\"Status\",\"code\":404,\"message\":\"nothing at $path\"}")
+        for r in routes {
+            if path.contains(r.part) {
+                code = r.code
+                body = r.body.clone()
+                break
+            }
+        }
+        let stays = body.ends_with("~")
+        let shown = if stays { body[0..body.len() - 1].clone() } else { body.clone() }
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $code X\r\nconnection: close\r\n\r\n$shown").view_of())
+        if stays { while (std.sys.Net.recv(fd, mut rx) ?? 0) > 0 {} }
+        break
+    }
+    std.sys.Net.close_quiet(move fd)
+}
