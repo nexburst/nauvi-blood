@@ -1,0 +1,47 @@
+# The app without a window, back from the Dock and through a link, and Quit with edits that are not saved.
+# On the kind cluster (nothing is changed):
+#   mkdir -p target/play; HOME=/some/scratch target/nauvi-desktop --kubeconfig KIND --config-dir /some/scratch/cfg --play play/windows.txt
+# It must end with exit code 0 before the last step: `windows 9` is never true.
+size 1280 800
+quiet
+windows 1
+close
+wait 500
+windows 0
+dock
+quiet
+windows 1
+# With a window a click on the icon opens no second one.
+dock
+wait 500
+windows 1
+close
+wait 500
+windows 0
+link nauvi://kind-nauvi-blood/core/v1/Pod/demo/multi
+quiet
+wait 500
+quiet
+windows 1
+shot target/play/windows-01-link.png
+tap root/page/main/panel/body/part/panel/panel/top/tabs/YAML
+quiet
+wait 500
+quiet
+tap root/page/main/panel/body/part/panel/panel/view/scroll/all/yaml/pane/code/ed/text
+text changed
+quiet
+quit
+quiet
+windows 1
+shot target/play/windows-02-quit-asks.png
+# Keep editing: the app goes on, and the next Quit asks again.
+tap root/discard/place/dialog/buttons/keep
+wait 1000
+windows 1
+shot target/play/windows-03-kept.png
+quit
+quiet
+tap root/discard/place/dialog/buttons/discard
+wait 3000
+windows 9

@@ -1,0 +1,142 @@
+/// Blood's windows have an app delegate of their own, which keeps to itself that a link was opened, that the icon in the Dock was
+/// clicked with no window left, and that Quit is not the same as closing every window. Here its methods are replaced, as the
+/// original does with the one of Tauri (`close_guard.rs`): each only puts a word in a queue, which the loop empties ([[heard]]).
+///
+/// All of it is for the main thread.
+namespace mac
+
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+/// `NSRect`: from the lower left corner of the first screen.
+@derive(Copy)
+@repr(C) pub struct Box { x: f64, y: f64, w: f64, h: f64 }
+
+pub extern service Cocoa {
+    fn class_named(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
+    fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    fn replace(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
+    fn replace_links(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Obj) -> u64>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
+    fn tie(to: Obj, key: Obj, what: Obj, policy: u64) = "objc_setAssociatedObject"
+    fn tied(to: Obj, key: Obj) -> Option<Obj> = "objc_getAssociatedObject"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSMutableArray") fn array_class() -> Obj
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("NSScreen") fn screen_class() -> Obj
+    @objc_class("NSApplication") fn app_class() -> Obj
+    @objc("new") fn make(cls: Obj) -> Obj
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("objectAtIndex:") fn item(list: Obj, i: u64) -> Obj
+    @objc("addObject:") fn add(list: Obj, what: Obj)
+    @objc("removeObjectAtIndex:") fn drop_at(list: Obj, i: u64)
+    @objc("stringWithUTF8String:") fn string(cls: Obj, text: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") fn text(s: Obj) -> Option<std.ffi.CStr>
+    @objc("absoluteString") fn address(url: Obj) -> Option<Obj>
+    @objc("screens") fn screens(cls: Obj) -> Obj
+    @objc("visibleFrame") fn free_area(screen: Obj) -> Box
+    @objc("frame") fn frame(what: Obj) -> Box
+    @objc("sharedApplication") fn app(cls: Obj) -> Obj
+    @objc("windows") fn windows(app: Obj) -> Obj
+    @objc("styleMask") fn style(window: Obj) -> u64
+    @objc("isZoomed") fn zoomed(window: Obj) -> bool
+    @objc("isMiniaturized") fn small(window: Obj) -> bool
+    @c_symbol("nauvi_mac_links") fn links_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Obj) -> u64>
+    @c_symbol("nauvi_mac_quit") fn quit_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>
+    @c_symbol("nauvi_mac_dock") fn dock_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>
+}
+
+/// The words besides links.
+pub const QUIT: str = "quit"
+pub const DOCK: str = "dock"
+
+const RETAIN: u64 = 1
+const FULL_SCREEN: u64 = 1 << 14
+
+fn queue() -> Option<Obj> needs { Cocoa } { Cocoa.tied(Cocoa.class_named(c"UiAppDelegate")?, Cocoa.selector(c"nauviHeard")) }
+
+fn put(word: std.ffi.CStr) needs { Cocoa } {
+    if queue() is .Some(q) && Cocoa.string(Cocoa.string_class(), word) is .Some(s) { Cocoa.add(q, s) }
+}
+
+/// `application:openURLs:`
+@c_fn("nauvi_mac_links")
+pub fn on_links(_me: Obj, _sel: Obj, _app: Option<Obj>, urls: Obj) -> u64 needs { Cocoa } {
+    if queue() is .Some(q) { for i in 0..Cocoa.count(urls) { if Cocoa.address(Cocoa.item(urls, i)) is .Some(s) { Cocoa.add(q, s) } } }
+    0
+}
+
+/// `cmdQuit:`, `handleQuitAppleEvent:withReplyEvent:`, `applicationShouldTerminate:`: not now, the app ends by itself.
+@c_fn("nauvi_mac_quit")
+pub fn on_quit(_me: Obj, _sel: Obj, _from: Option<Obj>, _more: u64) -> u64 needs { Cocoa } {
+    put(c"quit")
+    0
+}
+
+/// `applicationShouldHandleReopen:hasVisibleWindows:`: yes, macOS brings back a window in the Dock by itself.
+@c_fn("nauvi_mac_dock")
+pub fn on_dock(_me: Obj, _sel: Obj, _app: Option<Obj>, _visible: u64) -> u64 needs { Cocoa } {
+    put(c"dock")
+    1
+}
+
+/// Takes the place of the delegate's methods, before the first window opens. `false`: this Blood has no such delegate, and the app
+/// ends with its last window as before.
+pub fn hook() -> bool needs { Cocoa } {
+    let cls = Cocoa.class_named(c"UiAppDelegate") ?? return false
+    Cocoa.tie(cls, Cocoa.selector(c"nauviHeard"), Cocoa.make(Cocoa.array_class()), RETAIN)
+    let _ = Cocoa.replace_links(cls, Cocoa.selector(c"application:openURLs:"), Cocoa.links_fn(), c"v@:@@")
+    let _ = Cocoa.replace(cls, Cocoa.selector(c"cmdQuit:"), Cocoa.quit_fn(), c"v@:@")
+    let _ = Cocoa.replace(cls, Cocoa.selector(c"handleQuitAppleEvent:withReplyEvent:"), Cocoa.quit_fn(), c"v@:@@")
+    let _ = Cocoa.replace(cls, Cocoa.selector(c"applicationShouldTerminate:"), Cocoa.quit_fn(), c"Q@:@")
+    let _ = Cocoa.replace(cls, Cocoa.selector(c"applicationShouldHandleReopen:hasVisibleWindows:"), Cocoa.dock_fn(), c"B@:@B")
+    true
+}
+
+/// What was said since the last time, in order: [[QUIT]], [[DOCK]] or a link.
+pub fn heard() -> Vec<str> needs { Cocoa } {
+    let out: Vec<str> = []
+    let q = queue() ?? return out
+    while Cocoa.count(q) > 0 {
+        if Cocoa.text(Cocoa.item(q, 0)) is .Some(s) { if (try s.to_str()) is .Ok(t) { out.push(t.clone()) } }
+        Cocoa.drop_at(q, 0)
+    }
+    out
+}
+
+/// The screens without the menu bar and the Dock, the one with the menu bar first; `y` counts down from its top.
+pub fn screens() -> Vec<Box> needs { Cocoa } {
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let out: Vec<Box> = []
+    let all = Cocoa.screens(Cocoa.screen_class())
+    for i in 0..Cocoa.count(all) { out.push(Cocoa.free_area(Cocoa.item(all, i))) }
+    let top = height()
+    for i in 0..out.len() { out[i].y = top - out[i].y - out[i].h }
+    out
+}
+
+/// The height of the first screen, from which `y` is turned round.
+fn height() -> f64 needs { Cocoa } {
+    let all = Cocoa.screens(Cocoa.screen_class())
+    if Cocoa.count(all) == 0 { 0.0 } else { Cocoa.frame(Cocoa.item(all, 0)).h }
+}
+
+/// The place of the window whose lower left corner is at `x`, `y`, counted from the top; `None` while it is in the Dock, zoomed or in full
+/// screen: the place to keep is the one before.
+pub fn place(x: f32, y: f32) -> Option<Box> needs { Cocoa } {
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let all = Cocoa.windows(Cocoa.app(Cocoa.app_class()))
+    for i in 0..Cocoa.count(all) {
+        let w = Cocoa.item(all, i)
+        let at = Cocoa.frame(w)
+        if at.x.to_f32() != x || at.y.to_f32() != y || Cocoa.style(w) & 1 == 0 { continue }
+        if Cocoa.small(w) || Cocoa.zoomed(w) || Cocoa.style(w) & FULL_SCREEN != 0 { return .None }
+        return .Some(Box { x: at.x, y: height() - at.y - at.h, w: at.w, h: at.h })
+    }
+    .None
+}
+
+/// The lower left corner of a place counted from the top.
+pub fn corner(at: Box) -> (f32, f32) needs { Cocoa } { (at.x.to_f32(), (height() - at.y - at.h).to_f32()) }

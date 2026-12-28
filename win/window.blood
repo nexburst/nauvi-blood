@@ -127,6 +127,16 @@ pub struct Win {
     dark: bool = true
     still: bool = false
     zoom: u32 = 0
+    /// Its place (win/place.blood): as text to remember, `width height x y`; the window it was opened from; and where it opens and stands.
+    spot: str = ""
+    near: u64 = 0
+    settled: bool = false
+    size: ui.app.Size = ui.app.Size { w: 1280.0, h: 800.0 }
+    corner: Option<(f32, f32)> = .None
+    at: Option<mac.Box> = .None
+    stand: Stand = Stand {}
+    /// The app waits with quitting for the answer to "Discard changes?".
+    quits: bool = false
     /// The cluster to show first, `""` for the remembered one.
     first: str = ""
     panel_w: f32 = 0.0
@@ -793,7 +803,6 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
         .Resized { info } => {
             w.c.w = info.w
             w.c.h = info.h
-            if w.c.main { d.remember("window", "${info.w.to_u64()} ${info.h.to_u64()}") }
         }
         .CloseAsked => if w.c.unsaved.len() > 0 {
             w.asking = true
@@ -808,6 +817,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             let held = std.mem.replace<Vec<front.Want>>(mut w.held, [])
             let closing = w.closing
             w.closing = false
+            w.quits = false
             if yes {
                 w.c.unsaved = Set.new()
                 w.tell(d, .Discard)
@@ -891,9 +901,11 @@ fn Win.new(id: u64, d: desk.Desk, first: str) -> Win {
         .None => berths = front.default_berths()
     }
     let settings = d.settings()
-    let wide = remembered_size(memory).w
+    // The size of the main window decides for the others too.
+    let spot = memory.lookup("window") ?? ""
+    let wide = read_place(spot).0.w * 100.0 / std.num.max(settings.zoom, 1).to_f32()
     let w = Win {
-        id, first: first.clone(), seen: d.revision(), panel_w: settings.detail_width.to_f32()
+        id, first: first.clone(), spot: if id == 0 { spot } else { "" }, seen: d.revision(), panel_w: settings.detail_width.to_f32()
         c: front.Ctx { win: id, main: id == 0, column: memory.lookup("sidebar.open").map({ move x => x == "1" }) ?? (wide >= 1200.0), berths, memory, settings }
     }
     w.c.theme = look.Theme.of(match w.c.settings.theme { .Light => false, _ => true })

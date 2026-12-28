@@ -1,0 +1,127 @@
+/// Where the windows stand: where they were, or a step from the window they were opened from, and never where nobody can grab them.
+/// The same rules as the original's `window_state.rs`. `y` counts down from the top of the first screen ([[mac.screens]]).
+namespace win
+
+/// How far a new window is moved down and right from the one it was opened from.
+const CASCADE: f64 = 32.0
+/// At least this much of the title bar stays on a screen.
+const GRAB_W: f64 = 100.0
+const GRAB_H: f64 = 30.0
+/// A place is remembered once the window has stood there this long.
+const STOOD_MS: i64 = 400
+
+/// `shown` is the last look at a window: its corner and size, since when, and whether that was remembered.
+@derive(Copy)
+struct Stand { shown: ui.Rect = NOWHERE, since: i64 = 0, kept: bool = true }
+
+fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 { std.num.max(std.num.min(a1, b1) - std.num.max(a0, b0), 0.0) }
+
+/// The screen that shows enough of the title bar to grab it.
+fn showing(r: mac.Box, screens: Vec<mac.Box>) -> Option<mac.Box> {
+    for m in screens { if overlap(r.x, r.x + r.w, m.x, m.x + m.w) >= std.num.min(GRAB_W, r.w) && r.y >= m.y && r.y + GRAB_H <= m.y + m.h { return .Some(m) } }
+    .None
+}
+
+/// `r` where it is if its title bar is on a screen, else in the middle of the first one; never larger than the screen.
+fn on_screen(r: mac.Box, screens: Vec<mac.Box>) -> mac.Box {
+    if screens.is_empty() { return r }
+    let kept = showing(r, screens)
+    let m = kept ?? screens[0]
+    let (w, h) = (std.num.min(r.w, m.w), std.num.min(r.h, m.h))
+    if kept.is_some() { mac.Box { x: r.x, y: r.y, w, h } } else { mac.Box { x: m.x + (m.w - w) / 2.0, y: m.y + (m.h - h) / 2.0, w, h } }
+}
+
+/// For a window opened from the one at `from`: a step down and right, back in the corner of the screen when that would run off it.
+fn cascade(from: mac.Box, screens: Vec<mac.Box>) -> mac.Box {
+    let next = mac.Box { x: from.x + CASCADE, y: from.y + CASCADE, w: from.w, h: from.h }
+    let m = showing(from, screens) ?? return on_screen(next, screens)
+    if next.x + next.w <= m.x + m.w && next.y + next.h <= m.y + m.h { next } else { on_screen(mac.Box { x: m.x, y: m.y, w: from.w, h: from.h }, screens) }
+}
+
+/// `width height`, and `x y` when they are known; a size no window has counts as none.
+fn read_place(text: str) -> (ui.app.Size, Option<(f64, f64)>) {
+    let p = words(text, " ")
+    let (w, h) = (num(p, 0), num(p, 1))
+    if w < 320.0 || h < 240.0 || w > 10_000.0 || h > 10_000.0 { return (ui.app.Size { w: 1280.0, h: 800.0 }, .None) }
+    let far: f32 = 1_000_000.0
+    let (x, y) = if p.len() < 4 { (far, far) } else { (std.num.parse_f32(p[2]) ?? far, std.num.parse_f32(p[3]) ?? far) }
+    (ui.app.Size { w, h }, if x.abs() < 100_000.0 && y.abs() < 100_000.0 { .Some((x.to_f64(), y.to_f64())) } else { .None })
+}
+
+/// Finds a place for the windows that are about to open.
+fn App.settle(mut a: App, played: bool) needs { mac.Cocoa } {
+    for i in 0..a.wins.len() {
+        if a.wins[i].settled { continue }
+        a.wins[i].settled = true
+        let (size, at) = read_place(a.wins[i].spot)
+        a.wins[i].size = size
+        // A played window is on no screen.
+        if played { continue }
+        let near = a.wins[i].near
+        let from = a.wins.find_index({ w => w.id == near && w.at.is_some() })
+        let screens = mac.screens()
+        let to = if at is .Some((x, y)) { on_screen(mac.Box { x, y, w: size.w.to_f64(), h: size.h.to_f64() }, screens) } else if from is .Some(f) && a.wins[f].at is .Some(b) { cascade(b, screens) } else { continue }
+        a.wins[i].at = .Some(to)
+        a.wins[i].size = ui.app.Size { w: to.w.to_f32(), h: to.h.to_f32() }
+        a.wins[i].corner = .Some(mac.corner(to))
+    }
+}
+
+/// Remembers where the windows stand; `now`: also what moved just before.
+fn App.keep_places(mut a: App, d: desk.Desk, r: ui.app.Runner<u64, Root>, now: bool) needs { ui.WindowHost, mac.Cocoa, std.sys.Clock } {
+    let ms = wall_ms()
+    let changed = false
+    for i in 0..a.wins.len() {
+        let host = r.window_handle(a.wins[i].id)
+        if host == 0 { continue }
+        let info = r.window(a.wins[i].id) ?? continue
+        let xy: [f32; 2] = [0.0f32; 2]
+        let _ = ui.WindowHost.panel_origin(host, mut xy)
+        let shown = ui.Rect { x: xy[0], y: xy[1], w: info.w, h: info.h }
+        if shown != a.wins[i].stand.shown { a.wins[i].stand = Stand { shown, since: ms, kept: false } }
+        if a.wins[i].stand.kept || !now && ms - a.wins[i].stand.since < STOOD_MS { continue }
+        a.wins[i].stand.kept = true
+        // As large as it is on the screen, whatever the zoom: what fits in it is not what it is.
+        let scale = ui.WindowHost.ui_scale(host)
+        let size = "${(info.w * scale).round().to_u64()} ${(info.h * scale).round().to_u64()}"
+        if mac.place(xy[0], xy[1]) is .Some(at) {
+            a.wins[i].at = .Some(at)
+            a.wins[i].spot = "$size ${at.x.round().to_i64()} ${at.y.round().to_i64()}"
+        } else if a.wins[i].at.is_none() { a.wins[i].spot = size } else { continue }
+        if a.wins[i].c.main { d.remember("window", a.wins[i].spot) } else { changed = true }
+    }
+    if changed { a.keep_spots(d) }
+}
+
+/// The places of the windows besides the main one, in the order of [[App.keep_windows]].
+fn App.keep_spots(a: App, d: desk.Desk) {
+    let list: Vec<str> = []
+    for w in a.wins { if !w.c.main && !w.closed { list.push(w.spot.clone()) } }
+    d.remember("windows", base.join(list, "|"))
+}
+
+fn box_of(x: f64, y: f64, w: f64, h: f64) -> mac.Box { mac.Box { x, y, w, h } }
+
+fn same(a: mac.Box, b: mac.Box) -> bool { a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+
+test "a window stays where it was as long as its title bar can be grabbed" {
+    let screen = mac.Box { x: 0.0, y: 0.0, w: 1440.0, h: 875.0 }
+    assert same(on_screen(box_of(200.0, 70.0, 1100.0, 700.0), [screen]), box_of(200.0, 70.0, 1100.0, 700.0))
+    assert same(on_screen(box_of(1300.0, 70.0, 1100.0, 700.0), [screen]), box_of(1300.0, 70.0, 1100.0, 700.0))
+    // On a screen that is gone, above the screen, larger than it, and on the second one.
+    assert same(on_screen(box_of(2000.0, 100.0, 1200.0, 760.0), [screen]), box_of(120.0, 57.5, 1200.0, 760.0))
+    assert same(on_screen(box_of(100.0, -200.0, 800.0, 600.0), [screen]), box_of(320.0, 137.5, 800.0, 600.0))
+    assert same(on_screen(box_of(0.0, 0.0, 2560.0, 1400.0), [screen]), box_of(0.0, 0.0, 1440.0, 875.0))
+    assert same(on_screen(box_of(1600.0, 100.0, 1280.0, 800.0), [screen, box_of(1440.0, 0.0, 1920.0, 1080.0)]), box_of(1600.0, 100.0, 1280.0, 800.0))
+    assert same(on_screen(box_of(-5000.0, 0.0, 10.0, 10.0), []), box_of(-5000.0, 0.0, 10.0, 10.0))
+    let second = cascade(box_of(80.0, 30.0, 1280.0, 797.0), [screen])
+    assert same(second, box_of(112.0, 62.0, 1280.0, 797.0))
+    assert same(cascade(second, [screen]), box_of(0.0, 0.0, 1280.0, 797.0))
+}
+
+test "a remembered place that makes no sense is none" {
+    let (size, at) = read_place("1100 700 -40 60")
+    assert size.w == 1100.0 && size.h == 700.0 && at == .Some((-40.0, 60.0))
+    assert read_place("1100 700").1.is_none() && read_place("1100 700 a b").1.is_none()
+    assert read_place("10 700 5 5").1.is_none() && read_place("").0.w == 1280.0
+}

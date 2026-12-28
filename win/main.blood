@@ -3,10 +3,10 @@
 ///     nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context ID] [nauvi://LINK]
 ///
 /// One app runs per config directory: another launch hands its arguments over and exits.
-/// `--play FILE` runs a script without a window on screen (see play.blood).
+/// `--play FILE` runs a script without a window on screen, `--shown` with one (see play.blood).
 namespace win
 
-priv const USAGE: str = "Usage: nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context NAME] [nauvi://LINK]\n       nauvi-desktop --play SCRIPT --kubeconfig FILE --config-dir DIR    without a window on screen\n       nauvi-desktop --version | --help"
+priv const USAGE: str = "Usage: nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context NAME] [nauvi://LINK]\n       nauvi-desktop --play SCRIPT --kubeconfig FILE --config-dir DIR [--shown]    without a window on screen, or with one\n       nauvi-desktop --version | --help"
 
 /// What is wrong with the arguments, `""` when nothing is.
 fn wrong_args(args: Vec<str>) -> str {
@@ -17,7 +17,7 @@ fn wrong_args(args: Vec<str>) -> str {
     while i < args.len() {
         let a = args[i].clone()
         i = i + 1
-        if a == "--hand-over" || contexts.is_link(a) { continue }
+        if a == "--hand-over" || a == "--shown" || contexts.is_link(a) { continue }
         if a != "--kubeconfig" && a != "--config-dir" && a != "--context" && a != "--play" { return "unexpected argument ${std.json.encode(a)}" }
         if seen.contains(a) { return "$a is given twice" }
         if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return "$a needs a value" }
@@ -30,7 +30,7 @@ fn wrong_args(args: Vec<str>) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakePost, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakePost, pty.PtySys, std.os.Libc, mac.Cocoa } {
         let args = std.os.args()
         // First of all: an argument that is not known must never end in an app on the default cluster.
         if args.contains("--version") || args.contains("--help") {
@@ -79,9 +79,14 @@ pub fn main() -> u8 {
         if (launch.get(1) ?? "") == contexts.SHOW_FLAG || args.contains("--hand-over") { return 3 }
         let app = App { zone: front.Zone.read(), door: if door is .Some(at) { at.raw() } else { -1 } }
         app.open(d, value(args, "--context") ?? "")
-        for w in d.settings().windows { app.open(d, w) }
+        let spots = words(d.memory().lookup("windows") ?? "", "|")
+        let more = d.settings().windows
+        for i in 0..more.len() {
+            app.open(d, more[i])
+            app.wins[i + 1].spot = if i < spots.len() { spots[i].clone() } else { "" }
+        }
         for a in args { if contexts.is_link(a) { let _ = app.open_link(d, a); break } }
-        run_app(move app, d, script, door)
+        run_app(move app, d, script, args.contains("--shown"), door)
     }
 }
 

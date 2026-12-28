@@ -340,8 +340,8 @@ What still differs from the original on purpose or because Blood 0.0.25 cannot d
 The desktop app, everywhere:
 
 - It is a native window drawn by Blood, not a web view. Text is set by the system, so letter spacing, button widths and a few line breaks differ by a point or two.
-- The position of the window is not remembered (its size is), and the app quits when its last window closes.
-- A clicked `nauvi://` link does not reach it: Blood's windows do not get the system's "open this address" event. `nauvi-desktop nauvi://...` and `nauvi show` work.
+- A clicked `nauvi://` link opens in it when macOS gives it the links. With the original installed too, macOS chose the original here: then `open -a target/nauvi.app nauvi://...` does it.
+- A link that comes while the app has no window opens in the main one; the original opens another window for its cluster.
 - It has a settings folder, a socket, a log and a cache of its own (`com.nauvi.blood`), so it does not see what was set in the original. `nauvi mcp` reads both settings files, the original's only to obey a read-only or protected mode set there.
 - It says that it is the port: the title of its windows ends with "nauvi (Blood)", the welcome page and About warn that it is experimental and not for production clusters, About and the diagnostics say "the port to Blood", and Report a bug opens an issue in this repository.
 - The update note tells of releases of the original, and opens their page; it does not install anything.

@@ -72,7 +72,8 @@ fn App.launched(mut a: App, d: desk.Desk, args: Vec<str>) -> Option<u64> needs {
         return .None
     }
     for x in args { if contexts.is_link(x) { return a.open_link(d, x) } }
-    if a.wins.is_empty() { .None } else { .Some(a.wins[0].id) }
+    if a.wins.is_empty() { a.reopen(d) }
+    .Some(a.wins[0].id)
 }
 
 fn Win.ask_link(mut w: Win, d: desk.Desk, move a: Asked) {
@@ -82,8 +83,9 @@ fn Win.ask_link(mut w: Win, d: desk.Desk, move a: Asked) {
 
 /// Opens a `nauvi://` link: in the main window while it still starts, else in a window on its context,
 /// else in a new one.
+/// Without a window the main one comes back for it.
 fn App.open_link(mut a: App, d: desk.Desk, raw: str) -> Option<u64> {
-    if a.wins.is_empty() { return .None }
+    if a.wins.is_empty() { a.reopen(d) }
     let link = match try contexts.parse_link(raw) {
         .Ok(l) => l.clone()
         .Err(e) => {

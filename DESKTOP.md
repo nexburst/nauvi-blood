@@ -24,7 +24,8 @@ themes. Read `PORTING.md` first (commands, run rules, Blood gotchas, bugs of the
 | `fleet` | cluster catalog and cluster settings |
 | `vulns` | image security, registry tags |
 | `prefs` | settings, command palette, help, notifications, Ask AI, updates, diagnostics |
-| `win` | the windows: loop, threads, navigation, history, protected clusters, layout, tips |
+| `win` | the windows: loop, threads, navigation, history, protected clusters, layout, tips, where they stand (`place.blood`) |
+| `mac` | what macOS says and Blood's windows keep to themselves: links, the icon in the Dock, Quit |
 
 Which slots a part has and in what order they lie over each other: `win/frame.blood`. `win/parts.blood` is generated (`scripts/wire.py`).
 

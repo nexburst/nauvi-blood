@@ -2,7 +2,7 @@ Workspace {
     members: [
         "vendor/tls", "vendor/tls/io", "vendor/vt", "vendor/pty",
         "base", "kube", "res", "logs", "shell", "helm", "images", "tags", "insight", "contexts", "mcpd", "cli", "bench",
-        "look", "gallery", "front", "desk", "bits", "code",
+        "look", "mac", "gallery", "front", "desk", "bits", "code",
         "act", "dock", "fleet", "fwd", "home", "packs", "panel", "prefs", "rail", "sheet", "vulns", "win",
     ]
     toolchain: "0.0.25"

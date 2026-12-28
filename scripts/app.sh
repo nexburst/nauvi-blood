@@ -1,7 +1,6 @@
 #!/bin/bash
 # Builds the desktop app: target/nauvi.app, with the command line inside as Resources/nauvi.
-# It does not claim `nauvi://`: Blood's windows do not get the system's "open this address" event, and an
-# installed nauvi keeps its links. A link given as an argument works.
+# Once it has been opened, macOS knows that it takes `nauvi://` links, as the original does. With both on a Mac, macOS picks one.
 set -e
 cd "$(dirname "$0")/.."
 scripts/blood pkg fetch >/dev/null  # Blood's own packages, once

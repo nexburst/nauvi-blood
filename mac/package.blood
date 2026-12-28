@@ -1,0 +1,14 @@
+/// What macOS says to the app and Blood's windows do not pass on: links to open, a click on the icon in the Dock, Quit.
+Package {
+    name: "mac"
+    ffi: Ffi {
+        symbols: [
+            "objc_getClass", "sel_registerName", "class_replaceMethod", "objc_setAssociatedObject", "objc_getAssociatedObject",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "nauvi_mac_*",
+            "NSMutableArray", "NSString", "NSScreen", "NSApplication",
+            "new", "count", "objectAtIndex:", "addObject:", "removeObjectAtIndex:", "stringWithUTF8String:", "UTF8String", "absoluteString",
+            "screens", "visibleFrame", "frame", "sharedApplication", "windows", "styleMask", "isZoomed", "isMiniaturized",
+        ]
+        macos: Link { frameworks: ["AppKit"] }
+    }
+}

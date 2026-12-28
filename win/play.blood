@@ -10,6 +10,10 @@
 ///     key cmd+k                 cmd, shift, opt, ctrl; a letter or enter, escape, tab, up, down, left, right, ...
 ///     text hello
 ///     shot out.png
+///     close                     the red button
+///     place X Y                 the lower left corner of the window, on the screen
+///     quit | dock | link URL    what macOS says without a window on screen: for Cmd+Q, a click on the icon in the Dock, and a link
+///     windows 0                 there must be that many windows
 namespace win
 
 struct Player {
@@ -21,6 +25,8 @@ struct Player {
     give_up: u64 = 0
     /// The window the steps act on.
     win: u64 = 0
+    /// What [[mac.heard]] would give.
+    said: Vec<str> = []
 }
 
 
@@ -49,6 +55,15 @@ fn Player.turn(mut p: Player, mut r: ui.app.Runner<u64, Root>, busy: bool) -> Op
             p.give_up = 0
         }
         "wait" => p.until = now + num(w, 1).to_u64() * 1_000_000
+        "place" => { let _ = ui.WindowHost.set_panel_origin(host, num(w, 1), num(w, 2)) }
+        "close" => post(host, ui.engine.EV_QUIT, 0, 0.0, 0.0)
+        "quit" => p.said.push(mac.QUIT.clone())
+        "dock" => p.said.push(mac.DOCK.clone())
+        "link" => p.said.push(if w.len() > 1 { w[1].clone() } else { "" })
+        "windows" => if r.open_count() != num(w, 1).to_u64() {
+            std.sys.Stdio.eprintln("play: ${r.open_count()} windows, not ${num(w, 1).to_u64()}")
+            return .Some(1)
+        }
         "size" => post(host, ui.engine.EV_RESIZE, 0, num(w, 1), num(w, 2))
         "move" => post(host, ui.engine.EV_MOVE, 0, num(w, 1), num(w, 2))
         "click" => press(host, 0, num(w, 1), num(w, 2))
