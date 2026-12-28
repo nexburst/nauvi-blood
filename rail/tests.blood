@@ -154,22 +154,22 @@ test "the sonar: errors near the middle, a pod at one bearing, the fleet at the 
 test "the menu of a cluster" {
     let c = four()
     let s = State {}
-    assert entries(cluster_menu(s, c, "b", 0.0, 0.0)) == ["Connect", "Open in new window", "Add to hotbar", "Rename…", "Appearance ›", "Cluster settings…", "Copy context name", "Hide in nauvi…", "Remove from kubeconfig…"]
+    assert entries(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none())) == ["Connect", "Open in new window", "Add to hotbar", "Rename…", "Appearance ›", "Cluster settings…", "Copy context name", "Hide in nauvi…", "Remove from kubeconfig…"]
     for (state, first) in [(NodeState.Connected, "Disconnect"), (.Failed, "Disconnect"), (.Connecting, "Disconnect"), (.Consent, "Connect"), (.Idle, "Connect")] {
         s.set("b", Node { state })
-        assert entries(cluster_menu(s, c, "b", 0.0, 0.0))[0] == first
+        assert entries(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none()))[0] == first
     }
-    let here = cluster_menu(s, c, "a", 0.0, 0.0)
+    let here = cluster_menu(s, c, "a", 0.0, 0.0, ui.Id.none())
     assert !entries(here).contains("Connect") && !entries(here).contains("Disconnect")
     assert why(here, "Hide").starts_with("Shown in this window") && why(here, "Remove from kubeconfig").contains("switch to another cluster")
-    assert why(cluster_menu(s, c, "b", 0.0, 0.0), "Remove from kubeconfig") == ""
+    assert why(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none()), "Remove from kubeconfig") == ""
     c.settings.hidden_contexts = ["b"]
     c.settings.hotbar = bar("b")
-    let hidden = entries(cluster_menu(s, c, "b", 0.0, 0.0))
+    let hidden = entries(cluster_menu(s, c, "b", 0.0, 0.0, ui.Id.none()))
     assert hidden.contains("Unhide") && !hidden.contains("Hide in nauvi…") && hidden.contains("Remove from hotbar")
     let own = desk.ContextSettings { color: "#22c55e" }
     c.settings.contexts.insert("b", own)
-    let colours = colour_menu(c, "b", 0.0, 0.0)
+    let colours = colour_menu(c, "b", 0.0, 0.0, ui.Id.none())
     assert colours.items.len() == 8
     assert base.join(colours.items.filter({ e => e.checked is .Some(true) }).map({ e => e.label.clone() }), " ") == "Green"
 }
@@ -179,21 +179,21 @@ test "the menu of a kubeconfig source" {
     let s = State {}
     let file = "/x/team.conf"
     c.sources = [contexts.SourceInfo { path: file.clone(), kind: .File, contexts: 2, error: "" }]
-    let m = source_menu(s, c, file, 0.0, 0.0)
+    let m = source_menu(s, c, file, 0.0, 0.0, ui.Id.none())
     assert entries(m) == ["Rename…", "Collapse all", "Hide all contexts in this group…", "Remove this kubeconfig file from nauvi…"]
     assert why(m, "Collapse") == "No cluster of this group is expanded" && why(m, "Hide all") == "" && why(m, "Remove") == ""
-    assert source_menu(s, c, "", 0.0, 0.0).items.len() == 3
+    assert source_menu(s, c, "", 0.0, 0.0, ui.Id.none()).items.len() == 3
     for (kind, n, last) in [(contexts.SourceKind.Folder, 4u64, "Remove this folder from nauvi…"), (.Pasted, 3, "Hide all contexts in this group…")] {
         c.sources[0].kind = kind
-        let got = entries(source_menu(s, c, file, 0.0, 0.0))
+        let got = entries(source_menu(s, c, file, 0.0, 0.0, ui.Id.none()))
         assert got.len() == n && got[n - 1] == last
     }
     c.sources[0].kind = .File
     s.unfold("d", true)
-    assert why(source_menu(s, c, file, 0.0, 0.0), "Collapse") == ""
+    assert why(source_menu(s, c, file, 0.0, 0.0, ui.Id.none()), "Collapse") == ""
     c.cluster = "c"
     c.settings.hidden_contexts = ["d"]
-    let here = source_menu(s, c, file, 0.0, 0.0)
+    let here = source_menu(s, c, file, 0.0, 0.0, ui.Id.none())
     assert why(here, "Hide all").contains("Shown in this window") && why(here, "Remove").contains("shown in this window")
 }
 
@@ -218,4 +218,6 @@ test "the header gives way before anything leaves the window" {
     assert c.narrow && c.chips == 1
     assert head_fit(2000.0, 400.0, 500.0, 420.0, 90.0, [90.0, 90.0, 90.0, 90.0]).chips == 3
     assert head_fit(1100.0, 300.0, 500.0, 420.0, 90.0, []).narrow
+    // Last the switcher gives way.
+    assert head_fit(1100.0, 600.0, 500.0, 420.0, 90.0, []).cut == 40.0
 }

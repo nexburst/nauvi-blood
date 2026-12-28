@@ -51,11 +51,12 @@ fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, labe
             let bg = if own is .Some(k) { look.mix(k, 0.22, t.bg_raised) } else { t.bg_raised }
             let hover = if own is .Some(k) { look.mix(k, 0.34, t.bg_hover) } else { t.bg_hover }
             v.stack("item", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), border_w: 1.5, border: .Some(own ?? t.border), radius: 8.0, opacity: if mine { 0.45 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
-                v.on_click(.Show { id: id.clone(), view: "" })
+                v.on_click(.HotbarPick { i, id: id.clone() })
                 v.on_drag({ e => match e.kind {
                     // The items are 42 apart; what is dragged goes before the one whose middle is below the pointer.
-                    .Move => if e.dy > -5.0 && e.dy < 5.0 { .None } else { .Some(.HotbarDrag { id: id.clone(), over: .Some(drop_place(i, n, e.dy)) }) }
-                    .End => .Some(.HotbarDrop)
+                    .Move => if e.dy.abs() < 5.0 && e.dx.abs() < 5.0 { .None } else { .Some(.HotbarDrag { id: id.clone(), over: .Some(drop_place(i, n, e.dy)) }) }
+                    // A node that can be dragged gets no click of the pointer.
+                    .End => .Some(if s.drag.is_some() { .HotbarDrop } else { .HotbarPick { i, id: id.clone() } })
                     _ => .Some(.HotbarDrag { id: id.clone(), over: .None })
                 } })
                 v.on_key(.Up, ui.Mods { opt: true }, .HotbarMove { id: id.clone(), up: true })
@@ -71,7 +72,7 @@ fn hotbar_item(s: State, c: front.Ctx, items: Vec<desk.HotbarItem>, i: u64, labe
                 if i < 9 { v.col("key", ui.Box { h: .Hug, pad: ui.Insets { left: 3.0, top: 1.0 } }) { mut v => v.text("n", "${i + 1}", v.style(look.ink(8.0, look.MONO, look.mix(t.text, 0.55, bg)))) } }
                 v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("label", label, v.style(look.ink(11.0, look.MONO_SEMIBOLD, t.text))) }
             }
-            on_right(mut v, { x, y => .HotbarMenu { id: id.clone(), x, y } })
+            on_right(mut v, "item", { x, y, from => .HotbarMenu { id: id.clone(), x, y, from } })
         }
         v.col("state", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 1.0 } }) { mut v =>
             v.row("cut", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_sunken), radius: 6.5, ..ui.Style.plain() }) }) { mut v => state_dot(mut v, "dot", state, 9.0, t, .None) }
@@ -163,7 +164,7 @@ fn berth(c: front.Ctx, view: str, n: u64, mut v: ui.View<Msg>) {
             }
         }
     }
-    if view != "overview" { on_right(mut v, { _x, _y => .Want { w: .Berth { view: view.clone() } } }) }
+    if view != "overview" { on_right(mut v, "", { _x, _y, _from => .Want { w: .Berth { view: view.clone() } } }) }
     v.rect("line$n", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style.plain().with_bg(t.border)) })
 }
 

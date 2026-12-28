@@ -6,6 +6,11 @@ wait 1500
 quiet
 # The banner of a newer version, and the tips of the first starts.
 shot target/play/prefs-01-start.png
+click 1186 19
+quiet
+shot target/play/prefs-12-notes.png
+key escape
+quiet
 key shift+?
 quiet
 shot target/play/prefs-02-shortcuts.png

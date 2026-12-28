@@ -106,7 +106,7 @@ fn clusters(s: State, c: front.Ctx, filter: str, w: f32, mut v: ui.View<Msg>) {
                 chevron(mut v, !closed, look.mix(t.muted, 0.7, t.bg_sunken))
                 v.text("name", look.cut(mut v, name, w - 30.0, ui.Font.sized(look.SM, look.SEMIBOLD)), v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))
             }
-            on_right(mut v, { x, y => .SourceMenu { path: g.path.clone(), x, y } })
+            on_right(mut v, "source", { x, y, from => .SourceMenu { path: g.path.clone(), x, y, from } })
             if !closed { for k in 0..g.contexts.len() { v.col_ix(k, ui.Box { h: .Hug }) { mut v => cluster(s, c, g.contexts[k], filter, w, mut v) } } }
         }
     }
@@ -150,7 +150,7 @@ fn cluster(s: State, c: front.Ctx, x: contexts.ContextInfo, filter: str, w: f32,
                     look.tip(mut v, "Hidden in nauvi: unhide it in the catalog")
                 }
             }
-            on_right(mut v, { x, y => .ClusterMenu { id: id.clone(), x, y } })
+            on_right(mut v, "name", { x, y, from => .ClusterMenu { id: id.clone(), x, y, from } })
         }
         // Over the end of the row, so they take no room from the name.
         v.row("over", ui.Box { h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
@@ -328,7 +328,7 @@ fn kind_line(c: front.Ctx, l: Line, at: LineAt, mut v: ui.View<Msg>) {
             v.text("key", "${at.pin}", v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(0.7), inherit_hover: true, ..look.ink(look.XS, look.MONO, t.muted) }))
         }
     }
-    if mine && l.absent.is_empty() && front.can_pin(l.view) { on_right(mut v, { x, y => .LineMenu { view: l.view.clone(), label: l.label.clone(), x, y } }) }
+    if mine && l.absent.is_empty() && front.can_pin(l.view) { on_right(mut v, "${if copy { "pin/" } else { "" }}${l.view}", { x, y, from => .LineMenu { view: l.view.clone(), label: l.label.clone(), x, y, from } }) }
 }
 
 /// The red count of what needs attention; hollow once nobody watches.

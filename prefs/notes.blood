@@ -38,7 +38,7 @@ fn draw_notes(c: front.Ctx, mut v: ui.View<Msg>) {
         v.rect("beside", ui.Box { h: .Fill })
         v.on_input({ move e => match e.kind { .Down { .. } => .Send(.Want { w: .Bell { on: false } }), _ => .Pass } })
         v.decorative()
-        v.col("place", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 54.0, right: 12.0 } }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 46.0, right: 12.0 } }) { mut v =>
             let frame = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 6.0, shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }, clip_children: true, fade_enter: true, ..ui.Style.plain() })
             v.col("card", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, style: frame }) { mut v =>
                 v.row("head", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>

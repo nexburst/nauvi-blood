@@ -30,6 +30,8 @@ pub struct Menu {
     /// The entry the keyboard is on.
     lit: u64 = 0
     w: f32 = 0.0
+    /// What gets the keyboard back when it closes.
+    from: ui.Id = ui.Id.none()
 }
 
 const MENU_ROW: f32 = 28.0
@@ -151,12 +153,13 @@ fn swatch_dot(mut v: ui.View<Msg>, key: str, color: Option<ui.Color>, t: look.Th
     v.rect(key, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: v.style(st) })
 }
 
-/// Call right after a node: a right click on it opens a menu where the pointer is, Shift+F10 one under its start.
+/// Call right after the node `key`: a right click on it opens a menu where the pointer is, Shift+F10 one under its start.
 /// The menu key of a keyboard does not reach an app of this toolkit.
-fn on_right(mut v: ui.View<Msg>, send: (f32, f32) -> Msg) {
+fn on_right(mut v: ui.View<Msg>, key: str, send: (f32, f32, ui.Id) -> Msg) {
+    let from = v.scope_id().child(key)
     v.on_input({ move e => match e.kind {
-        .Down { button: .Right, .. } => .Send(send(e.rect.x + e.x, e.rect.y + e.y))
-        .Key { key: .F { n: 10 }, .. } if e.mods.shift && !e.mods.ctrl && !e.mods.opt && !e.mods.cmd => .Send(send(e.rect.x + 8.0, e.rect.y + e.rect.h + 2.0))
+        .Down { button: .Right, .. } => .Send(send(e.rect.x + e.x, e.rect.y + e.y, ui.Id.none()))
+        .Key { key: .F { n: 10 }, .. } if e.mods.shift && !e.mods.ctrl && !e.mods.opt && !e.mods.cmd => .Send(send(e.rect.x + 8.0, e.rect.y + e.rect.h + 2.0, from))
         _ => .Pass
     } })
 }

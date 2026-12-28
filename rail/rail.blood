@@ -41,11 +41,11 @@ pub enum Msg {
     CloseMenu
     MenuStep { by: Option<i64>, last: bool }
     MenuPick { i: u64 }
-    ClusterMenu { id: str, x: f32, y: f32 }
-    SourceMenu { path: str, x: f32, y: f32 }
-    HotbarMenu { id: str, x: f32, y: f32 }
-    LineMenu { view: str, label: str, x: f32, y: f32 }
-    Colours { id: str, x: f32, y: f32 }
+    ClusterMenu { id: str, x: f32, y: f32, from: ui.Id }
+    SourceMenu { path: str, x: f32, y: f32, from: ui.Id }
+    HotbarMenu { id: str, x: f32, y: f32, from: ui.Id }
+    LineMenu { view: str, label: str, x: f32, y: f32, from: ui.Id }
+    Colours { id: str, x: f32, y: f32, from: ui.Id }
 
     Panel { log: Option<bool> }
     PanelOpen { ns: str, name: str }
@@ -81,6 +81,7 @@ pub enum Msg {
     ToHotbar { id: str }
     HotbarMove { id: str, up: bool }
     HotbarFocus { i: u64 }
+    HotbarPick { i: u64, id: str }
     HotbarDrag { id: str, over: Option<u64> }
     HotbarDrop
 
@@ -115,7 +116,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         }
 
         .OpenMenu { m: menu } => s.menu = .Some((move menu).ready())
-        .CloseMenu => s.menu = .None
+        .CloseMenu => s.shut(mut out)
         .MenuStep { by, last } => if s.menu is .Some(m) {
             let next = m.clone()
             next.step(by, last)
@@ -123,14 +124,14 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         }
         .MenuPick { i } => if s.menu is .Some(m) && i < m.items.len() && !m.items[i].off() {
             let act = m.items[i].act.clone()
-            s.menu = .None
+            s.shut(mut out)
             on(mut s, act, c, mut out)
         }
-        .ClusterMenu { id, x, y } => s.menu = .Some(cluster_menu(s, c, id, x, y).ready())
-        .SourceMenu { path, x, y } => s.menu = .Some(source_menu(s, c, path, x, y).ready())
-        .HotbarMenu { id, x, y } => s.menu = .Some(hotbar_menu(c, id, x, y).ready())
-        .LineMenu { view, label, x, y } => s.menu = .Some(line_menu(c, view, label, x, y).ready())
-        .Colours { id, x, y } => s.menu = .Some(colour_menu(c, id, x, y).ready())
+        .ClusterMenu { id, x, y, from } => s.menu = .Some(cluster_menu(s, c, id, x, y, from).ready())
+        .SourceMenu { path, x, y, from } => s.menu = .Some(source_menu(s, c, path, x, y, from).ready())
+        .HotbarMenu { id, x, y, from } => s.menu = .Some(hotbar_menu(c, id, x, y, from).ready())
+        .LineMenu { view, label, x, y, from } => s.menu = .Some(line_menu(c, view, label, x, y, from).ready())
+        .Colours { id, x, y, from } => s.menu = .Some(colour_menu(c, id, x, y, from).ready())
 
         .Panel { log } => s.panel = log
         .PanelOpen { ns, name } => if pod_target(c, ns, name) is .Some(t) {
@@ -230,6 +231,10 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
             patch(mut out, move desk.SettingsPatch { hotbar: .Some(move_by(c.settings.hotbar, shown, id, up)) })
         }
         .HotbarFocus { i } => out.focus = .Some(hotbar_id(i))
+        .HotbarPick { i, id } => {
+            out.focus = .Some(hotbar_id(i))
+            s.show(c, id, "", mut out)
+        }
         .HotbarDrag { id, over } => s.drag = if over is .Some(i) { .Some(Drag { id, over: i }) } else { .None }
         .HotbarDrop => if s.drag.clone() is .Some(d) {
             let items = hotbar_items(c)
@@ -275,6 +280,12 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
 }
 
 /// The kinds over the sheet go away. The column keeps its filter until it is cleared.
+/// Closes the menu; the keyboard goes back to what it was opened from.
+fn State.shut(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.menu is .Some(m) && !m.from.is_none() { out.focus = .Some(m.from) }
+    s.menu = .None
+}
+
 fn State.put_away(mut s: State) {
     if s.summoned { s.lens.set("") }
     s.summoned = false

@@ -151,6 +151,33 @@ quiet
 drag 23 150 23 60
 quiet
 shot target/play/rail-22-hotbar-moved.png
+# A click shows the cluster (staging, protected), another one the first again.
+click 23 150
+move 640 500
+wait 1000
+quiet
+shot target/play/rail-31-hotbar-click.png
+# From the keyboard: down to the next one, moved up with Alt, its menu with Shift+F10, and Home.
+click 23 108
+move 640 500
+wait 1000
+quiet
+key down
+quiet
+key opt+up
+quiet
+key shift+f10
+quiet
+shot target/play/rail-28-hotbar-keys.png
+key escape
+quiet
+key home
+quiet
+key shift+f10
+quiet
+shot target/play/rail-29-hotbar-home.png
+key escape
+quiet
 # The problem pill, the log of the last hours, a mark of the timeline.
 click 930 20
 quiet
@@ -178,3 +205,11 @@ quiet
 size 1100 700
 quiet
 shot target/play/rail-27-narrow.png
+size 1280 800
+quiet
+# What stays connected in the background, in Settings.
+key cmd+,
+quiet
+tap root/part/prefs/settings/place/dialog/body/side/tabs/clusters
+quiet
+shot target/play/rail-30-background.png
