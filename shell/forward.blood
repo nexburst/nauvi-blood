@@ -145,7 +145,7 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
             if !f.accept() { break }
             let more = f.pass()
             let started = std.sys.Clock.now()
-            while f.next_job(tasks.count({ t => t.slow_at > started })) is .Some(job) {
+            while next_job(mut f.jobs, tasks.count({ t => t.slow_at > started })) is .Some(job) {
                 count = count + 1
                 let slow_at: u64 = if job is .Dial { .. } { started + SLOW_DIAL_MS * 1_000_000 } else { 0 }
                 match move work.send(Work { task: count, client: f.lend(), job }) {

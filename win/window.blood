@@ -126,6 +126,8 @@ pub struct Win {
     serial: u64 = 0
     dark: bool = true
     still: bool = false
+    /// When the last [[Msg.Tick]] came; 0 before the first.
+    ticked: i64 = 0
     zoom: u32 = 0
     /// Its place (win/place.blood): as text to remember, `width height x y`; the window it was opened from; and where it opens and stands.
     spot: str = ""
@@ -581,6 +583,7 @@ fn Win.landed(mut w: Win, d: desk.Desk, list: Option<Option<Vec<res.NamespaceInf
     let now = w.c.now_ms
     w.remember(d, { mut s => s.last_used = now.to_u64() })
     w.c.ready = true
+    w.ticked = now
     w.tell(d, .Namespaces)
     w.tell(d, .View)
     w.only("kinds", .Kinds)
@@ -739,6 +742,18 @@ fn Win.news(mut w: Win, d: desk.Desk) {
         w.c.connected = now
         w.tell(d, .Contexts)
     }
+}
+
+/// How long a window goes without a tick at most: for the timers that are not in [[Win.calm]].
+const CALM_MS: i64 = 15_000
+
+/// Whether the second that passed changes nothing: the table of a kind stands there and no text on it moves with the clock. What
+/// reads `now_ms` while it draws in, beside or over a table has to be named here.
+fn Win.calm(w: Win, d: desk.Desk, now: i64) -> bool {
+    let ago = now - w.ticked
+    w.ticked > 0 && ago >= 0 && ago < CALM_MS && w.c.ready && w.c.kind().is_some() && w.c.target.is_none()
+        && sheet.still(w.parts.sheet, w.c, now) && rail.still(w.parts.rail) && prefs.still(w.parts.prefs) && home.still(w.parts.home)
+        && !d.has_news(w.id) && d.connected(w.id) == w.c.connected
 }
 
 fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {

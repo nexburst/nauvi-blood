@@ -79,6 +79,8 @@ pub fn Desk.take_news(d: Desk, win: u64) -> Vec<News> {
     }
 }
 
+pub fn Desk.has_news(d: Desk, win: u64) -> bool { d.news.with { mut all => all.any({ n => n.0 == win }) } }
+
 /// Writes what is not saved yet and closes every connection.
 pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let _ = d.save()

@@ -138,3 +138,32 @@ test "a window too small for the zoom zooms less, and the header keeps its room"
     assert fitting(200, 1520.0, 960.0) == 200 && fitting(80, 760.0, 480.0) == 80 && fitting(150, 0.0, 0.0) == 150
     for z in ZOOM { for w in [760.0f32, 900.0, 1100.0, 1280.0, 1512.0, 1920.0] { let f = fitting(z, w, w * 0.6320); assert f <= z && (f <= 100 || w * 100.0 / f.to_f32() >= 757.0) } }
 }
+
+test "a table that stands still lets the clock pass, anything that shows it does not" { provide { std.sys.Host } {
+    let d = desk.Desk.open("", .None)
+    defer d.close()
+    let w = landed(d)
+    let now: i64 = 1_800_000_000_000
+    w.parts.sheet.kind = "v1/pods"
+    w.parts.sheet.synced = true
+    w.parts.sheet.polled = now
+    w.parts.sheet.data.now_ms = now
+    w.c.connected = d.connected(w.id)
+    w.ticked = 0
+    assert !w.calm(d, now + 1000)
+    w.ticked = now
+    assert w.calm(d, now + 1000)
+    // Ages, and the timers no part speaks for.
+    assert !w.calm(d, now + 15_000)
+    // Usage is due.
+    w.parts.sheet.polled = now - 19_500
+    assert !w.calm(d, now + 1000)
+    w.parts.sheet.polled = now
+    w.want(d, .Open { target: at("p"), tab: "" })
+    assert !w.calm(d, now + 1000)
+    w.c.target = .None
+    assert w.calm(d, now + 1000)
+    w.c.view = "overview"
+    assert !w.calm(d, now + 1000)
+    let _ = move w
+} }

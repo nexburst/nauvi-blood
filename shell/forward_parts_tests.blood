@@ -244,3 +244,12 @@ fn bound(local: LocalPort, remote: u16) -> str needs { std.sys.Net } {
         .Err(e) => e.message()
     }
 }
+
+test "port-forward: a burst dials a few at a time, and nothing else waits for them" {
+    let jobs: Vec<Job> = [.Dial { conn: 1, pod: "p", port: 80 }, .Dial { conn: 2, pod: "p", port: 80 }, .Warm]
+    assert next_job(mut jobs, DIALS - 1) is .Some(.Dial { conn: 1, .. })
+    assert next_job(mut jobs, DIALS) is .Some(.Warm)
+    assert next_job(mut jobs, DIALS).is_none() && jobs.len() == 1
+    assert next_job(mut jobs, 0) is .Some(.Dial { conn: 2, .. })
+    assert next_job(mut jobs, 0).is_none()
+}

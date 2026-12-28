@@ -308,6 +308,9 @@ fn pod_target(c: front.Ctx, ns: str, name: str) -> Option<front.Target> {
     .Some(front.Target { kind: k.resource.clone(), ns: ns.clone(), name: name.clone() })
 }
 
+/// Whether nothing here moves with the clock: only the watch log does.
+pub fn still(s: State) -> bool { s.panel.is_none() }
+
 pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match e {
         .Cluster => {

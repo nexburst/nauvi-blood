@@ -609,8 +609,8 @@ fn Forwarding.next_at(f: Forwarding) -> u64 needs { std.sys.Clock } {
 fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
 
 /// The oldest job that may start while `dialling` tunnels are being opened.
-fn Forwarding.next_job(mut f: Forwarding, dialling: u64) -> Option<Job> {
-    match f.jobs.find_index({ j => dialling < DIALS || !(j is .Dial { .. }) }) { .Some(at) => (try f.jobs.remove(at)).ok(), .None => .None }
+fn next_job(mut jobs: Vec<Job>, dialling: u64) -> Option<Job> {
+    match jobs.find_index({ j => dialling < DIALS || !(j is .Dial { .. }) }) { .Some(at) => (try jobs.remove(at)).ok(), .None => .None }
 }
 
 /// A client for a job.

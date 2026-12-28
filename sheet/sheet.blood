@@ -25,8 +25,8 @@ pub struct State {
     wide: Vec<Wide> = []
     wide_of: u64 = 0
     wide_old: bool = false
-    /// They were fitted a moment ago.
-    fitted: bool = false
+    /// When they were fitted last.
+    fitted_at: i64 = 0
     drag: Option<Drag> = .None
     polled: i64 = 0
     polling: bool = false
@@ -114,7 +114,7 @@ const POLL_MS: i64 = 20_000
 const SLOW_LOAD_MS: u64 = 400
 /// A changed row lights up and fades in this long.
 const FLASH_MS: u64 = 600
-const FIT_MS: u64 = 300
+const FIT_MS: i64 = 300
 const FIT_ROWS: u64 = 10_000
 const FIT_TEXTS: u64 = 12
 
@@ -136,13 +136,13 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
             s.data.sparks = move sparks
             s.since = since
             s.no_metrics = missing
-            valued(mut s, mut out, { k => k == .PodCpu || k == .PodMemory || k == .NodeCpu || k == .NodeMemory })
+            valued(mut s, c, mut out, { k => k == .PodCpu || k == .PodMemory || k == .NodeCpu || k == .NodeMemory })
         }
         .Disks { list } => {
             let had = !s.data.disks.is_empty()
             s.data.disks = Map.new()
             for d in move list { s.data.disks.insert(d.name.clone(), d.clone()) }
-            if had == s.data.disks.is_empty() { columns(mut s, c, mut out) } else { valued(mut s, mut out, { k => k == .NodeDisk }) }
+            if had == s.data.disks.is_empty() { columns(mut s, c, mut out) } else { valued(mut s, c, mut out, { k => k == .NodeDisk }) }
         }
         .Access { refused, ask, turn } => answered(mut s, refused, move ask, turn, mut out)
         .Matched { text, case, keys, slow } => {
@@ -159,13 +159,15 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         }
         .Findings { list } => {
             s.data.found = match move list { .Some(l) => .Some(bits.Findings.of(l, c.settings.image_security)), .None => .None }
-            valued(mut s, mut out, { k => k == .Vulns })
+            valued(mut s, c, mut out, { k => k == .Vulns })
             let key = std.mem.replace(mut s.prompt, "")
             if s.rows.get(key) is .Some(r) { copy_prompt(s, r, c, mut out) }
         }
         .Fit => {
-            s.fitted = false
-            if s.wide_old { refit(mut s, mut out) }
+            if s.wide_old {
+                fit(mut s)
+                s.fitted_at = c.now_ms
+            }
         }
         .FlashEnd { keys } => for k in keys { let _ = s.flash.remove(k) }
         .Wheel { dx, dy, far } => {
@@ -491,6 +493,8 @@ fn got(mut s: State, ns: str, move o: res.Output<res.ResourceRow>, c: front.Ctx,
             badge(s, c, mut out)
             say_verdict(mut s, c, mut out)
             out.want(.Changed)
+            // What the clock brings at once, usage first, comes with the rows.
+            if first { tick(mut s, c, mut out) }
         }
     }
 }
@@ -584,17 +588,22 @@ fn set_width(s: State, key: str, w: i64, c: front.Ctx, mut out: front.Out<Msg, J
 }
 
 /// Other values without other rows: they are ordered again only when they are what sorts them.
-fn valued(mut s: State, mut out: front.Out<Msg, Job>, of: res.ColumnKind -> bool) {
+fn valued(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>, of: res.ColumnKind -> bool) {
     if s.how.by is .Some(x) { if of(x.kind) { s.rows.show(s.how, s.data) } }
-    refit(mut s, mut out)
+    refit(mut s, c.now_ms, mut out)
 }
 
 /// The widths follow the rows at once, then no more than every [[FIT_MS]].
-fn refit(mut s: State, mut out: front.Out<Msg, Job>) {
-    if s.fitted { s.wide_old = true; return }
+fn refit(mut s: State, now: i64, mut out: front.Out<Msg, Job>) {
+    if s.wide_old { return }
+    let left = s.fitted_at + FIT_MS - now
+    if left > 0 && left <= FIT_MS {
+        s.wide_old = true
+        out.after(left.to_u64(), .Fit)
+        return
+    }
     fit(mut s)
-    s.fitted = true
-    out.after(FIT_MS, .Fit)
+    s.fitted_at = now
 }
 
 /// The longest texts of the columns.
@@ -664,7 +673,7 @@ fn moved(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     let n = s.rows.len()
     let count = "$n of ${s.rows.all()} items"
     if c.count != count { out.want(.Count { text: count }) }
-    refit(mut s, mut out)
+    refit(mut s, c.now_ms, mut out)
     let _ = s.roll.to(s.roll.y, n, row_h(c))
     if !s.focus.is_empty() {
         if s.rows.find(s.how, s.focus) is .Some(i) { s.focus_at = i } else {
@@ -696,6 +705,12 @@ fn reveal(mut s: State, c: front.Ctx) {
 }
 
 // ---- The clock ----
+
+/// Whether [[tick]] has nothing to do and no age on screen changes.
+pub fn still(s: State, c: front.Ctx, now: i64) -> bool {
+    s.synced && !s.kind.is_empty() && s.checks.until == 0 && now - s.data.now_ms < bits.age_every_ms(s.rows.newest, now)
+        && (s.polling || s.data.hidden || now - s.polled < POLL_MS || !(s.how.kind.resource.is("", "Pod") || s.how.kind.resource.is("", "Node"))) && !s.watches.any({ w => w.since > 0 }) && c.view == s.kind
+}
 
 fn tick(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     if s.kind.is_empty() { return }

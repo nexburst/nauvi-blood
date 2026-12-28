@@ -109,7 +109,6 @@ fn shell(a: App, mut sh: ui.app.Shell<u64, Root>) {
     }
     // Without a window nothing can wait for it: the loop looks ([[desk.Door.waiting]]).
     if a.door >= 0 && !a.wins.is_empty() { sh.fd(a.door, .Knock) }
-    sh.every("tick", std.time.seconds(1), .All { m: .Tick })
 }
 
 fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
@@ -163,7 +162,19 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
         let stop = std.tasks.CancelSource.new()
         pool.give(Work { task: 1, at: front.At { place: desk.Place {} }, all: true, job: .Keep, stop: stop.share() })
         tasks.push(Running { task: 1, win: u64.MAX, cluster: "", shown: false, stream: "", stop: move stop, handle: fork { work_one(pool, d, 1) } })
+        let ticked = wall_ms()
         while r.next(mut app, shell, draw, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) }) {
+            // Not a timer of the engine's: that draws the window each time, also when nothing on it moved.
+            if (wall_ms() - ticked).abs() >= TICK_MS {
+                ticked = wall_ms()
+                for w in 0..app.wins.len() {
+                    if !app.wins[w].closed && !app.wins[w].calm(d, ticked) {
+                        let id = app.wins[w].id
+                        app.wins[w].ticked = ticked
+                        let _ = r.send(mut app, id, .At { win: id, m: .Tick }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
+                    }
+                }
+            }
             let said = false
             let i: u64 = 0
             // First what the user did in this turn, then what the jobs said; each may start and stop jobs.
@@ -267,7 +278,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
                 if app.wins.is_empty() { let _ = d.save() }
             }
             app.settle(hidden)
-            if stays && script.is_none() { r.set_idle_wait_ms(if app.wins.is_empty() { NOBODY_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }) }
+            if script.is_none() { r.set_idle_wait_ms(if app.wins.is_empty() { NOBODY_MS } else { std.num.clamp(ticked + TICK_MS - wall_ms(), 1, TICK_MS).to_u64() }) }
             if !app.wins.is_empty() { pool.host.store(r.window_handle(app.wins[0].id), .Release) }
         }
         for t in tasks { t.stop.cancel() }
@@ -278,6 +289,8 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
     news.release()
     rc
 }
+
+const TICK_MS: i64 = 1000
 
 /// How often the app looks for another launch while it has no window. ponytail: four times a second; the engine can only wait for a
 /// socket with a window.

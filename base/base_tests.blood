@@ -50,3 +50,22 @@ test "json refuses what is not json" {
         std.test.assert_eq(t, (try Json.parse_text(t)).is_err(), true)
     }
 }
+
+fn read_list(text: str, mut rows: Vec<str>) -> Result<Json, Vec<u8>> {
+    Json.parse_items<str>(std.slice.to_vec(std.bytes.of_str(text).view_of()), mut rows, { j, i => j.kind(i) == .Object }, { j, i => j.text(i, ["n"]) })
+}
+
+test "a list read item by item is the list, and anything else comes back whole" {
+    let rows: Vec<str> = []
+    let got = read_list(r#" {"kind":"PodList","items":[{"n":"a","x":[{"n":"no"}]}, {"n":"b"}],"metadata":{"resourceVersion":"7"}} "#, mut rows)
+    assert rows == ["a", "b"] && got.is_ok()
+    if got is .Ok(j) { assert j.text(1, ["metadata", "resourceVersion"]) == "7" && j.len(j.get(1, "items")) == 0 }
+    for text in ["{\"items\":[]}", "{ \"items\" : [ ] , \"a\":1}"] {
+        let none: Vec<str> = []
+        assert read_list(text, mut none).is_ok() && none.is_empty()
+    }
+    for text in ["", "[]", "{}x", "{\"items\":[{\"n\":\"a\"}", "{\"items\":[1]}", "{\"items\":[{},]}", "{\"items\":{}}", "{\"items\":[],\"items\":[]}", "{\"items\":[]} x"] {
+        let some: Vec<str> = []
+        match read_list(text, mut some) { .Ok(_) => assert false, .Err(back) => assert back == std.slice.to_vec(std.bytes.of_str(text).view_of()) }
+    }
+}
