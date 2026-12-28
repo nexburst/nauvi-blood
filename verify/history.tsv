@@ -86,3 +86,4 @@ ts	id	event	commit	hash	note	result
 2026-12-28T19:54:35Z	request-names-object	run	f1af714	3aff7a74ab9599e3	exit 0, 0.9 s	holds
 2026-12-28T19:54:36Z	words-to-request	run	f1af714	1ce17612c1a08f41	exit 0, 2 s	holds
 2026-12-28T19:54:38Z	server-lost	run	f1af714	61f3ea1a89839535	exit 0, 4.9 s	holds
+2026-12-28T19:56:46Z	waived-scripts-bugs-py	waive	3278326		A comparison script: it is the check itself, and fails unless the original shows each bug and the port does not. Nothing here ships.	waived
