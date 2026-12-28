@@ -45,11 +45,11 @@ test "the words of a confirmation" {
 fn rs() -> Owner { .By { kind: "ReplicaSet", name: "web-5d8f" } }
 
 test "permanently only when nothing owns the objects" {
-    let cases: [(Vec<Owner>, str); 9] = [
+    let cases: [(Vec<Owner>, str); 10] = [
         ([rs()], "Its ReplicaSet web-5d8f creates a replacement."), ([.By { kind: "Job", name: "migrate" }], "Its owner, Job migrate, may create a replacement.")
         ([.Nobody], "Nothing owns this pod, so it is deleted permanently."), ([.Unknown], ""), ([], "")
         ([.Nobody, .Nobody], "Nothing owns these pods, so they are deleted permanently."), ([rs(), rs()], "Each has an owner that may create a replacement.")
-        ([rs(), .Nobody, .Nobody], "1 of them has an owner that may create a replacement; the other 2 are deleted permanently."), ([rs(), .Unknown], "")
+        ([rs(), .Nobody, .Nobody], "1 of them has an owner that may create a replacement; the other 2 are deleted permanently."), ([rs(), .Nobody], "1 of them has an owner that may create a replacement; the other is deleted permanently."), ([rs(), .Unknown], "")
     ]
     for (o, want) in cases { assert delete_lead(o, "Pod") == want }
     let j = base.Json.parse_text("{\"metadata\":{\"ownerReferences\":[{\"kind\":\"A\",\"name\":\"a\"},{\"kind\":\"ReplicaSet\",\"name\":\"b\",\"controller\":true}]}}")?

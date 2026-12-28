@@ -5,7 +5,7 @@ const ROW_H: f32 = 24.0
 
 /// Something over the whole window, `w` wide. Escape and a press beside it send `close`.
 fn frame(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, w: f32, h: ui.Sizing, pad: ui.Insets, close: Msg, body: (mut ui.View<Msg>) -> ()) {
-    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.83)), ..ui.Style.plain() }) }) { mut v =>
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if t.dark { 0.68 } else { 0.82 })), ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, close.clone())
         v.rect("beside", ui.Box { h: .Fill })
         v.on_click(close.clone())
@@ -13,6 +13,7 @@ fn frame(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, w: f32, h: ui.
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let st = v.style(ui.Style {
                 overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad
+                shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: if t.dark { 0.6 } else { 0.28 }
                 clip_children: true, fade_enter: true, ..ui.Style.plain()
             })
             v.col("dialog", ui.Box { w: .Fixed { pt: w }, h, style: st }) { mut v =>
@@ -33,6 +34,9 @@ fn title(mut v: ui.View<Msg>, t: look.Theme, s: str) {
 }
 
 fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(look.ink(size, look.REGULAR, color))) }
+
+/// Mono text as high as the original's: the lines of our font are higher.
+fn mono(size: f32, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font { line_height: size + 2.0, trim_line_height: false, ..ui.Font.sized(size, look.MONO) }, color: .Some(color) } }
 
 /// The box of names, of failures, and of a drain's lines: 200 pt high at most.
 fn list_box(mut v: ui.View<Msg>, t: look.Theme, name: str, body: (mut ui.View<Msg>) -> ()) {
@@ -62,7 +66,7 @@ struct Press { key: str, label: str, kind: look.Kind = .Plain, disabled: bool = 
 
 /// The buttons at the end of a dialog. Left and Right go from one to the next.
 fn buttons(mut v: ui.View<Msg>, t: look.Theme, list: Vec<Press>) {
-    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v => presses(mut v, t, list) }
+    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v => presses(mut v, t, list) }
 }
 
 fn presses(mut v: ui.View<Msg>, t: look.Theme, list: Vec<Press>) {
@@ -85,7 +89,7 @@ fn with_name(mut v: ui.View<Msg>, key: str, before: str, name: str, after: str, 
     let plain = ui.Font.sized(look.BASE, look.REGULAR)
     let own = ui.Font.sized(look.BASE, face)
     if v.measure_text(before, plain) + v.measure_text(name, own) + v.measure_text(after, plain) > w { line(mut v, key, "$before$name$after", look.BASE, color); return }
-    v.row(key, ui.Box { h: .Hug }) { mut v =>
+    v.row(key, ui.Box { h: .Hug, align: .Baseline }) { mut v =>
         if !before.is_empty() { v.text("a", before, v.style(look.ink(look.BASE, look.REGULAR, color))) }
         v.text("n", name, v.style(look.ink(look.BASE, face, color)))
         if !after.is_empty() { v.text("b", after, v.style(look.ink(look.BASE, look.REGULAR, color))) }
@@ -136,7 +140,7 @@ fn draw_failures(a: Ask, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
 }
 
 fn failure(name: str, error: str, w: ui.Sizing, t: look.Theme, mut v: ui.View<Msg>) {
-    v.text_box("name", name, w, .Hug, v.style(look.ink(look.SM, look.MONO, t.text)))
+    v.text_box("name", name, w, .Hug, v.style(mono(look.SM, t.text)))
     line(mut v, "error", error, look.SM, t.error_text)
 }
 
@@ -152,7 +156,7 @@ fn draw_where(a: Ask, c: front.Ctx, mut v: ui.View<Msg>) {
         if spaces.is_empty() { return }
         v.text("dot", "·", v.style(muted))
         if spaces.len() > 1 { v.text("many", "${spaces.len()} namespaces", v.style(muted)); return }
-        v.row("ns", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        v.row("ns", ui.Box { w: .Hug, h: .Hug, align: .Baseline }) { mut v =>
             v.text("word", "namespace ", v.style(muted))
             v.text("name", shown(spaces[0]), v.style(look.ink(look.SM, look.MONO, t.text)))
         }
@@ -172,7 +176,7 @@ fn draw_question(a: Ask, copy: Copy, c: front.Ctx, w: f32, mut v: ui.View<Msg>) 
     if a.targets.len() > 1 || a.action.id != .Delete {
         list_box(mut v, t, "Objects") { mut v =>
             let names = list_targets(a.targets)
-            for i in 0..names.len() { v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => v.text_box("t", names[i], .Fill, .Hug, v.style(look.ink(look.SM, look.MONO, t.text))) } }
+            for i in 0..names.len() { v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => v.text_box("t", names[i], .Fill, .Hug, v.style(mono(look.SM, t.text))) } }
         }
     }
     if a.action.input == .Replicas {

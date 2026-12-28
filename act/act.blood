@@ -318,8 +318,9 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
         .Cluster => {
             s.debug = .None
             s.left = Left {}
-            if !c.cluster.is_empty() { out.run(.Leftovers) }
         }
+        // Not before the cluster has answered: there is no connection to ask over yet.
+        .Namespaces => if c.ready && !s.left.asked { s.left.asked = true; out.run(.Leftovers) }
         // Nothing it was asked still answers.
         .Gone { cluster } => if s.open.clone() is .Some(a) && a.cluster == cluster && a.busy {
             if a.drain.clone() is .Some(d) { if !d.finished { a.drain = .Some(Drain { finished: true, error: CUT_OFF.clone(), ..d.clone() }) } } else { a.error = CUT_OFF.clone() }
@@ -333,7 +334,7 @@ pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, 
 
 pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
 
-pub fn banner(s: State, c: front.Ctx, mut v: ui.View<Msg>) { left_banner(s.left, c.theme, mut v) }
+pub fn banner(s: State, c: front.Ctx, mut v: ui.View<Msg>) { left_banner(s.left, c.theme, c.room.w, mut v) }
 
 pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 

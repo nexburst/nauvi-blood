@@ -120,7 +120,7 @@ fn draw_debug(b: DebugBox, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     frame(mut v, t, "debug", "Debug pod", std.num.min(440.0, c.w - 32.0), .Hug, ui.Insets.xy(21.0, 19.0), debug(if b.menu.is_some() { .Shut } else { .Close })) { mut v =>
         title(mut v, t, "Debug pod")
-        v.text_box("pod", target_label(b.pod), .Fill, .Hug, v.style(look.ink(look.BASE, look.MONO, t.text)))
+        v.text_box("pod", target_label(b.pod), .Fill, .Hug, v.style(mono(look.BASE, t.text)))
         gap(mut v, "g-pod", 12.0)
         v.col("target", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
             line(mut v, "label", "Target container", look.BASE, t.text)
@@ -169,7 +169,7 @@ fn pick_keys(b: DebugBox, of: Pick, mut v: ui.View<Msg>) {
 
 // ---- Node shells left behind ----
 
-pub struct Left { pods: Vec<shell.NodeShellPod> = [], busy: bool = false }
+pub struct Left { pods: Vec<shell.NodeShellPod> = [], busy: bool = false, asked: bool = false }
 
 pub enum LeftMsg { Found { pods: Vec<shell.NodeShellPod> }, Swept { n: u64, error: str }, Delete, Keep }
 
@@ -187,26 +187,36 @@ fn sweep(d: desk.Desk, at: front.At, pods: Vec<shell.NodeShellPod>) needs { kube
 
 fn on_left(mut s: State, move m: LeftMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match move m {
-        .Found { pods } => s.left = Left { pods }
-        .Keep => s.left = Left {}
+        .Found { pods } => s.left.pods = pods
+        .Keep => s.left.pods = []
         .Delete => {
             s.left.busy = true
             out.keep(front.Started { job: .Sweep { pods: s.left.pods.clone() }, cluster: .Some(c.cluster.clone()), change: .Some("Delete the node shell pods left behind"), refused: .Some(.Left { m: .Swept { n: 0, error: CANCELLED.clone() } }) })
         }
         .Swept { n, error } => {
-            s.left = Left {}
+            s.left = Left { asked: true }
             if error.is_empty() { notice(mut out, .Success, if n == 1 { "Deleted 1 node shell pod" } else { "Deleted $n node shell pods" }, .None) } else { notice(mut out, .Error, "Could not delete the node shell pods: $error", .None) }
         }
     }
 }
 
-fn left_banner(l: Left, t: look.Theme, mut v: ui.View<Msg>) {
+fn left_banner(l: Left, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
     if l.pods.is_empty() { return }
     v.col("leftovers", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0 } }) { mut v =>
         v.row("offer", ui.Box { h: .Hug, align: .Center, gap: 12.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.xy(13.0, 9.0), ..ui.Style.plain() }) }) { mut v =>
-            v.row("what", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                v.text("t", leftover_text(l.pods.len()), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
-                v.text_box("pods", base.join(l.pods.map({ p => "${shown(p.r#namespace)}/${shown(p.name)}" }), ", "), .Fill, .Hug, v.style(look.ink(look.SM, look.MONO, t.muted)))
+            let (said, names) = (leftover_text(l.pods.len()), base.join(l.pods.map({ p => "${shown(p.r#namespace)}/${shown(p.name)}" }), ", "))
+            let (one, two) = (look.ink(look.BASE, look.REGULAR, t.text), look.ink(look.SM, look.MONO, t.muted))
+            // On one line, or the names below; 190 pt are the buttons and the space round it all.
+            if v.measure_text(said, one.font) + v.measure_text(names, two.font) + 190.0 <= w {
+                v.row("what", ui.Box { h: .Hug, align: .Baseline, gap: 4.0 }) { mut v =>
+                    v.text("t", said, v.style(one))
+                    v.text("pods", names, v.style(two))
+                }
+            } else {
+                v.col("what", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("t", said, .Fill, .Hug, v.style(one))
+                    v.text_box("pods", names, .Fill, .Hug, v.style(two))
+                }
             }
             presses(mut v, t, [Press { key: "delete", label: if l.busy { "Deleting…" } else { "Delete" }, disabled: l.busy, msg: .Left { m: .Delete } }, Press { key: "keep", label: "Keep", disabled: l.busy, msg: .Left { m: .Keep } }])
         }

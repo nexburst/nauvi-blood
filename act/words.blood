@@ -106,7 +106,7 @@ fn delete_lead(owners: Vec<Owner>, kind: str) -> str {
     let owned = owners.filter({ o => o != .Nobody }).len()
     if owned == 0 { return "Nothing owns these ${noun}s, so they are deleted permanently." }
     if owned == owners.len() { return "Each has an owner that may create a replacement." }
-    "$owned of them ${if owned == 1 { "has" } else { "have" }} an owner that may create a replacement; the other ${owners.len() - owned} are deleted permanently."
+    "$owned of them ${if owned == 1 { "has" } else { "have" }} an owner that may create a replacement; the other ${if owners.len() - owned == 1 { "is" } else { "${owners.len() - owned} are" }} deleted permanently."
 }
 
 /// One line of a drain, and whether it is bad news.

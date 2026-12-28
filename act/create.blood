@@ -43,7 +43,7 @@ pub enum MakeMsg {
 
 fn making(move m: MakeMsg) -> Msg { .Make { m } }
 
-fn editor_id() -> ui.Id { dialog_id("create").child("pane").child("ed").child("text") }
+fn editor_id() -> ui.Id { dialog_id("create").child("pane").child("ed").child("ed").child("text") }
 
 fn Make.clear(mut b: Make) {
     b.results = []
@@ -97,6 +97,8 @@ fn on_make(mut s: State, move m: MakeMsg, c: front.Ctx, mut out: front.Out<Msg, 
             if why == .Close { shut_make(mut s, mut out) } else { ask_path(mut s, mut out) }
         }
         .Code { m } => {
+            // Escape is the dialog's when the editor has nothing to close with it.
+            if m is .In { e, .. } && e.kind is .Key { key: .Escape, .. } && !s.make.ed.find.open && s.make.ed.find.line.is_none() && s.make.ed.sels.list.len() == 1 { on_make(mut s, .Close, c, mut out); return }
             let rev = s.make.ed.rev
             let o = front.Out.new<code.Msg, code.Job>()
             code.on(mut s.make.ed, move m, c, mut o)
