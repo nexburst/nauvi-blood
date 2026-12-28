@@ -14,3 +14,24 @@ pub enum ApplyOutcome {
     /// The edit was moved onto the newest version; to be looked at before saving.
     Rebased { yaml: str, latest: str, resource_version: str, changed: Vec<str> }
 }
+
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ApplyStatus { Created, Configured, Unchanged, Failed, Skipped, Pending }
+
+/// What happened to one document of a manifest.
+@derive(Eq, std.Json)
+pub struct ApplyResult {
+    /// Its number, from 1, and the line it starts at.
+    document: u32
+    line: u32
+    api_version: str
+    kind: str
+    name: str
+    @std.Json(rename: "namespace")
+    ns: str
+    status: ApplyStatus
+    /// Why it failed or was skipped.
+    message: str
+    takeovers: Vec<FieldTakeover>
+}

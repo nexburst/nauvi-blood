@@ -73,3 +73,7 @@ pub fn pod_ref() -> ResourceRef { ResourceRef { group: "", version: "v1", kind: 
 pub fn get_pod_yaml(mut c: kube.Client, ns: str, name: str) -> str needs { kube.Online } fails { kube.Error } {
     get_resource_yaml(mut c, pod_ref(), ns, name, false)?
 }
+
+pub fn apply_pod_yaml(mut c: kube.Client, ns: str, name: str, yaml_text: str) -> Vec<FieldTakeover> needs { kube.Online } fails { kube.Error } {
+    apply_resource_yaml(mut c, pod_ref(), ns, name, yaml_text)?
+}

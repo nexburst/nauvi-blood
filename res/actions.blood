@@ -1,0 +1,227 @@
+/// Running the actions of [[actions_for]]: scale, restart, suspend, trigger, evict, delete, drain.
+namespace res
+
+pub const RESTARTED_AT: str = "kubectl.kubernetes.io/restartedAt"
+/// On a Job that was made by hand from a CronJob.
+pub const INSTANTIATE: str = "cronjob.kubernetes.io/instantiate"
+/// On the pods a kubelet runs from files; the API server cannot evict them.
+priv const MIRROR_POD: str = "kubernetes.io/config.mirror"
+
+pub fn scale(mut c: kube.Client, r: ResourceRef, ns: str, name: str, replicas: i32) needs { kube.Online } fails { kube.Error } {
+    if replicas < 0 { fail kube.said("replicas must be 0 or more") }
+    let _ = api_merge(mut c, "${object_path(r, ns, name)?}/scale", spec_patch("replicas", std.json.Value.from_i64(replicas.to_i64())))?
+}
+
+fn spec_patch(field: str, value: std.json.Value) -> std.json.Value { val_obj([("spec", val_obj([(field.clone(), value.clone())]))]) }
+
+/// What a rollout restart changes: a new pod template.
+pub fn restart_patch(timestamp: str) -> std.json.Value {
+    let v = std.json.object().finish()
+    val_set(mut v, ["spec", "template", "metadata", "annotations", RESTARTED_AT], val_str(timestamp))
+    v
+}
+
+pub fn rollout_restart(mut c: kube.Client, r: ResourceRef, ns: str, name: str) needs { kube.Online } fails { kube.Error } {
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = api_merge(mut c, object_path(r, ns, name)?, restart_patch(std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })))?
+}
+
+/// Cordons or uncordons a node.
+pub fn set_unschedulable(mut c: kube.Client, node: str, unschedulable: bool) needs { kube.Online } fails { kube.Error } {
+    let _ = api_merge(mut c, "/api/v1/nodes/${kube.quote(node)}", spec_patch("unschedulable", .Bool { value: unschedulable }))?
+}
+
+fn cronjob_ref() -> ResourceRef { ResourceRef { group: "batch", version: "v1", kind: "CronJob", plural: "cronjobs", namespaced: true } }
+
+pub fn set_suspended(mut c: kube.Client, ns: str, name: str, suspend: bool) needs { kube.Online } fails { kube.Error } {
+    let _ = api_merge(mut c, object_path(cronjob_ref(), ns, name)?, spec_patch("suspend", .Bool { value: suspend }))?
+}
+
+/// `<cronjob>-manual-<suffix>`, at most 63 characters.
+pub fn manual_job_name(cronjob: str, suffix: str) -> str {
+    let tail = "-manual-$suffix"
+    let head = ""
+    let left = 63 - std.num.min(tail.len(), 63)
+    for ch in txt_chars(cronjob) {
+        if left == 0 { break }
+        left -= 1
+        head.push(txt_char(ch))
+    }
+    while head.ends_with("-") || head.ends_with(".") { head = txt_to(head, head.len() - 1) }
+    "$head$tail"
+}
+
+/// Five characters like those of generated names.
+pub fn random_suffix() -> str needs { std.sys.Random } {
+    let letters = "bcdfghjklmnpqrstvwxz2456789"
+    let out = ""
+    for b in std.sys.Random.bytes(5) ?? [0u8, 0u8, 0u8, 0u8, 0u8] {
+        let i = b.to_u64() % letters.len()
+        out.push(letters[i..i + 1])
+    }
+    out
+}
+
+/// The Job a CronJob would make now, owned by it.
+pub fn job_from_cronjob(j: base.Json, n: u32, suffix: str) -> std.json.Value fails { kube.Error } {
+    let (name, uid) = (name_at(j, n), j.text(n, ["metadata", "uid"]))
+    if name.is_empty() { fail kube.said("CronJob has no name") }
+    if uid.is_empty() { fail kube.said("CronJob has no uid") }
+    let template = j.at(n, ["spec", "jobTemplate"])
+    let meta = val_obj([("name", val_str(manual_job_name(name, suffix)))])
+    if !ns_at(j, n).is_empty() { val_set(mut meta, ["namespace"], val_str(ns_at(j, n))) }
+    for field in ["labels", "annotations"] {
+        let at = j.at(template, ["metadata", field.clone()])
+        if j.has(at) { val_set(mut meta, [field.clone()], j.value(at)) }
+    }
+    val_set(mut meta, ["annotations", INSTANTIATE], val_str("manual"))
+    let owner = val_obj([("apiVersion", val_str("batch/v1")), ("kind", val_str("CronJob")), ("name", val_str(name)), ("uid", val_str(uid))
+        ("controller", .Bool { value: true }), ("blockOwnerDeletion", .Bool { value: true })])
+    let owners: buf<std.json.Value> = std.buf.new()
+    owners.push(owner)
+    val_set(mut meta, ["ownerReferences"], .List { items: owners })
+    let job = val_obj([("apiVersion", val_str("batch/v1")), ("kind", val_str("Job")), ("metadata", meta)])
+    if j.has(j.get(template, "spec")) { val_set(mut job, ["spec"], j.value(j.get(template, "spec"))) }
+    job
+}
+
+/// Runs a CronJob now, and answers the name of its Job.
+pub fn trigger_cronjob(mut c: kube.Client, ns: str, name: str) -> str needs { kube.Online } fails { kube.Error } {
+    let j = get_resource(mut c, cronjob_ref(), ns, name)?
+    let job = job_from_cronjob(j, j.root(), random_suffix())?
+    let made = api_create(mut c, "/apis/batch/v1/namespaces/${kube.quote(ns)}/jobs", job)?
+    name_at(made, made.root())
+}
+
+/// Deletes a pod when its disruption budgets allow it.
+pub fn evict_pod(mut c: kube.Client, ns: str, name: str) needs { kube.Online } fails { kube.Error } {
+    let body = val_obj([("apiVersion", val_str("policy/v1")), ("kind", val_str("Eviction")), ("metadata", val_obj([("name", val_str(name))]))])
+    let _ = api_create(mut c, "${object_path(pod_ref(), ns, name)?}/eviction", body)?
+}
+
+/// Deletes a pod without waiting for its containers to stop.
+pub fn force_delete_pod(mut c: kube.Client, ns: str, name: str) needs { kube.Online } fails { kube.Error } {
+    api_delete(mut c, object_path(pod_ref(), ns, name)?, .Some(0))?
+}
+
+@derive(Eq, std.Json)
+pub struct BulkItemResult {
+    /// `namespace/name`, or the name.
+    key: str
+    /// Empty when it worked.
+    error: str
+}
+
+/// Deletes the (namespace, name) objects.
+// ponytail: one at a time on one connection; the original runs 8 at once. kube.Online cannot enter a
+// task while it has std.sys.Env, so split the items over std.tasks.run_workers when that is gone.
+pub fn delete_many(mut c: kube.Client, r: ResourceRef, items: [(str, str)]) -> Vec<BulkItemResult> needs { kube.Online } {
+    let out: Vec<BulkItemResult> = []
+    for item in items {
+        let error = match move (try delete_resource(mut c, r, item.0, item.1)) { .Ok(_) => "", .Err(e) => describe_error(e) }
+        out.push(BulkItemResult { key: if item.0.is_empty() { item.1.clone() } else { "${item.0}/${item.1}" }, error })
+    }
+    out
+}
+
+/// Runs an action and says what was done. Actions that go on (port-forward, shells, drain) have
+/// functions of their own.
+pub fn run_action(mut c: kube.Client, r: ResourceRef, ns: str, name: str, action: ActionId, replicas: Option<i32>) -> str
+    needs { kube.Online } fails { kube.Error } {
+    let applies = false
+    for a in actions_for(r, ["delete"]) { if a.id == action { applies = true } }
+    if !applies {
+        let id = std.json.encode(action)
+        fail kube.said("${std.text.upper(id[1..2])}${id[2..id.len() - 1]} does not apply to ${r.kind}")
+    }
+    let what = if ns.is_empty() { "${r.kind}/$name" } else { "${r.kind}/$ns/$name" }
+    match action {
+        .Scale => {
+            let n = match replicas { .Some(n) => n, .None => fail kube.said("scale needs a replica count") }
+            scale(mut c, r, ns, name, n)?
+            "Scaled $what to $n"
+        }
+        .Restart => {
+            rollout_restart(mut c, r, ns, name)?
+            "Restarting $what"
+        }
+        .Cordon => {
+            set_unschedulable(mut c, name, true)?
+            "Cordoned $what"
+        }
+        .Uncordon => {
+            set_unschedulable(mut c, name, false)?
+            "Uncordoned $what"
+        }
+        .Trigger => "Created job $ns/${trigger_cronjob(mut c, ns, name)?} from $what"
+        .Suspend => {
+            set_suspended(mut c, ns, name, true)?
+            "Suspended $what"
+        }
+        .Resume => {
+            set_suspended(mut c, ns, name, false)?
+            "Resumed $what"
+        }
+        .Delete => {
+            delete_resource(mut c, r, ns, name)?
+            "Deleted $what"
+        }
+        .ForceDelete => {
+            force_delete_pod(mut c, ns, name)?
+            "Force deleted $what"
+        }
+        .Evict => {
+            evict_pod(mut c, ns, name)?
+            "Evicted $what"
+        }
+        .Drain => fail kube.said("drain reports progress: use drain_node")
+        .PortForward => fail kube.said("a port-forward keeps running: use PortForward::start")
+        .Debug => fail kube.said("a debug session is interactive: use debug::add_debug_container")
+        .NodeShell => fail kube.said("a node shell is interactive: use node_shell::create_node_shell")
+        .Attach => fail kube.said("an attach session is interactive: use attach::attach_pod")
+    }
+}
+
+/// `<kind>/<name>`.
+pub fn parse_target(s: str) -> (str, str) fails { kube.Error } {
+    if cut_once(s, "/") is .Some(x) { if !x.0.is_empty() && !x.1.is_empty() { return x.clone() } }
+    fail kube.said("expected <kind>/<name>, got '$s'")
+}
+
+pub fn resolve_target(mut c: kube.Client, target: str) -> (ResourceKind, str) needs { kube.Online } fails { kube.Error } {
+    let (kind, name) = parse_target(target)?
+    (resolve_kind_named(mut c, kind)?, name)
+}
+
+/// The namespace a command acts in: the one given, else `default`.
+pub fn cli_namespace(r: ResourceRef, ns: Option<str>) -> str { if r.namespaced { ns.clone() ?? "default" } else { "" } }
+
+pub fn cli_action(mut c: kube.Client, target: str, ns: Option<str>, action: ActionId, replicas: Option<i32>) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let (kind, name) = resolve_target(mut c, target)?
+    match move (try run_action(mut c, kind.resource, cli_namespace(kind.resource, ns), name, action, replicas)) {
+        .Ok(said) => print_out("$said\n")
+        .Err(e) => fail kube.said("$target: ${describe_error(e)}")
+    }
+}
+
+fn names_pods(kind: str) -> bool { mask_in(std.text.lower(kind), ["pod", "pods", "po"]) }
+
+/// `pod/<name>` for a pod's name with or without its kind.
+pub fn evict_target(pod: str) -> str fails { kube.Error } {
+    let name = pod.clone()
+    if cut_once(pod, "/") is .Some(x) {
+        if !names_pods(x.0) { fail kube.said("only pods can be evicted, got '$pod'") }
+        name = x.1.clone()
+    }
+    if name.is_empty() { fail kube.said("expected a pod name, got '$pod'") }
+    "pod/$name"
+}
+
+pub fn cli_evict(mut c: kube.Client, pod: str, ns: Option<str>) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    cli_action(mut c, evict_target(pod)?, ns, .Evict, .None)?
+}
+
+pub fn cli_delete(mut c: kube.Client, target: str, ns: Option<str>, force: bool) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    if force && !names_pods(parse_target(target)?.0) { fail kube.said("--force only applies to pods") }
+    cli_action(mut c, target, ns, if force { .ForceDelete } else { .Delete }, .None)?
+}

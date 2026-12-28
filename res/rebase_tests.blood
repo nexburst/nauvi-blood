@@ -1,0 +1,97 @@
+namespace res
+
+fn deploy_ref() -> ResourceRef { test_ref("apps", "Deployment", "deployments", true) }
+
+fn on_server(replicas: i64, restarted: str, version: str, ready: i64) -> base.Json {
+    js(r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "ns", "resourceVersion": "VERSION", "generation": 2, "uid": "u1"},
+        "spec": {"replicas": REPLICAS, "template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": "RESTARTED"}}}}, "status": {"readyReplicas": READY}}"#
+        .replace("VERSION", version).replace("REPLICAS", "$replicas").replace("RESTARTED", restarted).replace("READY", "$ready"))
+}
+
+fn loaded(j: base.Json) -> str { to_yaml(object_value(deploy_ref(), j, j.root(), false)) }
+
+/// The user's edit: three replicas.
+fn three_replicas(yaml_text: str) -> std.json.Value fails { kube.Error } { prepare_apply(deploy_ref(), "web", yaml_text.replace("replicas: 1", "replicas: 3"))? }
+
+/// What saving the edit does when the server has `now`.
+fn rebased(now: base.Json) -> Rebase fails { kube.Error } {
+    let before = loaded(on_server(1, "t1", "10", 0))
+    rebase_onto(deploy_ref(), before, three_replicas(before)?, now)
+}
+
+fn server_with(field: str, value: std.json.Value) -> base.Json {
+    let j = on_server(1, "t1", "11", 0)
+    let v = j.value(j.root())
+    val_set(mut v, ["metadata", field.clone()], value)
+    base.Json.of(v)
+}
+
+test "changes of the server and its controllers ask nothing" {
+    let mine = three_replicas(loaded(on_server(1, "t1", "10", 0)))?
+    // Only the status changed; then the same edit made there too.
+    for now in [on_server(1, "t1", "11", 1), on_server(3, "t1", "11", 1)] {
+        match rebased(now)? { .Clean { value } => assert val_eq(value, mine), _ => assert false }
+    }
+    match rebased(server_with("annotations", val_obj([("deployment.kubernetes.io/revision", val_str("2"))])))? {
+        .Clean { value } => {
+            assert compact_json(base.Json.of(val_at(value, ["spec", "replicas"])), 1) == "3"
+            assert val_text(value, ["metadata", "annotations", "deployment.kubernetes.io/revision"]) == "2"
+        }
+        _ => assert false
+    }
+}
+
+test "a new or a dying object is not saved to" {
+    for row in [("uid", "u2", "deleted and created again"), ("deletionTimestamp", "2026-11-26T10:00:00Z", "being deleted")] {
+        match rebased(server_with(row.0, val_str(row.1)))? { .Conflict { fields, reason } => assert fields.is_empty() && reason.contains(row.2), _ => assert false }
+    }
+}
+
+test "an edit moves onto another change" {
+    match rebased(on_server(1, "t2", "11", 1))? {
+        .Merged { yaml, latest, changed } => {
+            std.test.assert_eq("yaml", yaml, loaded(on_server(3, "t2", "11", 1)))
+            std.test.assert_eq("latest", latest, loaded(on_server(1, "t2", "11", 1)))
+            assert_texts("changed", changed, [".spec.template.metadata.annotations[\"kubectl.kubernetes.io/restartedAt\"]"])
+        }
+        _ => assert false
+    }
+    match rebased(on_server(5, "t1", "11", 1))? { .Conflict { fields, reason } => assert fields == [".spec.replicas"] && reason.is_empty(), _ => assert false }
+}
+
+const DEPLOY: str = r#"{"metadata": {"name": "web", "labels": {"app": "web"}}, "spec": {"replicas": 1, "template": {"metadata": {},
+    "spec": {"containers": [{"name": "web", "image": "nginx:1"}, {"name": "side", "image": "busybox"}]}}}}"#
+
+test "three-way merges" {
+    let more = DEPLOY.replace("\"replicas\": 1", "\"replicas\": 3")
+    let restarted = r#""metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": "now"}},"#
+    let newer = DEPLOY.replace("nginx:1", "nginx:2")
+    let side = DEPLOY.replace("busybox", "busybox:2")
+    let rows: Vec<(str, str, str, str, str)> = [
+        ("disjoint", DEPLOY, more.clone(), DEPLOY.replace("\"metadata\": {},", restarted), more.replace("\"metadata\": {},", restarted))
+        ("lists of one length", DEPLOY, newer.clone(), side, newer.replace("busybox", "busybox:2"))
+        ("lists of other lengths", DEPLOY, newer, DEPLOY.replace(r#", {"name": "side", "image": "busybox"}"#, ""), "!.spec.template.spec.containers")
+        ("both changed", DEPLOY, more.clone(), DEPLOY.replace("\"replicas\": 1", "\"replicas\": 5"), "!.spec.replicas"), ("the same change", DEPLOY, more.clone(), more.clone(), more.clone())
+        ("added and removed", r#"{"data": {"a": "1", "b": "1"}}"#, r#"{"data": {"a": "1", "b": "1", "c": "1"}}"#, r#"{"data": {"a": "1"}}"#, r#"{"data": {"a": "1", "c": "1"}}"#)
+        ("removed and changed", r#"{"data": {"a": "1", "b": "1"}}"#, r#"{"data": {"a": "1"}}"#, r#"{"data": {"a": "1", "b": "2"}}"#, "!.data.b")
+    ]
+    for r in rows {
+        let want = js(r.4)
+        let got = match merge3(js_value(r.1), js_value(r.2), js_value(r.3)) {
+            .Ok(v) => { let j = base.Json.of(v); compact_json(j, j.root()) }
+            .Err(fields) => "!${base.join(fields, ",")}"
+        }
+        std.test.assert_eq(r.0, got, if r.4.starts_with("!") { r.4.clone() } else { compact_json(want, want.root()) })
+    }
+}
+
+test "changed paths are written like the API server's" {
+    let a = js_value(DEPLOY)
+    let b = js_value(DEPLOY.replace("\"replicas\": 1", "\"replicas\": 2").replace("\"metadata\": {},", r#""metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": "now"}},"#))
+    let key = ".spec.template.metadata.annotations[\"kubectl.kubernetes.io/restartedAt\"]"
+    assert_texts("added", changed_paths(a, b), [".spec.replicas", key.clone()])
+    let c = b.clone()
+    val_set(mut c, ["spec", "template", "metadata", "annotations", RESTARTED_AT], val_str("later"))
+    assert_texts("changed", changed_paths(b, c), [key])
+    assert changed_paths(a, a).is_empty()
+}

@@ -1,0 +1,128 @@
+namespace res
+
+fn action_ids(group: str, kind: str, verbs: [str]) -> str {
+    let out: Vec<str> = []
+    for a in actions_for(test_ref(group, kind, "x", kind != "Node"), verbs) { out.push(std.json.encode(a.id).replace("\"", "")) }
+    base.join(out, " ")
+}
+
+test "actions of each kind" {
+    let rows: Vec<(str, str, bool, str)> = [
+        ("apps", "Deployment", true, "scale restart portForward delete"), ("apps", "StatefulSet", true, "scale restart portForward delete")
+        ("apps", "ReplicaSet", true, "scale portForward delete"), ("apps", "DaemonSet", true, "restart portForward delete"), ("", "Service", true, "portForward delete")
+        ("", "Node", true, "nodeShell cordon uncordon drain delete"), ("batch", "CronJob", true, "trigger suspend resume delete")
+        ("", "Pod", true, "portForward attach debug evict delete forceDelete"), ("", "ConfigMap", true, "delete"), ("example.com", "Deployment", true, "delete")
+        ("", "ConfigMap", false, ""), ("apps", "Deployment", false, "scale restart portForward")
+    ]
+    for r in rows { std.test.assert_eq("${r.0}/${r.1}", action_ids(r.0, r.1, if r.2 { ["delete"] } else { ["get"] }), r.3) }
+}
+
+test "what each action asks for" {
+    let rows: Vec<(str, str, ActionId, bool, bool, ActionInput)> = [
+        ("", "Pod", .Delete, true, false, .None), ("", "Pod", .ForceDelete, true, true, .None), ("", "Node", .Drain, true, false, .None), ("", "Pod", .Evict, true, false, .None)
+        ("apps", "Deployment", .Restart, false, false, .None), ("apps", "Deployment", .Scale, false, false, .Replicas), ("", "Service", .PortForward, false, false, .Port)
+        ("", "Pod", .Debug, false, false, .Debug), ("", "Node", .NodeShell, false, false, .None)
+    ]
+    for r in rows {
+        let found = false
+        for a in actions_for(test_ref(r.0, r.1, "x", true), ["delete"]) {
+            if a.id != r.2 { continue }
+            found = true
+            assert a.destructive == r.3 && a.type_to_confirm == r.4 && a.input == r.5
+        }
+        assert found
+    }
+    assert scale_is_destructive(0) && !scale_is_destructive(1)
+}
+
+test "a restart changes the pod template" {
+    std.test.assert_eq("patch", restart_patch("2026-01-02T03:04:05Z").encode(), r#"{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"2026-01-02T03:04:05Z"}}}}}"#)
+}
+
+test "which pods a drain skips" {
+    let rows: Vec<(str, Option<SkipReason>, bool)> = [
+        (r#"{"metadata": {"name": "a"}}"#, .None, false)
+        (r#"{"metadata": {"name": "a", "ownerReferences": [{"kind": "ReplicaSet", "name": "rs", "uid": "u", "controller": true}]}}"#, .None, true)
+        (r#"{"metadata": {"name": "a", "ownerReferences": [{"kind": "DaemonSet", "name": "ds", "uid": "u", "controller": true}]}}"#, .Some(.DaemonSet), true)
+        (r#"{"metadata": {"name": "a", "annotations": {"kubernetes.io/config.mirror": "abc"}}}"#, .Some(.Mirror), false)
+        (r#"{"metadata": {"name": "a", "deletionTimestamp": "2026-01-02T03:04:05Z"}}"#, .Some(.Terminating), false)
+    ]
+    for r in rows {
+        let j = js(r.0)
+        assert drain_skip_reason(j, j.root()) == r.1
+        std.test.assert_eq(r.0, has_controller(j, j.root()), r.2)
+    }
+}
+
+test "the waits between evictions grow, then stay" {
+    let waits: Vec<str> = []
+    for i in 0u32..7 { waits.push("${drain_backoff(i)}") }
+    assert_texts("seconds", waits, ["1", "2", "4", "8", "10", "10", "10"])
+}
+
+test "the job of a cron job" {
+    let j = js(r#"{"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "nightly", "namespace": "ops", "uid": "uid-1"}, "spec": {"schedule": "0 2 * * *",
+        "jobTemplate": {"metadata": {"labels": {"app": "x"}, "annotations": {"a": "b"}},
+          "spec": {"template": {"spec": {"restartPolicy": "Never", "containers": [{"name": "c", "image": "busybox"}]}}}}}}"#)
+    let made = base.Json.of(job_from_cronjob(j, j.root(), "abc12")?)
+    let want = js(r#"{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "nightly-manual-abc12", "namespace": "ops", "labels": {"app": "x"},
+        "annotations": {"a": "b", "cronjob.kubernetes.io/instantiate": "manual"},
+        "ownerReferences": [{"apiVersion": "batch/v1", "kind": "CronJob", "name": "nightly", "uid": "uid-1", "controller": true, "blockOwnerDeletion": true}]},
+      "spec": {"template": {"spec": {"restartPolicy": "Never", "containers": [{"name": "c", "image": "busybox"}]}}}}"#)
+    std.test.assert_eq("job", compact_json(made, made.root()), compact_json(want, want.root()))
+    let none = js(r#"{"metadata": {"name": "a"}}"#)
+    std.test.assert_eq("no uid", error_of(try job_from_cronjob(none, none.root(), "x")), "CronJob has no uid")
+}
+
+test "the name of a manual job fits" {
+    std.test.assert_eq("short", manual_job_name("backup", "x1"), "backup-manual-x1")
+    let long = manual_job_name("a".repeat(52), "abcde")
+    assert long.len() <= 63 && long.ends_with("-manual-abcde")
+    assert !manual_job_name("${"b".repeat(49)}-ccccc", "abcde").contains("--")
+    let suffix = provide { std.sys.Random.Live } { random_suffix() }
+    assert suffix.len() == 5
+}
+
+test "a pod to evict" {
+    let rows: Vec<(str, str)> = [("web-1", "pod/web-1"), ("po/web-1", "pod/web-1"), ("Pods/web-1", "pod/web-1"), ("deploy/web", "!"), ("pod/", "!"), ("", "!")]
+    for r in rows { std.test.assert_eq(r.0, evict_target(r.0) ?? "!", r.1) }
+}
+
+fn test_api_error(code: u16, message: str, body: str) -> kube.Error { .Api { status: kube.Status { code, reason: "x", message: message.clone(), body: body.clone() } } }
+
+test "a refused eviction names the budget" {
+    let body = r#"{"status": "Failure", "code": 429, "reason": "TooManyRequests", "message": "Cannot evict pod as it would violate the pod's disruption budget.",
+        "details": {"causes": [{"reason": "DisruptionBudget", "message": "The disruption budget web needs 1 healthy pods and has 1 currently"}]}}"#
+    std.test.assert_eq("text", describe_error(test_api_error(429, "Cannot evict pod as it would violate the pod's disruption budget.", body))
+        "Blocked by a PodDisruptionBudget: evicting would leave too few pods running. Cannot evict pod as it would violate the pod's disruption budget. The disruption budget web needs 1 healthy pods and has 1 currently")
+}
+
+test "errors are told in plain words" {
+    let typed = "failed to create typed patch object (tmp/qa-bad; /v1, Kind=ConfigMap): .data.k: expected string, got &value.valueUnstructured{Value:[]interface {}{\"not\", \"a\", \"string\"}}"
+    let rows: Vec<(u16, str, str)> = [
+        (403, "forbidden: x", "Not allowed"), (404, "pods \"a\" not found", "Already gone"), (409, "", "Conflict"), (400, "bad name", "bad name")
+        (429, "Cannot evict pod as it would violate the pod's disruption budget.", "Blocked by a PodDisruptionBudget"), (429, "too many", "The cluster is asking clients to slow down")
+        (503, "down", "The API server failed"), (500, "etcdserver: request timed out", "The API server failed (500)")
+        (500, typed, "The cluster rejected the YAML: .data.k: expected string, got a list.")
+    ]
+    for r in rows { assert describe_status(r.0, r.1).starts_with(r.2) }
+    assert describe_error(with_context("scaling", test_api_error(403, "deployments.apps \"x\" is forbidden", ""))).starts_with("Not allowed")
+    std.test.assert_eq("plain", describe_error(kube.said("plain")), "plain")
+}
+
+test "targets and their namespace" {
+    assert parse_target("deploy/web")? == ("deploy", "web")
+    assert (try parse_target("web")).is_err() && (try parse_target("deploy/")).is_err()
+    let deploy = test_ref("apps", "Deployment", "deployments", true)
+    std.test.assert_eq("default", cli_namespace(deploy, .None), "default")
+    std.test.assert_eq("given", cli_namespace(deploy, .Some("x")), "x")
+    std.test.assert_eq("node", cli_namespace(test_ref("", "Node", "nodes", false), .Some("x")), "")
+}
+
+test "drain events as lines and as JSON" {
+    let waiting = DrainEvent.WaitingOnPdb { ns: "n", name: "p", message: "m" }
+    std.test.assert_eq("waiting", render_event(waiting), "pod/n/p: waiting on a PodDisruptionBudget, retrying")
+    std.test.assert_eq("planned", render_event(.Planned { to_evict: 3, skipped: 2, unmanaged: 1 }), "3 pods to evict, 2 skipped (1 have no controller and will not be recreated)")
+    std.test.assert_eq("json", std.json.encode(waiting), r#"{"type":"waitingOnPdb","namespace":"n","name":"p","message":"m"}"#)
+    assert DrainSummary { evicted: 2, skipped: 1 }.complete() && !DrainSummary { still_terminating: 1 }.complete()
+}

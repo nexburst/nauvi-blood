@@ -1,0 +1,158 @@
+/// Saving an edited object with server-side apply.
+namespace res
+
+/// Metadata only the API server writes.
+priv const SERVER_METADATA: [str; 8] = [
+    "resourceVersion", "managedFields", "uid", "generation", "creationTimestamp", "selfLink", "deletionTimestamp", "deletionGracePeriodSeconds",
+]
+
+pub struct ApplyOptions {
+    /// Only check it.
+    dry_run: bool = false
+    /// Save only when the object still has this version.
+    resource_version: str = ""
+    /// The YAML the edit started from; with it an edit is moved onto a newer version.
+    base_yaml: Option<str> = .None
+}
+
+/// How often a save starts again when the object keeps changing under it.
+priv const REBASE_TRIES: u32 = 5
+
+/// Saves the YAML of an object, and answers the fields it took over from other managers.
+pub fn apply_resource_yaml(mut c: kube.Client, r: ResourceRef, ns: str, name: str, yaml_text: str) -> Vec<FieldTakeover>
+    needs { kube.Online } fails { kube.Error } {
+    match apply_resource_yaml_with(mut c, r, ns, name, yaml_text, ApplyOptions {})? {
+        .Applied { takeovers } => takeovers.clone()
+        _ => fail kube.said("$name changed on the server")
+    }
+}
+
+pub fn apply_resource_yaml_with(mut c: kube.Client, r: ResourceRef, ns: str, name: str, yaml_text: str, opts: ApplyOptions) -> ApplyOutcome
+    needs { kube.Online } fails { kube.Error } {
+    let value = prepare_apply(r, name, yaml_text)?
+    let path = object_path(r, ns, name)?
+    let before: str = match opts.base_yaml {
+        .Some(b) if !opts.resource_version.is_empty() => b.clone()
+        _ => return apply_value(mut c, path, value, opts)?.0
+    }
+    for _ in 0..REBASE_TRIES {
+        let current = c.get(path)?
+        let version = current.text(current.root(), ["metadata", "resourceVersion"])
+        let doc = if version == opts.resource_version { value.clone() } else {
+            match rebase_onto(r, before, value, current) {
+                .Clean { value } => value.clone()
+                .Merged { yaml, latest, changed } => return .Rebased { yaml: yaml.clone(), latest: latest.clone(), resource_version: version, changed: changed.clone() }
+                .Conflict { fields, reason } => return .Conflict { resource_version: version, fields: fields.clone(), reason: reason.clone() }
+            }
+        }
+        // Changed again since: once more.
+        let done = apply_value(mut c, path, doc, ApplyOptions { dry_run: opts.dry_run, resource_version: version })?.0
+        if !(done is .Conflict { .. }) { return done }
+    }
+    changed_meanwhile(mut c, path)?
+}
+
+fn changed_meanwhile(mut c: kube.Client, path: str) -> ApplyOutcome needs { kube.Online } fails { kube.Error } {
+    .Conflict { resource_version: current_version(mut c, path)?, fields: [], reason: "" }
+}
+
+fn current_version(mut c: kube.Client, path: str) -> str needs { kube.Online } fails { kube.Error } {
+    let j = api_metadata(mut c, path)?
+    j.text(j.root(), ["metadata", "resourceVersion"])
+}
+
+/// Applies an object: first as a dry run that does not force, to learn whose fields it takes over.
+/// Also answers the object as the server has it afterwards.
+priv fn apply_value(mut c: kube.Client, path: str, value: std.json.Value, opts: ApplyOptions) -> (ApplyOutcome, Option<base.Json>)
+    needs { kube.Online } fails { kube.Error } {
+    let expected = opts.resource_version.clone()
+    if !expected.is_empty() {
+        let now = current_version(mut c, path)?
+        if now != expected { return (ApplyOutcome.Conflict { resource_version: now, fields: [], reason: "" }, .None) }
+    }
+    let takeovers: Vec<FieldTakeover> = []
+    let forced = false
+    let answer: Option<base.Json> = match move (try api_apply(mut c, path, value, false, true)) {
+        .Ok(j) => .Some(j)
+        .Err(e) => {
+            if e.code() != 409 { fail e.clone() }
+            forced = true
+            // Its own older saves are no takeover.
+            for t in parse_apply_conflicts(e.message()) { if t.manager != FIELD_MANAGER { takeovers.push(t.clone()) } }
+            .None
+        }
+    }
+    if opts.dry_run {
+        if forced { answer = .Some(api_apply(mut c, path, value, true, true)?) }
+        return (ApplyOutcome.Applied { takeovers }, answer)
+    }
+    let body = value.clone()
+    if !expected.is_empty() && val_at(body, ["metadata"]).is_object() { val_set(mut body, ["metadata", "resourceVersion"], val_str(expected)) }
+    match move (try api_apply(mut c, path, body, true, false)) {
+        .Ok(j) => (ApplyOutcome.Applied { takeovers }, .Some(j))
+        .Err(e) => {
+            if e.code() != 409 || expected.is_empty() { fail e.clone() }
+            (changed_meanwhile(mut c, path)?, .None)
+        }
+    }
+}
+
+priv fn strip_server_fields(mut v: std.json.Value) {
+    let _ = val_remove(mut v, ["status"])
+    for key in SERVER_METADATA { let _ = val_remove(mut v, ["metadata", key.clone()]) }
+}
+
+priv fn prepare_apply(r: ResourceRef, name: str, yaml_text: str) -> std.json.Value fails { kube.Error } {
+    match move (try kube.yaml_to_json(yaml_text)) {
+        .Ok(v) => check_document(r, name, val_sorted(v))?
+        .Err(e) => fail kube.said("invalid YAML: ${e.msg} at line ${e.line} column ${e.col}")
+    }
+}
+
+/// The object to send, without the server's fields; it must still be the same one.
+priv fn check_document(r: ResourceRef, name: str, v: std.json.Value) -> std.json.Value fails { kube.Error } {
+    if !v.is_object() { fail kube.said("the YAML must be a single Kubernetes object") }
+    if is_secret(r) && contains_redaction(v) { fail kube.said("Secret values are hidden: reveal them before saving") }
+    let out = v.clone()
+    strip_server_fields(mut out)
+    if val_text(out, ["apiVersion"]) != r.api_version() || val_text(out, ["kind"]) != r.kind {
+        fail kube.said("the YAML must be a ${r.kind} with apiVersion ${r.api_version()}")
+    }
+    if val_text(out, ["metadata", "name"]) != name || name.is_empty() {
+        fail kube.said("metadata.name must stay \"$name\" (rename is not supported)")
+    }
+    out
+}
+
+/// The managers and fields in the API server's message about an apply conflict.
+priv fn parse_apply_conflicts(message: str) -> Vec<FieldTakeover> {
+    let out: Vec<FieldTakeover> = []
+    let rest = message.clone()
+    while cut_once(rest, " with \"") is .Some(found) {
+        let name = match cut_once(found.1, "\"") { .Some(x) => x.clone(), .None => break }
+        let body = name.1.clone()
+        let next = body.find("conflict with \"") ?? (body.find("conflicts with \"") ?? body.len())
+        let block = txt_to(body, next)
+        let paths = match cut_once(block, ":") { .Some(x) => x.1.clone(), .None => break }
+        let fields: Vec<str> = []
+        for line in paths.lines() {
+            let l = line.trim()
+            while (try l.strip_prefix("- ")) is .Ok(less) { l = less.clone() }
+            let f = l.trim()
+            if f.starts_with(".") && (fields.is_empty() || fields[fields.len() - 1] != f) { fields.push(f) }
+        }
+        if !fields.is_empty() {
+            let known = false
+            for i in 0..out.len() {
+                if out[i].manager == name.0 {
+                    known = true
+                    for f in fields { out[i].fields.push(f.clone()) }
+                }
+            }
+            if !known { out.push(FieldTakeover { manager: name.0.clone(), fields }) }
+        }
+        rest = txt_from(body, next)
+    }
+    if out.is_empty() { out.push(FieldTakeover { manager: "another field manager", fields: [message.trim()] }) }
+    out
+}

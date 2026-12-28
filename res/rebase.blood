@@ -1,0 +1,142 @@
+/// Moving an edit onto a newer version of the object: a three-way merge by field.
+namespace res
+
+/// Annotations a controller writes as a consequence of an edit.
+priv const CONTROLLER_ANNOTATIONS: [str; 2] = ["deployment.kubernetes.io/revision", "deprecated.daemonset.template.generation"]
+
+@derive(Eq)
+priv enum Rebase {
+    /// Only fields of the server or a controller changed: apply this.
+    Clean { value: std.json.Value }
+    /// Something else changed too: the merge, for the user to look at first.
+    Merged { yaml: str, latest: str, changed: Vec<str> }
+    Conflict { fields: Vec<str>, reason: str }
+}
+
+fn rebase_not_the_same(base_v: std.json.Value, current: std.json.Value) -> str {
+    let old = val_at(base_v, ["metadata", "uid"])
+    let new = val_at(current, ["metadata", "uid"])
+    if !old.is_null() && !new.is_null() && !val_eq(old, new) {
+        return "The object was deleted and created again since you loaded it. Nothing was saved."
+    }
+    if val_has(current, ["metadata", "deletionTimestamp"]) && !val_has(base_v, ["metadata", "deletionTimestamp"]) {
+        return "The object is being deleted. Nothing was saved."
+    }
+    ""
+}
+
+/// `mine`, edited from the YAML `base_yaml`, on top of `current`.
+priv fn rebase_onto(r: ResourceRef, base_yaml: str, mine: std.json.Value, current: base.Json) -> Rebase {
+    let before = match move (try kube.yaml_to_json(base_yaml)) { .Ok(v) => val_sorted(v), .Err(_) => return .Conflict { fields: [], reason: "" } }
+    let full = object_value(r, current, current.root(), true)
+    let reason = rebase_not_the_same(before, full)
+    if !reason.is_empty() { return .Conflict { fields: [], reason } }
+    strip_server_fields(mut before)
+    let theirs = full.clone()
+    strip_server_fields(mut theirs)
+    let merged = match move merge3(before, mine, theirs) { .Ok(v) => v, .Err(fields) => return .Conflict { fields, reason: "" } }
+    let changed: Vec<str> = []
+    for p in changed_paths(before, theirs) {
+        let controller = false
+        for a in CONTROLLER_ANNOTATIONS { if p == rebase_key(".metadata.annotations", a) { controller = true } }
+        if !controller { changed.push(p.clone()) }
+    }
+    if changed.is_empty() || val_eq(merged, mine) { return .Clean { value: merged } }
+    // The fields of the server come back for the editor.
+    if merged.is_object() {
+        if val_has(full, ["status"]) { val_set(mut merged, ["status"], val_at(full, ["status"])) }
+        if val_at(merged, ["metadata"]).is_object() {
+            for key in SERVER_METADATA { if val_has(full, ["metadata", key.clone()]) { val_set(mut merged, ["metadata", key.clone()], val_at(full, ["metadata", key.clone()])) } }
+        }
+    }
+    .Merged { yaml: to_yaml(merged), latest: to_yaml(full), changed }
+}
+
+/// `mine` and `theirs`, both made from `before`, as one; else the fields both changed. Lists merge by
+/// place when all three have the same length, and are one value otherwise.
+pub fn merge3(before: std.json.Value, mine: std.json.Value, theirs: std.json.Value) -> Result<std.json.Value, Vec<str>> {
+    let (b, m, t) = (base.Json.of(before), base.Json.of(mine), base.Json.of(theirs))
+    let conflicts: Vec<str> = []
+    let merged = merge_at(b, b.root(), m, m.root(), t, t.root(), "", mut conflicts)
+    if conflicts.is_empty() { .Ok(merged ?? .Null) } else { .Err(conflicts) }
+}
+
+/// The merge of three nodes, `None` when the field goes away.
+fn merge_at(bj: base.Json, b: u32, mj: base.Json, m: u32, tj: base.Json, t: u32, path: str, mut conflicts: Vec<str>) -> Option<std.json.Value> {
+    if tree_eq(mj, m, bj, b) { return node_value(tj, t) }
+    if tree_eq(tj, t, bj, b) || tree_eq(mj, m, tj, t) { return node_value(mj, m) }
+    let kind = bj.kind(b)
+    let alike = mj.kind(m) == kind && tj.kind(t) == kind
+    if alike && kind == .Object {
+        let names: Vec<str> = []
+        field_names(mut names, bj, b)
+        field_names(mut names, mj, m)
+        field_names(mut names, tj, t)
+        let out = std.json.object()
+        for k in once_sorted(names) {
+            if merge_at(bj, field_of(bj, b, k), mj, field_of(mj, m, k), tj, field_of(tj, t, k), rebase_key(path, k), mut conflicts) is .Some(v) { out.push(k, v) }
+        }
+        return .Some(out.finish())
+    }
+    if alike && kind == .List && bj.len(b) == mj.len(m) && mj.len(m) == tj.len(t) {
+        let items: buf<std.json.Value> = std.buf.new()
+        let (xs, ys, zs) = (bj.items(b), mj.items(m), tj.items(t))
+        for i in 0..xs.len() { items.push(merge_at(bj, xs[i], mj, ys[i], tj, zs[i], "$path[$i]", mut conflicts) ?? .Null) }
+        return .Some(.List { items })
+    }
+    conflicts.push(shown_path(path))
+    node_value(mj, m)
+}
+
+fn node_value(j: base.Json, n: u32) -> Option<std.json.Value> { if j.kind(n) == .Missing { .None } else { .Some(j.value(n)) } }
+
+/// The last field of that name, as in [[tree_fields]].
+fn field_of(j: base.Json, n: u32, key: str) -> u32 {
+    let found = base.NONE
+    for x in tree_fields(j, n) { if j.key(x) == key { found = x } }
+    found
+}
+
+fn field_names(mut out: Vec<str>, j: base.Json, n: u32) { for x in tree_fields(j, n) { out.push(j.key(x)) } }
+
+fn once_sorted(names: [str]) -> Vec<str> {
+    let all: Vec<str> = []
+    for k in names { all.push(k.clone()) }
+    all.sort()
+    let out: Vec<str> = []
+    for k in all { if out.is_empty() || out[out.len() - 1] != k { out.push(k.clone()) } }
+    out
+}
+
+/// The paths of the fields that differ, as the API server writes them.
+pub fn changed_paths(a: std.json.Value, b: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let x = base.Json.of(a)
+    let y = base.Json.of(b)
+    diff_at(x, x.root(), y, y.root(), "", mut out)
+    out
+}
+
+fn diff_at(a: base.Json, m: u32, b: base.Json, n: u32, path: str, mut out: Vec<str>) {
+    if tree_eq(a, m, b, n) { return }
+    let (x, y) = (a.kind(m), b.kind(n))
+    if (x == .Object || x == .Missing) && (y == .Object || y == .Missing) {
+        let names: Vec<str> = []
+        field_names(mut names, a, m)
+        field_names(mut names, b, n)
+        for k in once_sorted(names) { diff_at(a, field_of(a, m, k), b, field_of(b, n, k), rebase_key(path, k), mut out) }
+    } else if x == .List && y == .List && a.len(m) == b.len(n) {
+        let (xs, ys) = (a.items(m), b.items(n))
+        for i in 0..xs.len() { diff_at(a, xs[i], b, ys[i], "$path[$i]", mut out) }
+    } else { out.push(shown_path(path)) }
+}
+
+fn rebase_key(path: str, key: str) -> str {
+    let plain = !key.is_empty()
+    for c in txt_chars(key) { if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45) { plain = false } }
+    if plain { return "$path.$key" }
+    let j = base.Json.of(val_str(key))
+    "$path[${compact_json(j, j.root())}]"
+}
+
+fn shown_path(path: str) -> str { if path.is_empty() { "." } else { path.clone() } }

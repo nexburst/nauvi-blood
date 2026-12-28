@@ -1,0 +1,155 @@
+/// Draining a node: cordon it, evict its pods as their disruption budgets allow, wait until they are gone.
+namespace res
+
+@derive(Eq, Copy)
+pub enum SkipReason { DaemonSet, Mirror, Terminating }
+
+/// Why a drain leaves the pod alone.
+pub fn drain_skip_reason(j: base.Json, pod: u32) -> Option<SkipReason> {
+    if j.at(pod, ["metadata", "annotations", MIRROR_POD]) != base.NONE { return .Some(.Mirror) }
+    for o in arr(j, pod, ["metadata", "ownerReferences"]) {
+        if j.text(o, ["kind"]) == "DaemonSet" && j.flag(o, ["controller"]) { return .Some(.DaemonSet) }
+    }
+    if j.has(j.at(pod, ["metadata", "deletionTimestamp"])) { return .Some(.Terminating) }
+    .None
+}
+
+/// Whether something will make the pod again.
+priv fn has_controller(j: base.Json, pod: u32) -> bool {
+    for o in arr(j, pod, ["metadata", "ownerReferences"]) { if j.flag(o, ["controller"]) { return true } }
+    false
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all: "camelCase")
+pub enum DrainEvent {
+    Cordoned { node: str }
+    /// `unmanaged` pods have no controller: nothing makes them again.
+    Planned { to_evict: u32, skipped: u32, unmanaged: u32 }
+    Evicted { @std.Json(rename: "namespace") ns: str, name: str }
+    WaitingOnPdb { @std.Json(rename: "namespace") ns: str, name: str, message: str }
+    Failed { @std.Json(rename: "namespace") ns: str, name: str, error: str }
+}
+
+@derive(Eq, std.Json)
+pub struct DrainSummary { evicted: u32 = 0, failed: u32 = 0, skipped: u32 = 0, still_terminating: u32 = 0 }
+
+pub fn DrainSummary.complete(s: DrainSummary) -> bool { s.failed == 0 && s.still_terminating == 0 }
+
+pub struct DrainOptions {
+    timeout_ms: u64
+    /// Only the pods with these labels, all when empty.
+    pod_selector: str = ""
+}
+
+/// Seconds to wait before evicting again.
+pub fn drain_backoff(attempt: u32) -> u64 { std.num.min(1u64 << std.num.min(attempt.to_u64(), 4), 10) }
+
+/// A pod to evict: tried again at `next`.
+priv struct Evictee { ns: str, name: str, uid: str, attempt: u32, next: u64, done: bool }
+
+fn drain_clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Drains a node. A pod that waits for its budget does not hold up the others. Mirror pods, pods of
+/// DaemonSets and pods that already stop are left alone.
+pub fn drain_node(mut c: kube.Client, node: str, opts: DrainOptions, on_event: DrainEvent -> ()) -> DrainSummary needs { kube.Online } fails { kube.Error } {
+    let deadline = drain_clock() + opts.timeout_ms
+    set_unschedulable(mut c, node, true)?
+    on_event(.Cordoned { node: node.clone() })
+    let list = "/api/v1/pods${list_query(opts.pod_selector, "spec.nodeName=$node")}"
+    let j = c.get(list)?
+    let sum = DrainSummary {}
+    let unmanaged: u32 = 0
+    let pods: Vec<Evictee> = []
+    for p in arr(j, j.root(), ["items"]) {
+        if drain_skip_reason(j, p).is_some() {
+            sum.skipped += 1
+            continue
+        }
+        if !has_controller(j, p) { unmanaged += 1 }
+        pods.push(Evictee { ns: ns_at(j, p), name: name_at(j, p), uid: j.text(p, ["metadata", "uid"]), attempt: 0, next: 0, done: false })
+    }
+    on_event(.Planned { to_evict: pods.len().to_u32(), skipped: sum.skipped, unmanaged })
+    let waiting: Vec<str> = []
+    while true {
+        let soonest = std.u64.MAX
+        for i in 0..pods.len() {
+            if pods[i].done { continue }
+            if pods[i].next <= drain_clock() { drain_one(mut c, mut pods[i], deadline, mut sum, mut waiting, on_event) }
+            if !pods[i].done { soonest = std.num.min(soonest, pods[i].next) }
+        }
+        if soonest == std.u64.MAX { break }
+        let now = drain_clock()
+        if soonest > now { pause_ms(soonest - now)? }
+    }
+    while !waiting.is_empty() && drain_clock() < deadline {
+        let now = c.get(list)?
+        let left: Vec<str> = []
+        for p in arr(now, now.root(), ["items"]) {
+            let uid = now.text(p, ["metadata", "uid"])
+            if waiting.contains(uid) { left.push(uid) }
+        }
+        waiting = left
+        if !waiting.is_empty() { pause_ms(1000)? }
+    }
+    sum.still_terminating = waiting.len().to_u32()
+    sum
+}
+
+/// Tries to evict one pod. The API server answers 429, or 500 for several budgets, while they forbid it.
+fn drain_one(mut c: kube.Client, mut p: Evictee, deadline: u64, mut sum: DrainSummary, mut waiting: Vec<str>, on_event: DrainEvent -> ()) needs { kube.Online } {
+    let (ns, name) = (p.ns.clone(), p.name.clone())
+    let failed = match move (try evict_pod(mut c, ns, name)) {
+        .Ok(_) => {
+            if !p.uid.is_empty() { waiting.push(p.uid.clone()) }
+            ""
+        }
+        .Err(e) => match e.code() {
+            404 => ""
+            429 | 500 => {
+                let wait = drain_backoff(p.attempt) * 1000
+                if drain_clock() + wait > deadline {
+                    "Timed out waiting for a PodDisruptionBudget to allow the eviction. ${e.message()}"
+                } else {
+                    if p.attempt == 0 { on_event(.WaitingOnPdb { ns, name, message: e.message() }) }
+                    p.attempt += 1
+                    p.next = drain_clock() + wait
+                    return
+                }
+            }
+            _ => describe_error(e)
+        }
+    }
+    p.done = true
+    if failed.is_empty() {
+        sum.evicted += 1
+        on_event(.Evicted { ns, name })
+    } else {
+        sum.failed += 1
+        on_event(.Failed { ns, name, error: failed })
+    }
+}
+
+/// `nauvi drain`.
+pub fn cli_drain(mut c: kube.Client, node: str, opts: DrainOptions) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let s = match move (try drain_node(mut c, node, opts, { (ev: DrainEvent) -> () => print_out("${render_event(ev)}\n") })) {
+        .Ok(s) => s
+        .Err(e) => fail kube.said(describe_error(e))
+    }
+    print_out("node/$node: ${s.evicted} evicted, ${s.failed} failed, ${s.skipped} skipped (DaemonSet, mirror, terminating)\n")
+    if !s.complete() { fail kube.said("drain of $node did not complete (${s.failed} failed, ${s.still_terminating} still terminating)") }
+}
+
+/// The line the CLI prints for an event.
+pub fn render_event(ev: DrainEvent) -> str {
+    match ev {
+        .Cordoned { node } => "node/$node cordoned"
+        .Planned { to_evict, skipped, unmanaged } => {
+            let lost = if unmanaged > 0 { " ($unmanaged have no controller and will not be recreated)" } else { "" }
+            "$to_evict pods to evict, $skipped skipped$lost"
+        }
+        .Evicted { ns, name } => "evicted pod/$ns/$name"
+        .WaitingOnPdb { ns, name, .. } => "pod/$ns/$name: waiting on a PodDisruptionBudget, retrying"
+        .Failed { ns, name, error } => "pod/$ns/$name: FAILED $error"
+    }
+}

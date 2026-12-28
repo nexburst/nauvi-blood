@@ -1,0 +1,264 @@
+/// `nauvi apply`: every object of a manifest, checked first and then applied in an order that works.
+namespace res
+
+pub struct ManifestOptions {
+    /// Only check.
+    dry_run: bool = false
+    /// Apply the others when some are invalid.
+    skip_invalid: bool = false
+}
+
+priv struct ManifestEntry {
+    result: ApplyResult
+    /// `None` when it cannot be applied.
+    value: Option<std.json.Value>
+    phase: u8
+}
+
+/// Waits; ends early when the task is cancelled.
+priv fn pause_ms(ms: u64) needs { std.sys.Clock } fails { kube.Error } {
+    try { kube.nap(ms)? } catch { e => fail kube.Error.Net { error: e } }
+}
+
+/// Applies the documents of `yaml_text`. All of them are checked with a dry run before the first is
+/// applied, and one bad document stops everything unless `skip_invalid`. Namespaces and definitions
+/// go first; what needs one of them that does not exist yet is `Pending` in the check.
+pub fn apply_manifests(mut c: kube.Client, kinds: Vec<ResourceKind>, yaml_text: str, default_ns: str, opts: ManifestOptions) -> Vec<ApplyResult>
+    needs { kube.Online } {
+    let entries: Vec<ManifestEntry> = []
+    for m in split_manifests(yaml_text) { entries.push(read_entry(m)) }
+    let order: Vec<u64> = []
+    for phase in 0u8..3 { for i in 0..entries.len() { if entries[i].phase == phase { order.push(i) } } }
+    let known = kinds.clone()
+    let crds: Vec<(str, str)> = []
+    for e in entries { if e.value is .Some(v) { if crd_defines(v) is .Some(d) { crds.push(d) } } }
+    let new_namespaces: Vec<str> = []
+    let refreshed = false
+    for i in order {
+        let value: std.json.Value = match entries[i].value { .Some(v) => v.clone(), .None => continue }
+        let (api, kind) = (entries[i].result.api_version.clone(), entries[i].result.kind.clone())
+        let group = split_api_version(api).0
+        let in_batch = false
+        for d in crds { if d.0 == group && d.1 == kind { in_batch = true } }
+        let found = manifest_kind(known, api, kind)
+        if found.is_none() && !in_batch && !refreshed {
+            refreshed = true
+            if move (try discover(mut c)) is .Ok(now) { known = now }
+            found = manifest_kind(known, api, kind)
+        }
+        let r: ResourceRef = match found {
+            .Some(r) => r.clone()
+            .None => {
+                if in_batch { entry_pending(mut entries[i], "its CustomResourceDefinition is created by this manifest first") } else { entry_failed(mut entries[i], unknown_kind(api, kind)) }
+                continue
+            }
+        }
+        let ns = set_namespace(mut value, r.namespaced, default_ns)
+        entries[i].result.ns = ns.clone()
+        if r.namespaced && new_namespaces.contains(ns) {
+            entry_pending(mut entries[i], "namespace $ns is created by this manifest first")
+            continue
+        }
+        match move (try apply_one(mut c, r, ns, entries[i].result.name, value, true)) {
+            .Ok(done) => {
+                entries[i].result.status = done.0
+                entries[i].result.takeovers = done.1.clone()
+                if r.is("", "Namespace") && done.0 == .Created { new_namespaces.push(entries[i].result.name.clone()) }
+            }
+            .Err(e) => entry_failed(mut entries[i], describe_apply(e))
+        }
+    }
+    let failed: u64 = 0
+    for e in entries { if e.result.status == .Failed { failed += 1 } }
+    if opts.dry_run { return manifest_results(entries) }
+    if failed > 0 && !opts.skip_invalid {
+        for i in 0..entries.len() {
+            if entries[i].result.status == .Failed { continue }
+            entries[i].result.status = .Skipped
+            entries[i].result.message = "not applied: ${counted(failed, "document")} failed validation"
+            entries[i].result.takeovers = []
+        }
+        return manifest_results(entries)
+    }
+    let rediscovered = false
+    for i in order {
+        if entries[i].result.status == .Failed { continue }
+        let value: std.json.Value = match entries[i].value { .Some(v) => v.clone(), .None => continue }
+        let (api, kind) = (entries[i].result.api_version.clone(), entries[i].result.kind.clone())
+        let found = manifest_kind(known, api, kind)
+        // A kind that was just defined may need a moment.
+        let tries: u32 = 1
+        if found.is_none() && !rediscovered && entries[i].phase == 2 {
+            rediscovered = true
+            wait_for_kinds(mut c, mut known, entries)
+            found = manifest_kind(known, api, kind)
+            tries = 5
+        }
+        let r: ResourceRef = match found {
+            .Some(r) => r.clone()
+            .None => {
+                entry_failed(mut entries[i], unknown_kind(api, kind))
+                continue
+            }
+        }
+        let ns = set_namespace(mut value, r.namespaced, default_ns)
+        entries[i].result.ns = ns.clone()
+        entries[i].result.message = ""
+        while tries > 0 {
+            tries -= 1
+            match move (try apply_one(mut c, r, ns, entries[i].result.name, value, false)) {
+                .Ok(done) => {
+                    entries[i].result.status = done.0
+                    entries[i].result.takeovers = done.1.clone()
+                }
+                .Err(e) => {
+                    if tries > 0 && e.code() == 404 && (try pause_ms(1000)).is_ok() { continue }
+                    entry_failed(mut entries[i], describe_apply(e))
+                }
+            }
+            break
+        }
+    }
+    manifest_results(entries)
+}
+
+priv fn read_entry(m: Manifest) -> ManifestEntry {
+    let v = m.value.clone()
+    let (api, kind, name) = (val_text(v, ["apiVersion"]), val_text(v, ["kind"]), val_text(v, ["metadata", "name"]))
+    let problem = m.problem.clone()
+    let line = m.line
+    let phase: u8 = 2
+    if problem.is_empty() {
+        phase = manifest_phase(api, kind)
+        if api.is_empty() || kind.is_empty() { problem = "apiVersion and kind are required" } else if name.is_empty() {
+            problem = if val_text(v, ["metadata", "generateName"]).is_empty() { "metadata.name is required" } else {
+                "metadata.generateName is not supported by apply: set metadata.name"
+            }
+        }
+    } else if (try problem.strip_prefix("invalid YAML at line ")) is .Ok(rest) {
+        if cut_once(rest, " ") is .Some(x) { line = (std.num.parse_u64(x.0) ?? line.to_u64()).to_u32() }
+    }
+    let bad = !problem.is_empty()
+    ManifestEntry {
+        result: ApplyResult {
+            document: m.document, line, api_version: api, kind, name, ns: val_text(v, ["metadata", "namespace"])
+            status: if bad { .Failed } else { .Created }, message: problem, takeovers: []
+        }
+        value: if bad { .None } else { .Some(v) }, phase
+    }
+}
+
+fn entry_failed(mut e: ManifestEntry, message: str) {
+    e.result.status = .Failed
+    e.result.message = message.clone()
+    e.result.takeovers = []
+}
+
+fn entry_pending(mut e: ManifestEntry, why: str) {
+    e.result.status = .Pending
+    e.result.message = "checked when applied: $why"
+}
+
+fn manifest_results(entries: Vec<ManifestEntry>) -> Vec<ApplyResult> {
+    let out: Vec<ApplyResult> = []
+    for e in entries { out.push(e.result.clone()) }
+    out
+}
+
+fn unknown_kind(api: str, kind: str) -> str { "the cluster does not serve $kind in $api" }
+
+/// The kind a document names, at the version it names.
+priv fn manifest_kind(kinds: Vec<ResourceKind>, api: str, kind: str) -> Option<ResourceRef> {
+    let (group, version) = split_api_version(api)
+    for k in kinds {
+        if k.resource.group == group && k.resource.kind == kind {
+            let r = k.resource.clone()
+            r.version = version
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Discovers again until every kind of the entries is there, for up to 15 seconds.
+fn wait_for_kinds(mut c: kube.Client, mut kinds: Vec<ResourceKind>, entries: Vec<ManifestEntry>) needs { kube.Online } {
+    for attempt in 0..30 {
+        if attempt > 0 && (try pause_ms(500)).is_err() { return }
+        if move (try discover(mut c)) is .Ok(now) { kinds = now }
+        let missing = false
+        for e in entries {
+            if e.value.is_some() && e.result.status != .Failed && manifest_kind(kinds, e.result.api_version, e.result.kind).is_none() { missing = true }
+        }
+        if !missing { return }
+    }
+}
+
+fn apply_one(mut c: kube.Client, r: ResourceRef, ns: str, name: str, value: std.json.Value, dry_run: bool) -> (ApplyStatus, Vec<FieldTakeover>)
+    needs { kube.Online } fails { kube.Error } {
+    let doc = check_document(r, name, value)?
+    let path = object_path(r, ns, name)?
+    let before: Option<base.Json> = match move (try c.get(path)) {
+        .Ok(j) => .Some(j)
+        .Err(e) => if e.code() == 404 { .None } else { fail e.clone() }
+    }
+    let (outcome, after) = apply_value(mut c, path, doc, ApplyOptions { dry_run })?
+    let takeovers: Vec<FieldTakeover> = match outcome { .Applied { takeovers } => takeovers.clone(), _ => [] }
+    let status: ApplyStatus = match before {
+        .None => .Created
+        .Some(b) => match after {
+            .Some(a) => if val_eq(without_version(r, b), without_version(r, a)) { .Unchanged } else { .Configured }
+            .None => .Configured
+        }
+    }
+    (status, takeovers)
+}
+
+fn without_version(r: ResourceRef, j: base.Json) -> std.json.Value {
+    let v = object_value(r, j, j.root(), true)
+    let _ = val_remove(mut v, ["metadata", "resourceVersion"])
+    v
+}
+
+/// While applying, a 404 is not "already gone".
+fn describe_apply(e: kube.Error) -> str { if e.code() == 404 { "Not found: ${e.message()}" } else { describe_error(e) } }
+
+/// `nauvi apply -f FILE`, `-` for stdin.
+pub fn cli_apply(mut c: kube.Client, file: str, ns: Option<str>, dry_run: bool) needs { kube.Online, std.sys.Stdio } fails { kube.Error } {
+    let text = if file == "-" {
+        let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail kube.said(kube.io_text(e)) }
+        try { bytes.to_str()? } catch { _ => fail kube.said("stream did not contain valid UTF-8") }
+    } else {
+        let bytes = try { std.sys.Fs.read(file)? } catch { e => fail kube.said("cannot read $file: ${kube.io_text(e)}") }
+        try { bytes.to_str()? } catch { _ => fail kube.said("cannot read $file: stream did not contain valid UTF-8") }
+    }
+    let kinds = discover(mut c)?
+    let place = ns.clone() ?? c.target.ns.clone()
+    let results = apply_manifests(mut c, kinds, text, place, ManifestOptions { dry_run })
+    if results.is_empty() { fail kube.said("no objects in $file") }
+    let failed: u64 = 0
+    for r in results {
+        print_out("${result_line(r, dry_run)}\n")
+        if r.status == .Failed { failed += 1 }
+    }
+    if failed > 0 { fail kube.said("$failed of ${results.len()} objects failed") }
+}
+
+/// The line for one object, like kubectl's.
+pub fn result_line(r: ApplyResult, dry_run: bool) -> str {
+    let group = split_api_version(r.api_version).0
+    let what = if r.kind.is_empty() { "document ${r.document} (line ${r.line})" } else {
+        "${std.text.lower(r.kind)}${if group.is_empty() { "" } else { ".$group" }}/${r.name}"
+    }
+    let line = "$what ${match r.status {
+        .Created => "created"
+        .Configured => "configured"
+        .Unchanged => "unchanged"
+        .Failed => "failed"
+        .Skipped => "skipped"
+        .Pending => "pending"
+    }}"
+    if dry_run && r.status != .Failed && r.status != .Pending { line.push(" (dry run)") }
+    if !r.message.is_empty() { line.push(": ${r.message}") }
+    for t in r.takeovers { line.push("\n  took over from ${t.manager}: ${base.join(t.fields, ", ")}") }
+    line
+}

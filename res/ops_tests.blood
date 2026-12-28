@@ -1,0 +1,79 @@
+namespace res
+
+/// `manager: field, field; ..`.
+fn takeover_text(list: [FieldTakeover]) -> str {
+    let out: Vec<str> = []
+    for t in list { out.push("${t.manager}: ${base.join(t.fields, ", ")}") }
+    base.join(out, "; ")
+}
+
+test "conflicts of an apply" {
+    let rows: Vec<(str, str)> = [
+        (r#"Apply failed with 1 conflict: conflict with "kubectl-create" using apps/v1: .spec.replicas"#, "kubectl-create: .spec.replicas")
+        ("Apply failed with 3 conflicts: conflicts with \"helm\" using apps/v1:\n- .spec.replicas\n- .spec.template.spec.containers[name=\"web\"].image\nconflict with \"kubectl-edit\" using apps/v1: .metadata.labels.app",
+         "helm: .spec.replicas, .spec.template.spec.containers[name=\"web\"].image; kubectl-edit: .metadata.labels.app")
+        ("something else went wrong", "another field manager: something else went wrong")
+    ]
+    for r in rows { std.test.assert_eq(r.0, takeover_text(parse_apply_conflicts(r.0)), r.1) }
+}
+
+test "hidden secrets cannot be saved" {
+    let v = js(r#"{"kind": "Secret", "metadata": {"annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{secret}", "kapp.k14s.io/original": "{\"stringData\":{\"x\":\"y\"}}", "keep": "me"}},
+        "data": {"password": "c2VjcmV0"}, "stringData": {"x": "y"}}"#)
+    let secret = test_ref("", "Secret", "secrets", true)
+    let out = object_value(secret, v, v.root(), false)
+    let rows: Vec<(Vec<str>, str)> = [(["data", "password"], REDACTED), (["stringData", "x"], REDACTED), (["metadata", "annotations", LAST_APPLIED], REDACTED)
+        (["metadata", "annotations", "kapp.k14s.io/original"], REDACTED), (["metadata", "annotations", "keep"], "me")]
+    for r in rows { std.test.assert_eq(base.join(r.0, "."), val_text(out, r.0), r.1) }
+    assert contains_redaction(out) && !contains_redaction(js_value(r#"{"data": {"a": "Yg=="}}"#))
+    std.test.assert_eq("refused", error_of(try check_document(secret, "x", out)), "Secret values are hidden: reveal them before saving")
+}
+
+test "the server's fields are left out" {
+    let v = js_value(r#"{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "resourceVersion": "5", "uid": "u", "managedFields": [], "creationTimestamp": "t", "generation": 1,
+        "labels": {"a": "b"}, "ownerReferences": [{"uid": "o"}]}, "data": {"k": "v"}, "status": {"x": 1}}"#)
+    strip_server_fields(mut v)
+    assert val_eq(v, js_value(r#"{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "labels": {"a": "b"}, "ownerReferences": [{"uid": "o"}]}, "data": {"k": "v"}}"#))
+}
+
+test "a document must still be the same object" {
+    let cm = test_ref("", "ConfigMap", "configmaps", true)
+    let ok = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  resourceVersion: '7'\ndata:\n  k: v\n"
+    assert !val_has(prepare_apply(cm, "c", ok)?, ["metadata", "resourceVersion"])
+    std.test.assert_eq("renamed", error_of(try prepare_apply(cm, "other", ok)), "metadata.name must stay \"other\" (rename is not supported)")
+    std.test.assert_eq("kind", error_of(try prepare_apply(pod_ref(), "c", ok)), "the YAML must be a Pod with apiVersion v1")
+    std.test.assert_eq("list", error_of(try prepare_apply(cm, "c", "- a\n")), "the YAML must be a single Kubernetes object")
+    let broken = error_of(try prepare_apply(cm, "c", "kind: [\n"))
+    assert broken.starts_with("invalid YAML") && broken.contains("line")
+}
+
+test "outcomes as JSON" {
+    std.test.assert_eq("conflict", std.json.encode(ApplyOutcome.Conflict { resource_version: "9", fields: [".spec.replicas"], reason: "" })
+        r#"{"outcome":"conflict","resource_version":"9","fields":[".spec.replicas"],"reason":""}"#)
+    std.test.assert_eq("status", std.json.encode(ApplyStatus.Unchanged), "\"unchanged\"")
+}
+
+test "a kind is found at the document's version" {
+    let kinds: Vec<ResourceKind> = [test_kind("apps", "Deployment", "deployments", [])]
+    let r = manifest_kind(kinds, "apps/v1beta2", "Deployment") ?? pod_ref()
+    assert r.version == "v1beta2" && r.plural == "deployments" && manifest_kind(kinds, "v1", "Deployment").is_none()
+}
+
+test "documents without an identity fail" {
+    let ok = read_entry(Manifest { document: 1, line: 3, value: js_value(r#"{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "n"}}"#) })
+    assert ok.phase == 0 && ok.result.name == "n" && ok.value.is_some()
+    let generated = read_entry(Manifest { document: 2, line: 1, value: js_value(r#"{"apiVersion": "v1", "kind": "Pod", "metadata": {"generateName": "p-"}}"#) })
+    assert generated.result.status == .Failed && generated.result.message.contains("generateName") && generated.value.is_none()
+    let bad = read_entry(Manifest { document: 3, line: 4, problem: "invalid YAML at line 9 column 2: x" })
+    assert bad.result.line == 9 && bad.result.status == .Failed
+}
+
+test "results are printed like kubectl" {
+    let r = ApplyResult { document: 1, line: 1, api_version: "apps/v1", kind: "Deployment", name: "web", ns: "demo", status: .Created, message: "", takeovers: [] }
+    std.test.assert_eq("created", result_line(r, false), "deployment.apps/web created")
+    std.test.assert_eq("dry run", result_line(r, true), "deployment.apps/web created (dry run)")
+    r.takeovers = [FieldTakeover { manager: "helm", fields: [".a", ".b"] }]
+    std.test.assert_eq("takeover", result_line(r, false), "deployment.apps/web created\n  took over from helm: .a, .b")
+    let failed = ApplyResult { document: 1, line: 1, api_version: "v1", kind: "ConfigMap", name: "web", ns: "demo", status: .Failed, message: "boom", takeovers: [] }
+    std.test.assert_eq("failed", result_line(failed, true), "configmap/web failed: boom")
+}
