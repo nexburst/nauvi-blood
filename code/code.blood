@@ -1,2 +1,196 @@
 /// The code editor. Several parts use it: the object's YAML, the create dialog, Helm values.
+///
+/// It is CodeMirror as the original sets it up, drawn row by row: only the rows in sight are built, so a document of 10,000
+/// lines is as quick as a short one. Positions are byte offsets in the text, always between characters.
 namespace code
+
+/// A text and where its lines start.
+pub struct Text { s: str = "", starts: Vec<u64> = [0] }
+
+/// Replace `from..to` by `text`. Lists of changes are in order, do not overlap, and count in the text before all of them.
+@derive(Eq)
+pub struct Change { from: u64, to: u64, text: str = "" }
+
+pub fn Text.of(s: str) -> Text {
+    let starts: Vec<u64> = [0]
+    text_starts(s, 0, mut starts)
+    Text { s: s.clone(), starts }
+}
+
+fn text_starts(s: str, base: u64, mut out: Vec<u64>) {
+    let i: u64 = 0
+    while i < s.len() {
+        i = s.find_byte_in(i, s.len(), 10u8) + 1
+        if i <= s.len() { out.push(base + i) }
+    }
+}
+
+pub fn Text.lines(t: Text) -> u64 { t.starts.len() }
+
+/// The line (from 0) of a position.
+pub fn Text.line_at(t: Text, pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if t.starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Text.from(t: Text, line: u64) -> u64 { t.starts[line] }
+
+/// The end of a line, before its break.
+pub fn Text.to(t: Text, line: u64) -> u64 { if line + 1 < t.starts.len() { t.starts[line + 1] - 1 } else { t.s.len() } }
+
+pub fn Text.line(t: Text, line: u64) -> str { t.s[t.from(line)..t.to(line)] }
+
+/// Where the text of a line starts, after its spaces and tabs.
+fn Text.indent(t: Text, line: u64) -> u64 {
+    let i = t.from(line)
+    let end = t.to(line)
+    while i < end && text_blank(t.s.byte(i)) { i += 1 }
+    i
+}
+
+fn text_blank(b: u8) -> bool { b == 32 || b == 9 || b == 13 || b == 11 || b == 12 }
+
+/// Make the changes; what undoes them comes back.
+pub fn Text.apply(mut t: Text, list: Vec<Change>) -> Vec<Change> {
+    let back: Vec<Change> = []
+    if list.is_empty() { return back }
+    let out = ""
+    let at: u64 = 0
+    for c in list {
+        out.push(t.s[at..c.from])
+        back.push(Change { from: out.len(), to: out.len() + c.text.len(), text: t.s[c.from..c.to].clone() })
+        out.push(c.text)
+        at = c.to
+    }
+    out.push(t.s[at..t.s.len()])
+    // Lines before the first change stay, those after the last one only move.
+    let last = list[list.len() - 1].to
+    let first = t.line_at(list[0].from)
+    let tail = t.line_at(last) + 1
+    let starts: Vec<u64> = []
+    starts.reserve(t.starts.len())
+    for i in 0..=first { starts.push(t.starts[i]) }
+    let base = t.starts[first]
+    let upto = map_pos(list, last, true)
+    text_starts(out[base..upto], base, mut starts)
+    for i in tail..t.starts.len() { starts.push(t.starts[i] - last + upto) }
+    t.starts = starts
+    t.s = out
+    back
+}
+
+/// Where a position is after the changes. At an insertion, `after` says on which side of it.
+pub fn map_pos(list: Vec<Change>, pos: u64, after: bool) -> u64 {
+    // What the changes before `pos` took away and put in.
+    let gone: u64 = 0
+    let put: u64 = 0
+    for c in list {
+        if c.from > pos { break }
+        if c.from == c.to {
+            if c.from == pos && !after { break }
+        } else if pos < c.to {
+            if pos == c.from || !after { return c.from - gone + put }
+            return c.from - gone + put + c.text.len()
+        }
+        gone += c.to - c.from
+        put += c.text.len()
+    }
+    pos - gone + put
+}
+
+/// One character left of or right of a position, over combining marks; `pos` itself at the ends of the text.
+pub fn Text.step(t: Text, pos: u64, ahead: bool) -> u64 {
+    if ahead {
+        if pos >= t.s.len() { return pos }
+        if t.s.byte(pos) < 128 && (pos + 1 == t.s.len() || t.s.byte(pos + 1) < 128) { return pos + 1 }
+        return t.s.next_grapheme(pos)
+    }
+    if pos == 0 { return 0 }
+    if t.s.byte(pos - 1) < 128 { return pos - 1 }
+    t.s.prev_grapheme(pos)
+}
+
+/// 0 space, 1 word, 2 anything else: what a word move stops between.
+fn Text.kind(t: Text, pos: u64) -> u8 {
+    let b = t.s.byte(pos)
+    if b < 128 {
+        if b == 32 || b >= 9 && b <= 13 { return 0 }
+        return if std.text.is_ascii_alnum(b) || b == 95 { 1 } else { 2 }
+    }
+    let c = t.s.decode_char(pos).c
+    if std.text.is_whitespace(c) { 0 } else if std.text.is_alphanumeric(c) { 1 } else { 2 }
+}
+
+/// Over spaces, then to the end of one group of like characters.
+pub fn Text.group(t: Text, pos: u64, ahead: bool) -> u64 {
+    let at = pos
+    let kind: u8 = 9
+    loop {
+        let next = t.step(at, ahead)
+        if next == at { return at }
+        let k = t.kind(if ahead { at } else { next })
+        if kind != 9 && kind != 0 && k != kind { return at }
+        if kind == 9 || kind == 0 { kind = k }
+        at = next
+    }
+}
+
+/// The word, spaces or signs around a position in its line; `left` prefers what is before it.
+pub fn Text.group_at(t: Text, pos: u64, left: bool) -> (u64, u64) {
+    let line = t.line_at(pos)
+    let (start, end) = (t.from(line), t.to(line))
+    if start == end { return (pos, pos) }
+    let back = pos == end || left && pos > start
+    let from = if back { t.step(pos, false) } else { pos }
+    let to = if back { pos } else { t.step(pos, true) }
+    let k = t.kind(from)
+    while from > start && t.kind(t.step(from, false)) == k { from = t.step(from, false) }
+    while to < end && t.kind(to) == k { to = t.step(to, true) }
+    (from, to)
+}
+
+/// The word around a position, `None` beside none.
+pub fn Text.word_at(t: Text, pos: u64) -> Option<(u64, u64)> {
+    let line = t.line_at(pos)
+    let (from, to) = (pos, pos)
+    while from > t.from(line) && t.kind(t.step(from, false)) == 1 { from = t.step(from, false) }
+    while to < t.to(line) && t.kind(to) == 1 { to = t.step(to, true) }
+    if from == to { .None } else { .Some((from, to)) }
+}
+
+/// The column after the text from `from` to `to` that starts at column `col`. Columns are those of a terminal: a tab goes to the
+/// next stop, a wide character takes two.
+pub fn columns(s: str, from: u64, to: u64, col: u64, tab: u64) -> u64 {
+    let i = from
+    let c = col
+    while i < to {
+        let b = s.byte(i)
+        if b == 9 { c += tab - c % tab; i += 1 }
+        else if b < 128 && (i + 1 == to || s.byte(i + 1) < 128) { c += 1; i += 1 }
+        else {
+            let k = s.cluster_in(i, to)
+            c += if k.width == 0 { 1 } else { k.width }
+            i = k.end
+        }
+    }
+    c
+}
+
+/// The position in `from..to` closest to a column, and the column it is at.
+pub fn at_column(s: str, from: u64, to: u64, want: f32, tab: u64) -> u64 {
+    let i = from
+    let c: u64 = 0
+    while i < to {
+        let end = if s.byte(i) < 128 && (i + 1 == to || s.byte(i + 1) < 128) { i + 1 } else { s.cluster_in(i, to).end }
+        let next = columns(s, i, end, c, tab)
+        if want < (c + next).to_f32() / 2.0 { return i }
+        i = end
+        c = next
+    }
+    i
+}

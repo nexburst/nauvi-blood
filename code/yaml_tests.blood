@@ -1,0 +1,99 @@
+namespace code
+
+/// Every character's ink, as the oracle writes it.
+fn yt_inks(doc: str) -> str {
+    let t = Text.of(doc)
+    let lex = lex_all(t)
+    let out = ""
+    for i in 0..t.lines() {
+        if i > 0 { out.push("\n") }
+        let line = t.line(i)
+        let runs: Vec<Run> = []
+        let _ = scan(line, lex[i], mut runs)
+        for k in 0..line.len() {
+            if line.byte(k) == 32 { out.push(" "); continue }
+            let ink: Ink = .Plain
+            for r in runs { if r.from <= k && k < r.to { ink = r.ink } }
+            out.push(match ink { .Plain => ".", .Key => "K", .Quoted => "S", .Comment => "C", .Word => "W", .Sign => "P" })
+        }
+    }
+    out
+}
+
+/// The lines that differ, for the message of a failed test.
+fn yt_diff(doc: str, got: str, want: str) -> str {
+    let (d, g, w) = (doc.split("\n"), got.split("\n"), want.split("\n"))
+    let out = ""
+    for i in 0..d.len() { if g[i] != w[i] { out.push("\n${d[i]}\n${g[i]} (here)\n${w[i]} (CodeMirror)") } }
+    out
+}
+
+test "yaml: the same colours as CodeMirror" {
+    let bad = ""
+    for (doc, inks, _, _) in oracle() { bad.push(yt_diff(doc, yt_inks(doc), inks)) }
+    assert bad == ""
+}
+
+test "yaml: the same folds as CodeMirror" {
+    for (doc, _, folds, _) in oracle() {
+        let t = Text.of(doc)
+        let lex = lex_all(t)
+        let got = ""
+        for i in 0..t.lines() {
+            if fold_at(t, lex, i) is .Some((from, to)) {
+                if !got.is_empty() { got.push(" ") }
+                let end = t.line_at(to)
+                got.push("${i + 1},${from - t.from(i)},${end + 1},${to - t.from(end)}")
+            }
+        }
+        assert got == folds
+    }
+}
+
+test "yaml: Enter goes in as far as in CodeMirror" {
+    let bad = ""
+    let n: u64 = 0
+    for (doc, _, _, enter) in oracle() {
+        let t = Text.of(doc)
+        let lex = lex_all(t)
+        let want = enter.split(" ")
+        for p in 0..=doc.len() {
+            if want[p].ends_with("x") { continue }
+            let got = "${indent_after(t, lex, p, 2)}"
+            if got != want[p] {
+                n += 1
+                let l = t.line_at(p)
+                { let m = "\n${t.s[t.from(l)..p]}‸${t.s[p..t.to(l)]}   here $got, CodeMirror ${want[p]}"; let _ = dbg(m); bad.push("x") }
+            }
+        }
+    }
+    assert bad == ""
+}
+
+test "yaml: an edit gives the same as starting over" {
+    for (doc, _, _, _) in oracle() {
+        for at in 0..doc.len() {
+            for what in ["|\n", "\"", "[", "", "x: |\n  "] {
+                let t = Text.of(doc)
+                let old = lex_all(t)
+                let end = if at + 3 < doc.len() { at + 3 } else { doc.len() }
+                let first = t.line_at(at)
+                let tail = t.lines() - 1 - t.line_at(end)
+                let back = t.apply([Change { from: at, to: end, text: what.clone() }])
+                assert t.starts == Text.of(t.s).starts
+                assert lex_again(t, old, first, tail) == lex_all(t)
+                let _ = t.apply(back)
+                assert t.s == doc
+            }
+        }
+    }
+}
+
+test "yaml: the line after one that opens a block (yaml-indent.test.ts)" {
+    let table: Vec<(str, Option<u64>)> = [
+        ("data:", .Some(2)), ("  inner:", .Some(4)), ("  - name:", .Some(6)), ("  -", .Some(4)), ("script: |", .Some(2)),
+        ("  text: >-", .Some(4)), ("  - |", .Some(4)), ("  - >-", .Some(4)), ("- |+ # keep", .Some(2)), ("- - >2", .Some(4)),
+        ("spec: # the spec", .Some(2)), ("  msg: \"a:\"", .None), ("  url: http://example.com", .None), ("# note:", .None), ("", .None)
+    ]
+    for (s, want) in table { assert block_indent_after(s, 2) == want }
+}

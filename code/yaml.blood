@@ -1,0 +1,186 @@
+/// YAML, line by line: what each piece of a line is, given where the line before it stopped.
+namespace code
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Key, Quoted, Comment, Word, Sign }
+
+@derive(Copy, Eq)
+pub struct Run { from: u64, to: u64, ink: Ink }
+
+/// Where a line starts: inside a quoted text, brackets or a block text (`|`), and which mappings are open.
+@derive(Copy, Eq)
+pub struct Lex {
+    /// The quote sign of a text that goes on, 0 for none.
+    quote: u8 = 0
+    /// How many brackets are open.
+    flow: u32 = 0
+    block: bool = false
+    /// Lines deeper than this belong to the block text; -1: every line.
+    deeper: i64 = -1
+    /// The columns with an open mapping, one bit each, up to 64.
+    maps: u64 = 0
+}
+
+/// Cuts a line into runs, pushed on `out` with offsets in the line, and says how the next one starts.
+pub fn scan(s: str, start: Lex, mut out: Vec<Run>) -> Lex {
+    let st = start
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && text_blank(s.byte(i)) { i += 1 }
+    if st.block {
+        if i == n { return st }
+        if i.to_i64() > st.deeper { out.push(Run { from: i, to: n, ink: .Plain }); return st }
+        st.block = false
+    }
+    if st.quote != 0 {
+        let end = yaml_quote_end(s, 0, st.quote)
+        out.push(Run { from: i, to: end.0, ink: .Quoted })
+        if !end.1 { return st }
+        st.quote = 0
+        i = end.0
+    } else if st.flow == 0 {
+        if n >= 3 && (s.starts_with("---") || s.starts_with("...")) && (n == 3 || text_blank(s.byte(3))) {
+            out.push(Run { from: 0, to: 3, ink: .Sign })
+            st = Lex {}
+            i = 3
+        } else if n > 0 && s.byte(0) == 37 {
+            let to = s.skip_bytes(0, { b => !text_blank(b) })
+            out.push(Run { from: 0, to, ink: .Word })
+            if to < n { out.push(Run { from: to, to: n, ink: .Quoted }) }
+            return st
+        }
+    }
+    // The column of the item or key the value belongs to: a block text is deeper than it.
+    let owner: i64 = if i == 0 { -1 } else { i.to_i64() - 1 }
+    // Nothing but `- ` so far: a word here can be a key. After `? ` it is one.
+    let fresh = true
+    let asked = false
+    while i < n {
+        let b = s.byte(i)
+        if text_blank(b) { i += 1; continue }
+        let gap = i + 1 >= n || text_blank(s.byte(i + 1))
+        if b == 35 && (i == 0 || text_blank(s.byte(i - 1))) { out.push(Run { from: i, to: n, ink: .Comment }); break }
+        if st.flow > 0 && (b == 44 || b == 93 || b == 125) || b == 91 || b == 123 {
+            out.push(Run { from: i, to: i + 1, ink: .Sign })
+            if b == 91 || b == 123 { st.flow += 1 } else if b != 44 { st.flow -= 1 }
+            i += 1
+            fresh = false
+            continue
+        }
+        if gap && b == 58 || gap && st.flow == 0 && (b == 45 || b == 63) && fresh {
+            out.push(Run { from: i, to: i + 1, ink: .Sign })
+            if b != 58 { owner = i.to_i64(); st.maps = yaml_below(st.maps, i + 1); asked = b == 63 }
+            i += 1
+            continue
+        }
+        if b == 38 || b == 42 || b == 33 {
+            let flow = st.flow > 0
+            let to = s.skip_bytes(i, { x => !text_blank(x) && !(flow && yaml_flow_sign(x)) })
+            out.push(Run { from: i, to, ink: .Word })
+            i = to
+            continue
+        }
+        if st.flow == 0 && (b == 124 || b == 62) {
+            let to = s.skip_bytes(i + 1, { x => x == 43 || x == 45 || std.text.is_ascii_digit(x) })
+            let rest = s.skip_bytes(to, { x => text_blank(x) })
+            if rest == n || rest > to && s.byte(rest) == 35 {
+                out.push(Run { from: i, to, ink: .Quoted })
+                if rest < n { out.push(Run { from: rest, to: n, ink: .Comment }) }
+                st.block = true
+                st.deeper = owner
+                return st
+            }
+        }
+        // A text, quoted or not: a key if a colon comes after it.
+        let to = n
+        let ink: Ink = .Plain
+        if b == 34 || b == 39 {
+            let end = yaml_quote_end(s, i + 1, b)
+            to = end.0
+            ink = .Quoted
+            if !end.1 { out.push(Run { from: i, to, ink }); st.quote = b; return st }
+        } else { to = yaml_plain_end(s, i, st.flow > 0) }
+        let colon = s.skip_bytes(to, { x => text_blank(x) })
+        let key = colon < n && s.byte(colon) == 58 && (colon + 1 == n || text_blank(s.byte(colon + 1)) || st.flow > 0 && (ink is .Quoted || yaml_flow_sign(s.byte(colon + 1))))
+        if key {
+            ink = .Key
+            if st.flow == 0 { owner = i.to_i64(); if fresh { st.maps = yaml_below(st.maps, i) | yaml_bit(i) } }
+        } else if asked || fresh && st.flow == 0 && yaml_bit(i) != 0 && st.maps & yaml_bit(i) != 0 && ink is .Plain {
+            // Alone where a key belongs: one without its colon yet.
+            ink = .Key
+        }
+        out.push(Run { from: i, to, ink })
+        if key { out.push(Run { from: colon, to: colon + 1, ink: .Sign }); to = colon + 1 }
+        fresh = false
+        asked = false
+        i = to
+    }
+    st
+}
+
+fn yaml_bit(col: u64) -> u64 { if col < 64 { 1u64 << col } else { 0 } }
+
+fn yaml_below(maps: u64, col: u64) -> u64 { if col < 64 { maps & ((1u64 << col) - 1) } else { maps } }
+
+fn yaml_flow_sign(b: u8) -> bool { b == 44 || b == 91 || b == 93 || b == 123 || b == 125 }
+
+/// The end of a quoted text looked for from `at`, and whether the line has it.
+fn yaml_quote_end(s: str, at: u64, quote: u8) -> (u64, bool) {
+    let i = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92 && quote == 34 { i += 2; continue }
+        if b == quote {
+            if quote == 39 && i + 1 < s.len() && s.byte(i + 1) == 39 { i += 2; continue }
+            return (i + 1, true)
+        }
+        i += 1
+    }
+    (s.len(), false)
+}
+
+/// A plain text goes on until `: `, ` #` or, in brackets, one of their signs.
+fn yaml_plain_end(s: str, at: u64, flow: bool) -> u64 {
+    let i = at
+    let end = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 58 && (i + 1 == s.len() || text_blank(s.byte(i + 1)) || flow && yaml_flow_sign(s.byte(i + 1))) { break }
+        if b == 35 && i > at && text_blank(s.byte(i - 1)) { break }
+        if flow && yaml_flow_sign(b) { break }
+        i += 1
+        if !text_blank(b) { end = i }
+    }
+    if end == at { at + 1 } else { end }
+}
+
+/// How every line of a text starts; one more for the end.
+pub fn lex_all(t: Text) -> Vec<Lex> {
+    let out: Vec<Lex> = [Lex {}]
+    out.reserve(t.lines() + 1)
+    let runs: Vec<Run> = []
+    for i in 0..t.lines() { runs.clear(); out.push(scan(t.line(i), out[i], mut runs)) }
+    out
+}
+
+/// The same after an edit: `old` holds the lines before it. Lines are scanned from `first` until they start as they did before,
+/// `tail` lines from the end that were not touched.
+pub fn lex_again(t: Text, old: Vec<Lex>, first: u64, tail: u64) -> Vec<Lex> {
+    let n = t.lines()
+    let out: Vec<Lex> = []
+    out.reserve(n + 1)
+    for i in 0..=first { out.push(old[i]) }
+    let runs: Vec<Run> = []
+    let i = first
+    while i < n {
+        runs.clear()
+        let next = scan(t.line(i), out[i], mut runs)
+        i += 1
+        if n - i <= tail && old[old.len() - 1 - (n - i)] == next {
+            for k in old.len() - 1 - (n - i)..old.len() { out.push(old[k]) }
+            break
+        }
+        out.push(next)
+    }
+    out
+}

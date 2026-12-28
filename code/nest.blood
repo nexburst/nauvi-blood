@@ -1,0 +1,313 @@
+/// What belongs together in YAML: what folds, which bracket ends which, and how far the line after Enter goes in.
+namespace code
+
+/// The bracket that ends the one at `pos`, or starts it, only looking at brackets that are signs; the second is `false` when it is
+/// the wrong one or there is none.
+pub fn pair_of(t: Text, lex: Vec<Lex>, pos: u64) -> Option<(Option<u64>, bool)> {
+    let b = t.s.byte(pos)
+    if !nest_bracket(b) { return .None }
+    let ahead = b == 91 || b == 123 || b == 40
+    let line = t.line_at(pos)
+    let home = nest_ink(t, lex, line, pos)
+    let depth: u64 = 0
+    // As far as the original looks: 10,000 characters.
+    let seen: u64 = 0
+    while seen < 10_000 {
+        let from = t.from(line)
+        let end = t.to(line)
+        let runs: Vec<Run> = []
+        let _ = scan(t.line(line), lex[line], mut runs)
+        let r: u64 = if ahead { 0 } else { runs.len() }
+        while if ahead { r < runs.len() } else { r > 0 } {
+            let run = if ahead { runs[r] } else { runs[r - 1] }
+            r = if ahead { r + 1 } else { r - 1 }
+            if (run.ink is .Sign) != (home is .Sign) || !(home is .Sign) && run.ink != home { continue }
+            for k in 0..run.to - run.from {
+                let i = from + if ahead { run.from + k } else { run.to - 1 - k }
+                if if ahead { i < pos } else { i > pos } { continue }
+                let x = t.s.byte(i)
+                if !nest_bracket(x) { continue }
+                if (x == 91 || x == 123 || x == 40) == ahead { depth += 1; continue }
+                depth -= 1
+                if depth == 0 { return .Some((.Some(i), nest_mate(if ahead { b } else { x }) == if ahead { x } else { b })) }
+            }
+        }
+        seen += end - from + 1
+        if if ahead { line + 1 == t.lines() } else { line == 0 } { return .Some((.None, false)) }
+        line = if ahead { line + 1 } else { line - 1 }
+    }
+    .None
+}
+
+fn nest_bracket(b: u8) -> bool { b == 91 || b == 93 || b == 123 || b == 125 || b == 40 || b == 41 }
+
+fn nest_mate(b: u8) -> u8 { if b == 40 { 41 } else { b + 2 } }
+
+fn nest_ink(t: Text, lex: Vec<Lex>, line: u64, pos: u64) -> Ink {
+    let runs: Vec<Run> = []
+    let _ = scan(t.line(line), lex[line], mut runs)
+    let at = pos - t.from(line)
+    for r in runs { if r.from <= at && at < r.to { return r.ink } }
+    .Plain
+}
+
+/// The innermost bracket open at `pos`.
+fn nest_open(t: Text, lex: Vec<Lex>, pos: u64) -> Option<u64> {
+    let line = t.line_at(pos)
+    let depth: u64 = 0
+    loop {
+        let runs: Vec<Run> = []
+        let _ = scan(t.line(line), lex[line], mut runs)
+        for k in 0..runs.len() {
+            let r = runs[runs.len() - 1 - k]
+            let at = t.from(line) + r.from
+            if !(r.ink is .Sign) || at >= pos { continue }
+            let b = t.s.byte(at)
+            if b == 93 || b == 125 { depth += 1 }
+            if b == 91 || b == 123 { if depth == 0 { return .Some(at) }; depth -= 1 }
+        }
+        if line == 0 || lex[line].flow == 0 { return .None }
+        line -= 1
+    }
+}
+
+/// What folds at a line: from its end to where the block that starts on it ends. `None`: nothing starts there.
+pub fn fold_at(t: Text, lex: Vec<Lex>, line: u64) -> Option<(u64, u64)> {
+    if !can_fold(t, lex, line) { return .None }
+    let from = t.to(line)
+    if lex[line + 1].flow > lex[line].flow || lex[line].flow > 0 {
+        // A bracket that stays open: to its end, inside it when it is the whole document.
+        let runs: Vec<Run> = []
+        let _ = scan(t.line(line), lex[line], mut runs)
+        let owned = lex[line].flow > 0
+        for r in runs {
+            if r.ink is .Key { owned = true }
+            if !(r.ink is .Sign) { continue }
+            let b = t.s.byte(t.from(line) + r.from)
+            if b == 45 { owned = true }
+            if b != 91 && b != 123 { continue }
+            if pair_of(t, lex, t.from(line) + r.from) is .Some((.Some(end), _)) {
+                if end > from { return .Some((from, if owned { end + 1 } else { end })) }
+            } else { return .None }
+        }
+        return .None
+    }
+    let col = t.indent(line) - t.from(line)
+    let item = t.s.byte(t.indent(line)) == 45
+    let last = line
+    for i in line + 1..t.lines() {
+        match nest_beside(t, lex, i, col, item) { .None => {}, .Some(true) => last = i, .Some(false) => break }
+    }
+    .Some((from, nest_end(t, lex, last)))
+}
+
+/// Whether a line belongs to the block started at a column; `None`: it says nothing (empty, or a comment).
+fn nest_beside(t: Text, lex: Vec<Lex>, line: u64, col: u64, item: bool) -> Option<bool> {
+    let at = t.indent(line)
+    if at == t.to(line) { return .None }
+    let st = lex[line]
+    let deep = at - t.from(line)
+    if st.block && deep.to_i64() > st.deeper || st.quote != 0 || st.flow > 0 { return .Some(true) }
+    let b = t.s.byte(at)
+    if b == 35 { return .None }
+    if deep == 0 && (t.s.matches_at(at, "---") || t.s.matches_at(at, "...")) { return .Some(false) }
+    .Some(deep > col || deep == col && !item && (b == 45 || b == 58) && (at + 1 == t.to(line) || text_blank(t.s.byte(at + 1))))
+}
+
+/// The end of what a line says, before a comment.
+fn nest_end(t: Text, lex: Vec<Lex>, line: u64) -> u64 {
+    let runs: Vec<Run> = []
+    let _ = scan(t.line(line), lex[line], mut runs)
+    let end: u64 = 0
+    for r in runs { if !(r.ink is .Comment) { end = r.to } }
+    t.from(line) + end
+}
+
+/// Whether something folds at a line, without looking for its end.
+pub fn can_fold(t: Text, lex: Vec<Lex>, line: u64) -> bool {
+    if line + 1 >= t.lines() { return false }
+    let st = lex[line]
+    let at = t.indent(line)
+    if at == t.to(line) || st.quote != 0 || st.block && (at - t.from(line)).to_i64() > st.deeper { return false }
+    if st.flow > 0 || lex[line + 1].flow > 0 { return lex[line + 1].flow > 0 && nest_opens(t, lex, line) }
+    let b = t.s.byte(at)
+    if b == 35 { return false }
+    let runs: Vec<Run> = []
+    let _ = scan(t.line(line), st, mut runs)
+    let item = b == 45
+    let key = false
+    for r in runs { key = key || r.ink is .Key }
+    if !key && !(item && runs.len() > 0 && runs[0].ink is .Sign && runs[0].to - runs[0].from == 1) { return false }
+    let i = line + 1
+    while i < t.lines() {
+        if nest_beside(t, lex, i, at - t.from(line), item) is .Some(x) { return x }
+        i += 1
+    }
+    false
+}
+
+/// A bracket opened on this line is not closed on it.
+fn nest_opens(t: Text, lex: Vec<Lex>, line: u64) -> bool {
+    let runs: Vec<Run> = []
+    let _ = scan(t.line(line), lex[line], mut runs)
+    let open: u64 = 0
+    for r in runs {
+        if !(r.ink is .Sign) { continue }
+        let b = t.s.byte(t.from(line) + r.from)
+        if b == 91 || b == 123 { open += 1 }
+        if (b == 93 || b == 125) && open > 0 { open -= 1 }
+    }
+    open > 0
+}
+
+/// yaml-indent.ts: how far the line after `s` goes in when `s` opens a block.
+pub fn block_indent_after(s: str, unit: u64) -> Option<u64> {
+    let end = nest_code_end(s)
+    let i = s.skip_bytes(0, { b => text_blank(b) })
+    if i >= end { return .None }
+    // `- ` marks: the block belongs to what the item holds.
+    let last = i
+    while i + 1 < end && s.byte(i) == 45 && text_blank(s.byte(i + 1)) {
+        last = i
+        i = s.skip_bytes(i + 1, { b => text_blank(b) })
+    }
+    if i + 1 == end && s.byte(i) == 45 { return .Some(i + unit) }
+    let body = s[i..end]
+    if i > last && nest_header(body) { return .Some(i) }
+    if body.ends_with(":") { return .Some(i + unit) }
+    let k = body.len()
+    while k > 0 && !text_blank(body.byte(k - 1)) { k -= 1 }
+    if k == 0 || !nest_header(body[k..body.len()]) { return .None }
+    let c = body.rskip_bytes(k, { b => text_blank(b) })
+    if c > 0 && body.byte(c - 1) == 58 { .Some(i + unit) } else { .None }
+}
+
+/// `|`, `>-`, `|2+`.
+fn nest_header(s: str) -> bool {
+    !s.is_empty() && (s.byte(0) == 124 || s.byte(0) == 62) && s.skip_bytes(1, { b => b == 43 || b == 45 || std.text.is_ascii_digit(b) }) == s.len()
+}
+
+fn nest_code_end(s: str) -> u64 {
+    let quote: u8 = 0
+    let end = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == 34 || b == 39 { quote = b }
+        else if b == 35 && (i == 0 || text_blank(s.byte(i - 1))) { end = i; break }
+    }
+    s.rskip_bytes(end, { b => text_blank(b) })
+}
+
+/// How far the line after Enter at `pos` goes in, in columns: what the original's language says, quirks included.
+pub fn indent_after(t: Text, lex: Vec<Lex>, pos: u64, unit: u64) -> u64 {
+    let line = t.line_at(pos)
+    let from = t.from(line)
+    let ind = t.indent(line)
+    let own = ind - from
+    let at = pos - from
+    let st = lex[line]
+    let empty = ind == t.to(line)
+    let ahead = pos > ind && pos > from
+    if ahead { if block_indent_after(t.s[from..pos], unit) is .Some(n) { return n } }
+    if st.block && (own.to_i64() > st.deeper || empty) {
+        let first = nest_first(t, lex, line)
+        if ahead || first != line || empty { return t.indent(first) - t.from(first) }
+        if at > 0 { return at }
+        return t.indent(line - 1) - t.from(line - 1) + unit
+    }
+    if nest_open(t, lex, pos) is .Some(open) { return nest_in_bracket(t, open, pos, unit) }
+    if st.quote != 0 { return own }
+    if empty || t.s.byte(ind) == 35 { return nest_between(t, lex, line, if empty { .None } else { .Some(if ahead { 0 } else { at }) }) }
+    if ahead {
+        let runs: Vec<Run> = []
+        let _ = scan(t.line(line), st, mut runs)
+        let col = if st.flow > 0 { nest_owner(t, lex, line) } else { own }
+        let depth: u64 = 0
+        let asked = false
+        for r in runs {
+            if r.from >= at { break }
+            let b = t.s.byte(from + r.from)
+            if at < r.to && !(r.ink is .Comment) || at == r.to && (b == 34 || b == 39) { return own }
+            if r.ink is .Key && asked { continue }
+            asked = r.ink is .Sign && b == 63
+            if r.ink is .Sign && (b == 91 || b == 123) { depth += 1 }
+            if r.ink is .Sign && (b == 93 || b == 125) && depth > 0 { depth -= 1 }
+            if depth == 0 && (r.ink is .Key || r.ink is .Sign && b == 45) { col = r.from }
+        }
+        return col
+    }
+    // Before the first word of a line.
+    if t.s.byte(ind) == 45 { return nest_list(t, lex, line, own) }
+    if st.maps & yaml_bit(own) != 0 || line > 0 && nest_comment(t, line - 1) { own } else { own - at }
+}
+
+fn nest_comment(t: Text, line: u64) -> bool { t.indent(line) < t.to(line) && t.s.byte(t.indent(line)) == 35 }
+
+/// The column of the key or item that holds the brackets a line starts in.
+fn nest_owner(t: Text, lex: Vec<Lex>, line: u64) -> u64 {
+    let i = line
+    while i > 0 && lex[i].flow > 0 { i -= 1 }
+    let runs: Vec<Run> = []
+    let _ = scan(t.line(i), lex[i], mut runs)
+    let col = t.indent(i) - t.from(i)
+    for r in runs {
+        let b = t.s.byte(t.from(i) + r.from)
+        if r.ink is .Sign && (b == 91 || b == 123) { break }
+        if r.ink is .Key || r.ink is .Sign && b == 45 { col = r.from }
+    }
+    col
+}
+
+/// The column a list item's line is in: that of its list, or for the first item of the key above.
+fn nest_list(t: Text, lex: Vec<Lex>, line: u64, own: u64) -> u64 {
+    let i = line
+    while i > 0 {
+        i -= 1
+        if nest_beside(t, lex, i, own, true) is .None { continue }
+        let runs: Vec<Run> = []
+        let _ = scan(t.line(i), lex[i], mut runs)
+        let deep = t.indent(i) - t.from(i)
+        if deep > own || lex[i].block && deep.to_i64() > lex[i].deeper || lex[i].quote != 0 || lex[i].flow > 0 || runs.is_empty() { continue }
+        let col = deep
+        for r in runs {
+            if r.from == own && t.s.byte(t.from(i) + own) == 45 { return own }
+            if r.ink is .Key { col = r.from }
+        }
+        return col
+    }
+    own
+}
+
+/// An empty line, or a comment with the caret `lead` columns into its spaces: inside the block that goes on after it.
+fn nest_between(t: Text, lex: Vec<Lex>, line: u64, lead: Option<u64>) -> u64 {
+    let next = line + 1
+    while next < t.lines() && (t.indent(next) == t.to(next) || t.s.byte(t.indent(next)) == 35) { next += 1 }
+    if next == t.lines() { return t.indent(line) - t.from(line) }
+    let prev = line
+    while prev > 0 && (t.indent(prev) == t.to(prev) || t.s.byte(t.indent(prev)) == 35) { prev -= 1 }
+    let before = t.indent(prev) - t.from(prev)
+    let after = t.indent(next) - t.from(next)
+    if before >= after { return after }
+    if lead is .Some(k) { if t.s.byte(t.indent(next)) != 45 { return after - k } }
+    before
+}
+
+/// The first line of a block text.
+fn nest_first(t: Text, lex: Vec<Lex>, line: u64) -> u64 {
+    let i = line
+    while i > 0 && lex[i - 1].block && ((t.indent(i - 1) - t.from(i - 1)).to_i64() > lex[line].deeper || t.indent(i - 1) == t.to(i - 1)) { i -= 1 }
+    while i < line && t.indent(i) == t.to(i) { i += 1 }
+    i
+}
+
+/// In brackets: beside what comes after the open one on its line, else one step in; a closing one goes back.
+fn nest_in_bracket(t: Text, open: u64, pos: u64, unit: u64) -> u64 {
+    let line = t.line_at(open)
+    let next = t.s.skip_bytes(pos, { b => text_blank(b) })
+    let closed = next < t.s.len() && t.s.byte(next) == nest_mate(t.s.byte(open))
+    let end = if t.to(line) < pos { t.to(line) } else { pos }
+    let first = t.s.skip_bytes(open + 1, { b => b == 32 })
+    if first < end && t.s.byte(first) != 35 { return (if closed { open } else { first }) - t.from(line) }
+    t.indent(line) - t.from(line) + if closed { 0 } else { unit }
+}
