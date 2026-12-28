@@ -1,0 +1,89 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// nauvi patch, not part of upstream `pkg/tls`: client certificate authentication (RFC 8446
+/// §4.3.2, §4.4.2, §4.4.3), which kind, kubeadm, k3s and minikube logins need. It reuses the
+/// server role's PEM loading and signing.
+namespace tls
+
+/// A leaf-first certificate chain and the private key of its leaf. Every handshake wipes its copy
+/// of the key; the owner of this value calls [[ClientIdentity.wipe]] when it is done.
+pub struct ClientIdentity {
+    priv chain: Vec<Vec<u8>>
+    priv kind: ServerKeyKind
+    priv secret: std.bytes.Bytes
+}
+
+impl std.Show for ClientIdentity {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Loads PEM text and refuses a key that is not the leaf's. Whether the chain is trusted, and for
+/// what, is the server's decision.
+pub fn ClientIdentity.from_pem(chain_pem: [u8], key_pem: [u8]) -> ClientIdentity fails { ServerConfigError } {
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
+    let leaf: Cert = cfg_cert(chain[0].view_of(), 0)?
+    let key = ServerKey.from_pem(key_pem)?
+    if !key.matches(leaf.key, chain[0].view_of()) {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    let SharedServerKey { kind, secret } = srv_share_key(move key)
+    ClientIdentity { chain, kind, secret }
+}
+
+pub fn ClientIdentity.wipe(mut id: ClientIdentity) { zeroize_buffer(mut id.secret) }
+
+priv fn client_identity_wipe(mut held: Option<ClientIdentity>) {
+    if std.mem.replace<Option<ClientIdentity>>(mut held, .None) is .Some(id) {
+        let mine: ClientIdentity = id
+        mine.wipe()
+    }
+}
+
+/// The one scheme this key signs a CertificateVerify with.
+priv fn client_identity_scheme(id: ClientIdentity) -> SigScheme {
+    match id.kind {
+        .Ed25519 => SigScheme.Ed25519
+        .P256 => SigScheme.EcdsaP256Sha256
+        .P384 => SigScheme.EcdsaP384Sha384
+        .Rsa => SigScheme.RsaPssRsaeSha256
+    }
+}
+
+/// Certificate (§4.4.2): an empty context, then each certificate with no extensions.
+priv fn client_push_certificate(id: ClientIdentity, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_CERTIFICATE)
+    let body: u64 = hs_open_len(mut out, 3)
+    out.push_byte(0)
+    let list: u64 = hs_open_len(mut out, 3)
+    for cert in id.chain {
+        let entry: u64 = hs_open_len(mut out, 3)
+        out.push_bytes(cert.view_of())
+        hs_close_len(mut out, entry, 3)
+        out.push_byte(0)
+        out.push_byte(0)
+    }
+    hs_close_len(mut out, list, 3)
+    hs_close_len(mut out, body, 3)
+}
+
+/// CertificateVerify (§4.4.3) over ClientHello..client Certificate. The RSA-PSS salt and blinding
+/// seed is HKDF-Extract(signed input, private key): secret, and new for every handshake.
+priv fn client_push_verify(id: ClientIdentity, transcript: Sha2, mut out: std.bytes.Bytes) fails { BadSignature } {
+    let n: u64 = transcript.alg().len()
+    let digest: [u8; 64] = [0; 64]
+    transcript.finish_into(mut digest[0..n])
+    let signed: [u8; 162] = [0; 162]
+    let len: u64 = certificate_verify_input_into(VerifySide.Client, digest[0..n], mut signed)
+    let seed: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut seed)
+    hkdf_extract(HashAlg.Sha256, signed[0..len], id.secret.view_of(), mut seed)
+    let scheme: SigScheme = client_identity_scheme(id)
+    out.push_byte(HS_CERTIFICATE_VERIFY)
+    let body: u64 = hs_open_len(mut out, 3)
+    push_be16(mut out, scheme.code())
+    let sig: u64 = hs_open_len(mut out, 2)
+    sign_scheme_raw_into(id.kind, id.secret.view_of(), scheme, signed[0..len], seed, mut out)?
+    hs_close_len(mut out, sig, 2)
+    hs_close_len(mut out, body, 3)
+}

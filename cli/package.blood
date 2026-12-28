@@ -1,0 +1,5 @@
+Package {
+    name: "nauvi"
+    entry: "nauvi.main"
+    deps: [Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process] }]
+}

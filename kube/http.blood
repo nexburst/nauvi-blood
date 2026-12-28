@@ -1,0 +1,170 @@
+/// HTTP/1.1 requests on a [[Conn]]: whole answers, streamed answers and upgrades.
+namespace kube
+
+pub struct Header { name: str, value: str }
+
+pub struct Request {
+    method: str = "GET"
+    /// Path and query.
+    path: str
+    headers: Vec<Header> = []
+    body: Vec<u8> = []
+}
+
+priv enum Framing { Length { left: u64 }, Chunked { left: u64, started: bool }, UntilClose, Done }
+
+/// The head of an answer. Its body is still on the connection: read it with [[Conn.body]] or
+/// [[Conn.piece]].
+pub struct Answer {
+    status: u16
+    headers: Vec<Header>
+    priv framing: Framing
+}
+
+pub fn Answer.header(a: Answer, name: str) -> Option<str> {
+    for h in a.headers { if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// True when the connection can carry another request once this answer is read.
+pub fn Answer.reusable(a: Answer) -> bool {
+    let done = match a.framing { .Done => true, _ => false }
+    done && !(a.header("connection") ?? "").eq_ignore_ascii_case("close")
+}
+
+priv const MAX_HEAD: u64 = 256 * 1024
+
+fn protocol(detail: str) -> NetError { NetError.Protocol { detail: detail.clone() } }
+
+/// Sends `r` and reads the head of the answer. `host` is the Host header.
+pub fn Conn.request(mut c: Conn, host: str, r: Request, deadline: u64) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let out = std.bytes.Bytes.with_capacity(512 + r.body.len())
+    out.push_str("${r.method} ${r.path} HTTP/1.1\r\nhost: ${host}\r\n")
+    for h in r.headers {
+        // A header value from a kubeconfig or plugin must not add lines of its own.
+        if h.value.contains("\r") || h.value.contains("\n") || h.name.contains("\n") {
+            fail protocol("the header ${h.name} has a line break in it")
+        }
+        out.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if !r.body.is_empty() || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
+        out.push_str("content-length: ${r.body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(r.body.view_of())
+    c.send(out.view_of(), deadline)?
+    while true {
+        let a = c.head(deadline)?
+        // 1xx answers other than an upgrade come before the real one.
+        if a.status >= 200 || a.status == 101 { return a }
+    }
+    fail NetError.Closed
+}
+
+/// One line without its line ending, consumed.
+priv fn Conn.line(mut c: Conn, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let from: u64 = 0
+    while true {
+        let p = c.pending()
+        if std.bytes.find_byte_opt(p[from..], 10) is .Some(i) {
+            let end = from + i
+            let cut = if end > 0 && p[end - 1] == 13 { end - 1 } else { end }
+            let text = std.text.from_utf8_lossy(p[0..cut])
+            c.consume(end + 1)
+            return text
+        }
+        from = p.len()
+        if from > MAX_HEAD { fail protocol("the server sent a line that is too long") }
+        if !c.fill(deadline)? { fail NetError.Closed }
+    }
+    fail NetError.Closed
+}
+
+priv fn Conn.head(mut c: Conn, deadline: u64) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let first = c.line(deadline)?
+    if !first.starts_with("HTTP/1.") || first.len() < 12 { fail protocol("not an HTTP answer") }
+    let status = try { std.num.parse_u16(first[9..12])? } catch { _ => fail protocol("not an HTTP answer") }
+    let headers: Vec<Header> = []
+    let size: u64 = 0
+    while true {
+        let l = c.line(deadline)?
+        if l.is_empty() { break }
+        size = size + l.len()
+        if size > MAX_HEAD { fail protocol("the server sent too many headers") }
+        let i = l.find(":") ?? l.len()
+        if i < l.len() {
+            headers.push(Header { name: l[0..i].trim(), value: l[i + 1..].trim() })
+        }
+    }
+    let a = Answer { status, headers, framing: .UntilClose }
+    if status == 204 || status == 304 || status == 101 {
+        a.framing = .Done
+    } else if (a.header("transfer-encoding") ?? "").eq_ignore_ascii_case("chunked") {
+        a.framing = .Chunked { left: 0, started: false }
+    } else if a.header("content-length") is .Some(n) {
+        let left = try { std.num.parse_u64(n)? } catch { _ => fail protocol("a bad content-length") }
+        a.framing = if left == 0 { .Done } else { .Length { left } }
+    }
+    a
+}
+
+/// Appends the next piece of the body to `out`, waiting for it. False when the body is over.
+pub fn Conn.piece(mut c: Conn, mut a: Answer, mut out: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    while true {
+        match a.framing {
+            .Done => return false
+            .UntilClose => {
+                if c.pending().is_empty() && !c.fill(deadline)? {
+                    a.framing = .Done
+                    return false
+                }
+                let n = c.pending().len()
+                out.push_bytes(c.pending())
+                c.consume(n)
+                return true
+            }
+            .Length { left } => {
+                if c.pending().is_empty() && !c.fill(deadline)? { fail NetError.Closed }
+                let n = std.num.min(left, c.pending().len())
+                out.push_bytes(c.pending()[0..n])
+                c.consume(n)
+                a.framing = if n == left { .Done } else { .Length { left: left - n } }
+                return true
+            }
+            .Chunked { left, started } => {
+                if left == 0 {
+                    if started { let _ = c.line(deadline)? }
+                    let l = c.line(deadline)?
+                    let digits: view str = l[0..l.find(";") ?? l.len()]
+                    let n = try { std.num.parse_u64_radix(digits.trim(), 16)? } catch { _ => fail protocol("a bad chunk size") }
+                    if n == 0 {
+                        while !c.line(deadline)?.is_empty() {}
+                        a.framing = .Done
+                        return false
+                    }
+                    a.framing = .Chunked { left: n, started: true }
+                } else {
+                    if c.pending().is_empty() && !c.fill(deadline)? { fail NetError.Closed }
+                    let n = std.num.min(left, c.pending().len())
+                    out.push_bytes(c.pending()[0..n])
+                    c.consume(n)
+                    a.framing = .Chunked { left: left - n, started: true }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The rest of the body.
+pub fn Conn.body(mut c: Conn, mut a: Answer, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let out = std.bytes.Bytes.new()
+    while c.piece(mut a, mut out, deadline)? {}
+    out
+}

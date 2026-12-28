@@ -1,0 +1,69 @@
+/// YAML text as JSON values, the one tree the rest of the port works on.
+namespace kube
+
+/// The first document of `text`; `Null` when it is empty.
+pub fn yaml_to_json(text: str) -> std.json.Value fails { yaml.Error } {
+    let doc = yaml.parse(text)?
+    match doc.root_id() {
+        .Some(id) => node_to_json(doc, id)
+        .None => .Null
+    }
+}
+
+/// Every document of `text`, empty ones left out.
+pub fn yaml_docs_to_json(text: str) -> Vec<std.json.Value> fails { yaml.Error } {
+    let doc = yaml.parse_all(text)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..doc.doc_count() {
+        if doc.doc_root(i) is .Some(id) {
+            let v = node_to_json(doc, id)
+            if !v.is_null() { out.push(v) }
+        }
+    }
+    out
+}
+
+fn node_to_json(doc: yaml.Doc, at: yaml.NodeId) -> std.json.Value {
+    let id = doc.resolve(at) ?? at
+    match doc.kind(id) {
+        .Map => {
+            let o = std.json.object()
+            // A mapping's children alternate key and value.
+            let key: Option<yaml.NodeId> = .None
+            let cur = doc.first_child(id)
+            while cur is .Some(c) {
+                match key {
+                    .None => key = .Some(c)
+                    .Some(k) => {
+                        o.push(doc.as_str(doc.resolve(k) ?? k) ?? "", node_to_json(doc, c))
+                        key = .None
+                    }
+                }
+                cur = doc.next_child(id, c)
+            }
+            o.finish()
+        }
+        .Seq => {
+            let items: buf<std.json.Value> = std.buf.new()
+            let cur = doc.first_child(id)
+            while cur is .Some(c) {
+                items.push(node_to_json(doc, c))
+                cur = doc.next_child(id, c)
+            }
+            .List { items }
+        }
+        _ => scalar_to_json(doc, id)
+    }
+}
+
+fn scalar_to_json(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value {
+    // Only plain scalars have a type; a quoted "1" stays text.
+    if doc.scalar_style(id) == .Plain {
+        if doc.is_null(id) { return .Null }
+        if doc.as_bool(id) is .Some(value) { return .Bool { value } }
+        if doc.as_i64(id) is .Some(n) { return std.json.Value.from_i64(n) }
+        if doc.as_u64(id) is .Some(n) { return std.json.Value.from_u64(n) }
+        if doc.as_f64(id) is .Some(n) { return std.json.Value.from_f64(n) }
+    }
+    .Str { value: doc.as_str(id) ?? "" }
+}

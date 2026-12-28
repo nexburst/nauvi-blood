@@ -1,0 +1,321 @@
+/// One TCP or TLS connection with a blocking interface and a deadline on every wait.
+namespace kube
+
+/// Why a connection or an answer did not happen. `detail` is a phrase for the user.
+pub enum NetError {
+    Resolve { host: str }
+    Connect { addr: str, detail: str }
+    Timeout { what: str }
+    Tls { detail: str }
+    Closed
+    Protocol { detail: str }
+}
+
+impl std.Show for NetError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Resolve { host } => s.push("cannot find the host ${host}")
+            .Connect { addr, detail } => s.push("cannot connect to ${addr}: ${detail}")
+            .Timeout { what } => s.push("timed out ${what}")
+            .Tls { detail } => s.push(detail)
+            .Closed => s.push("the server closed the connection")
+            .Protocol { detail } => s.push(detail)
+        }
+    }
+}
+
+/// Where to connect and how to prove who is who.
+pub struct Endpoint {
+    host: str
+    port: u16
+    secure: bool
+    server_name: str
+    /// PEM; empty means the system's trust store.
+    ca_pem: Vec<u8>
+    /// PEM; both empty means no client certificate.
+    cert_pem: Vec<u8>
+    key_pem: Vec<u8>
+    connect_timeout_ms: u64 = 30_000
+}
+
+priv enum Link { Plain { fd: std.os.Fd }, Secure { stream: tls.io.Stream }, Gone }
+
+pub struct Conn {
+    priv link: Link
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// Bytes received and not consumed yet, from `at`.
+    priv rx: std.bytes.Bytes
+    priv at: u64
+}
+
+priv const MS: u64 = 1_000_000
+
+/// A point in time `ms` from now, for the `deadline` parameters. 0 means never.
+pub fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 { 0 } else { std.sys.Clock.now() + ms * MS }
+}
+
+/// The failure as Rust's std words it, which is what the original prints.
+pub fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        .IsDir => "Is a directory (os error 21)"
+        .NotDir => "Not a directory (os error 20)"
+        .BrokenPipe => "Broken pipe (os error 32)"
+        .TimedOut => "Operation timed out (os error 60)"
+        .Other { code: 49 } => "Can't assign requested address (os error 49)"
+        .Other { code: 51 } => "Network is unreachable (os error 51)"
+        .Other { code: 54 } => "Connection reset by peer (os error 54)"
+        .Other { code: 61 } => "Connection refused (os error 61)"
+        .Other { code: 64 } => "Host is down (os error 64)"
+        .Other { code: 65 } => "No route to host (os error 65)"
+        _ => "$e"
+    }
+}
+
+priv fn tls_text(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => "the server's certificate was refused: ${fault}"
+        .Alert { code, .. } => "the server refused the TLS connection (alert ${code})"
+        .Truncated { .. } => "the server closed the connection"
+        .Io { fault } => io_text(fault)
+        .Protocol { rule, .. } => "TLS error: ${rule}"
+    }
+}
+
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { NetError } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) { return [addr] }
+    try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?
+    } catch {
+        _ => fail NetError.Resolve { host: host.clone() }
+    }
+}
+
+priv fn dial(host: str, port: u16, timeout_ms: u64) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { NetError } {
+    let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * MS).to_i64() }
+    let last: NetError = NetError.Resolve { host: host.clone() }
+    for addr in addresses(host, port)? {
+        match try std.sys.Net.connect(addr, .Some(limit)) {
+            .Ok(fd) => return fd
+            .Err(e) => last = NetError.Connect { addr: "${addr}", detail: io_text(e) }
+        }
+    }
+    fail last
+}
+
+/// Connects and, for a secure endpoint, finishes the TLS handshake and checks the server's
+/// certificate.
+pub fn Conn.open(to: Endpoint) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { NetError } {
+    let deadline = deadline_in(to.connect_timeout_ms)
+    // Everything that can fail before there is a socket goes first.
+    let cfg: Option<tls.ClientConfig> = if to.secure { .Some(client_config(to)?) } else { .None }
+    let seed: [u8; 32] = [0; 32]
+    if to.secure {
+        let entropy = try { std.sys.Random.bytes(32)? } catch { _ => fail NetError.Tls { detail: "no secure random numbers" } }
+        for i in 0..32 { seed[i] = entropy[i] }
+    }
+    let poll = try { std.sys.Poll.open()? } catch { e => fail NetError.Protocol { detail: "${e}" } }
+    let fd = dial(to.host, to.port, to.connect_timeout_ms)?
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable).with(.Writable))?
+    }
+    let conn = Conn { link: .Plain { fd }, poll, events: [], rx: std.bytes.Bytes.new(), at: 0 }
+    if ready is .Err(e) {
+        conn.close()
+        fail NetError.Protocol { detail: "${e}" }
+    }
+    match move cfg {
+        .None => return conn
+        .Some(c) => match move (try conn.handshake(move c, seed, deadline)) {
+            .Ok(_) => conn
+            .Err(e) => {
+                conn.close()
+                fail e
+            }
+        }
+    }
+}
+
+priv fn Conn.handshake(mut c: Conn, move cfg: tls.ClientConfig, seed: [u8; 32], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let fd = match std.mem.replace<Link>(mut c.link, .Gone) {
+        .Plain { fd } => fd
+        other => {
+            c.put(move other)
+            fail NetError.Closed
+        }
+    }
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    let stream = loop (cur: tls.io.Handshake = hs) {
+        let step = try { cur.advance()? } catch { e => fail NetError.Tls { detail: tls_text(e) } }
+        match move step {
+            .Open { stream } => break stream
+            .Waiting { hs: next } => match move (try c.wait(deadline)) {
+                .Ok(true) => continue(next)
+                .Ok(false) => {
+                    next.close()
+                    fail NetError.Timeout { what: "during the TLS handshake" }
+                }
+                .Err(e) => {
+                    next.close()
+                    fail e.clone()
+                }
+            }
+        }
+    }
+    c.put(.Secure { stream })
+}
+
+/// Puts the link back after an operation took it out.
+priv fn Conn.put(mut c: Conn, move link: Link) needs { std.sys.Net } {
+    match std.mem.replace<Link>(mut c.link, move link) {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Secure { stream } => stream.close()
+        .Gone => ()
+    }
+}
+
+/// Waits until the socket changes; false when the deadline passed.
+priv fn Conn.wait(mut c: Conn, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let left: Option<u64> = if deadline == 0 { .None } else {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        .Some(deadline - now)
+    }
+    c.events.clear()
+    try {
+        let _ = std.sys.Poll.wait(mut c.poll, mut c.events, left)?
+    } catch { e => fail NetError.Protocol { detail: "${e}" } }
+    true
+}
+
+/// Receives whatever is there, waiting for the first byte. False when the server is done.
+pub fn Conn.fill(mut c: Conn, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    if c.at > 0 && c.at == c.rx.len() {
+        c.rx.clear()
+        c.at = 0
+    }
+    while true {
+        match c.receive()? {
+            .Some(more) => return more
+            .None => if !c.wait(deadline)? { fail NetError.Timeout { what: "waiting for the server" } }
+        }
+    }
+    false
+}
+
+/// One receive that does not wait: `None` when nothing is there yet, `Some(false)` at the end.
+pub fn Conn.receive(mut c: Conn) -> Option<bool> needs { std.sys.Net } fails { NetError } {
+    match std.mem.replace<Link>(mut c.link, .Gone) {
+        .Gone => fail NetError.Closed
+        .Plain { fd } => {
+            let got = try std.sys.Net.recv(fd, mut c.rx)
+            c.put(.Plain { fd })
+            match got {
+                .Ok(n) => .Some(n > 0)
+                .Err(e) if e.kind == .WouldBlock => .None
+                .Err(e) => fail NetError.Protocol { detail: io_text(e) }
+            }
+        }
+        .Secure { stream } => {
+            let (back, flow) = stream.read(mut c.rx)
+            c.put(.Secure { stream: back })
+            match flow {
+                .Moved { .. } => .Some(true)
+                .Blocked => .None
+                .Ended => .Some(false)
+                .Failed { error } => fail NetError.Tls { detail: tls_text(error) }
+            }
+        }
+    }
+}
+
+/// Sends all of `bytes`.
+pub fn Conn.send(mut c: Conn, bytes: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let at: u64 = 0
+    while at < bytes.len() || c.unsent() {
+        match c.push_some(bytes[at..])? {
+            .Some(n) => at = at + n
+            .None => if !c.wait(deadline)? { fail NetError.Timeout { what: "sending to the server" } }
+        }
+    }
+}
+
+priv fn Conn.unsent(c: Conn) -> bool {
+    match c.link { .Secure { stream } => stream.wants_write(), _ => false }
+}
+
+/// Hands some of `rest` to the socket; `None` when it takes no more now.
+priv fn Conn.push_some(mut c: Conn, rest: [u8]) -> Option<u64> needs { std.sys.Net } fails { NetError } {
+    match std.mem.replace<Link>(mut c.link, .Gone) {
+        .Gone => fail NetError.Closed
+        .Plain { fd } => {
+            let sent = try std.sys.Net.send_vectored2(fd, rest, [])
+            c.put(.Plain { fd })
+            match sent {
+                .Ok(n) => .Some(n)
+                .Err(e) if e.kind == .WouldBlock => .None
+                .Err(e) => fail NetError.Protocol { detail: io_text(e) }
+            }
+        }
+        .Secure { stream } => {
+            if stream.wants_write() {
+                let flushed = stream.flush()
+                c.put(.Secure { stream })
+                return match flushed {
+                    .Done => .Some(0)
+                    .Pending => .None
+                    .Failed { error } => fail NetError.Tls { detail: tls_text(error) }
+                }
+            }
+            let (back, flow) = stream.write(rest)
+            c.put(.Secure { stream: back })
+            match flow {
+                .Moved { n } => .Some(n)
+                .Blocked => .None
+                .Ended => fail NetError.Closed
+                .Failed { error } => fail NetError.Tls { detail: tls_text(error) }
+            }
+        }
+    }
+}
+
+/// Received bytes not consumed yet.
+pub fn Conn.pending(c: Conn) -> [u8] from { c } { c.rx.view_range(c.at, c.rx.len()) }
+
+pub fn Conn.consume(mut c: Conn, n: u64) { c.at = c.at + n }
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { link, poll, events: _, rx: _, at: _ } = c
+    let _ = try std.sys.Poll.close(mut poll)
+    match move link {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Secure { stream } => stream.close()
+        .Gone => ()
+    }
+}
+
+priv fn client_config(to: Endpoint) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { NetError } {
+    let server_name = try { tls.ServerName.parse(to.server_name)? } catch {
+        _ => fail NetError.Tls { detail: "not a valid server name: ${to.server_name}" }
+    }
+    let roots = try {
+        if to.ca_pem.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(to.ca_pem.view_of())? }
+    } catch {
+        e => fail NetError.Tls { detail: "cannot read the certificate authority: ${tls_text(e)}" }
+    }
+    let identity: Option<tls.ClientIdentity> = if to.cert_pem.is_empty() { .None } else {
+        try { .Some(tls.ClientIdentity.from_pem(to.cert_pem.view_of(), to.key_pem.view_of())?) } catch {
+            e => fail NetError.Tls { detail: "cannot use the client certificate: ${e}" }
+        }
+    }
+    tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], identity }
+}

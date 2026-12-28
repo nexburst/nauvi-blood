@@ -1,0 +1,10 @@
+/// The Kubernetes API over HTTP/1.1: kubeconfig, TLS connection, requests and streams.
+Package {
+    name: "kube"
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Process]
+    deps: [
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

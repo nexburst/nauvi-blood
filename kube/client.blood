@@ -1,0 +1,109 @@
+/// A logged-in client for one context: requests on a kept-alive connection.
+namespace kube
+
+pub struct Client {
+    target: Target
+    /// `Bearer ..` or `Basic ..`; empty when the client certificate is the login.
+    priv authorization: str
+    priv idle: Option<Conn>
+}
+
+/// A whole answer.
+pub struct Reply { status: u16, headers: Vec<Header>, body: std.bytes.Bytes }
+
+/// How long a response may stay silent (the original's READ_TIMEOUT).
+pub const READ_TIMEOUT_MS: u64 = 295_000
+
+pub fn Client.new(target: Target) -> Client needs { std.sys.Fs } fails { ConfigError } {
+    let token = target.token.clone()
+    if !target.token_file.is_empty() {
+        token = try { std.sys.Fs.read_text(target.token_file)?.trim() } catch {
+            _ => fail ConfigError.Read { path: target.token_file.clone(), detail: "cannot read the token file" }
+        }
+    }
+    let authorization = if !token.is_empty() {
+        "Bearer $token"
+    } else if !target.username.is_empty() {
+        let pair = std.bytes.of_str("${target.username}:${target.password}")
+        "Basic ${std.enc.base64_str(pair.view_of(), .Standard)}"
+    } else { "" }
+    Client { target: target.clone(), authorization, idle: .None }
+}
+
+/// The request with the login and the path prefix of the cluster.
+priv fn Client.dress(c: Client, r: Request) -> Request {
+    let out = r.clone()
+    out.path = "${c.target.prefix}${r.path}"
+    if !c.authorization.is_empty() { out.headers.push(Header { name: "authorization", value: c.authorization.clone() }) }
+    out
+}
+
+priv fn Client.host(c: Client) -> str {
+    let e = c.target.endpoint
+    let name = if e.host.contains(":") { "[${e.host}]" } else { e.host.clone() }
+    if (e.secure && e.port == 443) || (!e.secure && e.port == 80) { name } else { "$name:${e.port}" }
+}
+
+/// Sends `r` and hands over the connection with the answer's body still on it: for streams and
+/// upgrades. A kept-alive connection the server closed meanwhile is replaced once.
+pub fn Client.start(mut c: Client, r: Request) -> (Conn, Answer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { NetError } {
+    let full = c.dress(r)
+    let host = c.host()
+    match std.mem.replace<Option<Conn>>(mut c.idle, .None) {
+        .Some(old) => match move (try old.request(host, full, deadline_in(READ_TIMEOUT_MS))) {
+            .Ok(a) => return (old, a)
+            .Err(e) => {
+                old.close()
+                // Only a dead kept-alive connection is worth a second try, and only when asking twice is harmless.
+                if r.method != "GET" { fail e.clone() }
+            }
+        }
+        .None => ()
+    }
+    let conn = Conn.open(c.target.endpoint)?
+    match move (try conn.request(host, full, deadline_in(READ_TIMEOUT_MS))) {
+        .Ok(a) => (conn, a)
+        .Err(e) => {
+            conn.close()
+            fail e.clone()
+        }
+    }
+}
+
+/// Sends `r` and reads the whole answer, unpacking gzip.
+pub fn Client.send(mut c: Client, r: Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { NetError } {
+    let ask = r.clone()
+    ask.headers.push(Header { name: "accept-encoding", value: "gzip" })
+    let (conn, answer) = c.start(ask)?
+    let body = match move (try conn.body(mut answer, deadline_in(READ_TIMEOUT_MS))) {
+        .Ok(b) => b
+        .Err(e) => {
+            conn.close()
+            fail e.clone()
+        }
+    }
+    if answer.reusable() { c.keep(conn) } else { conn.close() }
+    if (answer.header("content-encoding") ?? "") == "gzip" {
+        body = try { std.bytes.Bytes.from_vec(std.compress.gzip.decompress(body.view_of(), MAX_BODY)?) } catch { _ => fail protocol("a damaged gzip answer") }
+    }
+    Reply { status: answer.status, headers: answer.headers.clone(), body }
+}
+
+/// More than any list a client should hold in memory.
+priv const MAX_BODY: u64 = 1 << 30
+
+priv fn Client.keep(mut c: Client, move conn: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace<Option<Conn>>(mut c.idle, .Some(conn)) is .Some(old) {
+        let gone: Conn = old
+        gone.close()
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { target: _, authorization: _, idle } = c
+    match move idle { .Some(conn) => conn.close(), .None => () }
+}
