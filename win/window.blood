@@ -41,6 +41,7 @@ pub enum Msg {
     /// The width of the detail panel while its edge is dragged, and once it is let go.
     PanelWidth { w: f32, done: bool }
     DropTip
+    Pasted { to: ui.Id, text: str }
 }
 
 /// The window's own work.
@@ -98,6 +99,9 @@ pub struct Win {
     saving: bool = false
     /// Text for the clipboard, and windows to open: the loop does both.
     copy: Option<str> = .None
+    /// Who wants the clipboard's text; `clip` is the clipboard of a played test.
+    paste: Option<ui.Id> = .None
+    clip: str = ""
     windows: Vec<str> = []
     serial: u64 = 0
     dark: bool = true
@@ -312,6 +316,7 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             w.c.unread = 0
         }
         .Help { item } => w.ask(d, { mut p, c, mut o => prefs_help(mut p, item, c, mut o) })
+        .Paste { to } => w.paste = .Some(to)
         .SearchHow { regex, match_case } => {
             w.c.regex = regex
             w.c.match_case = match_case
@@ -739,6 +744,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             w.panel_w = panel_width(to, w.c.w)
             if done { w.patch(d, desk.SettingsPatch { detail_width: .Some(w.panel_w.to_u32()) }) }
         }
+        .Pasted { to, text } => w.tell(d, .Pasted { to, text })
         .DropTip => w.tip.shown = false
     }
     if w.seen != d.revision() {

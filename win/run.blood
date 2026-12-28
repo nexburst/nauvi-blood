@@ -179,6 +179,11 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
             }
             for w in 0..app.wins.len() {
                 outside(mut r, mut app.wins[w], script.is_some())
+                if app.wins[w].paste is .Some(to) {
+                    app.wins[w].paste = .None
+                    let text = if script.is_some() { app.wins[w].clip.clone() } else { ui.engine.host_clipboard_read(r.window_handle(app.wins[w].id)) ?? "" }
+                    let _ = r.send(mut app, app.wins[w].id, .At { win: app.wins[w].id, m: .Pasted { to, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
+                }
                 hover(mut r, mut app, w, d)
             }
             if app.knocked && door is .Some(at) {
@@ -240,7 +245,7 @@ fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui
     }
     if w.copy is .Some(text) {
         // A test never touches the user's clipboard.
-        if played { std.sys.Stdio.eprintln("play: copied $text") } else { let _ = ui.engine.host_clipboard_write(host, text) }
+        if played { std.sys.Stdio.eprintln("play: copied $text"); w.clip = text.clone() } else { let _ = ui.engine.host_clipboard_write(host, text) }
         w.copy = .None
     }
 }

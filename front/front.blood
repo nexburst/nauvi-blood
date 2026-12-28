@@ -146,6 +146,8 @@ pub enum Event {
     Discard
     /// The window closes; its streams end after this.
     Closing
+    /// The clipboard's text, for the one that asked ([[Want.Paste]]).
+    Pasted { to: ui.Id, text: str }
     /// `nauvi show` was refused: a line for the Ask AI terminal that holds this token ([[desk.Desk.grant_show]]).
     AskAiSaid { token: str, line: str }
 }
@@ -249,6 +251,8 @@ pub enum Want {
     Help { item: HelpItem }
     /// Read the filter as a regular expression, and with its case.
     SearchHow { regex: bool, match_case: bool }
+    /// Send [[Event.Pasted]] with the text of the clipboard, for the node that asks.
+    Paste { to: ui.Id }
 }
 
 @derive(Eq, Copy)
