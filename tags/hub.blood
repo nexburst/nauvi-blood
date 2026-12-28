@@ -1,0 +1,45 @@
+/// Docker Hub's own API, for the dates of tags (the distribution API has none), newest first.
+/// Anonymous, best effort: a failure only leaves the dates out.
+namespace tags
+
+/// Pages of 100 read (the newest 300 tags).
+priv const HUB_PAGES: u64 = 3
+priv const HUB_PAGE_BYTES: u64 = 2 * 1024 * 1024
+
+/// Tag -> when it was last pushed (RFC 3339), for the newest tags of `repository`
+/// (`library/mongo`). `hub` is Docker Hub's API authority.
+fn tag_dates(mut w: Web, hub: str, repository: str) -> Map<str, str> needs { RegistryIo } {
+    let dates = Map.new<str, str>()
+    let (ns, name) = match cut_once(repository, "/") { .Some(p) => (p.0.clone(), p.1.clone()), .None => return dates }
+    let next = Uri.parse("https://$hub/v2/namespaces/$ns/repositories/$name/tags?page_size=100&ordering=last_updated")
+    for _ in 0..HUB_PAGES {
+        let uri = match next { .Some(u) => u.clone(), .None => break }
+        match move (try web_send(mut w, "GET", uri, [], HUB_PAGE_BYTES)) {
+            .Ok(reply) => {
+                if !is_ok_status(reply.status) { break }
+                next = read_hub_page(reply.body.view_of(), hub, mut dates)
+            }
+            .Err(_) => break
+        }
+    }
+    dates
+}
+
+/// Adds one page's dates; the next page if it is on `hub`.
+fn read_hub_page(body: [u8], hub: str, mut dates: Map<str, str>) -> Option<Uri> {
+    let j = base.Json.parse(body.to_vec()) ?? base.Json.empty()
+    let results = j.get(j.root(), "results")
+    if j.kind(results) != .List { return .None }
+    for r in j.items(results) {
+        let name = j.text(r, ["name"])
+        let updated = j.get(r, "last_updated")
+        if is_tag(name) && j.kind(updated) == .Text {
+            let when = j.str_of(updated)
+            if when.len() <= 40 { dates.insert(name, when) }
+        }
+    }
+    if Uri.parse(j.text(j.root(), ["next"])) is .Some(u) {
+        if u.scheme == "https" && u.authority == hub { return .Some(u.clone()) }
+    }
+    .None
+}

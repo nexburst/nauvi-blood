@@ -1,0 +1,143 @@
+namespace tags
+
+priv fn p(s: str) -> ImageRef fails { kube.Error } { ImageRef.parse(s)? }
+
+priv fn hex64(digit: str) -> str { "sha256:${digit.repeat(64 / digit.len())}" }
+
+test "short and full forms for the image column" {
+    let d = hex64("4f")
+    let rows: Vec<(str, str)> = [
+        ("mongo:7.0.1", "mongo:7.0.1"), ("docker.io/library/mongo:7.0.1", "mongo:7.0.1"), ("bitnami/redis:7", "redis:7"),
+        ("nginx", "nginx:latest"), ("registry.k8s.io/kube-apiserver:v1.30.0", "kube-apiserver:v1.30.0"),
+        ("ghcr.io/org/app@$d", "app@sha256:4f4f4f4f4f4f"), ("ghcr.io/org/app:1@$d", "app:1"),
+    ]
+    for r in rows { std.test.assert_eq(r.0, p(r.0)?.short(), r.1) }
+    assert p("mongo:7.0.1")?.full() == "docker.io/library/mongo:7.0.1"
+    assert p("ghcr.io/org/app:1@$d")?.full() == "ghcr.io/org/app:1@$d"
+}
+
+test "parses references like docker" {
+    let m = p("mongo:7.0.1")?
+    assert m.registry == "docker.io" && m.repository == "library/mongo" && m.tag == "7.0.1"
+    assert m.name() == "mongo"
+    assert p("mongo")?.tag == "latest"
+    assert p("bitnami/redis:7")?.repository == "bitnami/redis"
+    assert p("docker.io/library/nginx:1.27")?.shown() == "nginx:1.27"
+    assert p("index.docker.io/library/nginx")?.registry == "docker.io"
+    let g = p("ghcr.io/org/team/app:v1.2.3-alpine")?
+    assert g.registry == "ghcr.io" && g.repository == "org/team/app" && g.tag == "v1.2.3-alpine"
+    let local = p("registry.example.com:5000/app:1.0")?
+    assert local.registry == "registry.example.com:5000" && local.repository == "app"
+    let d = hex64("a")
+    let pinned = p("quay.io/org/app:1.0@$d")?
+    assert pinned.tag == "1.0" && pinned.digest == d
+    let only = p("quay.io/org/app@$d")?
+    assert only.tag == "" && only.shown() == "quay.io/org/app@$d"
+    assert p("[::1]:5000/app:1")?.registry == "[::1]:5000"
+}
+
+test "refuses what could leave the url path" {
+    let bad: Vec<str> = [
+        "", "Mongo:1", "a/../b:1", "mongo:7?x", "mongo:-1", "mongo@sha256:abc", "evil.com/a%2f..:1", "evil.com:99999/a:1",
+        "evil.com:/a:1", "ev il.com/a", "evil.com/a b", "evil.com/a#b", "-evil.com/a", "a".repeat(600),
+    ]
+    for b in bad { std.test.assert_eq(b, (try ImageRef.parse(b)).is_err(), true) }
+}
+
+priv fn refused(ip: str, allow: bool) -> str fails { std.Malformed } { ip_refused(std.sys.IpAddr.parse(ip)?, allow) ?? "" }
+
+priv fn host_error(host: str, allow: bool) -> str {
+    match try check_host(host, allow) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "nat64 and ipv4-compatible forms are checked as ipv4" {
+    for bad in ["64:ff9b::7f00:1", "64:ff9b::127.0.0.1", "64:ff9b::a9fe:a9fe", "::127.0.0.1", "::169.254.169.254", "::ffff:169.254.169.254", "::1", "::"] {
+        std.test.assert_eq(bad, refused(bad, false)?.is_empty(), false)
+        std.test.assert_eq("[$bad]", host_error("[$bad]:443", false).is_empty(), false)
+    }
+    assert refused("64:ff9b::7f00:1", false)?.contains("loopback")
+    assert refused("::169.254.169.254", true)?.contains("link-local")
+    for ok in ["64:ff9b::8.8.8.8", "::8.8.8.8", "2001:db8::1"] { std.test.assert_eq(ok, refused(ok, false)?, "") }
+}
+
+test "the nat64 local-use prefix is checked at every prefix length" {
+    for bad in ["64:ff9b:1::7f00:1", "64:ff9b:1::169.254.169.254", "64:ff9b:1:7f00:0:100::", "64:ff9b:1:a9:fe:a9fe::", "64:ff9b:1:0:7f:0:100:0", "64:ff9b:1::100.100.100.200", "64:ff9b:1::"] {
+        std.test.assert_eq(bad, refused(bad, false)?.is_empty(), false)
+        std.test.assert_eq("[$bad]", host_error("[$bad]:443", false).is_empty(), false)
+    }
+    assert refused("64:ff9b:1::7f00:1", false)?.contains("loopback")
+    assert refused("64:ff9b:1::7f00:1", true)? == ""
+    for ok in ["64:ff9b:1::8.8.8.8", "64:ff9b:1:808:8:800::", "64:ff9b:2::7f00:1"] { std.test.assert_eq(ok, refused(ok, false)?, "") }
+}
+
+test "cloud metadata addresses are refused" {
+    for bad in ["100.100.100.200", "::ffff:100.100.100.200", "64:ff9b::100.100.100.200", "fd00:ec2::254", "FD00:EC2:0::254"] {
+        std.test.assert_eq(bad, refused(bad, true)?.contains("metadata"), true)
+    }
+    assert host_error("100.100.100.200", true).contains("a cloud metadata endpoint")
+    assert host_error("[fd00:ec2::254]:80", true).contains("a cloud metadata endpoint")
+    // Their neighbours are ordinary addresses.
+    for ok in ["100.100.100.201", "100.64.0.1", "fd00:ec2::253", "fd00::254"] { std.test.assert_eq(ok, refused(ok, false)?, "") }
+}
+
+test "host checks refuse this machine and link-local" {
+    for ok in ["ghcr.io", "registry.example.com:5000", "10.0.0.5:5000", "192.168.1.2", "[2001:db8::1]:443"] {
+        std.test.assert_eq(ok, host_error(ok, false), "")
+    }
+    let bad: Vec<str> = [
+        "localhost:5000", "foo.localhost", "127.0.0.1", "127.1.2.3:443", "[::1]:5000", "[::ffff:127.0.0.1]", "169.254.169.254",
+        "[fe80::1]", "0.0.0.0", "[::]", "224.0.0.1", "255.255.255.255", "metadata.google.internal", "metadata",
+        "", "a..b", "a_b.com", "[::1", "x:0", "x:+1", "[nothost]:1",
+    ]
+    for b in bad { std.test.assert_eq(b, host_error(b, false).is_empty(), false) }
+    assert host_error("127.0.0.1:5443", true) == ""
+    assert host_error("169.254.169.254", true) != ""
+    assert host_error("x:0", false) == "x:0 is not a registry host name."
+}
+
+test "short and numeric ipv4 forms are checked as addresses" {
+    for bad in ["127.1", "127.1:2375", "127.0.1", "0x7f.1", "0177.0.0.1", "2130706433", "0x7f000001", "169.254.43518", "0", "0.0"] {
+        std.test.assert_eq(bad, host_error(bad, false).is_empty(), false)
+    }
+    assert host_error("127.1", false) == "nauvi does not contact 127.1: it is this machine (a loopback address)."
+    let read: Vec<(str, str)> = [("127.1", "127.0.0.1"), ("10.1.2", "10.1.0.2"), ("0xa.0x1", "10.0.0.1")]
+    for r in read { std.test.assert_eq(r.0, "${legacy_ipv4(r.0) ?? std.sys.Ipv4Addr.UNSPECIFIED}", r.1) }
+    for not in ["ghcr.io", "1e100.net", "08.1", "1.2.3.4.5", "256.1", "1.2.3.256", "1.16777216", "4294967296", "a.b", ""] {
+        std.test.assert_eq(not, legacy_ipv4(not).is_none(), true)
+    }
+    assert host_error("10.1:5000", false) == "" && host_error("127.1", true) == ""
+}
+
+priv fn resolved_error(host: str, allow: bool) -> str needs { std.sys.Dns } {
+    match try check_resolved(host, allow) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "names that resolve to this machine or metadata are refused" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("127.0.0.1.nip.io", ["127.0.0.1"])
+        std.sys.DnsTable.set("evil.example.com", ["140.82.112.3", "fd00:ec2::254"])
+        std.sys.DnsTable.set("x.example.com", ["169.254.169.254"])
+        std.sys.DnsTable.set("ghcr.io", ["140.82.112.3", "2001:db8::1"])
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        assert resolved_error("127.0.0.1.nip.io:8080", false) == "nauvi does not contact 127.0.0.1.nip.io:8080: it resolves to this machine (a loopback address)."
+        // One bad address among good ones is enough.
+        assert resolved_error("evil.example.com", false).contains("a cloud metadata endpoint")
+        assert resolved_error("x.example.com", false).contains("link-local")
+        assert resolved_error("ghcr.io", false) == "" && resolved_error("localhost:5443", true) == ""
+        // A name that does not resolve: the scanner says so itself.
+        assert resolved_error("nowhere.example", false) == ""
+        assert resolved_error("127.1:2375", false) != ""
+        assert resolved_error("10.0.0.5:5000", false) == "" && resolved_error("10.1:5000", false) == ""
+    }
+}
+
+test "running digest only from the same repository" {
+    let d = hex64("b")
+    let busybox = p("busybox:1.36")?
+    assert (running_digest(busybox, "docker.io/library/busybox@$d") ?? "") == d
+    assert (running_digest(busybox, "docker-pullable://busybox@$d") ?? "") == d
+    // A bare image id is the config digest.
+    for not in [d, "docker.io/library/import-2026-08-26@$d", "", "docker.io/library/busybox@sha256:short"] {
+        std.test.assert_eq(not, running_digest(busybox, not).is_none(), true)
+    }
+}

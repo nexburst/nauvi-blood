@@ -1,0 +1,277 @@
+/// Logging in to a registry: the `WWW-Authenticate` challenge, the token flow, and the user's own
+/// docker credentials.
+///
+/// - Credentials come only from the user's docker config (`$DOCKER_CONFIG/config.json`, else
+///   `~/.docker/config.json`): an `auths` entry, a `credHelpers` helper for that host, or the
+///   `credsStore` for a host that `auths` lists (as `docker login` leaves it). Never from the
+///   cluster (`imagePullSecrets` are not read).
+/// - A host's credentials go only to that host, or to the token service its challenge names when
+///   that is the same host, a parent domain of it (`registry.gitlab.com` -> `gitlab.com`), or
+///   `auth.docker.io` for Docker Hub. Over HTTPS only.
+/// - A credential helper is `docker-credential-<name>` in an absolute `PATH` entry, `<name>` from
+///   the user's config and only `[A-Za-z0-9._-]`; the host goes to its stdin, never into its
+///   arguments. It gets a time limit and its output is capped.
+/// - Neither credentials nor tokens are ever logged or put in a message.
+namespace tags
+
+/// How long a credential helper may take.
+priv const HELPER_TIMEOUT_NS: u64 = 10_000_000_000
+/// The most read of a helper's output or a docker config file.
+priv const MAX_CONFIG: u64 = 1024 * 1024
+priv const MAX_HELPER_OUTPUT: u64 = 64 * 1024
+
+/// A user name and password (or token) from the docker config. Printing one hides the secret.
+@derive(Eq)
+pub struct Credentials { username: str, secret: str }
+
+impl std.Show for Credentials {
+    fn show(x: Self, mut s: str) { s.push("Credentials(${x.username}, ••••)") }
+}
+
+/// The `Authorization: Basic …` value.
+fn basic_auth(c: Credentials) -> str {
+    let raw = std.bytes.of_str("${c.username}:${c.secret}")
+    "Basic ${std.enc.base64_str(raw.view_of(), .Standard)}"
+}
+
+/// A `WWW-Authenticate` challenge: its scheme (lower-case) and parameters (keys lower-case).
+priv struct Challenge { scheme: str, params: Vec<(str, str)> }
+
+fn challenge_param(c: Challenge, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    // The last one written wins.
+    for p in c.params { if p.0 == key { found = .Some(p.1.clone()) } }
+    found
+}
+
+/// Parses one challenge (`Bearer realm="…",service="…",scope="…"`).
+fn parse_challenge(header: str) -> Option<Challenge> {
+    let text = header.trim()
+    let (scheme, rest) = match cut_once(text, " ") { .Some(p) => (p.0.clone(), p.1.clone()), .None => (text.clone(), "") }
+    if scheme.is_empty() { return .None }
+    for i in 0..scheme.len() { if !std.text.is_ascii_alnum(scheme.byte(i)) { return .None } }
+    let params: Vec<(str, str)> = []
+    let s = rest.trim_start()
+    while !s.is_empty() {
+        let eq = match try s.find("=") { .Ok(i) => i, .Err(_) => return .None }
+        let key = std.text.ascii_lower_str(s[0..eq].trim())
+        s = s[eq + 1..].clone()
+        let value = ""
+        if s.starts_with("\"") {
+            let end: Option<u64> = .None
+            let escaped = false
+            let i: u64 = 1
+            for c in s[1..].chars() {
+                i = i + std.text.from_scalar(c).len()
+                if escaped {
+                    value.push_scalar(c)
+                    escaped = false
+                } else if c == 92 {
+                    escaped = true
+                } else if c == 34 {
+                    end = .Some(i)
+                    break
+                } else { value.push_scalar(c) }
+            }
+            match end { .Some(e) => s = s[e..].clone(), .None => return .None }
+        } else {
+            let stop = s.find(",") ?? s.len()
+            value = s[0..stop].trim()
+            s = s[stop..].clone()
+        }
+        if !key.is_empty() { params.push((key, value)) }
+        s = s.trim_start()
+        while s.starts_with(",") { s = s[1..].clone() }
+        s = s.trim_start()
+    }
+    .Some(Challenge { scheme: std.text.ascii_lower_str(scheme), params })
+}
+
+fn is_ip_authority(a: str) -> bool {
+    match try split_host(a) { .Ok(h) => parse_ip(h.host).is_some(), .Err(_) => true }
+}
+
+/// Whether credentials for `registry` (the API host, `host[:port]`) may go to the token service
+/// at `realm`.
+fn may_send_credentials(registry: str, realm: str) -> bool {
+    let r = std.text.ascii_lower_str(registry)
+    let t = std.text.ascii_lower_str(realm)
+    if r == t { return true }
+    if r == "registry-1.docker.io" && t == "auth.docker.io" { return true }
+    // A parent domain with at least two labels (`gitlab.com`, never `com`), of host names only:
+    // `10.0.0.5` does not "end with" `0.0.5`.
+    !is_ip_authority(r) && !is_ip_authority(t) && t.contains(".") && r.ends_with(".$t")
+}
+
+/// The Bearer token service at `host` that a challenge from `api` (the registry API's
+/// `host[:port]`) names is followed only on the registry's own host name or its parent domain, on
+/// any port (a self-hosted GitLab serves its registry on `gitlab.example.com:5050` and signs in at
+/// `gitlab.example.com`), or `auth.docker.io` for Docker Hub. An IP literal must match exactly,
+/// port included. Anything else is refused, so a registry named by the cluster cannot send nauvi
+/// to an arbitrary URL. Credentials follow the stricter [[may_send_credentials]].
+fn check_realm(registry: str, api: str, host: str) fails { kube.Error } {
+    let same_name = !is_ip_authority(api) && !is_ip_authority(host)
+        && may_send_credentials(host_only(api), host_only(host))
+    if !host.is_empty() && (may_send_credentials(api, host) || same_name) { return }
+    fail kube.said("$registry sent its sign-in to another host, ${reference_shown(host)}: nauvi signs in only at the registry's own host or its parent domain.")
+}
+
+fn host_only(authority: str) -> str { match try split_host(authority) { .Ok(h) => h.host.clone(), .Err(_) => "" } }
+
+/// Where the user's docker credentials are: read from the environment before any worker starts.
+priv struct DockerHome {
+    /// The folder of the docker config, `""` when there is none.
+    dir: str
+    /// `PATH`, for a credential helper.
+    path: str
+}
+
+fn docker_home() -> DockerHome needs { std.sys.Env } {
+    let dir = std.sys.Env.var("DOCKER_CONFIG") ?? ""
+    if dir.is_empty() {
+        if std.sys.home_dir() is .Some(home) { dir = std.path.join(home, ".docker") }
+    }
+    DockerHome { dir, path: std.sys.Env.var("PATH") ?? "" }
+}
+
+/// The docker config, empty without one or when it does not parse.
+fn read_docker_config(home: DockerHome) -> base.Json needs { std.sys.Fs } {
+    if home.dir.is_empty() { return base.Json.empty() }
+    try {
+        let path = std.sys.Fs.resolve(std.path.join(home.dir, "config.json"))?
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != .File || st.len > MAX_CONFIG { return base.Json.empty() }
+        base.Json.parse(std.sys.Fs.read(path)?)?
+    } catch { _ => base.Json.empty() }
+}
+
+/// A config key (`https://index.docker.io/v1/`, `ghcr.io`) as a registry as an image names it.
+fn key_registry(key: str) -> str {
+    let k = key.trim()
+    let bare = k.strip_prefix("https://") ?? (k.strip_prefix("http://") ?? k)
+    let host = std.text.ascii_lower_str(bare[0..bare.find("/") ?? bare.len()].clone())
+    if host == "index.docker.io" || host == "registry-1.docker.io" || host == "registry.hub.docker.com" { DOCKER_HUB.clone() } else { host }
+}
+
+/// Where the credentials of a registry are.
+@derive(Eq)
+priv enum CredentialSource {
+    None
+    Inline { credentials: Credentials }
+    /// A credential helper, by its name (`desktop`, `osxkeychain`).
+    Helper { name: str }
+}
+
+/// The entry of the config's object `field` for `registry`; of several keys that mean it, the
+/// first in alphabetical order.
+fn config_entry(j: base.Json, field: str, registry: str) -> u32 {
+    let best = base.NONE
+    let best_key = ""
+    let list = j.get(j.root(), field)
+    if j.kind(list) != .Object { return base.NONE }
+    for v in j.items(list) {
+        let key = j.key(v)
+        if key_registry(key) == registry && (best == base.NONE || key.cmp(best_key) is .Less) {
+            best = v
+            best_key = key
+        }
+    }
+    best
+}
+
+/// The credentials source for `registry` (as an image names it) in `config`.
+fn source_for(config: base.Json, registry: str) -> CredentialSource {
+    let helper = config.str_of(config_entry(config, "credHelpers", registry))
+    if is_helper_name(helper) { return .Helper { name: helper } }
+    let entry = config_entry(config, "auths", registry)
+    if entry == base.NONE { return .None }
+    let auth = config.text(entry, ["auth"])
+    if !auth.is_empty() {
+        if decode_auth(auth) is .Some(c) { return .Inline { credentials: c.clone() } }
+    }
+    if config.kind(config.get(entry, "username")) == .Text && config.kind(config.get(entry, "password")) == .Text {
+        return .Inline { credentials: Credentials { username: config.text(entry, ["username"]), secret: config.text(entry, ["password"]) } }
+    }
+    let store = config.text(config.root(), ["credsStore"])
+    if is_helper_name(store) { .Helper { name: store } } else { .None }
+}
+
+fn decode_auth(auth: str) -> Option<Credentials> {
+    try {
+        let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(auth.trim()).view_of(), .Standard, .Strict)?
+        let text = std.text.from_utf8(raw)?
+        match cut_once(text, ":") {
+            .Some(p) => .Some(Credentials { username: p.0.clone(), secret: p.1.clone() })
+            .None => .None
+        }
+    } catch { _ => .None }
+}
+
+fn is_helper_name(n: str) -> bool {
+    if n.is_empty() || n.len() > 64 { return false }
+    for i in 0..n.len() {
+        let c = n.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+/// The server URL a credential helper knows `registry` by.
+fn helper_server(registry: str) -> str {
+    if registry == DOCKER_HUB { "https://index.docker.io/v1/" } else { registry.clone() }
+}
+
+/// Asks `docker-credential-<helper>`, found on `path`, for `registry`'s credentials. `None` when it
+/// has none (or fails, or answers with an identity token, which needs an OAuth exchange nauvi does
+/// not do).
+fn from_helper(helper: str, registry: str, path: str) -> Option<Credentials>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_helper_name(helper) { return .None }
+    let program = match find_on_path("docker-credential-$helper", path) { .Some(p) => p.clone(), .None => return .None }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "get")
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let until = std.sys.Clock.now() + HELPER_TIMEOUT_NS
+    let child = match move (try std.sys.spawn_io(cmd, options)) { .Ok(c) => c, .Err(_) => return .None }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        child.write_all(std.bytes.of_str(helper_server(registry)).view_of())?
+        child.close_stdin()
+        while child.read_stdout_within(mut out, left_ns(until))? > 0 {
+            if out.len() > MAX_HELPER_OUTPUT { break }
+        }
+        out.len() <= MAX_HELPER_OUTPUT && match child.wait_within(left_ns(until))? {
+            .Some(.Code { code }) => code == 0
+            _ => false
+        }
+    } catch { _ => false }
+    child.abort()
+    if ok { parse_helper_output(out.view_of()) } else { .None }
+}
+
+/// The nanoseconds until the clock reads `until`, at least one.
+fn left_ns(until: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { 1 } else { until - now }
+}
+
+fn parse_helper_output(out: [u8]) -> Option<Credentials> {
+    let j = base.Json.parse(out.to_vec()) ?? base.Json.empty()
+    let r = j.root()
+    let username = j.text(r, ["Username"])
+    let secret = j.text(r, ["Secret"])
+    if j.kind(j.get(r, "Username")) != .Text || username == "<token>" || secret.is_empty() { return .None }
+    .Some(Credentials { username, secret })
+}
+
+/// The token in a token service's JSON answer (`token` or `access_token`).
+fn token_of(body: [u8]) -> Option<str> {
+    let j = base.Json.parse(body.to_vec()) ?? base.Json.empty()
+    let node = j.get(j.root(), "token")
+    if node == base.NONE { node = j.get(j.root(), "access_token") }
+    let t = j.str_of(node)
+    if t.is_empty() || t.len() > 16 * 1024 { return .None }
+    for i in 0..t.len() { if t.byte(i) < 33 || t.byte(i) > 126 { return .None } }
+    .Some(t)
+}

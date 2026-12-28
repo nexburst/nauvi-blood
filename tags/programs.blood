@@ -1,0 +1,20 @@
+/// Finding a program on `PATH` without running what the current folder holds.
+namespace tags
+
+/// The first executable `program` in an absolute entry of `path` (`PATH`'s value), its links
+/// resolved. Relative entries (and `.`) are skipped: they would run whatever the current folder
+/// holds.
+pub fn find_on_path(program: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in std.path.split_paths(path) {
+        if !dir.starts_with("/") { continue }
+        if is_executable_file(std.path.join(dir, program)) is .Some(real) { return .Some(real.clone()) }
+    }
+    .None
+}
+
+/// `p` with its links resolved, when that is a file that can be run.
+fn is_executable_file(p: str) -> Option<str> needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(p)? } catch { _ => return .None }
+    let st = try { std.sys.Fs.stat(real)? } catch { _ => return .None }
+    if st.kind == .File && (st.mode & 0o111) != 0 { .Some(real) } else { .None }
+}

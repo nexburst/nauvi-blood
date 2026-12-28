@@ -1,0 +1,289 @@
+/// The HTTPS client of the registry requests.
+///
+/// - HTTPS only, the certificate checked against the system's trust store; no client certificate.
+///   TLS 1.3 is the only version spoken: an older registry gets a message that says so.
+/// - Every host is checked with [[check_host]] before the connection, and every address its name
+///   resolves to with [[ip_refused]]; the connection then goes to a checked address, so a name
+///   that resolves to this machine or a link-local address (DNS rebinding) is not connected to.
+/// - Redirects are followed only to the same host and port, a few times; any other is refused.
+/// - Each request, its body included, has a time limit; bodies are read up to a cap the caller
+///   gives, and a longer one is an error.
+/// - No proxy: proxy environment variables are not read.
+namespace tags
+
+/// How long one request (connection, answer and body) may take.
+priv const REQUEST_TIMEOUT_MS: u64 = 20_000
+/// How long the connection may take.
+priv const CONNECT_TIMEOUT_MS: u64 = 10_000
+/// Redirects followed (same host only).
+priv const MAX_REDIRECTS: u64 = 3
+
+/// What the requests need of the host. All of it can be shared with workers.
+pub bundle RegistryIo = {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Fs, std.sys.Process,
+}
+
+/// One answer: status, headers, the body (capped).
+priv struct WebReply {
+    status: u16
+    headers: Vec<kube.Header>
+    body: Vec<u8>
+    /// The URL that answered (after redirects).
+    uri: Uri
+}
+
+fn is_ok_status(status: u16) -> bool { status >= 200 && status < 300 }
+
+/// A header's value, when it is plain printable text.
+fn reply_header(r: WebReply, name: str) -> Option<str> {
+    for h in r.headers {
+        if h.name.eq_ignore_ascii_case(name) {
+            for i in 0..h.value.len() { if (h.value.byte(i) < 32 && h.value.byte(i) != 9) || h.value.byte(i) > 126 { return .None } }
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// The real hosts and the system's roots; tests put a local registry here.
+pub struct RegistryHosts {
+    /// PEM; empty means the system's trust store.
+    ca_pem: Vec<u8> = []
+    allow_loopback: bool = false
+    /// The authority Docker Hub's registry API is reached at.
+    hub_registry: str = "registry-1.docker.io"
+    /// The authority of Docker Hub's own API.
+    hub_api: str = "hub.docker.com"
+}
+
+/// The connection of one look-up, kept for the next request to the same host. Close it.
+priv struct Web {
+    ca_pem: Vec<u8>
+    allow_loopback: bool
+    /// The clock reading the whole look-up must be done by.
+    until: u64
+    /// The authority `conn` goes to.
+    peer: str
+    conn: Option<kube.Conn>
+}
+
+fn web_open(hosts: RegistryHosts, until: u64) -> Web {
+    Web { ca_pem: hosts.ca_pem.clone(), allow_loopback: hosts.allow_loopback, until, peer: "", conn: .None }
+}
+
+fn web_close(move w: Web) needs { std.sys.Net, std.sys.Poll } {
+    let Web { ca_pem: _, allow_loopback: _, until: _, peer: _, conn } = w
+    match move conn { .Some(c) => c.close(), .None => () }
+}
+
+fn web_drop(mut w: Web) needs { std.sys.Net, std.sys.Poll } {
+    match std.mem.replace<Option<kube.Conn>>(mut w.conn, .None) {
+        .Some(c) => c.close()
+        .None => ()
+    }
+}
+
+fn web_keep(mut w: Web, move conn: kube.Conn) needs { std.sys.Net, std.sys.Poll } {
+    match std.mem.replace<Option<kube.Conn>>(mut w.conn, .Some(conn)) {
+        .Some(old) => old.close()
+        .None => ()
+    }
+}
+
+/// `uri` checked: `https`, a host [[check_host]] allows.
+fn web_check(uri: Uri, allow_loopback: bool) fails { kube.Error } {
+    if uri.scheme != "https" { fail kube.said("nauvi only contacts registries over HTTPS, not ${shown_uri(uri)}") }
+    if uri.authority.is_empty() { fail kube.said("${shown_uri(uri)} has no host") }
+    check_host(uri.authority, allow_loopback)?
+}
+
+/// `method uri` with `headers`, following same-host redirects, the body read up to `cap` bytes.
+fn web_send(mut w: Web, method: str, uri: Uri, headers: Vec<kube.Header>, cap: u64) -> WebReply
+    needs { RegistryIo } fails { kube.Error } {
+    let at = uri.clone()
+    let until = std.num.min(kube.deadline_in(REQUEST_TIMEOUT_MS), w.until)
+    for _ in 0..MAX_REDIRECTS + 1 {
+        web_check(at, w.allow_loopback)?
+        let reply = web_once(mut w, method, at, headers, cap, until)?
+        if reply.status < 300 || reply.status >= 400 { return reply }
+        let next = match resolve_location(at, reply_header(reply, "location") ?? "") {
+            .Some(u) => u.clone()
+            .None => fail kube.said("${host_of(at)} answered with a redirect nauvi cannot follow")
+        }
+        if !next.authority.eq_ignore_ascii_case(uri.authority) || next.scheme != "https" {
+            fail kube.said("${host_of(at)} redirected to ${shown_uri(next)}: nauvi follows redirects only on the same host")
+        }
+        at = next
+    }
+    fail kube.said("${host_of(at)} redirected too many times")
+}
+
+/// The original's words for a failure on `host`.
+fn web_failure(host: str, e: kube.NetError) -> kube.Error {
+    match e {
+        .Timeout { .. } => kube.said("$host did not answer within ${REQUEST_TIMEOUT_MS / 1000} s")
+        // A server without TLS 1.3 says "handshake failure" or "protocol version", or answers in 1.2.
+        .Tls { detail } => if detail.contains("(alert 40)") || detail.contains("(alert 70)") || detail.contains("VersionDowngrade") {
+            kube.said("Cannot reach $host: it does not offer TLS 1.3, the only version nauvi speaks")
+        } else { kube.said("Cannot reach $host: client error (Connect): $detail") }
+        other => kube.said("Cannot reach $host: client error (Connect): ${other}")
+    }
+}
+
+fn web_once(mut w: Web, method: str, uri: Uri, headers: Vec<kube.Header>, cap: u64, until: u64) -> WebReply
+    needs { RegistryIo } fails { kube.Error } {
+    let host = host_of(uri)
+    let all: Vec<kube.Header> = [kube.Header { name: "user-agent", value: "nauvi/${VERSION}" }]
+    for h in headers { all.push(h.clone()) }
+    let r = kube.Request { method: method.clone(), path: uri_target(uri), headers: all }
+    if w.peer != uri.authority { web_drop(mut w) }
+    let answer: Option<kube.Answer> = .None
+    if std.mem.replace<Option<kube.Conn>>(mut w.conn, .None) is .Some(kept) {
+        let conn: kube.Conn = kept
+        match move (try conn.request(uri.authority, r, until)) {
+            .Ok(a) => {
+                answer = .Some(a)
+                web_keep(mut w, conn)
+            }
+            // The server closed the kept connection meanwhile: a new one below.
+            .Err(_) => conn.close()
+        }
+    }
+    if answer.is_none() {
+        let conn = web_connect(w, uri, until)?
+        match move (try conn.request(uri.authority, r, until)) {
+            .Ok(a) => {
+                answer = .Some(a)
+                web_keep(mut w, conn)
+            }
+            .Err(e) => {
+                conn.close()
+                fail match e {
+                    .Timeout { .. } => web_failure(host, e)
+                    _ => kube.said("Cannot reach $host: client error (SendRequest): $e")
+                }
+            }
+        }
+    }
+    w.peer = uri.authority.clone()
+    let a = match move answer { .Some(a) => a, .None => fail kube.said("$host did not answer") }
+    let status = a.status
+    let head = a.headers.clone()
+    if method == "HEAD" {
+        // The answer to a HEAD has no body, whatever its length header says: nothing follows it.
+        web_drop(mut w)
+        return WebReply { status, headers: head, body: [], uri: uri.clone() }
+    }
+    let body = match move (try web_body(mut w, mut a, cap, until)) {
+        .Ok(b) => b
+        .Err(e) => {
+            web_drop(mut w)
+            fail match e {
+                .Timeout { .. } => web_failure(host, e)
+                .Protocol { detail } if detail == TOO_LONG => kube.said("$host sent more than ${cap / 1024} KB, more than nauvi reads")
+                _ => kube.said("$host broke off its answer: $e")
+            }
+        }
+    }
+    if !a.reusable() { web_drop(mut w) }
+    WebReply { status, headers: head, body: body.into_vec(), uri: uri.clone() }
+}
+
+priv const TOO_LONG: str = "the answer is too long"
+priv const VERSION: str = "0.5.0"
+
+fn web_body(mut w: Web, mut a: kube.Answer, cap: u64, until: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { kube.NetError } {
+    let conn: kube.Conn = match std.mem.replace<Option<kube.Conn>>(mut w.conn, .None) {
+        .Some(c) => c
+        .None => fail kube.NetError.Closed
+    }
+    let out = std.bytes.Bytes.new()
+    let done = try {
+        while conn.piece(mut a, mut out, until)? {
+            if out.len() > cap { fail kube.NetError.Protocol { detail: TOO_LONG.clone() } }
+        }
+    }
+    web_keep(mut w, conn)
+    if done is .Err(e) { fail e.clone() }
+    out
+}
+
+/// The addresses nauvi may connect to, and why one was refused.
+fn keep_allowed(all: Vec<str>, allow_loopback: bool) -> (Vec<str>, Option<str>) {
+    let ok: Vec<str> = []
+    let why: Option<str> = .None
+    for a in all {
+        if parse_ip(a) is .Some(ip) {
+            match ip_refused(ip, allow_loopback) { .Some(w) => why = .Some(w.clone()), .None => ok.push(a.clone()) }
+        }
+    }
+    (ok, why)
+}
+
+/// How long an address of the first family may take before the other family goes first.
+priv const PROBE_NS: i64 = 300_000_000
+
+/// `all`, with the family that answers first. A machine without working IPv6 gets no answer at
+/// all from an IPv6 address, so the first one is tried briefly before it is relied on.
+fn answering_first(all: Vec<str>, port: u16) -> Vec<str> needs { std.sys.Net } {
+    let v6: Vec<str> = []
+    let v4: Vec<str> = []
+    for a in all { if a.contains(":") { v6.push(a.clone()) } else { v4.push(a.clone()) } }
+    if v6.is_empty() || v4.is_empty() { return all.clone() }
+    let first = all[0].clone()
+    let reached = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse_ip(first, port)?, .Some(std.os.Timespec { sec: 0, nsec: PROBE_NS }))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { _ => false }
+    let v6_first = first.contains(":") == reached
+    let (front, back) = if v6_first { (v6, v4) } else { (v4, v6) }
+    for a in back { front.push(a.clone()) }
+    front
+}
+
+/// The checked addresses of `host`.
+fn guarded_addresses(host: str, allow_loopback: bool) -> Vec<str> needs { std.sys.Dns } fails { kube.NetError } {
+    if parse_ip(host).is_some() { return [host.clone()] }
+    let all = try { std.sys.Dns.resolve(host)? } catch {
+        _ => fail kube.NetError.Protocol { detail: "dns error: failed to lookup address information: nodename nor servname provided, or not known" }
+    }
+    let (ok, why) = keep_allowed(all, allow_loopback)
+    if ok.is_empty() {
+        fail kube.NetError.Protocol { detail: if why is .Some(w) {
+            "dns error: nauvi does not connect to $host: it resolves to $w"
+        } else { "dns error: $host has no address" } }
+    }
+    ok
+}
+
+fn web_connect(w: Web, uri: Uri, until: u64) -> kube.Conn needs { RegistryIo } fails { kube.Error } {
+    let shown = host_of(uri)
+    let to = split_host(uri.authority)?
+    let addresses = match move (try guarded_addresses(to.host, w.allow_loopback)) {
+        .Ok(a) => answering_first(a, to.port ?? 443)
+        .Err(e) => fail web_failure(shown, e)
+    }
+    let last: Option<kube.NetError> = .None
+    // Every address gets its share of the time.
+    let each = std.num.max(CONNECT_TIMEOUT_MS / addresses.len(), 2_500)
+    let done_by = std.num.min(kube.deadline_in(CONNECT_TIMEOUT_MS), until)
+    for ip in addresses {
+        let left = left_ns(done_by) / 1_000_000
+        if left == 0 { break }
+        match move (try kube.Conn.open(kube.Endpoint {
+            host: ip.clone(), port: to.port ?? 443, secure: true, server_name: to.host.clone(),
+            ca_pem: w.ca_pem.clone(), cert_pem: [], key_pem: [], connect_timeout_ms: std.num.min(left, each),
+        })) {
+            .Ok(c) => return c
+            .Err(e) => last = .Some(e.clone())
+        }
+    }
+    fail match last {
+        .Some(.Timeout { .. }) | .None => kube.said("Cannot reach $shown: client error (Connect): tcp connect error: deadline has elapsed")
+        .Some(.Connect { detail, .. }) => kube.said("Cannot reach $shown: client error (Connect): tcp connect error: ${if detail.contains("timed out") { "deadline has elapsed" } else { detail.clone() }}")
+        .Some(e) => web_failure(shown, e)
+    }
+}

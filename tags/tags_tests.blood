@@ -1,0 +1,181 @@
+namespace tags
+
+priv fn shape(tag: str) -> str {
+    match Version.parse(tag) { .Some(v) => "${v.prefix}|${v.number_text()}|${v.variant}", .None => "none" }
+}
+
+test "reads versions with prefixes and variants" {
+    let rows: Vec<(str, str)> = [
+        ("7.0.1", "|7.0.1|"), ("v1.25.3", "v|1.25.3|"), ("7.0.1-jammy", "|7.0.1|-jammy"), ("1.25-alpine3.20", "|1.25|-alpine3.20"),
+        ("3.13.0rc1", "|3.13.0|rc1"), ("8", "|8|"), ("1.2.3.4", "|1.2.3.4|"),
+        ("latest", "none"), ("jammy", "none"), ("sha-1a2b3c", "none"), ("v", "none"), ("vx1", "none"), ("1.2.3.4.5", "none"),
+        ("1.", "none"), ("", "none"), ("1234567890123456789", "none"),
+    ]
+    for r in rows { std.test.assert_eq(r.0, shape(r.0), r.1) }
+}
+
+priv fn grouped(current: str, tags: Vec<str>) -> str {
+    let g = group_tags(current, tags)
+    "${std.text.join(g.patch, " ")}|${std.text.join(g.minor, " ")}|${std.text.join(g.major, " ")}|${std.text.join(g.other, " ")}"
+}
+
+test "groups newer tags by step, keeping variant, prefix and precision" {
+    assert grouped("7.0.1", ["7.0.0", "7.0.1", "7.0.2", "7.0.10", "7.1.0", "7.2.3", "8.0.0", "6.9.9", "latest", "7.0", "7"]) == "7.0.10 7.0.2|7.2.3 7.1.0|8.0.0|latest"
+    assert grouped("7.0.1-jammy", ["7.0.2-jammy", "7.0.2-alpine", "7.0.2", "7.0.3-rc0-jammy", "8.0.0-jammy", "v7.0.5-jammy", "7.0.2-Jammy"]) == "7.0.2-jammy||8.0.0-jammy|"
+    assert grouped("v1.2.3", ["v1.2.4", "1.2.5", "v2.0.0", "V1.3.0"]) == "v1.2.4||v2.0.0|"
+    assert grouped("1.36", ["1.36", "1.36.1", "1.37", "1.38", "2.0", "1.37-musl", "musl"]) == "|1.38 1.37|2.0|musl"
+    assert grouped("8", ["9", "10", "8.1"]) == "||10 9|"
+    assert grouped("1.2.3.4", ["1.2.3.5", "1.2.4.0"]) == "1.2.4.0 1.2.3.5|||"
+    assert grouped("latest", ["1.0", "stable", "latest", "edge", "2.0"]) == "|||latest edge stable"
+}
+
+test "reads the next link" {
+    let rows: Vec<(str, str)> = [
+        ("</v2/a/tags/list?last=x&n=100>; rel=\"next\"", "/v2/a/tags/list?last=x&n=100"),
+        ("<https://r/p1>; rel=\"prev\", <https://r/p3>; rel=next", "https://r/p3"), ("</x>; rel=\"prev\"", "-"), ("garbage", "-"),
+    ]
+    for r in rows { std.test.assert_eq(r.0, next_link(r.0) ?? "-", r.1) }
+    assert as_sentence("ghcr.io answered 500") == "ghcr.io answered 500." && as_sentence("no x.") == "no x."
+}
+
+priv fn data(tags: Vec<str>, digest: str) -> RegistryData { RegistryData { tags: tags.clone(), digest: digest.clone() } }
+
+test "reports groups and a repushed tag" {
+    let a = "sha256:${"a".repeat(64)}"
+    let b = "sha256:${"b".repeat(64)}"
+    let image = "mongo:7.0.1-jammy"
+    let r = ImageRef.parse(image)?
+    let d = data(["7.0.1-jammy", "7.0.2-jammy", "7.0.2", "7.1.0-jammy", "8.0.0-jammy", "latest"], a)
+    let rep = tag_report(image, r, "docker.io/library/mongo@$b", d)
+    assert rep.version == "7.0.1" && rep.variant == "-jammy" && rep.tag_count == 6
+    assert rep.patch.tags[0].tag == "7.0.2-jammy" && rep.minor.tags[0].tag == "7.1.0-jammy"
+    assert rep.major.tags[0].tag == "8.0.0-jammy" && rep.other.tags[0].tag == "latest"
+    assert rep.state == .Updated
+    assert tag_report(image, r, "docker.io/library/mongo@$a", d).state == .Unchanged
+    assert tag_report(image, r, a, d).state == .Unknown
+    assert tag_report(image, r, "", data(["7.0.2-jammy"], "")).state == .Gone
+    let cut = data(["7.0.2-jammy"], "")
+    cut.truncated = true
+    assert tag_report(image, r, "", cut).state == .Unknown
+    let json = std.json.encode(rep)
+    assert json.starts_with("{\"image\":\"mongo:7.0.1-jammy\",\"registry\":\"docker.io\",\"repository\":\"library/mongo\",\"tag\":\"7.0.1-jammy\",\"version\":\"7.0.1\",\"variant\":\"-jammy\",\"patch\":{\"tags\":[{\"tag\":\"7.0.2-jammy\",\"updated\":\"\"}],\"more\":0}")
+    assert json.contains("\"state\":\"updated\"")
+}
+
+test "caps each group, and a pinned digest is what runs" {
+    let many: Vec<str> = []
+    for i in 2..60 { many.push("1.0.$i") }
+    let rep = tag_report("x:1.0.1", ImageRef.parse("x:1.0.1")?, "", data(many, ""))
+    assert rep.patch.tags.len() == GROUP_MAX && rep.patch.more == 33 && rep.patch.tags[0].tag == "1.0.59"
+    let a = "sha256:${"a".repeat(64)}"
+    let image = "ghcr.io/o/app:1.0@$a"
+    let pinned = tag_report(image, ImageRef.parse(image)?, "", data(["1.0"], "sha256:${"b".repeat(64)}"))
+    assert pinned.running_digest == a && pinned.state == .Updated
+}
+
+test "prints groups, dates and a repushed tag" {
+    let r = TagReport {
+        image: "mongo:7.0.1-jammy", registry: "docker.io", repository: "library/mongo", tag: "7.0.1-jammy", version: "7.0.1", variant: "-jammy",
+        patch: TagGroup { tags: [TagInfo { tag: "7.0.2-jammy", updated: "2026-10-01T10:00:00Z" }] },
+        major: TagGroup { tags: [TagInfo { tag: "8.0.0-jammy" }], more: 3 }, tag_count: 9, state: .Updated,
+        registry_digest: "sha256:${"a".repeat(64)}", running_digest: "sha256:${"b".repeat(64)}",
+    }
+    std.test.assert_eq("text", report_text(r), "mongo:7.0.1-jammy on Docker Hub: 9 tags\nThis tag was updated in the registry: 7.0.1-jammy now points to sha256:aaaaaaaaaaaa, the container runs sha256:bbbbbbbbbbbb.\n\nNewer patch (safe to update):\n  7.0.2-jammy  2026-10-01\n\nNewer major (may break things):\n  8.0.0-jammy\n  … and 3 more\n")
+    assert report_text(TagReport { image: "nginx", registry: "docker.io", tag: "latest" }).contains("The tag latest is not a version")
+    assert report_text(TagReport { tag: "1.0-alpine", version: "1.0", variant: "-alpine" }).contains("No newer versions with the variant -alpine.")
+}
+
+priv fn located(at: Uri, l: str) -> str { match resolve_location(at, l) { .Some(u) => "$u", .None => "-" } }
+
+test "resolves relative and absolute locations" {
+    let at = match Uri.parse("https://ghcr.io/v2/a/tags/list") { .Some(u) => u.clone(), .None => Uri { scheme: "", authority: "", path: "", query: .None } }
+    assert located(at, "/v2/a/tags/list?last=x") == "https://ghcr.io/v2/a/tags/list?last=x"
+    assert located(at, "https://evil.com/x") == "https://evil.com/x"
+    assert located(at, "//evil.com/x") == "-" && located(at, "x/y") == "-" && located(at, "") == "-"
+    assert query_escape("repository:library/mongo:pull") == "repository%3Alibrary%2Fmongo%3Apull" && query_escape("a b&c=d") == "a%20b%26c%3Dd"
+}
+
+test "resolved addresses are checked too" {
+    let (ok, why) = keep_allowed(["127.0.0.1", "140.82.112.3"], false)
+    assert ok == ["140.82.112.3"] && (why ?? "").contains("loopback")
+    let (none, link) = keep_allowed(["169.254.169.254", "fe80::1"], true)
+    assert none.is_empty() && (link ?? "").contains("link-local")
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("here.example.com", ["127.0.0.1"])
+        let e = match move (try guarded_addresses("here.example.com", false)) { .Ok(_) => "", .Err(e) => "$e" }
+        assert e.contains("resolves to this machine")
+    }
+}
+
+priv fn check_error(url: str) -> str {
+    match Uri.parse(url) {
+        .Some(u) => match try web_check(u, false) { .Ok(_) => "", .Err(e) => e.message() }
+        .None => "not a url"
+    }
+}
+
+test "refuses plain http and hosts it must not contact" {
+    assert check_error("http://ghcr.io/v2/?scope=x") == "nauvi only contacts registries over HTTPS, not http://ghcr.io/v2/"
+    assert check_error("https://169.254.169.254/") != "" && check_error("https://localhost:5000/") != "" && check_error("https://ghcr.io/v2/") == ""
+}
+
+test "reads dates and follows only pages on the hub" {
+    let d = Map.new<str, str>()
+    let next = read_hub_page(b"{\"next\":\"https://hub.docker.com/v2/namespaces/library/repositories/mongo/tags?page=2\",\"results\":[{\"name\":\"7.0.2\",\"last_updated\":\"2026-10-01T10:00:00.000Z\"},{\"name\":\"bad tag\",\"last_updated\":\"x\"}]}", "hub.docker.com", mut d)
+    assert next.is_some() && d.len() == 1 && (d.lookup("7.0.2") ?? "") == "2026-10-01T10:00:00.000Z"
+    assert read_hub_page(b"{\"next\":\"https://evil.com/p2\",\"results\":[]}", "hub.docker.com", mut d).is_none()
+    assert read_hub_page(b"{\"next\":null,\"results\":[]}", "hub.docker.com", mut d).is_none()
+}
+
+test "one look-up per repository and tag" {
+    let digest = "sha256:${"a".repeat(64)}"
+    let p = plan_check(["mongo:7.0.1", "docker.io/library/mongo:7.0.1", "docker.io/library/mongo:7.0.1@$digest", "ghcr.io/org/app:2", "mongo:7.0.2", ""], { _ => false })
+    assert p.images == ["mongo:7.0.1", "ghcr.io/org/app:2", "mongo:7.0.2"]
+    assert p.hosts == ["docker.io", "ghcr.io"] && p.needs_consent == p.hosts && p.skipped == 0
+    assert plan_check(["mongo:7", "ghcr.io/a:1"], { h => h == "docker.io" }).needs_consent == ["ghcr.io"]
+    // A digest alone is its own look-up.
+    assert plan_check(["app@$digest", "app@sha256:${"b".repeat(64)}"], { _ => true }).images.len() == 2
+    let many: Vec<str> = []
+    for i in 0..MAX_IMAGES + 7 { many.push("app:1.$i") }
+    let capped = plan_check(many, { _ => true })
+    assert capped.images.len() == MAX_IMAGES && capped.skipped == 7 && capped.images[0] == "app:1.0"
+    // A bad reference names no host.
+    let bad = plan_check(["Not An Image!", "ghcr.io/a:1"], { _ => true })
+    assert bad.images.len() == 2 && bad.hosts == ["ghcr.io"]
+}
+
+test "hosts not allowed are not asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cache = TagCache.new()
+        let seen = std.sync.Mutex.new("")
+        let out = check_images(mut cache, ["mongo:7.0.1", "ghcr.io/org/app:2", "Not An Image!"], false, { _ => false }, { done, total, r =>
+            seen.with { mut s => s.push("$done/$total ") }
+        })
+        assert std.sync.Mutex.into_inner(move seen) == "1/3 2/3 3/3 "
+        assert out.len() == 3 && out[0].error == "Not asked: Docker Hub was not allowed." && out[1].error == "Not asked: ghcr.io was not allowed."
+        assert out[2].error != "" && out[2].report == TagReport {}
+    }
+}
+
+test "reads templates of workloads and cronjobs" {
+    let deploy = base.Json.parse_text("{\"spec\": {\"template\": {\"spec\": {\"initContainers\": [{\"name\": \"migrate\", \"image\": \"app:1.0\"}], \"containers\": [{\"name\": \"web\", \"image\": \"nginx:1.27\"}, {\"name\": \"noimage\"}]}}}}")?
+    let imgs = workload_images(deploy, deploy.root())
+    assert imgs.len() == 2 && imgs[0].container == "migrate" && imgs[0].kind == "init" && imgs[1].image == "nginx:1.27"
+    let cron = base.Json.parse_text("{\"spec\": {\"jobTemplate\": {\"spec\": {\"template\": {\"spec\": {\"containers\": [{\"name\": \"job\", \"image\": \"busybox:1.36\"}]}}}}}}")?
+    assert workload_images(cron, cron.root())[0].image == "busybox:1.36"
+    let none = base.Json.parse_text("{\"spec\": {}}")?
+    assert workload_images(none, none.root()).is_empty()
+}
+
+priv fn w(group: str, kind: str) -> WorkloadName { WorkloadName { group: group.clone(), kind: kind.clone(), name: "x" } }
+
+test "refuses what has no template to change" {
+    for r in [("", "Pod"), ("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "DaemonSet"), ("batch", "CronJob")] {
+        std.test.assert_eq(r.1, refusal(w(r.0, r.1), "p").is_none(), true)
+    }
+    assert (refusal(w("batch", "Job"), "p") ?? "").starts_with("Job x sets the images of pod p")
+    assert (refusal(w("", "Node"), "etcd-n1") ?? "").contains("static pod: node x")
+    assert (refusal(w("apps", "ReplicaSet"), "p") ?? "").contains("no Deployment manages it")
+    assert (refusal(w("example.com", "Widget"), "p") ?? "").starts_with("Widget x runs pod p")
+    assert group_of("v1") == "" && group_of("apps/v1") == "apps"
+}

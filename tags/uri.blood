@@ -1,0 +1,96 @@
+/// Just enough of a URI: scheme, `host[:port]`, path and query.
+namespace tags
+
+@derive(Eq)
+pub struct Uri {
+    /// Lower-case; `""` for a bare path or a bare authority.
+    scheme: str
+    /// As written; `""` for a bare path.
+    authority: str
+    path: str
+    /// Without the `?`; `None` without one.
+    query: Option<str>
+}
+
+/// `text` as `scheme://authority/path?query` (a `#fragment` is dropped), as a path that starts
+/// with `/`, or as a bare authority. `None` for anything else.
+pub fn Uri.parse(text: str) -> Option<Uri> {
+    let scheme = ""
+    let rest = text.clone()
+    if (try text.find("://")) is .Ok(i) {
+        if i > 0 && uri_scheme(text[0..i]) {
+            scheme = std.text.ascii_lower_str(text[0..i].clone())
+            rest = text[i + 3..].clone()
+        }
+    }
+    rest = rest[0..rest.find("#") ?? rest.len()].clone()
+    let q = rest.find("?") ?? rest.len()
+    let query: Option<str> = if q < rest.len() { .Some(rest[q + 1..].clone()) } else { .None }
+    let front = rest[0..q].clone()
+    let slash = front.find("/") ?? front.len()
+    let authority = front[0..slash].clone()
+    let path = front[slash..].clone()
+    if !uri_chars(front) || !uri_chars(query ?? "") { return .None }
+    if scheme.is_empty() {
+        let bare_path = authority.is_empty() && !path.is_empty()
+        let bare_authority = !authority.is_empty() && path.is_empty() && query.is_none()
+        if !bare_path && !bare_authority { return .None }
+    } else {
+        if authority.is_empty() { return .None }
+        if path.is_empty() { path = "/" }
+    }
+    .Some(Uri { scheme, authority, path, query })
+}
+
+fn uri_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+/// No control characters, spaces or characters a request line cannot carry.
+fn uri_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == 127 || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' { return false }
+    }
+    true
+}
+
+impl std.Show for Uri {
+    fn show(x: Self, mut s: str) {
+        if !x.scheme.is_empty() { s.push("${x.scheme}://") }
+        s.push(x.authority)
+        s.push(uri_target(x))
+    }
+}
+
+/// The path and query of a request line.
+fn uri_target(u: Uri) -> str { if u.query is .Some(q) { "${u.path}?$q" } else { u.path.clone() } }
+
+/// `location` (absolute, or a path on `at`'s host) as a URI.
+fn resolve_location(at: Uri, location: str) -> Option<Uri> {
+    if location.starts_with("/") && !location.starts_with("//") {
+        if at.authority.is_empty() { return .None }
+        return Uri.parse("https://${at.authority}$location")
+    }
+    if Uri.parse(location) is .Some(u) { if !u.scheme.is_empty() && !u.authority.is_empty() { return .Some(u.clone()) } }
+    .None
+}
+
+/// The host of `uri` for messages.
+fn host_of(uri: Uri) -> str { if uri.authority.is_empty() { "the registry" } else { uri.authority.clone() } }
+
+/// `uri` without its query (which may hold a token's scope) for messages.
+fn shown_uri(uri: Uri) -> str {
+    if uri.authority.is_empty() { uri.path.clone() } else { "${uri.scheme}://${uri.authority}${uri.path}" }
+}
+
+/// `s` percent-encoded for a query value.
+fn query_escape(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}

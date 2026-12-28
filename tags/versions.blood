@@ -1,0 +1,104 @@
+/// Tags as versions, and the newer ones grouped against the running tag.
+///
+/// A version tag is an optional `v`, one to four dot-separated numbers, then a variant: whatever
+/// follows (`-jammy`, `-alpine3.20`, `rc1`). Only tags with the same `v`, the same count of
+/// numbers and the same variant as the running tag are compared, so `7.0.1-jammy` is offered
+/// `7.0.2-jammy`, never `7.0.2-alpine`, `7.1` or `7.0.2-rc0-jammy`.
+namespace tags
+
+/// A tag read as a version.
+@derive(Eq)
+pub struct Version {
+    /// `v`, `V` or `""`.
+    prefix: str
+    /// The numbers, 1 to 4 of them.
+    numbers: Vec<u64>
+    /// What follows the numbers (`-jammy`), or `""`.
+    variant: str
+}
+
+/// `tag` as a version, or `None` if it does not start with one.
+pub fn Version.parse(tag: str) -> Option<Version> {
+    let i: u64 = if tag.starts_with("v") || tag.starts_with("V") { 1 } else { 0 }
+    let prefix = tag[0..i].clone()
+    let numbers: Vec<u64> = []
+    while true {
+        let start = i
+        while i < tag.len() && std.text.is_ascii_digit(tag.byte(i)) { i = i + 1 }
+        if i == start || i - start > 18 { return .None }
+        numbers.push(std.num.parse_u64(tag[start..i]) ?? 0)
+        if numbers.len() < 4 && i + 1 < tag.len() && tag.byte(i) == '.' && std.text.is_ascii_digit(tag.byte(i + 1)) {
+            i = i + 1
+        } else { break }
+    }
+    let variant = tag[i..].clone()
+    // `1.2.3.4.5` or `1.2.`: not a version this reads.
+    if variant.starts_with(".") { return .None }
+    .Some(Version { prefix, numbers, variant })
+}
+
+/// The numbers without the prefix and variant (`7.0.1`).
+pub fn Version.number_text(v: Version) -> str {
+    let out = ""
+    for i in 0..v.numbers.len() {
+        if i > 0 { out.push(".") }
+        out.push("${v.numbers[i]}")
+    }
+    out
+}
+
+/// Same `v`, count of numbers and variant: the two can be compared.
+fn same_shape(a: Version, b: Version) -> bool {
+    a.prefix == b.prefix && a.numbers.len() == b.numbers.len() && a.variant == b.variant
+}
+
+fn compare_numbers(a: Vec<u64>, b: Vec<u64>) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+/// The tags newer than `current`, by step, each newest first; and the tags that are not versions,
+/// sorted (`latest` first).
+@derive(Eq)
+pub struct Grouped {
+    patch: Vec<str> = []
+    minor: Vec<str> = []
+    major: Vec<str> = []
+    other: Vec<str> = []
+}
+
+priv struct Newer { version: Version, step: u64, tag: str }
+
+/// Groups `tags` against the running tag `current` (which need not be a version: then only
+/// `other` is filled).
+pub fn group_tags(current: str, tags: Vec<str>) -> Grouped {
+    let now = Version.parse(current)
+    let newer: Vec<Newer> = []
+    let g = Grouped {}
+    for tag in tags {
+        match move Version.parse(tag) {
+            .None => g.other.push(tag.clone())
+            .Some(v) => if now is .Some(n) {
+                if same_shape(n, v) && compare_numbers(v.numbers, n.numbers) is .Greater {
+                    let step: u64 = 0
+                    while v.numbers[step] == n.numbers[step] { step = step + 1 }
+                    newer.push(Newer { version: v.clone(), step, tag: tag.clone() })
+                }
+            }
+        }
+    }
+    // Newest first; the same numbers written twice (`07` and `7`) keep their order.
+    newer.sort_by({ (a: Newer, b: Newer) -> std.Ordering => compare_numbers(b.version.numbers, a.version.numbers) })
+    for n in newer {
+        if n.step == 0 { g.major.push(n.tag.clone()) } else if n.step == 1 { g.minor.push(n.tag.clone()) } else { g.patch.push(n.tag.clone()) }
+    }
+    g.other.sort_by({ (a: str, b: str) -> std.Ordering =>
+        if (a == "latest") != (b == "latest") {
+            if a == "latest" { .Less } else { .Greater }
+        } else { a.cmp(b) }
+    })
+    let unique: Vec<str> = []
+    for t in g.other { if unique.is_empty() || unique[unique.len() - 1] != t { unique.push(t.clone()) } }
+    g.other = unique
+    g
+}

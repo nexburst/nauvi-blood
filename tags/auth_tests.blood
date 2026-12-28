@@ -1,0 +1,93 @@
+namespace tags
+
+priv fn param(header: str, key: str) -> str {
+    match parse_challenge(header) { .Some(c) => challenge_param(c, key) ?? "-", .None => "none" }
+}
+
+test "parses challenges" {
+    let h = "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/mongo:pull,push\""
+    assert param(h, "realm") == "https://auth.docker.io/token" && param(h, "service") == "registry.docker.io"
+    assert param(h, "scope") == "repository:library/mongo:pull,push"
+    assert param("Basic realm=\"Registry \\\"x\\\"\"", "realm") == "Registry \"x\""
+    let bare = "Bearer realm=https://r/token, service=r"
+    assert param(bare, "realm") == "https://r/token" && param(bare, "service") == "r"
+    assert param("", "realm") == "none" && param("Bearer realm=\"unterminated", "realm") == "none"
+}
+
+test "credentials go only to the registry or its own token service" {
+    let rows: Vec<(str, str, bool)> = [
+        ("ghcr.io", "ghcr.io", true), ("registry-1.docker.io", "auth.docker.io", true), ("registry.gitlab.com", "gitlab.com", true),
+        ("Quay.io", "quay.io", true), ("ghcr.io", "evil.com", false), ("registry.gitlab.com", "com", false),
+        ("evil-gitlab.com", "gitlab.com", false), ("gitlab.com", "registry.gitlab.com", false), ("ghcr.io:443", "ghcr.io", false),
+        ("10.0.0.5:5000", "10.0.0.5:5000", true), ("10.0.0.5", "0.0.5", false), ("192.168.1.10", "168.1.10", false),
+        ("10.0.0.5:5000", "10.0.0.5", false), ("gitlab.example.com:5050", "gitlab.example.com", false),
+    ]
+    for r in rows { std.test.assert_eq("${r.0} -> ${r.1}", may_send_credentials(r.0, r.1), r.2) }
+}
+
+priv fn realm_error(registry: str, api: str, url: str) -> str {
+    let host = match Uri.parse(url) { .Some(u) => u.authority.clone(), .None => "" }
+    match try check_realm(registry, api, host) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "a token service on another host is not followed" {
+    let gl = "gitlab.example.com:5050"
+    let ip = "10.0.0.5:5000"
+    let fine: Vec<(str, str, str)> = [
+        ("ghcr.io", "ghcr.io", "https://ghcr.io/token"), ("Docker Hub", "registry-1.docker.io", "https://auth.docker.io/token"),
+        ("registry.gitlab.com", "registry.gitlab.com", "https://gitlab.com/jwt/auth"),
+        (gl.clone(), gl.clone(), "https://gitlab.example.com/jwt/auth"), (gl.clone(), gl.clone(), "https://gitlab.example.com:8443/jwt/auth"),
+        ("registry.gitlab.example.com:5050", "registry.gitlab.example.com:5050", "https://gitlab.example.com/jwt/auth"),
+        (ip.clone(), ip.clone(), "https://10.0.0.5:5000/token"),
+    ]
+    for r in fine { std.test.assert_eq(r.2, realm_error(r.0, r.1, r.2), "") }
+    assert realm_error("ghcr.io", "ghcr.io", "https://internal.example.com/admin?x=1") == "ghcr.io sent its sign-in to another host, internal.example.com: nauvi signs in only at the registry's own host or its parent domain."
+    assert realm_error("ghcr.io", "ghcr.io", "https://10.0.0.1/token").contains("another host, 10.0.0.1:")
+    assert realm_error(ip, ip, "https://10.0.0.5:8443/token").contains("another host, 10.0.0.5:8443:")
+    for r in [(gl.clone(), "https://evil.example.com/jwt/auth"), (gl.clone(), "https://example.com.evil.net/x"), ("nvcr.io", "https://authn.nvidia.com/token"), (gl.clone(), "https://10.0.0.1/jwt/auth"), ("ghcr.io", "https://ghcr.io@evil.com/token")] {
+        std.test.assert_eq(r.1, realm_error(r.0, r.0, r.1).is_empty(), false)
+    }
+}
+
+test "finds credentials in the docker config" {
+    let config = base.Json.parse_text("{\"auths\": {\"https://index.docker.io/v1/\": {\"auth\": \"bWU6czNjcmV0\"}, \"registry.example.com:5000\": {}, \"plain.example.com\": {\"username\": \"u\", \"password\": \"p\"}}, \"credHelpers\": {\"ghcr.io\": \"gh\", \"bad.example.com\": \"../evil\"}, \"credsStore\": \"desktop\"}")?
+    assert source_for(config, "docker.io") == .Inline { credentials: Credentials { username: "me", secret: "s3cret" } }
+    assert source_for(config, "ghcr.io") == .Helper { name: "gh" }
+    assert source_for(config, "registry.example.com:5000") == .Helper { name: "desktop" }
+    assert source_for(config, "plain.example.com") == .Inline { credentials: Credentials { username: "u", secret: "p" } }
+    // Not listed in auths: the store is not asked about a host the cluster named.
+    assert source_for(config, "unknown.example.com") == .None && source_for(config, "bad.example.com") == .None
+    assert source_for(base.Json.parse_text("{}")?, "docker.io") == .None
+}
+
+test "helper output and tokens" {
+    let c = parse_helper_output(b"{\"ServerURL\":\"ghcr.io\",\"Username\":\"me\",\"Secret\":\"t\"}")
+    assert c == .Some(Credentials { username: "me", secret: "t" })
+    assert parse_helper_output(b"{\"Username\":\"<token>\",\"Secret\":\"refresh\"}").is_none()
+    assert parse_helper_output(b"credentials not found").is_none()
+    assert (token_of(b"{\"token\":\"abc.def\"}") ?? "") == "abc.def" && (token_of(b"{\"access_token\":\"xyz\"}") ?? "") == "xyz"
+    assert token_of(b"{\"token\":\"a\\nb\"}").is_none() && token_of(b"{}").is_none()
+    let me = Credentials { username: "me", secret: "pw" }
+    assert "$me" == "Credentials(me, ••••)" && basic_auth(me) == "Basic bWU6cHc="
+}
+
+test "a credential helper runs only from an absolute PATH entry" {
+    provide { std.sys.Host } {
+        assert from_helper("nauvi-test-missing-helper", "ghcr.io", std.sys.Env.var("PATH") ?? "").is_none()
+        assert from_helper("../x", "ghcr.io", "/bin").is_none()
+        let dir = std.r#test.TempDir.with_prefix("nauvi-helper")?
+        defer std.r#test.TempDir.close(move dir)?
+        let helper = dir.join("docker-credential-nauvitest")?
+        std.sys.write_text(helper, "#!/bin/sh\nread host\necho '{\"Username\":\"me\",\"Secret\":\"pw\"}'\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "755")
+        std.sys.arg(mut chmod, helper)
+        let _ = std.sys.Process.run(chmod)?
+        let found = from_helper("nauvitest", "ghcr.io", "/nowhere:${dir.path()}")
+        assert found == .Some(Credentials { username: "me", secret: "pw" })
+        // The same folder through a relative entry: it names a folder by the current one.
+        let rel = "${"../".repeat(30)}${dir.path()[1..]}"
+        assert std.sys.Fs.exists("$rel/docker-credential-nauvitest")?
+        assert from_helper("nauvitest", "ghcr.io", rel).is_none()
+    }
+}

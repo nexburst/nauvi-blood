@@ -1,0 +1,208 @@
+/// "Check for updates" on a list: the newer tags of every image in a view, with limits. The
+/// images are deduplicated (one look-up per `registry/repository:tag`, whatever digest each pod
+/// runs), at most [[MAX_IMAGES]] are asked per check, a few at a time, and only registries the
+/// caller allows are contacted: the app asks the user first, naming every host of [[plan_check]].
+/// One image's failure is its own row's answer, never the whole check's.
+namespace tags
+
+/// Distinct images asked per check at most: a big namespace does not flood the registries.
+pub const MAX_IMAGES: u64 = 50
+/// Look-ups running at the same time at most.
+pub const CONCURRENCY: u64 = 4
+/// How long a look-up is kept: clicking again (or on the same image in another pod) does not ask
+/// the registry again. Errors are not kept.
+priv const CACHE_TTL_NS: u64 = 600_000_000_000
+priv const CACHE_ENTRIES: u64 = 100
+
+/// What a check of some images would ask, before anything is asked.
+@derive(Eq, std.Json)
+pub struct TagCheckPlan {
+    /// The distinct images to ask, in the order given (a reference that does not parse is kept:
+    /// its row gets the reason, and no host is contacted for it).
+    images: Vec<str> = []
+    /// Distinct images left out by the cap.
+    skipped: u32 = 0
+    /// Every registry the check would contact, sorted (`docker.io`, `ghcr.io`).
+    hosts: Vec<str> = []
+    /// The hosts of `hosts` the user has not allowed yet.
+    needs_consent: Vec<str> = []
+}
+
+/// One image's answer in a check: its report, or why there is none.
+@derive(Eq, std.Json)
+pub struct TagCheckResult {
+    /// The image as it was asked for.
+    image: str
+    /// Why there is no report (`""`: there is one).
+    error: str = ""
+    /// Empty when `error` is set.
+    report: TagReport = TagReport {}
+}
+
+/// The look-up key of a reference: without the digest when there is a tag (pods of one image run
+/// different digests, the registry's tag list is the same), with it when the digest is all there is.
+fn ref_key(r: ImageRef) -> str {
+    if r.tag.is_empty() { "${r.registry}/${r.repository}@${r.digest}" } else { "${r.registry}/${r.repository}:${r.tag}" }
+}
+
+/// The look-up key of `image`; `None` when the reference does not parse.
+pub fn image_key(image: str) -> Option<str> {
+    match try ImageRef.parse(image) { .Ok(r) => .Some(ref_key(r)), .Err(_) => .None }
+}
+
+/// The registry `image` names, `None` when it does not parse.
+pub fn image_host(image: str) -> Option<str> {
+    match try ImageRef.parse(image) { .Ok(r) => .Some(r.registry.clone()), .Err(_) => .None }
+}
+
+/// The distinct images of `images` (first spelling kept, in order), capped, and the hosts they
+/// name; `allowed` says which hosts need no consent.
+pub fn plan_check(images: Vec<str>, allowed: str -> bool) -> TagCheckPlan {
+    let seen = Set.new<str>()
+    let out = TagCheckPlan {}
+    for given in images {
+        let image = given.trim()
+        if image.is_empty() || !seen.insert(image_key(image) ?? image.clone()) { continue }
+        if out.images.len() >= MAX_IMAGES {
+            out.skipped = out.skipped + 1
+            continue
+        }
+        if image_host(image) is .Some(h) { if !out.hosts.contains(h) { out.hosts.push(h.clone()) } }
+        out.images.push(image)
+    }
+    out.hosts.sort()
+    for h in out.hosts { if !allowed(h) { out.needs_consent.push(h.clone()) } }
+    out
+}
+
+priv struct CacheEntry { key: str, at: u64, data: RegistryData }
+
+/// Registry look-ups kept for ten minutes.
+pub struct TagCache { priv entries: Vec<CacheEntry> }
+
+pub fn TagCache.new() -> TagCache { TagCache { entries: [] } }
+
+fn cache_lookup(c: TagCache, key: str) -> Option<RegistryData> needs { std.sys.Clock } {
+    for e in c.entries { if e.key == key && std.sys.Clock.now() - e.at < CACHE_TTL_NS { return .Some(e.data.clone()) } }
+    .None
+}
+
+fn cache_store(mut c: TagCache, key: str, data: RegistryData) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let kept: Vec<CacheEntry> = []
+    for e in c.entries { if now - e.at < CACHE_TTL_NS && e.key != key { kept.push(e.clone()) } }
+    // The entries are in the order they were read: the oldest one is the first.
+    if kept.len() >= CACHE_ENTRIES { let _ = try kept.remove(0) }
+    kept.push(CacheEntry { key: key.clone(), at: now, data: data.clone() })
+    c.entries = kept
+}
+
+/// [[available_tags]], from the cache when it is fresh and `refresh` is not set.
+pub fn TagCache.report(mut c: TagCache, image: str, image_id: str, refresh: bool) -> TagReport needs { kube.Online } fails { kube.Error } {
+    let r = ImageRef.parse(image)?
+    let key = ref_key(r)
+    if !refresh { if cache_lookup(c, key) is .Some(d) { return tag_report(image, r, image_id, d) } }
+    let data = fetch_tags(r, RegistryHosts {})?
+    cache_store(mut c, key, data)
+    tag_report(image, r, image_id, data)
+}
+
+/// What a worker answers for one image: which one, and the data or why there is none.
+priv struct Answered { at: u64, error: str, data: Option<RegistryData> }
+
+/// Takes the workers' answers as they come: into the cache, into their rows, and to `on_answer`.
+fn take_answers(answers: std.sync.Channel<Answered>, mut cache: TagCache, images: Vec<str>, refs: Vec<ImageRef>, asked: Vec<u64>, before: u64, mut results: Vec<TagCheckResult>, on_answer: (u64, u64, TagCheckResult) -> ())
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    let done = before
+    for _ in 0..asked.len() {
+        let a = match move (try answers.recv()) { .Ok(a) => a, .Err(_) => break }
+        let k = a.at
+        let image = images[asked[k]].clone()
+        let report = match a.data {
+            .Some(d) => {
+                cache_store(mut cache, ref_key(refs[k]), d)
+                tag_report(image, refs[k], "", d)
+            }
+            .None => TagReport {}
+        }
+        let at = asked[k]
+        results[at] = TagCheckResult { image, error: a.error.clone(), report }
+        done = done + 1
+        on_answer(done, images.len(), results[at])
+    }
+}
+
+/// Asks the registries for the images of [[plan_check]], [[CONCURRENCY]] at a time, through
+/// `cache` (`refresh` skips it). An image whose host is not `allowed` is not asked: its row says
+/// so. Images over the cap get no row. `on_answer(done, total, result)` is called as each image is
+/// answered, in the order the answers come (a failed image counts too).
+pub fn check_images(mut cache: TagCache, images: Vec<str>, refresh: bool, allowed: str -> bool, on_answer: (u64, u64, TagCheckResult) -> ()) -> Vec<TagCheckResult>
+    needs { kube.Online, std.tasks.Tasks } {
+    let plan = plan_check(images, allowed)
+    let total = plan.images.len()
+    let results: Vec<TagCheckResult> = []
+    let refs: Vec<ImageRef> = []
+    let asked: Vec<u64> = []
+    let done: u64 = 0
+    for i in 0..total {
+        let image = plan.images[i].clone()
+        let row = TagCheckResult { image: image.clone() }
+        match move (try ImageRef.parse(image)) {
+            .Err(e) => row.error = e.message()
+            .Ok(r) => if plan.needs_consent.contains(r.registry) {
+                row.error = "Not asked: ${shown_registry(r.registry)} was not allowed."
+            } else {
+                let cached: Option<RegistryData> = if refresh { .None } else { cache_lookup(cache, ref_key(r)) }
+                match cached {
+                    .Some(d) => row.report = tag_report(image, r, "", d)
+                    .None => {
+                        asked.push(i)
+                        refs.push(r.clone())
+                        results.push(row)
+                        continue
+                    }
+                }
+            }
+        }
+        done = done + 1
+        on_answer(done, total, row)
+        results.push(row)
+    }
+    if asked.is_empty() { return results }
+    fetch_asked(mut cache, plan.images, refs, asked, done, docker_home(), mut results, on_answer)
+    results
+}
+
+/// Fetches `refs`, a few at a time.
+fn fetch_asked(mut cache: TagCache, images: Vec<str>, refs: Vec<ImageRef>, asked: Vec<u64>, done: u64, home: DockerHome, mut results: Vec<TagCheckResult>, on_answer: (u64, u64, TagCheckResult) -> ())
+    needs { RegistryIo, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let answers = std.sync.Channel.new<Answered>(0)
+    // As many as CONCURRENCY; one that finds nothing left to do ends at once.
+    scope {
+        let a = fork { tag_worker(next, refs, home, answers) }
+        let b = fork { tag_worker(next, refs, home, answers) }
+        let c = fork { tag_worker(next, refs, home, answers) }
+        let d = fork { tag_worker(next, refs, home, answers) }
+        take_answers(answers, mut cache, images, refs, asked, done, mut results, on_answer)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+    }
+    std.sync.Channel.release(move answers)
+}
+
+/// Fetches the next of `refs` until none is left.
+fn tag_worker(next: std.sync.Atomic<u64>, refs: Vec<ImageRef>, home: DockerHome, answers: std.sync.Channel<Answered>)
+    needs { RegistryIo, std.tasks.Tasks } {
+    while true {
+        let at = next.fetch_add(1, .Relaxed)
+        if at >= refs.len() { return }
+        let a = match move (try fetch_with(refs[at], RegistryHosts {}, home)) {
+            .Ok(d) => Answered { at, error: "", data: .Some(d) }
+            .Err(e) => Answered { at, error: e.message(), data: .None }
+        }
+        let _ = answers.send(a)
+    }
+}

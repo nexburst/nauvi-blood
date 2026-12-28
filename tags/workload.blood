@@ -1,0 +1,78 @@
+/// "Use <tag>" in the pod panel: the object whose YAML to change so the pod's container runs
+/// another tag. A pod's image comes from its workload's pod template: the Deployment of its
+/// ReplicaSet, the CronJob of its Job, a StatefulSet or DaemonSet itself. A pod without an owner
+/// has its own image changed.
+///
+/// Some pods have no template that would take the change: a Job's is immutable, a static pod is
+/// run by its node from a file, and a ReplicaSet without a Deployment does not replace the pods it
+/// runs. These get a plain refusal instead ([[refusal]]).
+namespace tags
+
+/// The object to edit.
+@derive(Eq, std.Json)
+pub struct WorkloadName {
+    /// The API group (`apps`, `batch`, `""` for a pod).
+    group: str
+    kind: str
+    name: str
+}
+
+fn group_of(api_version: str) -> str { if cut_once(api_version, "/") is .Some(p) { p.0.clone() } else { "" } }
+
+fn workload_named(j: base.Json, o: u32) -> WorkloadName {
+    WorkloadName { group: group_of(j.text(o, ["apiVersion"])), kind: j.text(o, ["kind"]), name: j.text(o, ["name"]) }
+}
+
+fn controller_of(j: base.Json, obj: u32) -> u32 {
+    for o in j.items(j.at(obj, ["metadata", "ownerReferences"])) { if j.flag(o, ["controller"]) { return o } }
+    base.NONE
+}
+
+/// Why the image of a pod made by `w` cannot be changed through `w` (`None`: it can). `pod` is the
+/// pod's name.
+pub fn refusal(w: WorkloadName, pod: str) -> Option<str> {
+    let what = "${w.group}/${w.kind}"
+    if what == "batch/Job" {
+        return .Some("Job ${w.name} sets the images of pod $pod, and a Job's pod template cannot be changed. Run a new Job with the image you want.")
+    }
+    if what == "/Node" {
+        return .Some("Pod $pod is a static pod: node ${w.name} runs it from a manifest file on the node, so its image can only be changed in that file.")
+    }
+    if what == "apps/ReplicaSet" {
+        return .Some("ReplicaSet ${w.name} runs pod $pod, and no Deployment manages it. Changing its pod template does not replace the pods it already runs.")
+    }
+    for ok in ["/Pod", "apps/Deployment", "apps/StatefulSet", "apps/DaemonSet", "batch/CronJob"] { if what == ok { return .None } }
+    .Some("${w.kind} ${w.name} runs pod $pod; nauvi cannot change the image through it. Edit its YAML to change the image.")
+}
+
+fn read_for(mut c: kube.Client, path: str, what: str) -> base.Json needs { kube.Online } fails { kube.Error } {
+    try { c.get(path)? } catch { e => fail kube.said("Could not read $what: ${e.message()}") }
+}
+
+/// The object whose pod template makes pod `ns/pod`, or why its image cannot be changed that way
+/// ([[refusal]]).
+pub fn pod_template_owner(mut c: kube.Client, ns: str, pod: str) -> WorkloadName needs { kube.Online } fails { kube.Error } {
+    let in_ns = "namespaces/${kube.quote(ns)}"
+    let j = read_for(mut c, "/api/v1/$in_ns/pods/${kube.quote(pod)}", "pod $ns/$pod")?
+    // The controller owner, else the first one.
+    let owner = controller_of(j, j.root())
+    if owner == base.NONE { owner = j.first(j.at(j.root(), ["metadata", "ownerReferences"])) }
+    if owner == base.NONE { return WorkloadName { group: "", kind: "Pod", name: pod.clone() } }
+    let w = workload_named(j, owner)
+    let parent = ""
+    let path = ""
+    if w.kind == "ReplicaSet" && w.group == "apps" {
+        parent = "Deployment"
+        path = "/apis/apps/v1/$in_ns/replicasets/${kube.quote(w.name)}"
+    } else if w.kind == "Job" && w.group == "batch" {
+        parent = "CronJob"
+        path = "/apis/batch/v1/$in_ns/jobs/${kube.quote(w.name)}"
+    }
+    if !path.is_empty() {
+        let up = read_for(mut c, path, "${w.kind} $ns/${w.name}")?
+        let o = controller_of(up, up.root())
+        if up.text(o, ["kind"]) == parent { w = workload_named(up, o) }
+    }
+    if refusal(w, pod) is .Some(why) { fail kube.said(why) }
+    w
+}

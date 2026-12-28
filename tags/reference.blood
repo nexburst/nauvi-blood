@@ -1,0 +1,367 @@
+/// Image references (`mongo:7.0.1`, `ghcr.io/org/app@sha256:…`) and the checks on the registry
+/// hosts they name.
+///
+/// An image name comes from the cluster, so it is untrusted: it is parsed into a registry host, a
+/// repository and a tag that only hold the characters the distribution spec allows, and only those
+/// parts go into URLs. A host that is a loopback, link-local, multicast or unspecified address (or
+/// `localhost`) is refused before any connection.
+namespace tags
+
+/// Docker Hub, as an image name says it (`mongo`, `docker.io/library/mongo`).
+pub const DOCKER_HUB: str = "docker.io"
+
+/// The longest image reference accepted.
+priv const MAX_REFERENCE: u64 = 512
+
+/// One image reference, normalised.
+@derive(Eq)
+pub struct ImageRef {
+    /// `docker.io` for Docker Hub, else the host and port as written, lower-case.
+    registry: str
+    /// The repository path, `library/mongo` for an official image.
+    repository: str
+    /// The tag (`latest` when the reference names neither a tag nor a digest; `""` when it only
+    /// has a digest).
+    tag: str
+    /// The digest pinned in the reference (`sha256:…`), or `""`.
+    digest: str
+}
+
+/// `s` in two at the first `sep`.
+priv fn cut_once(s: str, sep: str) -> Option<(str, str)> {
+    match try s.find(sep) {
+        .Ok(i) => .Some((s[0..i].clone(), s[i + sep.len()..].clone()))
+        .Err(_) => .None
+    }
+}
+
+/// Parses `image` like Docker does. Refuses what is not a valid reference, saying what is wrong.
+pub fn ImageRef.parse(image: str) -> ImageRef fails { kube.Error } {
+    let text = image.trim()
+    if text.is_empty() { fail kube.said("No image given.") }
+    if text.len() > MAX_REFERENCE { fail kube.said("The image name is too long to be an image reference.") }
+    let shown = reference_shown(text)
+    let rest = text.clone()
+    let digest = ""
+    if cut_once(text, "@") is .Some(p) {
+        if !is_digest(p.1) { fail kube.said("$shown has a digest that is not sha256:<64 hex digits>.") }
+        rest = p.0.clone()
+        digest = p.1.clone()
+    }
+    // The tag is after the last `:` that follows the last `/`.
+    let slash: u64 = match try rest.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 }
+    let name = rest.clone()
+    let tag = ""
+    if (try rest.rfind(":")) is .Ok(i) {
+        if i >= slash {
+            name = rest[0..i].clone()
+            tag = rest[i + 1..].clone()
+        }
+    }
+    if !tag.is_empty() && !is_tag(tag) { fail kube.said("$shown has a tag that is not valid.") }
+    let registry = DOCKER_HUB.clone()
+    let path = name.clone()
+    if cut_once(name, "/") is .Some(p) {
+        if p.0.contains(".") || p.0.contains(":") || p.0 == "localhost" {
+            registry = std.text.ascii_lower_str(p.0)
+            path = p.1.clone()
+        }
+    }
+    if registry == "index.docker.io" || registry == "registry-1.docker.io" { registry = DOCKER_HUB.clone() }
+    if registry != DOCKER_HUB {
+        if (try split_host(registry)) is .Err(e) { fail kube.said("$shown: ${e.message()}") }
+    }
+    let repository = if registry == DOCKER_HUB && !path.contains("/") { "library/$path" } else { path }
+    if !is_repository(repository) { fail kube.said("$shown has a repository name that is not valid.") }
+    if tag.is_empty() && digest.is_empty() { tag = "latest" }
+    ImageRef { registry, repository, tag, digest }
+}
+
+/// `registry/repository`, Docker Hub's official images without `library/`.
+pub fn ImageRef.name(r: ImageRef) -> str {
+    if r.registry != DOCKER_HUB { return "${r.registry}/${r.repository}" }
+    r.repository.strip_prefix("library/") ?? r.repository.clone()
+}
+
+/// `name:tag` (or `name@digest` without a tag).
+pub fn ImageRef.shown(r: ImageRef) -> str {
+    if r.tag.is_empty() { "${r.name()}@${r.digest}" } else { "${r.name()}:${r.tag}" }
+}
+
+/// What a table cell shows: the last part of the repository and the tag (`mongo:7.0.1`), or the
+/// start of the digest without a tag (`app@sha256:4f3c2b1a0d9e`).
+pub fn ImageRef.short(r: ImageRef) -> str {
+    let from: u64 = match try r.repository.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 }
+    let last = r.repository[from..].clone()
+    if r.tag.is_empty() { "$last@${r.digest[0..std.num.min(r.digest.len(), 19)]}" } else { "$last:${r.tag}" }
+}
+
+/// The whole reference, registry included (`docker.io/library/mongo:7.0.1@sha256:…`).
+pub fn ImageRef.full(r: ImageRef) -> str {
+    let out = "${r.registry}/${r.repository}"
+    if !r.tag.is_empty() { out.push(":${r.tag}") }
+    if !r.digest.is_empty() { out.push("@${r.digest}") }
+    out
+}
+
+/// The digest an `imageID` from a pod's status says the container runs, if it names the same
+/// repository as `image`. `None` for a bare image id (`sha256:…`, the local config digest) or one
+/// of another repository (`kind load` imports): those cannot be compared with the registry.
+pub fn running_digest(image: ImageRef, image_id: str) -> Option<str> {
+    let id = image_id.trim()
+    let bare = id.strip_prefix("docker-pullable://") ?? id
+    if cut_once(bare, "@") is .Some(p) {
+        if !is_digest(p.1) { return .None }
+        if (try ImageRef.parse("${p.0}@${p.1}")) is .Ok(of) {
+            if of.registry == image.registry && of.repository == image.repository { return .Some(p.1.clone()) }
+        }
+    }
+    .None
+}
+
+/// `sha256:` and 64 lower-case hex digits.
+pub fn is_digest(s: str) -> bool {
+    if !s.starts_with("sha256:") || s.len() != 71 { return false }
+    for i in 7..s.len() { if !std.enc.is_lower_hex_byte(s.byte(i)) { return false } }
+    true
+}
+
+/// A tag as the distribution spec allows: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
+pub fn is_tag(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = std.text.is_ascii_alnum(c) || c == 95 || (i > 0 && (c == 46 || c == 45))
+        if !ok { return false }
+    }
+    true
+}
+
+/// A repository path: components of `[a-z0-9]` joined by `.`, `_`, `__` or `-`, separated by `/`.
+/// Nothing that could leave the URL path (`..`, `%`, `?`).
+fn is_repository(s: str) -> bool {
+    if s.len() > 255 { return false }
+    for c in s.split("/") {
+        if c.is_empty() || c.contains("..") { return false }
+        let last = c.len() - 1
+        for i in 0..c.len() {
+            let x = c.byte(i)
+            let word = std.text.is_ascii_lower(x) || std.text.is_ascii_digit(x)
+            let joiner = x == 46 || x == 95 || x == 45
+            if !word && !(joiner && i > 0 && i < last) { return false }
+        }
+    }
+    true
+}
+
+/// A reference as shown in a message: control characters dropped.
+fn reference_shown(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { continue }
+        if n == 120 { break }
+        out.push_scalar(c)
+        n = n + 1
+    }
+    out
+}
+
+/// `host[:port]` split.
+@derive(Eq)
+pub struct HostPort { host: str, port: Option<u16> }
+
+fn parse_ip(host: str) -> Option<std.sys.IpAddr> { (try std.sys.IpAddr.parse(host)).ok() }
+
+/// `host[:port]` split, the host checked to be a name or an IP literal (`[::1]:5000` for IPv6).
+pub fn split_host(authority: str) -> HostPort fails { kube.Error } {
+    let bad = kube.said("${reference_shown(authority)} is not a registry host name.")
+    let host = authority.clone()
+    let port_text: Option<str> = .None
+    let bracketed = authority.starts_with("[")
+    if bracketed {
+        let close = authority.find("]") ?? 0
+        if close == 0 { fail bad }
+        host = authority[1..close].clone()
+        let after = authority[close + 1..].clone()
+        if !after.is_empty() {
+            if !after.starts_with(":") { fail bad }
+            port_text = .Some(after[1..].clone())
+        }
+    } else if cut_once(authority, ":") is .Some(p) {
+        host = p.0.clone()
+        port_text = .Some(p.1.clone())
+    }
+    let port: Option<u16> = .None
+    if port_text is .Some(p) {
+        let n = if all_digits(p) { std.num.parse_u16(p) ?? 0 } else { 0 }
+        if n == 0 { fail bad }
+        port = .Some(n)
+    }
+    if parse_ip(host).is_none() && (bracketed || !is_host_name(host)) { fail bad }
+    HostPort { host: std.text.ascii_lower_str(host), port }
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+fn is_host_name(h: str) -> bool {
+    if h.len() > 253 { return false }
+    for l in h.split(".") {
+        if l.is_empty() || l.len() > 63 || l.starts_with("-") || l.ends_with("-") { return false }
+        for i in 0..l.len() { if !std.text.is_ascii_alnum(l.byte(i)) && l.byte(i) != 45 { return false } }
+    }
+    true
+}
+
+/// Whether nauvi may contact `authority` (`host[:port]`) as a registry. It came from the cluster:
+/// refuse a loopback, link-local, multicast, broadcast or unspecified address, `localhost`, and
+/// cloud metadata names. The addresses a name resolves to are checked again with [[ip_refused]]
+/// before the connection. `allow_loopback` is for tests with a local registry.
+pub fn check_host(authority: str, allow_loopback: bool) fails { kube.Error } {
+    let host = split_host(authority)?.host.clone()
+    // `127.1`, `0x7f.1`, `2130706433`: no IP literals to a parser, but the system resolver (and so
+    // a scanner) reads them as addresses.
+    let why: Option<str> = if literal_or_legacy(host) is .Some(ip) {
+        ip_refused(ip, allow_loopback)
+    } else if host == "localhost" || host.ends_with(".localhost") {
+        if allow_loopback { .None } else { .Some("this machine (localhost)") }
+    } else if host == "metadata" || host == "metadata.google.internal" || host == "metadata.goog" {
+        .Some("a cloud metadata endpoint")
+    } else { .None }
+    if why is .Some(w) { fail kube.said("nauvi does not contact ${reference_shown(authority)}: it is $w.") }
+}
+
+fn literal_or_legacy(host: str) -> Option<std.sys.IpAddr> {
+    if parse_ip(host) is .Some(ip) { return .Some(ip) }
+    match legacy_ipv4(host) { .Some(v4) => .Some(.V4(v4)), .None => .None }
+}
+
+/// Every address `authority`'s name resolves to checked with [[ip_refused]], after [[check_host]]:
+/// one refused address refuses the host, since a program that resolves the name again may pick
+/// that one. Best effort, as its answer can differ (DNS rebinding). A name that does not resolve
+/// passes: the program then says it cannot reach it.
+pub fn check_resolved(authority: str, allow_loopback: bool) needs { std.sys.Dns } fails { kube.Error } {
+    check_host(authority, allow_loopback)?
+    let host = split_host(authority)?.host.clone()
+    if literal_or_legacy(host).is_some() { return }
+    let addrs = try { std.sys.Dns.resolve(host)? } catch { _ => return }
+    for a in addrs {
+        if parse_ip(a) is .Some(ip) {
+            if ip_refused(ip, allow_loopback) is .Some(why) {
+                fail kube.said("nauvi does not contact ${reference_shown(authority)}: it resolves to $why.")
+            }
+        }
+    }
+}
+
+fn legacy_part(p: str) -> Option<u64> {
+    let hex = p.starts_with("0x") || p.starts_with("0X")
+    let radix: u32 = if hex { 16 } else if p.len() > 1 && p.starts_with("0") { 8 } else { 10 }
+    let digits = p[if hex { 2 } else if radix == 8 { 1 } else { 0 }..].clone()
+    // `0x` alone is 0 to inet_aton; an empty part is no number.
+    if digits.is_empty() { return if hex { .Some(0) } else { .None } }
+    if digits.len() > 16 { return .None }
+    let v: u64 = 0
+    for i in 0..digits.len() {
+        match std.enc.hex_nibble(digits.byte(i)) {
+            .Some(d) if d.to_u32() < radix => v = v * radix.to_u64() + d.to_u64()
+            _ => return .None
+        }
+    }
+    .Some(v)
+}
+
+/// The address `inet_aton` (and so `getaddrinfo`) reads in `host` where a strict parser reads
+/// none: one to four parts, each decimal, octal (`0177`) or hex (`0x7f`), the last one filling the
+/// bytes left (`127.1` is 127.0.0.1).
+fn legacy_ipv4(host: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = host.split(".")
+    if parts.is_empty() || parts.len() > 4 { return .None }
+    let v: u64 = 0
+    let last = parts.len() - 1
+    for i in 0..parts.len() {
+        let n = match legacy_part(parts[i]) { .Some(n) => n, .None => return .None }
+        if i < last {
+            if n > 255 { return .None }
+            v = v * 256 + n
+        } else {
+            let limit = 1u64 << (8 * (4 - last))
+            if n >= limit { return .None }
+            v = v * limit + n
+        }
+    }
+    .Some(std.sys.Ipv4Addr.from_bits(v.to_u32()))
+}
+
+/// Why nauvi does not connect to `ip` as a registry (`None`: it may).
+pub fn ip_refused(ip: std.sys.IpAddr, allow_loopback: bool) -> Option<str> {
+    match ip {
+        .V4(v4) => v4_refused(v4.bits(), allow_loopback)
+        .V6(v6) => v6_refused(v6.hi, v6.lo, allow_loopback)
+    }
+}
+
+fn v6_refused(hi: u64, lo: u64, allow_loopback: bool) -> Option<str> {
+    // AWS's instance metadata over IPv6 (Nitro, fd00:ec2::254): not link-local, so named.
+    if hi == 0xfd00_0ec2_0000_0000 && lo == 0x254 { return .Some("a cloud metadata endpoint") }
+    if embedded_v4(hi, lo) is .Some(v4) { return v4_refused(v4, allow_loopback) }
+    let local = nat64_local_v4(hi, lo)
+    if !local.is_empty() {
+        // A position that reads 0.0.0.0 is the zeros around the address at another one; all of
+        // them 0.0.0.0 is refused.
+        let some = false
+        for v4 in local {
+            if v4 == 0 { continue }
+            some = true
+            let why = v4_refused(v4, allow_loopback)
+            if why.is_some() { return why }
+        }
+        if !some { return v4_refused(0, allow_loopback) }
+    }
+    if hi == 0 && lo == 1 { return if allow_loopback { .None } else { .Some(LOOPBACK.clone()) } }
+    if (hi == 0 && lo == 0) || (hi >> 56) == 0xff || ((hi >> 48) & 0xffc0) == 0xfe80 { return .Some(NOT_A_HOST.clone()) }
+    .None
+}
+
+priv const LOOPBACK: str = "this machine (a loopback address)"
+priv const NOT_A_HOST: str = "a link-local, multicast or unspecified address"
+
+fn v4_refused(ip: u32, allow_loopback: bool) -> Option<str> {
+    // Alibaba Cloud's instance metadata (100.100.100.200): in the shared address space, so named.
+    if ip == 0x6464_64c8 { return .Some("a cloud metadata endpoint") }
+    if (ip >> 24) == 127 { return if allow_loopback { .None } else { .Some(LOOPBACK.clone()) } }
+    if ip == 0 || (ip >> 28) == 14 || (ip >> 16) == 0xa9fe || ip == 0xffff_ffff { return .Some(NOT_A_HOST.clone()) }
+    .None
+}
+
+/// The IPv4 address an IPv6 one stands for, so it is checked as that: IPv4-mapped
+/// (`::ffff:a.b.c.d`), NAT64 (`64:ff9b::a.b.c.d`, RFC 6052) and IPv4-compatible (`::a.b.c.d`,
+/// deprecated; not `::` or `::1`).
+fn embedded_v4(hi: u64, lo: u64) -> Option<u32> {
+    let low = (lo & 0xffff_ffff).to_u32()
+    let mid = lo >> 32
+    if hi == 0 && mid == 0xffff { return .Some(low) }
+    if hi == 0x0064_ff9b_0000_0000 && mid == 0 { return .Some(low) }
+    if hi == 0 && mid == 0 && lo > 1 { return .Some(low) }
+    .None
+}
+
+/// The IPv4 addresses an address of the NAT64 local-use prefix `64:ff9b:1::/48` (RFC 8215) may
+/// stand for. Its operator picks the prefix length and nauvi cannot tell which, so every RFC 6052
+/// position that fits under it is checked: /48, /56, /64 (around the reserved octet 8) and /96.
+/// Empty for any other address.
+fn nat64_local_v4(hi: u64, lo: u64) -> Vec<u32> {
+    if (hi >> 16) != 0x0064_ff9b_0001 { return [] }
+    let o = std.sys.Ipv6Addr { hi, lo }.octets()
+    [
+        four(o[6], o[7], o[9], o[10]),
+        four(o[7], o[9], o[10], o[11]),
+        four(o[9], o[10], o[11], o[12]),
+        four(o[12], o[13], o[14], o[15]),
+    ]
+}
+
+fn four(a: u8, b: u8, c: u8, d: u8) -> u32 { ((a.to_u32() * 256 + b.to_u32()) * 256 + c.to_u32()) * 256 + d.to_u32() }

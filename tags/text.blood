@@ -1,0 +1,46 @@
+/// `nauvi tags` as text.
+namespace tags
+
+/// The digest shortened for reading (`sha256:1a2b3c4d5e6f`).
+pub fn short_digest(d: str) -> str { if d.starts_with("sha256:") { d[0..std.num.min(d.len(), 19)].clone() } else { d.clone() } }
+
+/// What the running tag's state says, as a sentence (`""` for unknown).
+pub fn state_text(r: TagReport) -> str {
+    match r.state {
+        .Updated => "This tag was updated in the registry: ${r.tag} now points to ${short_digest(r.registry_digest)}, the container runs ${short_digest(r.running_digest)}."
+        .Unchanged => "${r.tag} still points to what the container runs."
+        .Gone => "The registry no longer has the tag ${r.tag}."
+        .Unknown => ""
+    }
+}
+
+/// The report as `nauvi tags` prints it.
+pub fn report_text(r: TagReport) -> str {
+    let name = if r.tag.is_empty() { r.image.clone() } else { "${r.image[0..r.image.rfind(":") ?? r.image.len()]}:${r.tag}" }
+    let out = "$name on ${shown_registry(r.registry)}: ${r.tag_count} tags${if r.truncated { " read (the list is longer)" } else { "" }}\n"
+    let state = state_text(r)
+    if !state.is_empty() { out.push("$state\n") }
+    if r.version.is_empty() {
+        out.push("The tag ${if r.tag.is_empty() { "(none)" } else { r.tag.clone() }} is not a version, so there is nothing to compare it with.\n")
+    } else if r.patch.tags.is_empty() && r.minor.tags.is_empty() && r.major.tags.is_empty() {
+        out.push("No newer versions${if r.variant.is_empty() { "" } else { " with the variant ${r.variant}" }}.\n")
+    }
+    write_group(mut out, "Newer patch (safe to update)", r.patch)
+    write_group(mut out, "Newer minor", r.minor)
+    write_group(mut out, "Newer major (may break things)", r.major)
+    write_group(mut out, "Not versions", r.other)
+    out
+}
+
+fn write_group(mut out: str, title: str, g: TagGroup) {
+    if g.tags.is_empty() { return }
+    out.push("\n$title:\n")
+    let width: u64 = 0
+    for t in g.tags { width = std.num.max(width, t.tag.len()) }
+    for t in g.tags {
+        let date = if t.updated.len() >= 10 && t.updated.is_char_boundary(10) { t.updated[0..10].clone() } else { "" }
+        out.push("  ${base.pad(t.tag, width)}  $date".trim_end())
+        out.push("\n")
+    }
+    if g.more > 0 { out.push("  … and ${g.more} more\n") }
+}

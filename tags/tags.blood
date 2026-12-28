@@ -1,0 +1,390 @@
+/// Available tags: the newer tags of a running image in its registry, grouped against its tag
+/// (newer patch, minor, major), the variant kept, and whether the tag itself was pushed again
+/// since the pod pulled it.
+///
+/// The registry is asked through the OCI distribution API (`/v2/<repo>/tags/list`, paginated by
+/// `Link`, with the registry's anonymous token flow, or the user's docker credentials, see
+/// auth.blood), the tag's digest with a `HEAD` of its manifest, and for Docker Hub the dates from
+/// its own API. The image name comes from the cluster, so the host is untrusted: reference.blood
+/// and https.blood keep the requests safe.
+namespace tags
+
+/// Pages of the tag list read at most.
+priv const LIST_PAGES: u64 = 50
+/// Tags read at most; the rest are left out (`truncated`).
+priv const MAX_TAGS: u64 = 20_000
+/// The most read of one page of the tag list.
+priv const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024
+/// The most read of a token answer.
+priv const MAX_TOKEN_BYTES: u64 = 64 * 1024
+/// A whole look-up (every page, the digest and the dates).
+priv const LOOKUP_TIMEOUT_MS: u64 = 60_000
+/// Tags listed per group; the rest are counted in `more`.
+pub const GROUP_MAX: u64 = 25
+
+/// The manifest types asked for in the digest `HEAD`, index types first: what a pull by tag
+/// resolves to, so the digest matches the pod's `imageID`.
+priv const MANIFEST_TYPES: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+/// One tag in a group.
+@derive(Eq, std.Json)
+pub struct TagInfo {
+    tag: str
+    /// When it was pushed (RFC 3339), from Docker Hub; `""` elsewhere or unknown.
+    updated: str = ""
+}
+
+/// Tags of one group, newest first, at most [[GROUP_MAX]].
+@derive(Eq, std.Json)
+pub struct TagGroup {
+    tags: Vec<TagInfo> = []
+    /// How many more there are.
+    more: u32 = 0
+}
+
+/// The running tag compared with the registry.
+@derive(Eq, Copy, std.Json) @std.Json(rename_all: "lowercase")
+pub enum TagState {
+    /// The tag still points at what the pod runs.
+    Unchanged
+    /// The tag was pushed again: it points at another digest now.
+    Updated
+    /// The registry no longer has the tag.
+    Gone
+    /// Not known: no digest from the registry, or the pod's `imageID` says none.
+    Unknown
+}
+
+/// What the registry has for an image.
+@derive(Eq, std.Json)
+pub struct TagReport {
+    /// The image as the pod names it.
+    image: str = ""
+    /// `docker.io`, `ghcr.io`, `registry.example.com:5000`.
+    registry: str = ""
+    /// `library/mongo`.
+    repository: str = ""
+    /// The running tag (`""` for an image pinned by digest only).
+    tag: str = ""
+    /// The tag's numbers (`7.0.1`), `""` when it is not a version.
+    version: str = ""
+    /// What follows them (`-jammy`), kept in every suggestion.
+    variant: str = ""
+    patch: TagGroup = TagGroup {}
+    minor: TagGroup = TagGroup {}
+    major: TagGroup = TagGroup {}
+    /// Tags that are not versions (`latest`, `stable`).
+    other: TagGroup = TagGroup {}
+    /// Tags read from the registry.
+    tag_count: u32 = 0
+    /// The list was longer than nauvi reads.
+    truncated: bool = false
+    state: TagState = .Unknown
+    /// The tag's digest in the registry (`""`: unknown).
+    registry_digest: str = ""
+    /// What the pod runs, from its `imageID` (`""`: unknown).
+    running_digest: str = ""
+    /// When the report was read from the registry (epoch seconds).
+    fetched_at: u64 = 0
+}
+
+/// What a look-up reads from the registry, before it is compared with a pod.
+pub struct RegistryData {
+    tags: Vec<str> = []
+    truncated: bool = false
+    /// The tag's digest (`""`: unknown).
+    digest: str = ""
+    /// Tag -> push date (Docker Hub only).
+    dates: Map<str, str> = Map.new<str, str>()
+    fetched_at: u64 = 0
+}
+
+/// The newer tags of `image` and how its tag compares with `image_id` (a pod's
+/// `status.containerStatuses[].imageID`, or `""`).
+pub fn available_tags(image: str, image_id: str) -> TagReport needs { kube.Online } fails { kube.Error } {
+    let r = ImageRef.parse(image)?
+    let data = fetch_tags(r, RegistryHosts {})?
+    tag_report(image, r, image_id, data)
+}
+
+/// Reads `image`'s tags, digest and (Docker Hub) dates from its registry.
+pub fn fetch_tags(image: ImageRef, hosts: RegistryHosts) -> RegistryData needs { kube.Online } fails { kube.Error } {
+    let home = docker_home()
+    fetch_with(image, hosts, home)?
+}
+
+fn fetch_with(image: ImageRef, hosts: RegistryHosts, home: DockerHome) -> RegistryData needs { RegistryIo } fails { kube.Error } {
+    let until = kube.deadline_in(LOOKUP_TIMEOUT_MS)
+    let api = if image.registry == DOCKER_HUB { hosts.hub_registry.clone() } else { image.registry.clone() }
+    let s = Session { web: web_open(hosts, until), api, image: image.clone(), home: home.clone(), auth: "", tried_login: false, had_credentials: false }
+    let got = try read_registry(mut s, hosts.hub_api)
+    let Session { web, .. } = s
+    web_close(web)
+    match move got {
+        .Ok(d) => d
+        .Err(e) => {
+            if std.sys.Clock.now() >= until {
+                fail kube.said("${shown_registry(image.registry)} did not answer within ${LOOKUP_TIMEOUT_MS / 1000} s.")
+            }
+            fail kube.said(as_sentence(e.message()))
+        }
+    }
+}
+
+fn read_registry(mut s: Session, hub_api: str) -> RegistryData needs { RegistryIo } fails { kube.Error } {
+    let (tags, truncated) = list_tags(mut s)?
+    let digest = if s.image.tag.is_empty() { "" } else { registry_digest(mut s) }
+    let dates = if s.image.registry == DOCKER_HUB { tag_dates(mut s.web, hub_api, s.image.repository) } else { Map.new<str, str>() }
+    RegistryData { tags, truncated, digest, dates, fetched_at: (std.time.wall_ns() / 1_000_000_000).to_u64() }
+}
+
+/// Compares what the registry has with the running image.
+pub fn tag_report(image: str, r: ImageRef, image_id: str, data: RegistryData) -> TagReport {
+    let g = group_tags(r.tag, data.tags)
+    let running = if r.digest.is_empty() { running_digest(r, image_id) ?? "" } else { r.digest.clone() }
+    let state: TagState = if !r.tag.is_empty() && !data.truncated && !data.tags.contains(r.tag) {
+        .Gone
+    } else if data.digest.is_empty() || running.is_empty() {
+        .Unknown
+    } else if data.digest == running { .Unchanged } else { .Updated }
+    let version = ""
+    let variant = ""
+    if Version.parse(r.tag) is .Some(v) {
+        version = v.number_text()
+        variant = v.variant.clone()
+    }
+    TagReport {
+        image: image.trim(), registry: r.registry.clone(), repository: r.repository.clone(), tag: r.tag.clone(),
+        version, variant,
+        patch: capped_group(g.patch, data.dates), minor: capped_group(g.minor, data.dates),
+        major: capped_group(g.major, data.dates), other: capped_group(g.other, data.dates),
+        tag_count: data.tags.len().to_u32(), truncated: data.truncated, state,
+        registry_digest: data.digest.clone(), running_digest: running, fetched_at: data.fetched_at,
+    }
+}
+
+fn capped_group(tags: Vec<str>, dates: Map<str, str>) -> TagGroup {
+    let n = std.num.min(tags.len(), GROUP_MAX)
+    let out: Vec<TagInfo> = []
+    for i in 0..n { out.push(TagInfo { tag: tags[i].clone(), updated: dates.lookup(tags[i]) ?? "" }) }
+    TagGroup { tags: out, more: (tags.len() - n).to_u32() }
+}
+
+/// `e` ending with a full stop.
+fn as_sentence(e: str) -> str {
+    let out = e.trim()
+    if !out.ends_with(".") && !out.ends_with("!") && !out.ends_with("?") { out.push(".") }
+    out
+}
+
+/// `Docker Hub` or the host, for messages.
+pub fn shown_registry(registry: str) -> str { if registry == DOCKER_HUB { "Docker Hub" } else { registry.clone() } }
+
+/// The requests of one look-up to one registry, with the login it needed.
+priv struct Session {
+    web: Web
+    /// The registry API's authority (`registry-1.docker.io` for Docker Hub).
+    api: str
+    image: ImageRef
+    home: DockerHome
+    /// The `Authorization` value once logged in.
+    auth: str
+    tried_login: bool
+    /// Credentials from the docker config were used for the login.
+    had_credentials: bool
+}
+
+fn session_uri(s: Session, path: str) -> Uri fails { kube.Error } {
+    match Uri.parse("https://${s.api}$path") {
+        .Some(u) => u.clone()
+        .None => fail kube.said("${s.api} is not a registry host name.")
+    }
+}
+
+fn session_headers(s: Session, accept: str) -> Vec<kube.Header> {
+    let h: Vec<kube.Header> = []
+    if !accept.is_empty() { h.push(kube.Header { name: "accept", value: accept.clone() }) }
+    if !s.auth.is_empty() { h.push(kube.Header { name: "authorization", value: s.auth.clone() }) }
+    h
+}
+
+/// `method uri`, logging in once on a 401.
+fn session_send(mut s: Session, method: str, uri: Uri, accept: str, cap: u64) -> WebReply needs { RegistryIo } fails { kube.Error } {
+    let first = session_headers(s, accept)
+    let reply = web_send(mut s.web, method, uri, first, cap)?
+    if reply.status != 401 || s.tried_login { return reply }
+    s.tried_login = true
+    session_login(mut s, reply)?
+    let again = session_headers(s, accept)
+    web_send(mut s.web, method, uri, again, cap)?
+}
+
+/// The user's credentials for this registry, from the docker config.
+fn session_credentials(s: Session) -> Option<Credentials> needs { RegistryIo } {
+    match source_for(read_docker_config(s.home), s.image.registry) {
+        .None => .None
+        .Inline { credentials } => .Some(credentials.clone())
+        .Helper { name } => from_helper(name, s.image.registry, s.home.path)
+    }
+}
+
+/// `docker login` for this registry, as the user would type it.
+fn login_command(s: Session) -> str {
+    if s.image.registry == DOCKER_HUB { "`docker login`" } else { "`docker login ${s.image.registry}`" }
+}
+
+fn needs_login(s: Session) -> kube.Error {
+    kube.said("${shown_registry(s.image.registry)} did not let nauvi read ${s.image.name()} without a login. If the image is private, run ${login_command(s)} on this machine: nauvi uses your docker credentials, never the cluster's pull secrets.")
+}
+
+fn refused_credentials(s: Session) -> kube.Error {
+    kube.said("${shown_registry(s.image.registry)} refused the credentials in your docker config. Run ${login_command(s)} again.")
+}
+
+fn rate_limited(s: Session) -> kube.Error {
+    kube.said("${shown_registry(s.image.registry)} limits how often it answers (429 Too Many Requests). Try again later.")
+}
+
+fn session_login(mut s: Session, reply: WebReply) needs { RegistryIo } fails { kube.Error } {
+    let registry = shown_registry(s.image.registry)
+    let challenge = match parse_challenge(reply_header(reply, "www-authenticate") ?? "") {
+        .Some(c) => c.clone()
+        .None => fail needs_login(s)
+    }
+    let creds = session_credentials(s)
+    if challenge.scheme == "basic" {
+        match creds {
+            .Some(c) => {
+                s.had_credentials = true
+                s.auth = basic_auth(c)
+            }
+            .None => fail needs_login(s)
+        }
+        return
+    }
+    if challenge.scheme != "bearer" { fail needs_login(s) }
+    let realm = match Uri.parse(challenge_param(challenge, "realm") ?? "") {
+        .Some(u) if !u.authority.is_empty() => u.clone()
+        _ => fail kube.said("$registry asked for a login without a token service.")
+    }
+    // Only the registry's own token service, never another host the registry names.
+    check_realm(registry, s.api, realm.authority)?
+    web_check(realm, s.web.allow_loopback)?
+    let url = "$realm${if realm.query.is_some() { "&" } else { "?" }}"
+    if challenge_param(challenge, "service") is .Some(service) { url.push("service=${query_escape(service)}&") }
+    url.push("scope=${query_escape("repository:${s.image.repository}:pull")}")
+    let token_uri = match Uri.parse(url) {
+        .Some(u) => u.clone()
+        .None => fail kube.said("$registry named a token service nauvi cannot use.")
+    }
+    let headers: Vec<kube.Header> = []
+    // Credentials only where the port matches too.
+    if may_send_credentials(s.api, realm.authority) {
+        if creds is .Some(c) { headers.push(kube.Header { name: "authorization", value: basic_auth(c) }) }
+    }
+    let with_credentials = !headers.is_empty()
+    let answer = web_send(mut s.web, "GET", token_uri, headers, MAX_TOKEN_BYTES)?
+    if is_ok_status(answer.status) {
+        match token_of(answer.body.view_of()) {
+            .Some(token) => {
+                s.had_credentials = with_credentials
+                s.auth = "Bearer $token"
+                return
+            }
+            .None => fail kube.said("$registry sent a login token nauvi cannot read.")
+        }
+    }
+    if (answer.status == 401 || answer.status == 403) && with_credentials { fail refused_credentials(s) }
+    if answer.status == 429 { fail rate_limited(s) }
+    fail needs_login(s)
+}
+
+/// Every tag, following `Link` pages on the same host; whether the list was cut short.
+fn list_tags(mut s: Session) -> (Vec<str>, bool) needs { RegistryIo } fails { kube.Error } {
+    let next: Option<Uri> = .Some(session_uri(s, "/v2/${s.image.repository}/tags/list")?)
+    let tags: Vec<str> = []
+    let seen = Set.new<str>()
+    for _ in 0..LIST_PAGES {
+        let uri = match next { .Some(u) => u.clone(), .None => return (tags, false) }
+        if !seen.insert("$uri") { return (tags, false) }
+        let reply = session_send(mut s, "GET", uri, "", MAX_LIST_BYTES)?
+        list_status(s, reply.status)?
+        let link = next_link(reply_header(reply, "link") ?? "")
+        let answered = reply.uri.clone()
+        let j = try { base.Json.parse(reply.body)? } catch {
+            _ => fail kube.said("${shown_registry(s.image.registry)} sent a tag list nauvi cannot read.")
+        }
+        let list = j.get(j.root(), "tags")
+        if j.kind(list) == .List {
+            for t in j.items(list) {
+                let tag = j.str_of(t)
+                if is_tag(tag) { tags.push(tag) }
+            }
+        }
+        if tags.len() >= MAX_TAGS {
+            tags.truncate(MAX_TAGS)
+            return (tags, true)
+        }
+        next = .None
+        if link is .Some(l) {
+            match resolve_location(answered, l) {
+                .Some(u) if u.authority == s.api => next = .Some(u.clone())
+                // A next page on another host is not read.
+                _ => return (tags, true)
+            }
+        }
+    }
+    (tags, next.is_some())
+}
+
+fn list_status(s: Session, status: u16) fails { kube.Error } {
+    if is_ok_status(status) { return }
+    let registry = shown_registry(s.image.registry)
+    if status == 401 { fail if s.had_credentials { refused_credentials(s) } else { needs_login(s) } }
+    if status == 403 { fail kube.said("$registry does not allow listing the tags of ${s.image.name()} (403 Forbidden).") }
+    if status == 404 { fail kube.said("$registry has no repository ${s.image.repository}.") }
+    if status == 429 { fail rate_limited(s) }
+    fail kube.said("$registry answered ${status_line(status)} to the tag list of ${s.image.name()}.")
+}
+
+/// The tag's digest (`HEAD` of its manifest), `""` if the registry does not say.
+fn registry_digest(mut s: Session) -> str needs { RegistryIo } {
+    try {
+        let uri = session_uri(s, "/v2/${s.image.repository}/manifests/${s.image.tag}")?
+        let r = session_send(mut s, "HEAD", uri, MANIFEST_TYPES, 1024)?
+        let digest = reply_header(r, "docker-content-digest") ?? ""
+        if is_ok_status(r.status) && is_digest(digest) { digest } else { "" }
+    } catch { _ => "" }
+}
+
+/// The `rel="next"` target of a `Link` header.
+fn next_link(header: str) -> Option<str> {
+    for part in header.split(",") {
+        let (front, params) = match cut_once(part, ";") { .Some(p) => (p.0.trim(), p.1.clone()), .None => return .None }
+        if !front.starts_with("<") || !front.ends_with(">") { return .None }
+        for p in params.split(";") {
+            let q = std.text.ascii_lower_str(p.trim())
+            if q == "rel=\"next\"" || q == "rel=next" { return .Some(front[1..front.len() - 1].clone()) }
+        }
+    }
+    .None
+}
+
+/// `404 Not Found`.
+fn status_line(code: u16) -> str {
+    let names: [(u16, str); 41] = [
+        (100, "Continue"), (101, "Switching Protocols"), (102, "Processing"), (300, "Multiple Choices"),
+        (301, "Moved Permanently"), (302, "Found"), (303, "See Other"), (304, "Not Modified"), (305, "Use Proxy"),
+        (307, "Temporary Redirect"), (308, "Permanent Redirect"), (400, "Bad Request"), (402, "Payment Required"),
+        (405, "Method Not Allowed"), (406, "Not Acceptable"), (407, "Proxy Authentication Required"),
+        (408, "Request Timeout"), (409, "Conflict"), (410, "Gone"), (411, "Length Required"), (412, "Precondition Failed"),
+        (413, "Payload Too Large"), (414, "URI Too Long"), (415, "Unsupported Media Type"), (416, "Range Not Satisfiable"),
+        (417, "Expectation Failed"), (418, "I'm a teapot"), (421, "Misdirected Request"), (422, "Unprocessable Entity"),
+        (423, "Locked"), (426, "Upgrade Required"), (428, "Precondition Required"), (431, "Request Header Fields Too Large"),
+        (451, "Unavailable For Legal Reasons"), (500, "Internal Server Error"), (501, "Not Implemented"), (502, "Bad Gateway"),
+        (503, "Service Unavailable"), (504, "Gateway Timeout"), (505, "HTTP Version Not Supported"),
+        (511, "Network Authentication Required"),
+    ]
+    for n in names { if n.0 == code { return "$code ${n.1}" } }
+    "$code <unknown status code>"
+}

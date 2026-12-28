@@ -1,0 +1,34 @@
+/// The images of a workload's pod template, for its panel's Available tags.
+namespace tags
+
+/// One container of a pod template and its image.
+@derive(Eq, std.Json)
+pub struct ContainerImage {
+    container: str
+    image: str
+    /// `regular`, `init` or `ephemeral`, as in the pod panel.
+    kind: str
+}
+
+/// The containers of `obj`'s pod template: `spec.template.spec` of a Deployment, StatefulSet,
+/// DaemonSet, ReplicaSet or Job, `spec.jobTemplate.spec.template.spec` of a CronJob. Empty for
+/// other kinds.
+pub fn workload_images(j: base.Json, obj: u32) -> Vec<ContainerImage> {
+    let pod = j.at(obj, ["spec", "template", "spec"])
+    if pod == base.NONE { pod = j.at(obj, ["spec", "jobTemplate", "spec", "template", "spec"]) }
+    let out: Vec<ContainerImage> = []
+    images_of(j, j.get(pod, "initContainers"), "init", mut out)
+    images_of(j, j.get(pod, "containers"), "regular", mut out)
+    out
+}
+
+fn images_of(j: base.Json, list: u32, kind: str, mut out: Vec<ContainerImage>) {
+    if j.kind(list) != .List { return }
+    for c in j.items(list) {
+        let name = j.get(c, "name")
+        let image = j.get(c, "image")
+        if j.kind(name) == .Text && j.kind(image) == .Text {
+            out.push(ContainerImage { container: j.str_of(name), image: j.str_of(image), kind: kind.clone() })
+        }
+    }
+}
