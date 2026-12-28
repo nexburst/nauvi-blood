@@ -1,0 +1,5 @@
+/// Text, ages, sizes and JSON access every package shares.
+Package {
+    name: "base"
+    caps: [.Clock]
+}

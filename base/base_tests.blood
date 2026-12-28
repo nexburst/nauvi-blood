@@ -1,0 +1,52 @@
+namespace base
+
+/// kubectl's TestHumanDuration and its boundaries, row for row.
+test "human_duration matches kubectl" {
+    let s: i64 = 1000
+    let m = 60 * s
+    let h = 60 * m
+    let d = 24 * h
+    let y = 365 * d
+    let rows: Vec<(i64, str)> = [
+        (s, "1s"), (70 * s, "70s"), (190 * s, "3m10s"), (70 * m, "70m"), (47 * h, "47h"), (49 * h, "2d1h"),
+        (194 * h, "8d"), (367 * d, "367d"), (2 * y + 25 * h, "2y1d"), (8 * y + 2 * h, "8y"),
+        (1 - 2 * s, "0s"), (0, "0s"), (s - 1, "0s"), (2 * m - 1, "119s"), (2 * m, "2m"), (2 * m + s, "2m1s"),
+        (10 * m - 1, "9m59s"), (10 * m, "10m"), (3 * h - 1, "179m"), (3 * h, "3h"), (3 * h + m, "3h1m"),
+        (8 * h - 1, "7h59m"), (8 * h, "8h"), (48 * h - 1, "47h"), (48 * h, "2d"), (8 * d - 1, "7d23h"), (8 * d, "8d"),
+        (2 * y - 1, "729d"), (2 * y, "2y"), (2 * y + d - 1, "2y"), (2 * y + d, "2y1d"), (8 * y - 1, "7y364d"),
+        (8 * y, "8y"), (8 * y + 364 * d, "8y"), (0 - 100 * s, "0s"),
+    ]
+    for r in rows { std.test.assert_eq("${r.0} ms", human_duration(r.0), r.1) }
+}
+
+test "hidden characters are dropped and line breaks kept" {
+    assert single_line("a\u{202e}b \n\t c\u{200b}") == "ab c"
+    assert multi_line("a\r\nb\rc\td") == "a\nb\nc d"
+    assert one_line("abcdef", 3) == "abc…"
+    assert pad("é", 3) == "é  "
+    assert is_hidden(0xad) && is_hidden(0xe0001) && !is_hidden(0x41)
+}
+
+test "json trees read objects, lists and escapes" {
+    let j = Json.parse_text("{\"a\": {\"b\": [1, {\"n\":\"x\"}, {\"n\":\"y\", \"v\":-2.5e1}], \"t\": true}, \"s\": \"q\\\"\\u00e9\\ud83d\\ude00\\n\", \"z\": null, \"e\": {}, \"l\": []}")?
+    let r = j.root()
+    assert j.len(r) == 5
+    assert j.int(r, ["a", "b"]).is_none()
+    assert j.int_or(j.item(j.at(r, ["a", "b"]), 0), [], 0) == 1
+    let y = j.find(j.at(r, ["a", "b"]), "n", "y")
+    assert (j.float(y, ["v"]) ?? 0.0) == 0.0 - 25.0
+    assert j.flag(r, ["a", "t"]) && !j.flag(r, ["a", "x", "t"])
+    assert j.text(r, ["s"]) == "q\"é😀\n"
+    assert !j.has(j.get(r, "z")) && j.kind(j.get(r, "z")) == .Null && j.get(r, "nope") == NONE
+    assert j.first(j.get(r, "e")) == NONE && j.first(j.get(r, "l")) == NONE
+    let keys: Vec<str> = []
+    for f in j.items(r) { keys.push(j.key(f)) }
+    assert join(keys.view_of(), ",") == "a,s,z,e,l"
+    assert j.value(j.get(r, "a")).encode() == "{\"b\":[1,{\"n\":\"x\"},{\"n\":\"y\",\"v\":-2.5e1}],\"t\":true}"
+}
+
+test "json refuses what is not json" {
+    for t in ["", "{", "[1,]", "{\"a\"}", "01", "1.", "tru", "\"a", "{} x", "[1 2]", "{\"a\":}", "-"] {
+        std.test.assert_eq(t, (try Json.parse_text(t)).is_err(), true)
+    }
+}

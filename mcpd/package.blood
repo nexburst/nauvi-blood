@@ -1,0 +1,13 @@
+/// `nauvi mcp`: the MCP server.
+Package {
+    name: "mcpd"
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler]
+    deps: [
+        Dep { name: "base", caps: [.Clock] }
+        Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "res", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "logs", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "insight", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "images", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+    ]
+}

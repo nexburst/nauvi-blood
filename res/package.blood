@@ -1,0 +1,10 @@
+/// Resources: discovery, columns, tables, details, edits. Port of src/resources and its neighbours.
+Package {
+    name: "res"
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler]
+    deps: [
+        Dep { name: "base", caps: [.Clock] }
+        Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

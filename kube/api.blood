@@ -1,0 +1,78 @@
+/// JSON requests to the API server and the one error type of the port.
+namespace kube
+
+/// The host access a request needs: also files and processes, for tokens and login plugins.
+pub bundle Online = {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Fs, std.sys.Env, std.sys.Process,
+}
+
+/// The API server's `Status` answer.
+pub struct Status { code: u16, reason: str, message: str, body: str }
+
+/// Everything that can go wrong. `Said` is a message already worded for the user (the original's
+/// `anyhow!`).
+pub enum Error {
+    Api { status: Status }
+    Net { error: NetError }
+    Config { error: ConfigError }
+    Said { text: str }
+}
+
+/// An error with a message of its own: `fail kube.said("..")`.
+pub fn said(text: str) -> Error { Error.Said { text: text.clone() } }
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// One line for people (the original's `errors::chain_text`): the API server's own message for an
+/// API error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Api { status } => if status.message.is_empty() { "${status.reason} (${status.code})" } else { status.message.clone() }
+        .Net { error } => "$error"
+        .Config { error } => "$error"
+        .Said { text } => text.clone()
+    }
+}
+
+/// The HTTP status of an API error, 0 for the others.
+pub fn Error.code(e: Error) -> u16 { match e { .Api { status } => status.code, _ => 0 } }
+
+/// The API error an answer holds: its `Status` object, or its plain text.
+pub fn Reply.error(r: Reply) -> Error {
+    let j = base.Json.parse(r.body.view_of().to_vec()) ?? base.Json.empty()
+    let root = j.root()
+    let text = std.text.from_utf8_lossy(r.body.view_of())
+    if j.is(j.get(root, "kind"), "Status") {
+        return .Api { status: Status {
+            code: r.status, reason: j.text(root, ["reason"]), message: j.text(root, ["message"]), body: text,
+        } }
+    }
+    .Api { status: Status { code: r.status, reason: "Failed to parse error data", message: text.trim(), body: "" } }
+}
+
+/// Sends `r`; an answer of 400 or more is an error.
+pub fn Client.ask(mut c: Client, r: Request) -> Reply needs { Online } fails { Error } {
+    let reply = try { c.send(r)? } catch { e => fail Error.Net { error: e } }
+    if reply.status >= 400 { fail reply.error() }
+    reply
+}
+
+/// Sends `r` and parses the answer.
+pub fn Client.ask_json(mut c: Client, r: Request) -> base.Json needs { Online } fails { Error } {
+    let reply = c.ask(r)?
+    try { base.Json.parse(reply.body.into_vec())? } catch { e => fail said("the API server's answer is not JSON: $e") }
+}
+
+pub fn Client.get(mut c: Client, path: str) -> base.Json needs { Online } fails { Error } {
+    c.ask_json(Request { path: path.clone(), headers: [Header { name: "accept", value: "application/json" }] })?
+}
+
+/// `s` as one segment of a path or a query value.
+pub fn quote(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}

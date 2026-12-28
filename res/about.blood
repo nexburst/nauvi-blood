@@ -1,0 +1,2 @@
+/// Resources: discovery, columns, tables, details, edits. Port of src/resources and its neighbours.
+namespace res

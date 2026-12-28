@@ -1,25 +1,18 @@
 namespace nauvi
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let path = std.sys.Env.arg(0) ?? ""
-    let ask = std.sys.Env.arg(1) ?? "/version"
-    let kc = try { kube.Kubeconfig.read(path)? } catch { e => { std.sys.Stdio.eprintln("bad kubeconfig $e"); return 1 } }
-    let client = try { kube.Client.new(kc.target(.None)?)? } catch { e => { std.sys.Stdio.eprintln("bad target $e"); return 1 } }
-    let t = std.sys.Clock.now()
-    for i in 0..3 {
-        match move (try client.send(kube.Request { path: ask.clone() })) {
-            .Ok(r) => {
-                let ms = (std.sys.Clock.now() - t) / 1000
-                std.sys.Stdio.eprintln("${r.status} ${r.body.len()} bytes at ${ms} us")
-                if i == 0 { let _ = try std.sys.Stdio.write_out(r.body.view_of()) }
-            }
-            .Err(e) => {
-                std.sys.Stdio.eprintln("error: $e")
-                client.close()
-                return 1
-            }
+pub fn main() -> u8 needs { kube.Online, std.sys.Stdio } {
+    try {
+        let kc = try { kube.Kubeconfig.read(std.sys.Env.arg(0) ?? "")? } catch { e => fail kube.Error.Config { error: e } }
+        let client = try { kube.Client.new(kc.target(.None)?)? } catch { e => fail kube.Error.Config { error: e } }
+        defer client.close()
+        let j = client.get("/api/v1/namespaces/demo/pods")?
+        let l = j.get(j.root(), "items")
+        for p in j.items(l) { std.sys.Stdio.eprintln("${j.text(p, ["metadata", "name"])} ${base.age_of(j.text(p, ["metadata", "creationTimestamp"]))}") }
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            1
         }
     }
-    client.close()
-    0
 }

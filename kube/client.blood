@@ -47,7 +47,7 @@ priv fn Client.host(c: Client) -> str {
 /// Sends `r` and hands over the connection with the answer's body still on it: for streams and
 /// upgrades. A kept-alive connection the server closed meanwhile is replaced once.
 pub fn Client.start(mut c: Client, r: Request) -> (Conn, Answer)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { Online }
     fails { NetError } {
     let full = c.dress(r)
     let host = c.host()
@@ -74,7 +74,7 @@ pub fn Client.start(mut c: Client, r: Request) -> (Conn, Answer)
 
 /// Sends `r` and reads the whole answer, unpacking gzip.
 pub fn Client.send(mut c: Client, r: Request) -> Reply
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { Online }
     fails { NetError } {
     let ask = r.clone()
     ask.headers.push(Header { name: "accept-encoding", value: "gzip" })

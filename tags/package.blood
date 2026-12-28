@@ -1,0 +1,10 @@
+/// Container registry tags.
+Package {
+    name: "tags"
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler]
+    deps: [
+        Dep { name: "base", caps: [.Clock] }
+        Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "semver", source: .Blood }
+    ]
+}

@@ -1,0 +1,2 @@
+/// `nauvi mcp`: the MCP server.
+namespace mcpd

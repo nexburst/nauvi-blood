@@ -1,0 +1,10 @@
+/// Context catalog and kubeconfig edits.
+Package {
+    name: "contexts"
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler]
+    deps: [
+        Dep { name: "base", caps: [.Clock] }
+        Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

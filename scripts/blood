@@ -1,0 +1,11 @@
+#!/bin/bash
+# blood 0.0.25 from the project root, with a macOS SDK its linker accepts: ld 1230 cannot read
+# the 27.x SDK stubs.
+cd "$(dirname "$0")/.." || exit 1
+if [ -z "$SDKROOT" ]; then
+  for v in 26 26.5 15.2; do
+    s=/Library/Developer/CommandLineTools/SDKs/MacOSX$v.sdk
+    [ -d "$s" ] && export SDKROOT=$s && break
+  done
+fi
+exec "${BLOOD:-$HOME/.blood/bin/blood}" "$@"

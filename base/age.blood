@@ -1,0 +1,40 @@
+/// Creation times and the short ages ("5m", "7d20h") shown next to objects.
+namespace base
+
+/// Unix seconds of an RFC 3339 time, 0 when `t` is empty or not a time.
+pub fn created_secs(t: str) -> i64 {
+    if t.is_empty() { return 0 }
+    (try { std.time.parse_rfc3339(t)?.ns / 1_000_000_000 } catch { _ => 0 })
+}
+
+/// The age of an RFC 3339 time as `kubectl get` prints it, `""` when unknown.
+pub fn age_of(t: str) -> str needs { std.sys.Clock } { age_of_secs(created_secs(t)) }
+
+pub fn age_of_secs(secs: i64) -> str needs { std.sys.Clock } {
+    if secs <= 0 { return "" }
+    human_duration(std.time.wall_ns() / 1_000_000 - secs * 1000)
+}
+
+/// kubectl's `HumanDuration` for milliseconds: two units while the second one still matters. A
+/// time in the future is `0s` (clock skew), where kubectl prints `<invalid>`.
+pub fn human_duration(ms: i64) -> str {
+    let seconds = ms / 1000
+    if seconds < 0 { return "0s" }
+    if seconds < 120 { return "${seconds}s" }
+    let minutes = seconds / 60
+    if minutes < 10 { return two(minutes, "m", seconds % 60, "s") }
+    if minutes < 180 { return "${minutes}m" }
+    let hours = minutes / 60
+    if hours < 8 { return two(hours, "h", minutes % 60, "m") }
+    if hours < 48 { return "${hours}h" }
+    let days = hours / 24
+    if hours < 192 { return two(days, "d", hours % 24, "h") }
+    if hours < 24 * 365 * 2 { return "${days}d" }
+    let years = days / 365
+    if hours < 24 * 365 * 8 { return two(years, "y", days % 365, "d") }
+    "${years}y"
+}
+
+fn two(a: i64, unit_a: str, b: i64, unit_b: str) -> str {
+    if b == 0 { "$a$unit_a" } else { "$a$unit_a$b$unit_b" }
+}

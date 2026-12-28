@@ -1,0 +1,145 @@
+/// Cluster text made safe to show: control characters, bidi controls and characters that draw
+/// nothing are dropped, so such text cannot reorder, restyle or hide what the reader sees.
+namespace base
+
+/// The invisible format characters, as in the original's src/text_hidden.txt. Sorted.
+priv const HIDDEN: [(u32, u32); 25] = [
+    (0xad, 0xad),
+    (0x34f, 0x34f),
+    (0x600, 0x605),
+    (0x61c, 0x61c),
+    (0x6dd, 0x6dd),
+    (0x70f, 0x70f),
+    (0x890, 0x891),
+    (0x8e2, 0x8e2),
+    (0x115f, 0x1160),
+    (0x17b4, 0x17b5),
+    (0x180b, 0x180f),
+    (0x200b, 0x200f),
+    (0x202a, 0x202e),
+    (0x2060, 0x206f),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0f),
+    (0xfeff, 0xfeff),
+    (0xffa0, 0xffa0),
+    (0xfff0, 0xfffb),
+    (0x110bd, 0x110bd),
+    (0x110cd, 0x110cd),
+    (0x13430, 0x1343f),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0000, 0xe0fff),
+]
+
+fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+fn is_space(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0d) || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// Whether `c` is never shown as written.
+pub fn is_hidden(c: u32) -> bool {
+    if is_control(c) { return true }
+    if c < 0xad { return false }
+    for r in HIDDEN { if c >= r.0 && c <= r.1 { return true } }
+    false
+}
+
+/// `s` without hidden characters; whitespace stays.
+fn visible(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let n = c
+        if is_space(n) || !is_hidden(n) { out.push_scalar(n) }
+    }
+    out
+}
+
+/// `s` on one line: hidden characters dropped, whitespace runs turned into one space.
+pub fn single_line(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        let n = c
+        if is_space(n) {
+            gap = !out.is_empty()
+        } else if !is_hidden(n) {
+            if gap { out.push(" ") }
+            gap = false
+            out.push_scalar(n)
+        }
+    }
+    out
+}
+
+/// `s` with its lines kept: every line break becomes `\n`, tabs become a space, and the other
+/// hidden characters are dropped.
+pub fn multi_line(s: str) -> str {
+    let out = ""
+    let after_cr = false
+    for c in s.chars() {
+        let n = c
+        if n == 10 && after_cr {
+            after_cr = false
+            continue
+        }
+        after_cr = n == 13
+        if n == 10 || n == 13 || n == 0x85 || n == 0x2028 || n == 0x2029 {
+            out.push("\n")
+        } else if n == 9 || n == 11 || n == 12 {
+            out.push(" ")
+        } else if is_space(n) || !is_hidden(n) {
+            out.push_scalar(n)
+        }
+    }
+    out
+}
+
+/// At most `max` characters of `s`, with `…` when cut.
+pub fn shorten(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == max {
+            out.push("…")
+            return out
+        }
+        out.push_scalar(c)
+        n = n + 1
+    }
+    out
+}
+
+/// Cluster text on one line, shortened to `max` characters.
+pub fn one_line(s: str, max: u64) -> str { shorten(single_line(s), max) }
+
+/// How many characters `s` has: what Rust's `{:<N}` pads by.
+pub fn chars_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n = n + 1 }
+    n
+}
+
+/// `s` padded with spaces to `width` characters, like Rust's `{:<width}`.
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = chars_len(s)
+    while n < width {
+        out.push(" ")
+        n = n + 1
+    }
+    out
+}
+
+/// `items` joined with `sep`.
+pub fn join(items: [str], sep: str) -> str {
+    let out = ""
+    let first = true
+    for i in items {
+        if !first { out.push(sep) }
+        first = false
+        out.push(i)
+    }
+    out
+}
