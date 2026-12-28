@@ -1,0 +1,79 @@
+/// The cases of usage.test.ts and clusterUsage.test.ts.
+namespace bits
+
+const MI: u64 = 1_048_576
+
+fn smp(t: u64, cpu: u64, mem: u64) -> insight.UsageSample { insight.UsageSample { t, cpu_millicores: cpu, memory_bytes: mem } }
+
+test "axis tops and frames" {
+    for (n, top) in [(0.0f64, 1.0f64), (7.0, 10.0), (130.0, 200.0), (250.0, 500.0), (1000.0, 1000.0), (0.3, 0.5)] { assert nice_max(n) == top }
+    let m = MI.to_f64()
+    for (n, top) in [(0.0f64, m), (100.0 * m, 128.0 * m), (129.0 * m, 256.0 * m), (3072.0 * m, 4096.0 * m), (1000.0, 1024.0)] { assert nice_max_bytes(n) == top }
+
+    let u = insight.UsageReference { cpu_request: 100, memory_limit: 128 * MI }
+    assert ref_lines(u, .Cpu) == [RefLine { label: "request", value: 100 }]
+    assert ref_lines(u, .Memory) == [RefLine { label: "limit", value: 128 * MI }]
+    assert ref_lines(insight.UsageReference { cpu_allocatable: 4000 }, .Cpu) == [RefLine { label: "allocatable", value: 4000 }]
+    assert ref_lines(insight.UsageReference {}, .Memory).is_empty()
+
+    let two: Vec<insight.UsageSample> = [smp(0, 50, MI), smp(120_000, 150, 2 * MI)]
+    let lines: Vec<ChartLine> = [ChartLine { name: "total", samples: two.clone() }]
+    let f = chart_frame(lines, [RefLine { label: "limit", value: 400 }], .Cpu)
+    assert f == ChartFrame { t0: 0, t1: 120_000, max: 500.0 }
+    assert f.points(two, .Cpu, 100.0, 50.0) == [(0.0, 45.0), (100.0, 35.0)]
+    assert f.y(400.0, 50.0) == 10.0
+    assert chart_frame(lines, [], .Memory).max == 4.0 * m
+
+    // At least a minute, so the first samples do not fill the width.
+    let one: Vec<insight.UsageSample> = [smp(600_000, 10, 1)]
+    let g = chart_frame([ChartLine { name: "total", samples: one.clone() }], [], .Cpu)
+    assert g.t0 == 540_000 && g.points(one, .Cpu, 60.0, 10.0) == [(60.0, 5.0)]
+    assert chart_frame([], [], .Cpu) == ChartFrame { t0: -60_000, t1: 0, max: 1.0 }
+
+    assert flow_rows([30.0, 30.0, 30.0, 80.0], 10.0, 75.0) == [(0u64, 2u64), (2, 3), (3, 4)]
+    assert flow_rows([], 10.0, 75.0).is_empty()
+}
+
+test "usage says where it comes from" {
+    let c = utc()
+    let since = insight.SeriesView { since: 38_520_000 }
+    let prom = UsageView { from_prometheus: true, range: .SixHours, prometheus: "monitoring/prometheus-k8s:web", history: since.clone() }.source(c)
+    assert prom.0 == "From Prometheus (monitoring/prometheus-k8s:web), last 6h." && prom.1.is_empty()
+    let plain = UsageView { history: since.clone() }.source(c)
+    assert plain.0 == "From metrics-server since 10:42." && plain.1 == ["History starts when a view with metrics opens and keeps 30 minutes."]
+    let none = UsageView { history: since.clone(), note: "No Prometheus Service found (looked for prometheus-k8s)." }.source(c)
+    assert none.0 == "From metrics-server since 10:42 (no Prometheus found)."
+    assert none.1.len() == 2 && none.1[0] == "No Prometheus Service found (looked for prometheus-k8s). Showing the metrics-server history instead."
+    let refused = UsageView { history: since, note: "Not allowed to reach Prometheus." }.source(c)
+    assert refused.0 == "From metrics-server since 10:42 (Prometheus not used)."
+    assert refused.1[0] == "Not allowed to reach Prometheus. Showing the metrics-server history instead."
+}
+
+test "the cluster is sampled for an hour" {
+    let g = 1024 * MI
+    let k = insight.Capacity { cpu_requests_millicores: 1200, cpu_usage_millicores: 900, memory_requests_bytes: 3 * g, memory_limits_bytes: 6 * g, memory_usage_bytes: 2 * g, metrics: true }
+    let list: Vec<insight.UsageSample> = []
+    record_cluster(mut list, k, 1000)
+    record_cluster(mut list, k, 1000 + CLUSTER_SPACING_MS - 1)
+    assert list == [smp(1000, 900, 2 * g)]
+    record_cluster(mut list, insight.Capacity { ..insight.Capacity {} }, 31_000)
+    record_cluster(mut list, k, 31_000)
+    assert list.map({ s => s.t }) == [1000u64, 31_000]
+    let c = utc()
+    // An hour later the first sample is gone.
+    assert cluster_chart(c, .None, list, 1001 + CLUSTER_WINDOW_MS).0.len() == 1
+    record_cluster(mut list, k, 1001 + CLUSTER_WINDOW_MS)
+    assert list.map({ s => s.t }) == [31_000, 1001 + CLUSTER_WINDOW_MS]
+
+    let prom = cluster_chart(c, .Some(ClusterUsage { from_prometheus: true, prometheus: "monitoring/prometheus:9090", samples: [smp(1, 1, 1)] }), list, 2)
+    assert prom.0 == [smp(1, 1, 1)] && prom.1 == "Last hour, from Prometheus (monitoring/prometheus:9090)." && prom.2 == ""
+    let at: Vec<insight.UsageSample> = [smp(38_520_000, 1, 1)]
+    assert cluster_chart(c, .Some(ClusterUsage {}), at, 38_520_000).1 == "Sampled from metrics-server while this window is open, since 10:42 (at most an hour)."
+    assert cluster_chart(c, .None, [], 0).1.contains("first sample comes with the next usage poll")
+    let failed = cluster_chart(c, .Some(ClusterUsage { prometheus: "m/p:9090", note: "Prometheus at m/p:9090 is not available." }), at, 38_520_000)
+    assert failed.0 == at && failed.2 == "Prometheus at m/p:9090 is not available. Showing the metrics-server samples instead."
+
+    assert cluster_refs(k, .Cpu).map({ r => r.label.clone() }) == ["request"]
+    assert cluster_refs(k, .Memory) == [RefLine { label: "request", value: 3 * g }, RefLine { label: "limit", value: 6 * g }]
+    assert cluster_refs(insight.Capacity { memory_limits_bytes: 1, memory_unlimited_containers: 2 }, .Memory)[0].label == "limits set"
+}

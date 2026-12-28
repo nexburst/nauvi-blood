@@ -1,0 +1,228 @@
+/// Usage charts: CPU or memory over time, with the requests and limits as dashed lines, and where the numbers come from.
+namespace bits
+
+@derive(Copy, Eq, std.Show)
+pub enum Resource { Cpu, Memory }
+
+pub fn Resource.of(r: Resource, s: insight.UsageSample) -> f64 { (match r { .Cpu => s.cpu_millicores, .Memory => s.memory_bytes }).to_f64() }
+
+pub fn Resource.show(r: Resource, n: f64) -> str { match r { .Cpu => cpu(n.to_u64()), .Memory => memory(n.to_u64()) } }
+
+/// A dashed line: a request, a limit or allocatable.
+@derive(Eq)
+pub struct RefLine { label: str, value: u64 }
+
+/// The first line of a chart is the total, the others its containers.
+@derive(Eq)
+pub struct ChartLine { name: str, samples: Vec<insight.UsageSample> }
+
+/// What the axes of a chart cover, in ms and in the resource's unit.
+@derive(Copy, Eq, std.Show)
+pub struct ChartFrame { t0: i64, t1: i64, max: f64 }
+
+/// A top for an axis: at least `value` and 1, rounded up to 1, 2 or 5 times a power of ten.
+pub fn nice_max(value: f64) -> f64 {
+    if !(value > 0.0) { return 1.0 }
+    let pow: f64 = 1.0
+    while pow * 10.0 <= value { pow *= 10.0 }
+    while pow > value { pow /= 10.0 }
+    for m in [1.0f64, 2.0, 5.0] { if m * pow >= value { return m * pow } }
+    10.0 * pow
+}
+
+/// For memory: 1, 2, 4... of a binary unit.
+pub fn nice_max_bytes(value: f64) -> f64 {
+    if !(value > 0.0) { return 1048576.0 }
+    let unit: f64 = 1.0
+    for _ in 0..5 { if value / unit >= 1024.0 { unit *= 1024.0 } }
+    let m: f64 = 1.0
+    while m < 1024.0 && m * unit < value { m *= 2.0 }
+    m * unit
+}
+
+/// The dashed lines of a pod, node or workload; what is not set (0) has none.
+pub fn ref_lines(u: insight.UsageReference, r: Resource) -> Vec<RefLine> {
+    let all: Vec<RefLine> = match r {
+        .Cpu => [RefLine { label: "request", value: u.cpu_request }, RefLine { label: "limit", value: u.cpu_limit }, RefLine { label: "allocatable", value: u.cpu_allocatable }]
+        .Memory => [RefLine { label: "request", value: u.memory_request }, RefLine { label: "limit", value: u.memory_limit }, RefLine { label: "allocatable", value: u.memory_allocatable }]
+    }
+    all.filter({ l => l.value > 0 })
+}
+
+/// Time from the first to the last sample, at least a minute so that two samples do not fill the width, and a top that fits the use
+/// and every dashed line, with a tenth to spare: a line at the top stays clear of the label.
+pub fn chart_frame(lines: Vec<ChartLine>, refs: Vec<RefLine>, r: Resource) -> ChartFrame {
+    let (t0, t1, top) = (0i64, 0i64, 0.0f64)
+    let any = false
+    for l in lines { for s in l.samples {
+        let t = s.t.to_i64()
+        if !any || t < t0 { t0 = t }
+        if !any || t > t1 { t1 = t }
+        any = true
+        if r.of(s) > top { top = r.of(s) }
+    } }
+    for l in refs { if l.value.to_f64() > top { top = l.value.to_f64() } }
+    if t0 > t1 - 60_000 { t0 = t1 - 60_000 }
+    ChartFrame { t0, t1, max: match r { .Cpu => nice_max(top * 1.1), .Memory => nice_max_bytes(top * 1.1) } }
+}
+
+/// Where a value lies in a chart `h` high.
+pub fn ChartFrame.y(f: ChartFrame, value: f64, h: f32) -> f32 { height(value, f.max, h) }
+
+pub fn ChartFrame.points(f: ChartFrame, samples: Vec<insight.UsageSample>, r: Resource, w: f32, h: f32) -> Vec<(f32, f32)> {
+    let span = std.num.max(f.t1 - f.t0, 1).to_f64()
+    let out: Vec<(f32, f32)> = []
+    for s in samples { out.push((tenth(((s.t.to_i64() - f.t0).to_f64() / span * w.to_f64()).to_f32()), f.y(r.of(s), h))) }
+    out
+}
+
+/// Which pieces go on which row of `w` points, given their widths.
+pub fn flow_rows(widths: Vec<f32>, gap: f32, w: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let x: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > start && x + gap + widths[i] > w { out.push((start, i)); start = i; x = 0.0 }
+        x += (if i > start { gap } else { 0.0 }) + widths[i]
+    }
+    if start < widths.len() { out.push((start, widths.len())) }
+    out
+}
+
+/// The containers avoid the colours of the dashed lines.
+fn chart_color(t: look.Theme, i: u64) -> ui.Color {
+    match i % 6 {
+        0 => t.accent
+        1 => ui.Color.srgb(180u8, 140u8, 242u8, 1.0)
+        2 => ui.Color.srgb(95u8, 212u8, 212u8, 1.0)
+        3 => ui.Color.srgb(232u8, 121u8, 166u8, 1.0)
+        4 => ui.Color.srgb(200u8, 200u8, 200u8, 1.0)
+        _ => ui.Color.srgb(143u8, 168u8, 255u8, 1.0)
+    }
+}
+
+fn ref_color(t: look.Theme, label: str) -> ui.Color { match label { "request" => t.green, "limit" => t.red, "allocatable" => t.amber, _ => t.muted } }
+
+/// One chart, `w` wide, its plot `h` high (90 in the panel).
+pub fn usage_chart<Msg>(c: front.Ctx, mut v: ui.View<Msg>, key: str, title: str, r: Resource, lines: Vec<ChartLine>, refs: Vec<RefLine>, w: f32, h: f32) {
+    let t = c.theme
+    let f = chart_frame(lines, refs, r)
+    let last: Vec<str> = []
+    for l in lines { last.push(if l.samples.is_empty() { "—" } else { r.show(r.of(l.samples[l.samples.len() - 1])) }) }
+    let peak: f64 = 0.0
+    if !lines.is_empty() { for s in lines[0].samples { if r.of(s) > peak { peak = r.of(s) } } }
+    let small = v.style(look.ink(10.0, look.REGULAR, t.muted))
+    let xs = v.style(look.ink(look.XS, look.REGULAR, t.muted))
+    let sm = v.style(look.ink(look.SM, look.REGULAR, t.muted))
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { bottom: 12.0 }, ..ui.Style.plain() }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 19.0 }, justify: .SpaceBetween }) { mut v =>
+            v.text("title", title, v.style(look.ink(look.SM, look.SEMIBOLD, t.text)))
+            v.text("now", "now ${if last.is_empty() { "—" } else { last[0].clone() }} · peak ${r.show(peak)}", sm)
+        }
+        let frame = ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 4.0, clip_children: true, ..ui.Style.plain() }
+        v.stack("plot", ui.Box { h: .Fixed { pt: h }, style: v.style(frame) }) { mut v =>
+            v.describe_image("$title over time")
+            v.canvas_static("lines", ui.Size { w, h }) { mut g => plot(mut g, t, f, r, lines, refs, w - 2.0, h - 2.0) }
+            v.col("top", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 2.0 }, ..ui.Style.plain() }) }) { mut v => v.text("max", r.show(f.max), small) }
+        }
+        v.row("times", ui.Box { h: .Fixed { pt: 14.0 }, align: .End, justify: .SpaceBetween }) { mut v =>
+            v.text("from", hhmm(c, f.t0), small)
+            v.text("to", "${hhmm(c, f.t1)}${zone_suffix(c)}", small)
+        }
+        let items: Vec<(str, ui.Color, bool)> = []
+        for i in 0..lines.len() { items.push(("${lines[i].name} ${last[i]}", chart_color(t, i), false)) }
+        for l in refs { items.push(("${l.label} ${r.show(l.value.to_f64())}", ref_color(t, l.label), true)) }
+        let font = ui.Font.sized(look.XS, look.REGULAR)
+        let widths: Vec<f32> = []
+        for x in items { widths.push(14.0 + v.measure_text(x.0, font)) }
+        v.col("legend", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets { top: 4.0 }, ..ui.Style.plain() }) }) { mut v =>
+            for (a, b) in flow_rows(widths, 12.0, w) { v.row_ix(a, ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                for i in a..b { v.row_ix(i, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.canvas_static("swatch", ui.Size { w: 10.0, h: 3.0 }) { mut g =>
+                        g.line(ui.canvas.Pt.new(0.0, 1.5), ui.canvas.Pt.new(10.0, 1.5), ui.canvas.StrokeStyle { width: if items[i].2 { 2.0 } else { 3.0 }, ink: items[i].1 })
+                    }
+                    v.text("name", items[i].0, xs)
+                } }
+            } }
+        }
+    }
+}
+
+fn across(mut g: ui.canvas.Ctx, y: f32, x: f32, to: f32, ink: ui.Color) { g.line(ui.canvas.Pt.new(1.0 + x, 1.0 + y), ui.canvas.Pt.new(1.0 + to, 1.0 + y), ui.canvas.StrokeStyle { width: 1.0, ink }) }
+
+/// Inside the plot's border of one point.
+fn plot(mut g: ui.canvas.Ctx, t: look.Theme, f: ChartFrame, r: Resource, lines: Vec<ChartLine>, refs: Vec<RefLine>, w: f32, h: f32) {
+    across(mut g, h / 2.0, 0.0, w, t.border)
+    // A canvas line has no dashes of its own.
+    for l in refs {
+        let y = f.y(l.value.to_f64(), h)
+        let x: f32 = 0.0
+        while x < w { across(mut g, y, x, std.num.min(x + 4.0, w), ref_color(t, l.label)); x += 7.0 }
+    }
+    for i in 0..lines.len() {
+        let p = f.points(lines[i].samples, r, w, h)
+        let st = ui.canvas.StrokeStyle { width: if i == 0 { 2.0 } else { 1.0 }, ink: chart_color(t, i), caps: ui.CAP_ROUND }
+        for k in 1..p.len() { g.line(ui.canvas.Pt.new(1.0 + p[k - 1].0, 1.0 + p[k - 1].1), ui.canvas.Pt.new(1.0 + p[k].0, 1.0 + p[k].1), st) }
+        if p.len() == 1 { g.line(ui.canvas.Pt.new(0.99 + p[0].0, 1.0 + p[0].1), ui.canvas.Pt.new(1.01 + p[0].0, 1.0 + p[0].1), ui.canvas.StrokeStyle { width: 4.0, ink: st.ink, caps: ui.CAP_ROUND }) }
+    }
+}
+
+/// The usage of a pod, a node or a workload's pods as a panel shows it.
+pub struct UsageView {
+    history: insight.SeriesView = insight.SeriesView {}
+    reference: insight.UsageReference = insight.UsageReference {}
+    /// The samples are Prometheus', over `range`.
+    from_prometheus: bool = false
+    range: insight.UsageRange = .Live
+    /// The Prometheus that was found, `""` for none.
+    prometheus: str = ""
+    /// Why it was not used.
+    note: str = ""
+}
+
+/// Where the samples come from, in one line, and what else there is to say about it.
+pub fn UsageView.source(u: UsageView, c: front.Ctx) -> (str, Vec<str>) {
+    if u.from_prometheus { return ("From Prometheus (${u.prometheus}), last ${u.range.label()}.", []) }
+    let why = if u.note.is_empty() { "" } else if u.note.starts_with("No Prometheus") { " (no Prometheus found)" } else { " (Prometheus not used)" }
+    let more: Vec<str> = []
+    if !u.note.is_empty() { more.push("${u.note} Showing the metrics-server history instead.") }
+    more.push("History starts when a view with metrics opens and keeps 30 minutes.")
+    ("From metrics-server since ${hhmm(c, u.history.since.to_i64())}$why.", more)
+}
+
+/// The last hour of the whole cluster, from its Prometheus.
+pub struct ClusterUsage { samples: Vec<insight.UsageSample> = [], from_prometheus: bool = false, prometheus: str = "", note: str = "" }
+
+/// How far back the overview's chart goes, and what is dropped as too close to the sample before (it asks every 30 s).
+pub const CLUSTER_WINDOW_MS: u64 = 3_600_000
+pub const CLUSTER_SPACING_MS: u64 = 15_000
+
+/// Notes the use an overview summary holds, if it has any. Keep one list per cluster for as long as the window.
+pub fn record_cluster(mut samples: Vec<insight.UsageSample>, k: insight.Capacity, now: u64) {
+    if !k.metrics || !samples.is_empty() && now < samples[samples.len() - 1].t + CLUSTER_SPACING_MS { return }
+    samples.retain({ s => s.t + CLUSTER_WINDOW_MS >= now })
+    samples.push(insight.UsageSample { t: now, cpu_millicores: k.cpu_usage_millicores, memory_bytes: k.memory_usage_bytes })
+}
+
+/// What the overview's chart shows: the samples, where they come from, and a note. Prometheus' if it sent some, else those of this
+/// window within the last hour. `None`: it has not answered yet.
+pub fn cluster_chart(c: front.Ctx, view: Option<ClusterUsage>, own: Vec<insight.UsageSample>, now: u64) -> (Vec<insight.UsageSample>, str, str) {
+    if view is .Some(u) { if u.from_prometheus && !u.samples.is_empty() { return (u.samples.clone(), "Last hour, from Prometheus (${u.prometheus}).", "") } }
+    let list = own.filter({ s => s.t + CLUSTER_WINDOW_MS >= now })
+    let source = if list.is_empty() { "Sampled from metrics-server while this window is open: the first sample comes with the next usage poll." } else {
+        "Sampled from metrics-server while this window is open, since ${hhmm(c, list[0].t.to_i64())} (at most an hour)."
+    }
+    let note = match view { .Some(u) if !u.note.is_empty() => "${u.note} Showing the metrics-server samples instead.", _ => "" }
+    (list, source, note)
+}
+
+/// The requests and limits that are set. Allocatable is left out: it is far above the use and would flatten the line, and the bars
+/// show it. When some containers have no limit the line is no ceiling: "limits set", in grey.
+pub fn cluster_refs(k: insight.Capacity, r: Resource) -> Vec<RefLine> {
+    let (request, limit, free) = match r {
+        .Cpu => (k.cpu_requests_millicores, k.cpu_limits_millicores, k.cpu_unlimited_containers)
+        .Memory => (k.memory_requests_bytes, k.memory_limits_bytes, k.memory_unlimited_containers)
+    }
+    let all: Vec<RefLine> = [RefLine { label: "request", value: request }, RefLine { label: if free > 0 { "limits set" } else { "limit" }, value: limit }]
+    all.filter({ l => l.value > 0 })
+}
