@@ -98,6 +98,7 @@ priv fn on_cluster(m: Matches, mut c: kube.Client) -> u8 needs { Here } fails { 
             "pods" => insight.print_top_pods(mut c, ns)?
             x => fail kube.said("unknown resource for top: $x (use pods or nodes)")
         }
+        "problems" => print_text(insight.problems(mut c, insight.ProblemsArgs { ns: ns.clone() ?? "", kinds: m.all("kind"), limit: m.number("limit") })?)
         "link" => print_link(mut c, m)?
         "show" => return show(mut c, m)?
         "watch" => watch_and_print(mut c, m.text("resource"), ns.clone() ?? "")?

@@ -15,6 +15,9 @@ os.makedirs(f"{ROOT}/.100x/tmp-cli", exist_ok=True)
 TMP = tempfile.mkdtemp(prefix="parity-", dir=f"{ROOT}/.100x/tmp-cli")
 FILES = f"{ROOT}/scripts/parity.d"
 
+# Started with `&`, a script ignores Ctrl-C, and so would the binaries it starts.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
 plant = "--plant" in sys.argv
 only = [a for a in sys.argv[1:] if a != "--plant"]
 
@@ -82,6 +85,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
             code, body = status(401, "Unauthorized", "Unauthorized")
         elif mode == "blank":
             code, body = 502, ""
+        elif path == "apis/broken.io/v1":
+            code, body = 503, "service unavailable\n"
+        elif mode == "broken" and "watch=" in self.path:
+            code, body = status(500, "InternalError", "no watching here")
         elif path == "version":
             body = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
         elif path == "api":
@@ -89,8 +96,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         elif path == "api/v1":
             body = {"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "pods", "singularName": "pod", "namespaced": True, "kind": "Pod", "shortNames": ["po"], "verbs": ["get", "list", "watch"]}, {"name": "namespaces", "singularName": "namespace", "namespaced": False, "kind": "Namespace", "shortNames": ["ns"], "verbs": ["get", "list", "watch"]}]}
         elif path == "apis":
+            b = {"groupVersion": "broken.io/v1", "version": "v1"}
             g = {"groupVersion": "aquasecurity.github.io/v1alpha1", "version": "v1alpha1"}
-            body = {"kind": "APIGroupList", "apiVersion": "v1", "groups": [{"name": "aquasecurity.github.io", "versions": [g], "preferredVersion": g}] if mode == "trivy" else []}
+            body = {"kind": "APIGroupList", "apiVersion": "v1", "groups": [{"name": "aquasecurity.github.io", "versions": [g], "preferredVersion": g}] if mode == "trivy" else [{"name": "broken.io", "versions": [b], "preferredVersion": b}] if mode == "broken" else []}
         elif path == "apis/aquasecurity.github.io/v1alpha1" and mode == "trivy":
             body = {"kind": "APIResourceList", "groupVersion": "aquasecurity.github.io/v1alpha1", "resources": [{"name": "vulnerabilityreports", "singularName": "vulnerabilityreport", "namespaced": True, "kind": "VulnerabilityReport", "shortNames": ["vuln"], "verbs": ["get", "list", "watch"]}]}
         elif m := re.fullmatch(r"apis/aquasecurity.github.io/v1alpha1/(?:namespaces/([^/]+)/)?vulnerabilityreports", path):
@@ -154,8 +162,9 @@ def kubeconfigs():
     write("plugin-gone", user={"exec": {"apiVersion": "client.authentication.k8s.io/v1", "command": "no-such-plugin", "interactiveMode": "Never", "installHint": "Install it with brew."}})
     write("plugin-fails", user=plugin("echo you must log in >&2; exit 7"))
     write("plugin-junk", user=plugin("echo hello"))
+    write("plugin-slow", user=plugin("sleep 30"))
     write("plugin-asks", user=plugin("echo", interactiveMode="Always"))
-    for mode in ("html", "garbage", "err500", "unauth", "blank", "trivy", "bare"):
+    for mode in ("html", "garbage", "err500", "unauth", "blank", "trivy", "bare", "broken"):
         write(mode, cluster={"server": f"http://127.0.0.1:{server.server_port}/{mode}"}, user={})
     for name, text in {"empty": "", "garbage-file": "a: [b\n: c", "list-file": "- a\n- b\n", "binary-file": "\x00\x01"}.items():
         open(f"{TMP}/{name}", "w").write(text)
@@ -310,7 +319,7 @@ MASKS = [(re.compile(p), r) for p, r in [
     (r"\b(manual|debugger|node-shell[a-z0-9-]*|shell)-[a-z0-9]{4,12}\b", r"\1-ID"),
     (r"\b(127\.0\.0\.1|localhost|\[::1\]):\d{5}\b", r"\1:PORT"),
     (r"created: \d+", "created: N"),
-    (r"\b\d+(ms|s|m|h|d)(\d+(s|m|h))?\b", "AGE"),
+    (r"(?<!\[)\b\d+(ms|s|m|h|d)(\d+(s|m|h))?\b", "AGE"),
     (r" *\bAGE\b *", " AGE "), (r"  +", "  "), (r"--+", "--"),
 ]]
 

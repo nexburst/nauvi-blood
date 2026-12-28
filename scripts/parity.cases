@@ -180,6 +180,11 @@
 @kc=unauth pods
 @kc=blank pods
 @kc=bare pods
+@kc=broken get pods -n lab
+@kc=broken get nope
+@tty @kc=broken get pods -n lab
+@tty @env=NO_COLOR=1 @kc=broken get pods -n lab
+@env=NAUVI_EXEC_TIMEOUT_SECS=1 @kc=plugin-slow pods
 --context nope pods
 --context kind-nauvi-blood namespaces
 @kc=two get pods -o name --context kind-nauvi-blood -n demo
@@ -340,6 +345,7 @@ yaml pod/
 
 # --- Watch ----------------------------------------------------------------------------------
 @for=3 watch pods -n $NS
+@for=1 @kc=broken watch pods -n lab
 @for=3 watch -n demo
 @for=3 watch deploy -n $NS
 @for=3 watch cm -n $NS
