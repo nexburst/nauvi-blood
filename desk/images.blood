@@ -1,0 +1,218 @@
+/// Image security: the listing every part shows (the operators' reports, the scans of this computer, the ignores and the list of
+/// known exploited vulnerabilities on them), one image of it, a scan, and the configuration checks. Read only when asked.
+namespace desk
+
+const SECURITY_OFF: str = "Image security is off for this cluster. Turn it on in Settings → Image security, or in this cluster's settings."
+const LOCAL_ONLY: str = "Configuration checks come from the Trivy Operator or Kubescape in the cluster. Source is set to a scanner on this computer only, so nauvi reads no reports from the cluster."
+/// After a download of the known exploited vulnerabilities that failed, none for this long.
+const KEV_RETRY_MS: u64 = 3_600_000
+
+/// A listing of image vulnerabilities, for which settings and namespaces, what it applied, and when it was read (Unix seconds).
+pub struct ImageReports { list: images.VulnsSummary, of: str, read_at: i64, triage: images.Triage = images.Triage {} }
+
+/// The configuration checks, for which namespaces, and when they were read.
+pub struct ConfigReports { list: images.ConfigSummary, of: str, read_at: i64 }
+
+fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Each name once, sorted.
+fn distinct(namespaces: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in namespaces { if !n.is_empty() && !out.contains(n) { out.push(n.clone()) } }
+    out.sort()
+    out
+}
+
+fn served(kinds: Vec<res.ResourceKind>) -> Vec<images.ServedKind> { kinds.map({ k => images.ServedKind { group: k.resource.group.clone(), plural: k.resource.plural.clone() } }) }
+
+fn Desk.security(d: Desk, at: Place) -> ImageSecuritySettings fails { kube.Error } {
+    let s = d.settings()
+    if !s.image_security_enabled(at.cluster) { fail kube.said(SECURITY_OFF) }
+    s.image_security
+}
+
+/// The kept scans of this computer; `None`: there is no folder for them.
+fn Desk.scans(d: Desk) -> Option<images.ScanCache> needs { std.sys.Env } {
+    let root = d.cache_dir()
+    if root.is_empty() { .None } else { .Some(images.ScanCache { dir: std.path.join(root, "image-scans") }) }
+}
+
+/// The ignores and the known exploited vulnerabilities of a listing, and what to say about them.
+fn Desk.triage(d: Desk, cluster: str, s: ImageSecuritySettings) -> (images.Triage, Vec<str>) needs { kube.Online } {
+    let notes: Vec<str> = []
+    let rules = s.ignores.clone()
+    if !s.ignore_file.is_empty() { match move (try read_ignore_file(s.ignore_file)) { .Ok(f) => for r in f.rules { rules.push(r.clone()) }, .Err(e) => notes.push(e.message()) } }
+    let note = d.refresh_kev(s.kev_download)
+    if !note.is_empty() { notes.push(note) }
+    let kev = if s.kev_download && images.load_kev(d.kev_dir()) is .Some(k) { k.ids() } else { std.Set.new<str>() }
+    (images.Triage { rules, kev, context: cluster.clone(), now: unix_now() }, notes)
+}
+
+/// Downloads the known exploited vulnerabilities when the kept list is a day old, or drops it when it is off. Says what went wrong.
+fn Desk.refresh_kev(d: Desk, on: bool) -> str needs { kube.Online } {
+    let dir = d.kev_dir()
+    if dir.is_empty() { return "" }
+    if !on { images.remove_kev(dir); return "" }
+    let kept = images.load_kev(dir)
+    if kept is .Some(k) && !k.stale(unix_now()) { return "" }
+    let failed: u64 = 0
+    d.shared.with { mut s => failed = s.kev_failed }
+    if failed != 0 && now_ms() < failed + KEV_RETRY_MS { return "" }
+    let got = try d.update_kev(false)
+    d.shared.with { mut s => s.kev_failed = if got is .Err(_) { now_ms() } else { 0 } }
+    let .Err(e) = got else { return "" }
+    if kept is .Some(k) { "Could not update the list of known exploited vulnerabilities (${e.message()}); using the one of ${k.version}." } else { "Could not download the list of known exploited vulnerabilities: ${e.message()}" }
+}
+
+/// The images running in `namespaces` (none: all) with what is known of their vulnerabilities, from the last listing while it is
+/// younger than the settings' hours and `again` is not said. The `kinds` say which reports there are.
+pub fn Desk.image_reports(d: Desk, at: Place, mut c: kube.Client, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, again: bool) -> images.VulnsSummary needs { kube.Online } fails { kube.Error } { d.image_listing(at, mut c, kinds, namespaces, again)?.list }
+
+/// [[image_reports]] with when it was read.
+pub fn Desk.image_listing(d: Desk, at: Place, mut c: kube.Client, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, again: bool) -> ImageReports needs { kube.Online } fails { kube.Error } {
+    let s = d.security(at)?
+    let list = distinct(namespaces)
+    let (triage, notes) = d.triage(at.cluster, s)
+    let of = "${std.json.encode(s.source)} ${s.scanner.binary()} ${triage.key()} ${base.join(list, ",")}"
+    let kept: Option<ImageReports> = .None
+    d.learned(at, { mut l => kept = l.reports.clone() })
+    if !again && kept is .Some(r) { if r.of == of && unix_now() - r.read_at < s.cache_ttl_hours.to_i64() * 3600 { return r } }
+    let out = if s.source.uses_cluster() { images.image_vulns_triaged(mut c, served(kinds), list, images.VulnsArgs {}, triage)? } else { images.VulnsSummary { source: .LocalScanner } }
+    if s.source.uses_local() && d.scans() is .Some(scans) {
+        // No reports to read: the pods' images, for the local scanner.
+        if out.source == .LocalScanner || out.state == .NoOperator || out.state == .Forbidden {
+            let before = out.notes.clone()
+            if out.state == .Forbidden { before.push("Not allowed to read ${out.source.maker()}'s reports here: only local scans are shown.") }
+            out = images.running_images(mut c, list)?
+            for n in before { out.notes.push(n.clone()) }
+        }
+        images.overlay_scans(mut out, triage) { digest => scans.get(s.scanner, digest) }
+        // Images the local scanner can scan are a list, not "not scanned yet".
+        if out.state == .NoReports && !out.images.is_empty() { out.state = .Ok }
+    }
+    for n in notes { out.notes.push(n.clone()) }
+    if out.source == .Kubescape && !triage.is_empty() { out.notes.push("Ignores and known exploited vulnerabilities apply to a Kubescape image once you open it.") }
+    let r = ImageReports { list: out, of, read_at: unix_now(), triage }
+    d.learned(at, { mut l => l.reports = .Some(r.clone()) })
+    r
+}
+
+fn Desk.image_row(d: Desk, at: Place, mut c: kube.Client, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, image: str, digest: str) -> images.ImageVulns needs { kube.Online } fails { kube.Error } {
+    let rows = d.image_listing(at, mut c, kinds, namespaces, false)?.list.images
+    if rows.find({ r => r.image == image && r.digest == digest }) is .Some(r) { r.clone() } else { fail kube.said("$image is no longer in the list; refresh it.") }
+}
+
+fn args_of(s: ImageSecuritySettings) -> images.VulnsArgs { images.VulnsArgs { severity: .Some(s.min_severity), fixable: s.only_fixable } }
+
+/// One image of the listing (as it names it) with its newest full report, by the settings' severity and "only fixable".
+pub fn Desk.image_detail(d: Desk, at: Place, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, image: str, digest: str) -> images.ImageDetail needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    let s = d.security(at)?
+    let row = d.image_row(at, mut c, kinds, namespaces, image, digest)?
+    let (triage, _) = d.triage(at.cluster, s)
+    if row.source == .LocalScanner && row.scanned {
+        let scans = d.scans() ?? fail kube.said("cannot find the app's cache folder")
+        let scan = scans.get(s.scanner, digest) ?? fail kube.said("The scan of $image is no longer kept; scan it again.")
+        return images.detail_of_scan(row, scan, args_of(s), triage)
+    }
+    let out = images.image_detail_triaged(mut c, row, args_of(s), triage)?
+    // Its fixes, ignores and exploits are known only now: the listing takes them, so every part agrees.
+    if out.image.source == .Kubescape { d.patch_listing(at, .Some(triage.key()), { r => r.image == image && r.digest == digest && r.source == .Kubescape }, { mut r => r = out.image.clone() }) }
+    out
+}
+
+/// Changes rows of the kept listing, if it was made with the same ignores (`key`; `None`: whatever it was made with).
+fn Desk.patch_listing(d: Desk, at: Place, key: Option<u64>, which: images.ImageVulns -> bool, f: (mut images.ImageVulns) -> ()) {
+    d.learned(at) { mut l =>
+        let .Some(kept) = l.reports.clone() else { return }
+        if key is .Some(k) && kept.triage.key() != k { return }
+        for i in 0..kept.list.images.len() { if which(kept.list.images[i]) { f(mut kept.list.images[i]) } }
+        images.sort_rows(mut kept.list.images)
+        kept.list.unscanned = kept.list.images.filter({ r => !r.scanned }).len().to_u32()
+        if kept.list.state == .NoReports && kept.list.unscanned.to_u64() < kept.list.images.len() { kept.list.state = .Ok }
+        l.reports = .Some(kept)
+    }
+}
+
+// ---- A scan ----
+
+/// Takes the one place there is for a scan in the whole app. One that was just cancelled gives it back in a moment.
+fn Desk.take_scan(d: Desk, image: str) needs { std.tasks.Tasks, std.sys.Clock } fails { kube.Error } {
+    let until = now_ms() + 3000
+    loop {
+        let other = ""
+        d.shared.with { mut s => if s.scanning.is_empty() { s.scanning = image.clone() } else { other = s.scanning.clone() } }
+        if other.is_empty() { return }
+        if now_ms() >= until { fail kube.said("A scan of $other is running. Wait for it, or cancel it.") }
+        if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { fail kube.Error.Net { error: .Cancelled } }
+    }
+}
+
+fn Desk.end_scan(d: Desk) { d.shared.with { mut s => s.scanning = "" } }
+
+/// Scans one image of the listing with the approved scanner, unless a scan of it with the same scanner, database and platform is kept
+/// (`again`: scan anyway). Ending the task stops the scanner.
+pub fn Desk.scan_image(d: Desk, at: Place, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, image: str, digest: str, again: bool) -> images.ImageDetail needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let s = d.settings().image_security
+    if !s.source.uses_local() { fail kube.said("Scanning on this computer is off. Choose a source with the local scanner in Settings → Image security.") }
+    let c = d.client(at)?
+    defer c.close()
+    let row = d.image_row(at, mut c, kinds, namespaces, image, digest)?
+    if !row.running { fail kube.said("No pod runs $image any more: nauvi scans running images only.") }
+    let status = d.scanner_status(s.scanner, false)
+    if status.state != .Ready { fail kube.said(if status.state == .Unapproved { "Approve ${status.path} in Settings → Image security first." } else { status.message }) }
+    let scans = d.scans() ?? fail kube.said("cannot find the app's cache folder")
+    d.take_scan(image)?
+    defer d.end_scan()
+    let platform = images.platform_of(mut c, row)
+    let target = images.scan_target(image, digest, platform)?
+    let kept: Option<images.CachedScan> = if again { .None } else { scans.get(s.scanner, digest) }
+    let scan = if kept is .Some(k) && k.fresh_for(status.version, status.db, platform) { k.clone() } else {
+        images.check_target_resolves(target)?
+        // The file and its approval once more, right before it runs: the lookups above took a while.
+        let now = d.scanner_status(s.scanner, false)
+        if now.state != .Ready { fail kube.said(now.message) }
+        if now.path != status.path || now.sha256 != status.sha256 || now.version != status.version { fail kube.said("${s.scanner.label()} changed while the scan was starting. Check Settings → Image security again.") }
+        if std.tasks.scope_cancelled() { fail kube.Error.Net { error: .Cancelled } }
+        let o = images.ScanOptions { db_repository: s.db_repository.clone(), skip_db_update: s.skip_db_update, server_url: s.server_url.clone() }
+        let found = images.scan(s.scanner, status.path, status.version, target, o, d.scan_dir()?, images.own_env())?
+        // It may have updated its database.
+        let after = d.scanner_status(s.scanner, true).db
+        let fresh = images.CachedScan {
+            scanner: s.scanner, scanner_version: status.version.clone(), db_version: if after.is_empty() { status.db.clone() } else { after }, platform, digest: digest.clone()
+            reference: target.reference.clone(), scanned_at: unix_now(), vulnerabilities: images.cached_vulns(found)
+        }
+        // One that cannot be kept is still shown.
+        let _ = try scans.put(fresh)
+        fresh
+    }
+    let (triage, _) = d.triage(at.cluster, s)
+    d.patch_listing(at, .None, { r => r.digest == digest && (!r.scanned || r.source == .LocalScanner) }, { mut r => images.apply_scan_triaged(mut r, scan, triage) })
+    images.detail_of_scan(row, scan, args_of(s), triage)
+}
+
+// ---- Configuration checks ----
+
+/// The workloads of `namespaces` (none: all) and how many checks each fails.
+pub fn Desk.config_listing(d: Desk, at: Place, mut c: kube.Client, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, again: bool) -> ConfigReports needs { kube.Online } fails { kube.Error } {
+    let s = d.security(at)?
+    if !s.source.uses_cluster() { fail kube.said(LOCAL_ONLY) }
+    let list = distinct(namespaces)
+    let of = base.join(list, ",")
+    let kept: Option<ConfigReports> = .None
+    d.learned(at, { mut l => kept = l.configs.clone() })
+    if !again && kept is .Some(r) { if r.of == of && unix_now() - r.read_at < s.cache_ttl_hours.to_i64() * 3600 { return r } }
+    let r = ConfigReports { list: images.workload_configs_in_namespaces(mut c, served(kinds), list)?, of, read_at: unix_now() }
+    d.learned(at, { mut l => l.configs = .Some(r.clone()) })
+    r
+}
+
+/// One of them with the checks it fails.
+pub fn Desk.config_detail(d: Desk, at: Place, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, of: images.ConfigTarget) -> images.ConfigDetail needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    let rows = d.config_listing(at, mut c, kinds, namespaces, false)?.list.workloads
+    let row = rows.find({ r => r.target == of }) ?? fail kube.said("${of.kind} ${of.ns}/${of.name} is no longer in the list; refresh it.")
+    images.config_detail(mut c, row)?
+}

@@ -9,10 +9,8 @@ pub struct Learned {
     prometheus: Option<(insight.PrometheusDetection, str, u64)> = .None
     /// The last image security listing.
     reports: Option<ImageReports> = .None
+    configs: Option<ConfigReports> = .None
 }
-
-/// A listing of image vulnerabilities, for which namespaces and settings, and when it was read (Unix seconds).
-pub struct ImageReports { list: images.VulnsSummary, of: str, read_at: i64 }
 
 /// `clusters` by window and context.
 struct Shared {
@@ -23,6 +21,10 @@ struct Shared {
     /// The scanners looked at, by path and state of the file, and what they said they are, by SHA-256.
     scanners: std.Map<str, images.Inspected> = std.Map.new()
     versions: std.Map<str, images.ScannerVersion> = std.Map.new()
+    /// The image a scan runs of, `""` for none.
+    scanning: str = ""
+    /// When the last download of the known exploited vulnerabilities failed (monotonic ms), 0: it did not.
+    kev_failed: u64 = 0
 }
 
 const PROMETHEUS_FOUND_MS: u64 = 600_000
@@ -68,25 +70,6 @@ pub fn Desk.prometheus(d: Desk, at: Place, mut c: kube.Client, again: bool) -> i
     let found = insight.resolve_prometheus(mut c, setting)
     d.learned(at, { mut l => l.prometheus = .Some((found.clone(), setting.clone(), now)) })
     found
-}
-
-/// The images running in `namespaces` (none: all) with what the cluster's reports say of them, from the last listing while it is
-/// younger than the settings' hours and `again` is not said. The `kinds` say which reports there are.
-/// ponytail: the operators' reports and the settings' ignores; what a local scan, an ignore file or the KEV list add comes with `vulns`.
-pub fn Desk.image_reports(d: Desk, at: Place, mut c: kube.Client, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>, again: bool) -> images.VulnsSummary needs { kube.Online } fails { kube.Error } {
-    let s = d.settings().image_security
-    let list = namespaces.clone()
-    list.sort()
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let triage = images.Triage { rules: s.ignores.clone(), context: at.cluster.clone(), now }
-    let of = "${triage.key()} ${base.join(list, ",")}"
-    let kept: Option<ImageReports> = .None
-    d.learned(at, { mut l => kept = l.reports.clone() })
-    if !again && kept is .Some(r) { if r.of == of && now - r.read_at < s.cache_ttl_hours.to_i64() * 3600 { return r.list } }
-    let served = kinds.map({ k => images.ServedKind { group: k.resource.group.clone(), plural: k.resource.plural.clone() } })
-    let out = images.image_vulns_triaged(mut c, served, list, images.VulnsArgs {}, triage)?
-    d.learned(at, { mut l => l.reports = .Some(ImageReports { list: out.clone(), of: of.clone(), read_at: now }) })
-    out
 }
 
 /// The registries that may be asked for tags: all of them with the setting, else those allowed in this run.

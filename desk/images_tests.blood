@@ -1,0 +1,119 @@
+namespace desk
+
+const NGINX: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// A cluster with one pod of nginx on one node, and no operator; a path is counted in `seen` when its reports or pods are asked for.
+fn play_cluster(listener: std.os.Fd, seen: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    while (try std.sys.Net.accept(listener)) is .Ok(conn) {
+        let rx = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(rx.view_of()).contains("\r\n\r\n") { if (std.sys.Net.recv(conn, mut rx) ?? 0) == 0 { break } }
+        let asked = std.text.from_utf8_lossy(rx.view_of())
+        let body = if asked.contains(" /api/v1/pods") {
+            let _ = seen.fetch_add(1, .SeqCst)
+            "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"shop\"},\"spec\":{\"nodeName\":\"n\",\"containers\":[{\"name\":\"c\",\"image\":\"nginx:1.27\"}]},\"status\":{\"containerStatuses\":[{\"name\":\"c\",\"image\":\"nginx:1.27\",\"imageID\":\"docker.io/library/nginx@$NGINX\"}]}}]}"
+        } else if asked.contains(" /api/v1/nodes") { "{\"items\":[{\"metadata\":{\"name\":\"n\"},\"status\":{\"nodeInfo\":{\"operatingSystem\":\"linux\",\"architecture\":\"arm64\"}}}]}" }
+        else if asked.contains(" /version") { "{\"gitVersion\":\"v1.33.1\"}" } else { "{\"items\":[]}" }
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body").view_of())
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+fn error_in<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+/// The listing as the parts ask for it.
+fn listed(d: Desk, at: Place, again: bool) -> ImageReports needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    d.image_listing(at, mut c, [], [], again)?
+}
+
+fn grype(path: str, dir: str, extra: str) needs { std.sys.Fs } {
+    let body = "#!/bin/sh\n# $extra\necho \"$$1\" >> $dir/ran\ncase \"$$1\" in db) echo '{\"built\":\"2026-11-24T00:00:00Z\"}';; version) echo '{\"version\":\"0.84.0\"}';; *) cat $dir/report;; esac\n"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755) ?? return
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn ran(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir/ran") ?? "" }
+
+fn scans(dir: str) -> u64 needs { std.sys.Fs } { std.text.split(ran(dir), "--output=json").len() - 1 }
+
+fn walk(d: Desk, dir: str, bin: str, seen: std.sync.Atomic<u64>) needs { std.sys.Host, std.tasks.Tasks } fails { kube.Error } {
+    let one = at("one")
+    d.show(one)
+    assert error_in(try listed(d, one, false)) == SECURITY_OFF && error_in(try d.config_detail(one, [], [], images.ConfigTarget {})) == SECURITY_OFF && seen.load(.SeqCst) == 0
+    let _ = d.settings.with { mut k =>
+        k.now.image_security.enabled = true
+        k.now.image_security.source = .Local
+        k.now.image_security.scanner = .Grype
+    }
+    let l = listed(d, one, false)?
+    assert l.list.images.len() == 1 && l.list.unscanned == 1 && l.list.images[0].digest == NGINX
+    // From the kept one, until it is asked for again.
+    let _ = listed(d, one, false)?
+    assert seen.load(.SeqCst) == 1
+    let _ = listed(d, one, true)?
+    assert seen.load(.SeqCst) == 2
+    assert error_in(try d.config_detail(one, [], [], images.ConfigTarget {})) == LOCAL_ONLY
+
+    // Nothing runs before the approval.
+    assert error_in(try d.scan_image(one, [], [], "nginx:1.27", NGINX, false)) == "Approve $bin in Settings → Image security first."
+    assert error_in(try d.scan_image(one, [], [], "other", NGINX, false)) == "other is no longer in the list; refresh it."
+    assert ran(dir) == ""
+    let _ = d.approve_scanner(.Grype, bin, d.scanner_status(.Grype, false).sha256)?
+    let found = d.scan_image(one, [], [], "nginx:1.27", NGINX, false)?
+    assert found.vulnerabilities.len() == 2 && found.image.counts.high == 1 && found.image.scanned
+    assert scans(dir) == 1
+    // The listing has it without asking the cluster, and so does one that is read again; the scan is not made twice.
+    let kept = listed(d, one, false)?
+    assert kept.list.unscanned == 0 && kept.list.images[0].counts.critical == 1 && seen.load(.SeqCst) == 2
+    assert listed(d, one, true)?.list.images[0].scanned
+    let _ = d.scan_image(one, [], [], "nginx:1.27", NGINX, false)?
+    assert scans(dir) == 1
+    let _ = d.scan_image(one, [], [], "nginx:1.27", NGINX, true)?
+    assert scans(dir) == 2
+
+    // An ignore of an ignore file takes it out of the counts; a file that cannot be read is said.
+    let _ = try std.sys.Fs.write("$dir/.trivyignore", std.bytes.of_str("CVE-2024-2222\n"))
+    let _ = d.settings.with { mut k => k.now.image_security.ignore_file = "$dir/.trivyignore" }
+    let less = listed(d, one, false)?
+    assert less.list.images[0].counts.critical == 0 && less.list.images[0].ignored.critical == 1 && less.list.notes.is_empty()
+    let shown = d.image_detail(one, [], [], "nginx:1.27", NGINX)?
+    assert shown.vulnerabilities.len() == 1 && shown.ignored.len() == 1 && shown.ignored[0].from_file
+    let _ = d.settings.with { mut k => k.now.image_security.ignore_file = "$dir/none" }
+    assert listed(d, one, false)?.list.notes[0].starts_with("Cannot read the ignore file $dir/none: ")
+
+    // The kept list of known exploited ones counts while it is on, and goes when it is off.
+    let _ = try images.save_kev(d.kev_dir(), images.KevCatalog { version: "1", released: "", fetched_at: unix_now(), entries: [images.KevEntry { cve: "CVE-2024-1111", date_added: "", ransomware: false }] })
+    let _ = d.settings.with { mut k => k.now.image_security.kev_download = true }
+    assert listed(d, one, false)?.list.images[0].kev == 1
+    let _ = d.settings.with { mut k => k.now.image_security.kev_download = false }
+    assert listed(d, one, false)?.list.images[0].kev == 0 && images.load_kev(d.kev_dir()).is_none()
+
+    // One scan at a time; a changed scanner does not run.
+    d.take_scan("busybox")?
+    assert error_in(try d.scan_image(one, [], [], "nginx:1.27", NGINX, true)) == "A scan of busybox is running. Wait for it, or cancel it."
+    d.end_scan()
+    grype(bin, dir, "changed")
+    let before = ran(dir)
+    assert error_in(try d.scan_image(one, [], [], "nginx:1.27", NGINX, true)).contains("changed since you approved it") && ran(dir) == before
+}
+
+test "an image is scanned once approved, kept, ignored, and not while it is off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = rig()?
+        defer r.end()
+        let dir = std.sys.Fs.resolve(r.dir)?
+        let bin = "$dir/grype"
+        grype(bin, dir, "one")
+        std.sys.Fs.write("$dir/report", std.bytes.of_str("{\"matches\":[{\"vulnerability\":{\"id\":\"CVE-2024-1111\",\"severity\":\"High\",\"fix\":{\"versions\":[\"2\"],\"state\":\"fixed\"}},\"artifact\":{\"name\":\"openssl\",\"version\":\"1\"}},{\"vulnerability\":{\"id\":\"CVE-2024-2222\",\"severity\":\"Critical\",\"fix\":{\"versions\":[],\"state\":\"not-fixed\"}},\"artifact\":{\"name\":\"zlib\",\"version\":\"1\"}}]}"))?
+        let d = Desk.open("$dir/config", .Some("$dir/kc.yaml"))
+        defer d.close()
+        provide { std.sys.Env.Fixed(std.sys.Env.snapshot().set("NAUVI_GRYPE", bin)?) } { scope {
+            let server = fork { play_cluster(r.listener, r.seen) }
+            let walked = error_in(try walk(d, dir, bin, r.seen))
+            server.cancel()
+            std.test.assert_eq("walk", walked, "")
+        } }
+    }
+}
