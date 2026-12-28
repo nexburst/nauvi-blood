@@ -2,13 +2,14 @@
 namespace tags
 
 /// The body of `url`, at most `cap` bytes, within `secs`. Redirects are followed only over HTTPS and to one of `hosts`.
-pub fn fetch_https(url: str, hosts: Vec<str>, cap: u64, secs: u64) -> Vec<u8> needs { RegistryIo } fails { kube.Error } {
+/// `proxy`: the one to go through, if any.
+pub fn fetch_https(url: str, hosts: Vec<str>, cap: u64, secs: u64, proxy: Option<kube.ClusterProxy> = .None) -> Vec<u8> needs { RegistryIo } fails { kube.Error } {
     let at = Uri.parse(url) ?? fail kube.said("Not a URL: $url")
     let until = kube.deadline_in(secs * 1000)
     for _ in 0..MAX_REDIRECTS + 1 {
         if !hosts.contains(at.authority) { fail kube.said("${host_of(at)} is not a host nauvi downloads this from") }
         web_check(at, false)?
-        let w = web_open(RegistryHosts {}, until)
+        let w = web_open(RegistryHosts {}, until, proxy)
         let got = try web_once(mut w, "GET", at, [], cap, until)
         web_close(w)
         let reply = match move got { .Ok(r) => r, .Err(e) => fail e }

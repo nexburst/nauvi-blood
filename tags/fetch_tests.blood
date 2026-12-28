@@ -12,3 +12,11 @@ test "a file is only fetched over https from the hosts named" {
     for url in ["http://dl.k8s.io/x", "https://evil.example/x", "nonsense"] { assert (try fetch_https(url, ["dl.k8s.io"], 100, 1)).is_err() }
     }
 }
+
+test "a file fetched through a proxy asks the proxy, and an answer that refuses keeps its password out of the message" {
+    provide { std.sys.Host } {
+        let p = kube.ClusterProxy { url: kube.ProxyUrl.parse("http://someone:hush@127.0.0.1:1")? }
+        let said = match try fetch_https("https://dl.k8s.io/x", ["dl.k8s.io"], 100, 2, .Some(p)) { .Ok(_) => "fetched", .Err(e) => e.message() }
+        assert said.starts_with("Cannot reach dl.k8s.io") && said.contains("tunnel") && !said.contains("hush")
+    }
+}

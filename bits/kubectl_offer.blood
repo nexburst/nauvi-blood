@@ -97,7 +97,7 @@ pub fn kubectl_match(d: desk.Desk, at: desk.Place) -> KubectlMatch needs { kube.
 }
 
 /// Downloads the kubectl of the cluster's version, checks its SHA-256 against the published one and saves it. Only from the click.
-/// ponytail: not through the cluster's proxy setting, as `tags.fetch_https` has none.
+/// Through the cluster's proxy, if one is set.
 pub fn fetch_kubectl(d: desk.Desk, at: desk.Place) -> KubectlMatch needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
     if !d.settings().kubectl_match { fail kube.said("Turn on \"Offer a kubectl that matches the cluster\" in Settings first.") }
     let data = downloads(d)?
@@ -105,7 +105,8 @@ pub fn fetch_kubectl(d: desk.Desk, at: desk.Place) -> KubectlMatch needs { kube.
     contexts.check_downloadable(v)?
     let p = contexts.Platform.current()?
     let from = contexts.DownloadBase {}
-    let path = contexts.download_kubectl({ url, cap => try tags.fetch_https(url, [contexts.KUBECTL_HOST], cap, 600) }, from, v, p, data)?
+    let proxy = d.proxy_of(at.cluster)
+    let path = contexts.download_kubectl({ url, cap => try tags.fetch_https(url, [contexts.KUBECTL_HOST], cap, 600, proxy) }, from, v, p, data)?
     d.log(.Info, "downloaded kubectl ${v.tag()} from ${from.binary_url(v, p)} to $path")
     kubectl_match(d, at)?
 }
