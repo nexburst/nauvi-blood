@@ -37,7 +37,9 @@ fn key_rows(mut v: ui.View<Msg>, keys: Vec<str>, w: f32) -> (Vec<u64>, f32) {
     let or = v.measure_text("or", ui.Font.sized(look.XS, look.REGULAR))
     for i in 0..keys.len() * 2 - 1 {
         let k = if i % 2 == 1 { or } else { v.measure_text(keys[i / 2], ui.Font.sized(KEY_FONT, look.MONO)) + 14.0 }
-        if n > 0 && x + 4.0 + k > w { rows.push(n); n = 0; x = 0.0 }
+        // An "or" goes to the next row with its key.
+        let with = if i % 2 == 1 { k + 4.0 + v.measure_text(keys[(i + 1) / 2], ui.Font.sized(KEY_FONT, look.MONO)) + 14.0 } else { k }
+        if i % 2 == 1 && x + 4.0 + with > w { rows.push(n); n = 0; x = 0.0 }
         x = x + k + if n > 0 { 4.0 } else { 0.0 }
         n = n + 1
         most = std.num.max(most, x)

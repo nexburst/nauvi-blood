@@ -98,7 +98,7 @@ fn on_check(mut s: State, move m: CheckMsg, c: front.Ctx, mut out: front.Out<Msg
             s.checks.answered.insert(key.clone(), c.now_ms)
             s.data.tags.insert(key.clone(), result.clone())
             s.checks.results.insert(key, result)
-            s.wide_old = true
+            refit(mut s, mut out)
         }
         .End => {
             s.checks.busy = false

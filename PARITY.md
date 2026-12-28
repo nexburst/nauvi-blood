@@ -357,7 +357,7 @@ The desktop app, by part:
 - Logs: a flood of lines waits at its source, so nothing is skipped and there is no "skipped" line; only the text colours of ANSI codes are shown.
 - Port-forwards: an address of this machine with letters outside ASCII is refused.
 - Tables: the stripe of a row stays at the left when it scrolls sideways; the dialogs for paths are the app's own; a file cannot be dropped into Create.
-- Small windows: the window does not get smaller than 760 x 480, and under 1,000 points an open panel covers the table until it is closed (bug 29 in `BUGS.md`). In a window under 640 points high the dock opens at most 40% high. The header gives up words, never a button: "Also connected", the name of the app, part of the cluster's name, the words of the problem pill, those of the connection.
+- Small windows: the window does not get smaller than 760 x 480, and under 1,000 points an open panel covers the table until it is closed (bug 29 in `BUGS.md`). In a window under 640 points high the dock opens at most 40% high. A zoom that would leave the layout less than 760 x 480 waits until the window grows. The header gives up words, never a button: "Also connected", the name of the app, part of the cluster's name, the words of the problem pill, those of the connection.
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
 - Windows and Linux: the app was only built and run on macOS on Apple silicon. The command line also builds for Linux on ARM (`scripts/linux.sh`); a dozen commands gave the same output there. Windows was not tried.

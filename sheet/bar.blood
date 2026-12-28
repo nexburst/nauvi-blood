@@ -37,11 +37,20 @@ pub struct Draft {
 }
 
 pub struct SaveBox {
+    /// The folder a name alone goes to.
+    dir: str = ""
+    /// What is typed: a name, or a path.
     path: ui.TextField = ui.TextField {}
     /// There is a file already: the button replaces it.
     exists: bool = false
     error: str = ""
     busy: bool = false
+}
+
+/// The file it writes.
+fn SaveBox.full(b: SaveBox) -> str {
+    let s = b.path.value.trim()
+    if s.starts_with("/") || s == "~" || s.starts_with("~/") { s.clone() } else { std.path.join(b.dir, s.clone()) }
 }
 
 pub enum BarMsg {
@@ -337,8 +346,8 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
             out.run(.SavePlace { name: csv_name(s.how.kind.label, c.context_name(c.cluster), c.now_ms) })
         }
         .SaveTo { path } => {
-            let b = SaveBox {}
-            b.path.set(path)
+            let b = SaveBox { dir: std.path.parent(path) ?? "/" }
+            b.path.set((try std.path.file_name(path)).ok() ?? path)
             s.bar.save = .Some(b)
             out.focus = .Some(over_id().child("save").child("place").child("dialog").child("path"))
         }
@@ -350,7 +359,7 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
         .SaveGo => if s.bar.save is .Some(b) { if !b.busy {
             let rows: Vec<res.ResourceRow> = []
             for i in 0..s.rows.len() { rows.push(s.rows.row(i).to_owned()) }
-            out.run(.Save { path: b.path.value.clone(), text: table_csv(s.shown, rows, s.data, s.how.kind), rows: rows.len(), replace: b.exists })
+            out.run(.Save { path: b.full(), text: table_csv(s.shown, rows, s.data, s.how.kind), rows: rows.len(), replace: b.exists })
             s.bar.save = .Some(SaveBox { busy: true, ..b.clone() })
         } }
         .SaveShut => s.bar.save = .None
@@ -359,7 +368,7 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
                 if s.bar.save is .Some(b) { s.bar.save = .Some(SaveBox { exists: true, busy: false, ..b.clone() }) }
                 return
             }
-            let path = match s.bar.save { .Some(b) => b.path.value.clone(), .None => "" }
+            let path = match s.bar.save { .Some(b) => b.full(), .None => "" }
             s.bar.save = .None
             s.bar.note_bad = !error.is_empty()
             s.bar.note = if error.is_empty() { note } else { "Could not export: $error" }

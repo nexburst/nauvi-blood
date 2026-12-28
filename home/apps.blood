@@ -94,7 +94,7 @@ fn draw_apps(a: Apps, now: i64, c: front.Ctx, mut v: ui.View<Msg>) {
         look.rule(mut v, "rule", t.border, true)
         let .Some(l) = a.list else { v.row("loading", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top: 20.0 } }) { mut v => v.text("t", "Loading…", v.style(inked(look.MD, look.REGULAR, t.muted))) }; return }
         if a.shown.is_empty() {
-            let e = bits.empty_state(bits.EmptyInput { label: "applications", namespaces: c.selected.clone(), search: c.search.clone(), total: l.applications.len(), synced: true })
+            let e = bits.empty_state(bits.EmptyInput { label: "applications", namespaces: c.selected.clone(), held: c.namespaces_forbidden, search: c.search.clone(), total: l.applications.len(), synced: true })
             let actions: Vec<(str, Msg)> = if e.why == .Filter { [("Clear filter", Msg.App { m: .Reset { what: .ClearFilter } })] } else if e.why == .Namespace { [("All namespaces", Msg.App { m: .Reset { what: .AllNamespaces } })] } else { [] }
             v.row("empty", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0 } }) { mut v =>
                 bits.empty(mut v, t, "e", .Buoy, e.title, if e.why == .Filter { e.detail } else { "Workloads appear here when they carry an app.kubernetes.io/instance or app.kubernetes.io/name label, or were installed by Helm." }, actions)

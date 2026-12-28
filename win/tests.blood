@@ -132,3 +132,9 @@ test "main: an argument that is not known stops the app before it opens" {
         std.test.assert_eq_str(line, wrong_args(args), want)
     }
 }
+
+test "a window too small for the zoom zooms less, and the header keeps its room" {
+    assert fitting(150, 760.0, 480.0) == 100 && fitting(150, 1280.0, 800.0) == 150 && fitting(200, 1280.0, 800.0) == 150
+    assert fitting(200, 1520.0, 960.0) == 200 && fitting(80, 760.0, 480.0) == 80 && fitting(150, 0.0, 0.0) == 150
+    for z in ZOOM { for w in [760.0f32, 900.0, 1100.0, 1280.0, 1512.0, 1920.0] { let f = fitting(z, w, w * 0.6320); assert f <= z && (f <= 100 || w * 100.0 / f.to_f32() >= 757.0) } }
+}

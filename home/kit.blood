@@ -12,7 +12,10 @@ fn inked(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: fo
 
 /// One line, cut at `w`.
 fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color, w: f32) {
-    v.text(key, look.cut(mut v, base.single_line(s), w, ui.Font.sized(size, face)), v.style(inked(size, face, color)))
+    let whole = base.single_line(s)
+    let shown = look.cut(mut v, whole, w, ui.Font.sized(size, face))
+    v.text(key, shown, v.style(inked(size, face, color)))
+    if shown != whole { look.tip(mut v, whole) }
 }
 
 /// A paragraph that wraps in what is around it.

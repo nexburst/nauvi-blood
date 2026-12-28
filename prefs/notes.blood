@@ -108,7 +108,11 @@ fn draw_tips(c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     v.row("tips", ui.Box { h: .Hug, align: .Center, gap: 16.0, style: v.style(ui.Style { bg: .Some(look.mix(t.accent, 0.06, t.bg)), pad: ui.Insets { left: 16.0, top: 5.0, right: 8.0, bottom: 5.0 }, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
         v.text("label", "Tip", v.style(look.ink(look.SM, look.SEMIBOLD, t.accent)))
+        // Whole tips only, as many as fit.
+        let left = c.w - 60.0 - v.measure_text("Tip", ui.Font.sized(look.SM, look.SEMIBOLD))
         for (k, what) in tips(front.on_mac()) {
+            left = left - 34.0 - v.measure_text(k, ui.Font.sized(look.XS, look.MONO)) - v.measure_text(what, ui.Font.sized(look.SM, look.REGULAR))
+            if left < 0.0 { break }
             v.row(what, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 key_cap(mut v, "k", k, look.XS, ui.Insets.xy(5.0, 0.0), t.border_strong, .Some(t.bg), t.text)
                 v.text("t", what, v.style(look.ink(look.SM, look.REGULAR, t.muted)))

@@ -175,8 +175,9 @@ fn bar_top(b: Bar, one: bool, t: look.Theme, mut v: ui.View<Msg>) {
 }
 
 fn bar_foot(b: Bar, use: str, t: look.Theme, mut v: ui.View<Msg>, w: f32) {
-    v.text("limits", look.cut(mut v, b.limits, w, ui.Font.sized(look.SM, look.REGULAR)), v.style(inked(look.SM, look.REGULAR, if b.over { t.red } else { t.muted })))
-    if b.over { look.tip(mut v, "The limits add up to more than the nodes can allocate") }
+    let limits = look.cut(mut v, b.limits, w, ui.Font.sized(look.SM, look.REGULAR))
+    v.text("limits", limits, v.style(inked(look.SM, look.REGULAR, if b.over { t.red } else { t.muted })))
+    if b.over { look.tip(mut v, "The limits add up to more than the nodes can allocate") } else if limits != b.limits { look.tip(mut v, b.limits) }
     if !use.is_empty() { v.text("used", use, v.style(inked(look.SM, look.REGULAR, t.muted))) }
 }
 

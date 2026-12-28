@@ -666,6 +666,17 @@ fn zoomed(now: u32, larger: bool) -> u32 {
     out
 }
 
+/// The zoom of a window of `w` x `h` points: `want`, or the largest step under it that leaves the 760 x 480 the header needs. A window
+/// that small is not made larger than life for it: it zooms once it grows.
+fn fitting(want: u32, w: f32, h: f32) -> u32 {
+    if want <= 100 || w <= 0.0 { return want }
+    let most = std.num.max(100.0f32, std.num.min(w / 7.6, h / 4.8) + 0.5)
+    if want.to_f32() <= most { return want }
+    let out = 100u32
+    for z in ZOOM { if z.to_f32() <= most { out = std.num.max(out, z) } }
+    out
+}
+
 fn Win.key(mut w: Win, d: desk.Desk, k: front.Command, ix: u64) {
     let zoom: Option<u32> = match k {
         .ZoomIn => .Some(zoomed(w.c.settings.zoom, true))

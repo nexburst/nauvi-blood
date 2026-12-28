@@ -139,6 +139,9 @@ test "why a list is empty" {
     assert empty_state(base_in(0, "checkout", "", ["demo"])).why == .Namespace
     let e = empty_state(base_in(0, "", "", ["empty-ns"]))
     assert e.title == "No Deployments in namespace empty-ns" && e.actions.len() == 2 && e.actions[0].0 == .AllNamespaces && e.actions[1].0 == .Create
+    // Who may not list namespaces is not sent to all of them.
+    let held = empty_state(EmptyInput { label: "Pods", namespaces: ["a"], held: true })
+    assert held.actions.is_empty() && held.detail.contains("type the ones")
     assert empty_state(base_in(0, "", "", ["a", "b"])).title == "No Deployments in namespaces a and b"
     let e = empty_state(EmptyInput { label: "Deployments" })
     assert e.title == "No Deployments in any namespace" && e.actions.is_empty()

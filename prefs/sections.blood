@@ -99,7 +99,7 @@ fn appearance(c: front.Ctx) -> Vec<Fieldset> {
     [
         Fieldset { section: "appearance", title: "Theme and zoom", rows: [
             .Setting { name: "Theme", about: "System follows your desktop's light or dark preference.", ctl: segments(st.theme, [("System", .System), ("Dark", .Dark), ("Light", .Light)], { x => desk.SettingsPatch { theme: .Some(x) } }) }
-            .Setting { name: "Zoom: ${st.zoom}%", about: "${front.hint(.ZoomIn, mac, k9s)}, ${front.hint(.ZoomOut, mac, k9s)} and ${front.hint(.ZoomReset, mac, k9s)} zoom this window; others take it when they open.", ctl: .Buttons { list: [
+            .Setting { name: "Zoom: ${st.zoom}%", about: "${front.hint(.ZoomIn, mac, k9s)}, ${front.hint(.ZoomOut, mac, k9s)} and ${front.hint(.ZoomReset, mac, k9s)} zoom this window; others take it when they open. A window too small for it zooms less, until it grows.", ctl: .Buttons { list: [
                 Btn { label: "−", name: "Zoom out", off: st.zoom <= 50, msg: .Want { w: .Press { command: .ZoomOut } } }
                 Btn { label: "+", name: "Zoom in", off: st.zoom >= 200, msg: .Want { w: .Press { command: .ZoomIn } } }
                 Btn { label: "Reset", off: st.zoom == 100, msg: .Want { w: .Press { command: .ZoomReset } } }

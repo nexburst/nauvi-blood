@@ -640,9 +640,8 @@ fn consent(s: State, c: front.Ctx, p: tags.TagCheckPlan, t: look.Theme, mut v: u
 /// Where to save the table: the window system has no save panel here, so it asks before it replaces a file.
 fn save_box(b: SaveBox, t: look.Theme, mut v: ui.View<Msg>) {
     look.dialog(mut v, t, "save", "Export to CSV", 460.0, .Bar { m: .SaveShut }) { mut v =>
-        // The field shows the end of a long path: here is the folder.
-        look.folded(mut v, "place", "In ${std.path.parent(b.path.value.trim()) ?? "/"}", 418.0, 16.0, look.ink(look.SM, look.REGULAR, t.muted))
-        look.input(mut v, t, "path", "Path of the file", b.path, .Fill, 30.0, { move change => .Bar { m: .SaveType { change: move change } } })
+        look.folded(mut v, "place", "In ${std.path.parent(b.full()) ?? "/"}", 418.0, 16.0, look.ink(look.SM, look.REGULAR, t.muted))
+        look.input(mut v, t, "path", "Name or path of the file", b.path, .Fill, 30.0, { move change => .Bar { m: .SaveType { change: move change } } })
         v.on_key(.Enter, ui.Mods {}, .Bar { m: .SaveGo })
         v.on_key(.Escape, ui.Mods {}, .Bar { m: .SaveShut })
         if b.exists { v.text_box("exists", "${b.path.value.trim()} already exists.", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.amber))) }

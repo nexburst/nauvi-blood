@@ -266,8 +266,13 @@ fn first_open(a: App) -> u64 { if a.wins.is_empty() { 0 } else { a.wins[0].id } 
 fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui.WindowHost, std.sys.Stdio } {
     let host = r.window_handle(w.id)
     if host == 0 { return }
-    if w.zoom != w.c.settings.zoom {
-        w.zoom = w.c.settings.zoom
+    let zoom = w.c.settings.zoom
+    if r.window(w.id) is .Some(i) {
+        let now = ui.WindowHost.ui_scale(host)
+        zoom = fitting(zoom, i.w * now, i.h * now)
+    }
+    if w.zoom != zoom {
+        w.zoom = zoom
         let _ = ui.WindowHost.set_ui_scale(host, w.zoom.to_u64() * 10)
         r.invalidate(w.id)
     }

@@ -55,7 +55,7 @@ fn draw_releases(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 }
 
 fn no_releases(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
-    let e = bits.empty_state(bits.EmptyInput { label: "Helm releases", namespaces: c.selected.clone(), search: c.search.clone(), total: s.list.rows.len() })
+    let e = bits.empty_state(bits.EmptyInput { label: "Helm releases", namespaces: c.selected.clone(), held: c.namespaces_forbidden, search: c.search.clone(), total: s.list.rows.len() })
     let browse: (str, Msg) = ("Browse charts", .Want { w: .Go { view: front.CHARTS } })
     let actions: Vec<(str, Msg)> = if e.why == .Filter { [("Clear filter", Msg.Want { w: .Search { text: "" } })] } else if e.why == .Namespace { [("All namespaces", Msg.Want { w: .Namespaces { list: [] } }), browse] } else { [browse] }
     v.row("empty", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 28.0 } }) { mut v => bits.empty(mut v, c.theme, "e", .Buoy, e.title, if e.why == .Nothing { "Install one from a chart repository." } else { e.detail }, actions) }

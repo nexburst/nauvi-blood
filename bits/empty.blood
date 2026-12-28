@@ -22,6 +22,8 @@ pub struct EmptyInput {
     group: str = ""
     namespaced: bool = true
     can_create: bool = false
+    /// The user may not list namespaces, so hardly the kind in all of them.
+    held: bool = false
     /// The namespaces shown, none: all.
     namespaces: Vec<str> = []
     search: str = ""
@@ -56,9 +58,9 @@ pub fn empty_state(i: EmptyInput) -> Empty {
         return Empty { why: .Status, title: "No ${i.label} with status ${i.status}", detail: "The status filter hides $all$here.", actions: [(.ClearStatus, "Show every status")] }
     }
     let actions: Vec<(EmptyAction, str)> = []
-    if !everywhere { actions.push((.AllNamespaces, "All namespaces")) }
+    if !everywhere && !i.held { actions.push((.AllNamespaces, "All namespaces")) }
     if i.can_create { actions.push((.Create, "Create…")) }
-    if !everywhere { return Empty { why: .Namespace, title: "No ${i.label}$here", detail: "Other namespaces may have some.", actions } }
+    if !everywhere { return Empty { why: .Namespace, title: "No ${i.label}$here", detail: if i.held { "Other namespaces may have some: type the ones you have access to in the namespace box." } else { "Other namespaces may have some." }, actions } }
     Empty { why: .Nothing, title: if i.namespaced { "No ${i.label} in any namespace" } else { "No ${i.label} in this cluster" }, actions }
 }
 

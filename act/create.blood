@@ -267,6 +267,11 @@ fn draw_make(b: Make, c: front.Ctx, mut v: ui.View<Msg>) {
             }
             v.row("hint", ui.Box { h: .Hug, align: .Center }) { mut v =>
                 let muted = look.ink(look.SM, look.REGULAR, t.muted)
+                let room = w - 58.0 - v.measure_text("Create resources", ui.Font.sized(look.MD, look.BOLD)) - 20.0 - v.measure_text("Open file…", small) - 24.0
+                if v.measure_text("One or more documents, separated by ---. Objects without a namespace go to ${shown(ns)}.", small) + 20.0 > room {
+                    bits.code_text(mut v, "wrapped", "One or more documents, separated by `---`. Objects without a namespace go to `${shown(ns)}`.", room, look.SM, t.muted, 15.0, false)
+                    return
+                }
                 v.text("a", "One or more documents, separated by ", v.style(muted))
                 v.text("code", "---", v.style(look.ink(look.SM, look.MONO, t.muted)))
                 v.text("b", ". Objects without a namespace go to ", v.style(muted))
