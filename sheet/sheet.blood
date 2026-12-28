@@ -8,14 +8,11 @@ pub struct State {
     rows: Map<str, res.ResourceRow> = Map.new()
     /// The keys of the rows, as shown.
     shown: Vec<str> = []
-    live: bool = false
-    error: str = ""
     roll: look.Roll = look.Roll {}
     picked: str = ""
 }
 
 pub enum Msg {
-    Open { kind: str }
     Got { out: res.Output<res.ResourceRow> }
     Failed { error: str }
     Rolled { by: look.Rolled }
@@ -24,31 +21,26 @@ pub enum Msg {
 
 pub enum Job { Watch { kind: res.ResourceKind, ns: str } }
 
-
-
 /// Does a job on a thread of its own.
-pub fn run(move job: Job, d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online } {
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
     match move job {
-        .Watch { kind, ns } => {
-            match move (try d.client()) {
-                .Ok(c) => {
-                    let prober = kube.Prober.for_server(c.twin(), "")
-                    if (try res.watch_resource(c, prober, kind, ns, { o => say(.Got { out: o.clone() }) })) is .Err(e) { say(.Failed { error: kube.Error.Net { error: e.clone() }.message() }) }
-                    prober.release()
-                    c.close()
-                }
-                .Err(e) => say(.Failed { error: e.message() })
-            }
-        }
+        .Watch { kind, ns } => if move (try watch(d, at, kind, ns, say)) is .Err(e) { say(.Failed { error: e.message() }) }
     }
 }
 
-pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+fn watch(d: desk.Desk, at: front.At, kind: res.ResourceKind, ns: str, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let prober = d.prober(at.place)?
+    defer prober.release()
+    let c = d.client(at.place)?
+    defer c.close()
+    match try res.watch_resource(c, prober, kind, ns, { o => say(.Got { out: o.clone() }) }) {
+        .Ok(_) => ()
+        .Err(e) => fail kube.Error.Net { error: e.clone() }
+    }
+}
+
+pub fn on(mut s: State, move m: Msg, _c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match move m {
-        .Open { kind } => {
-            s = State { kind: kind.clone() }
-            if c.kinds.find_index({ k => k.id == kind }) is .Some(i) { out.stream("table", .Watch { kind: c.kinds[i].clone(), ns: "" }) }
-        }
         .Got { out: .Batch { batch } } => {
             let res.Batch { snapshot, applied, deleted } = batch
             if snapshot { s.rows.clear() }
@@ -56,20 +48,48 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
             for k in deleted { let _ = s.rows.remove(k) }
             s.shown = s.rows.keys()
             s.shown.sort()
+            out.want(.Changed)
         }
-        .Got { out: .State { state } } => s.live = state is .Live
-        .Failed { error } => s.error = move error
+        .Got { out: .State { state } } => out.want(.Status { ok: .Some(state is .Live), text: if state is .Live { "Live" } else { "Reconnecting…" } })
+        .Failed { error } => {
+            let said = front.cluster_error(error)
+            out.want(.Status { ok: .Some(false), text: said.status })
+            out.want(.Error { text: said.text })
+        }
         .Rolled { by } => { let _ = s.roll.on(by, s.shown.len(), ROW_H) }
         .Pick { key } => s.picked = move key
     }
 }
 
+/// The table of the view, from the start.
+fn open(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s = State {}
+    out.stop("table")
+    if !c.ready { return }
+    if c.kind() is .Some(k) {
+        s.kind = k.id.clone()
+        out.stream("table", .Watch { kind: k.clone(), ns: c.ns() })
+    }
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .View | .Kinds => if s.kind != c.view { open(mut s, c, mut out) }
+        .Cluster | .Namespaces | .Refresh => open(mut s, c, mut out)
+        _ => ()
+    }
+}
+
+pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+
+pub fn toolbar(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
 pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
-    let t = c.theme
     let at = c.kinds.find_index({ k => k.id == s.kind })
     v.col("sheet", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
         if at is .Some(i) { table(s, c, c.kinds[i], mut v) }
-        if !s.error.is_empty() { v.text("error", s.error, v.style(look.ink(look.BASE, look.REGULAR, t.error_text))) }
     }
 }
 

@@ -1,0 +1,31 @@
+/// Settings, shortcuts help, the command palette, Ask AI, updates, notifications.
+namespace prefs
+
+pub struct State {}
+
+pub enum Msg { Nothing }
+
+pub enum Job { Nothing }
+
+pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+
+pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+
+pub fn palette(mut _s: State, _query: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn preferences(mut _s: State, _section: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn ask_ai(mut _s: State, _target: Option<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+
+pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

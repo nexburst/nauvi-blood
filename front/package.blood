@@ -1,10 +1,14 @@
-/// What every view of the desktop app shares: what it may read ([[Ctx]]) and what it may ask for ([[Out]]).
+/// What the parts of the desktop app share: what they may read ([[Ctx]]), what they may ask for ([[Out]]), names, icons and keys.
 Package {
     name: "front"
     caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler]
     deps: [
+        Dep { name: "base", caps: [.Clock] }
+        Dep { name: "contexts", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "desk", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
         Dep { name: "look" }
         Dep { name: "res", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "shell", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }

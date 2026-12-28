@@ -1,0 +1,165 @@
+/// The window's own work, off the UI thread.
+namespace win
+
+fn run_job(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    let id = at.place.cluster.clone()
+    match move job {
+        .Part { j } => run_part(move j, d, at, { move m => say(.Part { m: move m }) })
+        .Contexts { start } => say(.Contexts { list: d.catalog(), start })
+        .Land { fallback, again } => {
+            if again && d.is_connected(at.place) { d.reconnect(at.place) } else { d.show(at.place) }
+            match move (try land(d, at.place, fallback)) {
+                .Ok((list, ns)) => say(.Landed { cluster: id, namespaces: .Some(list), ns })
+                // The view says what is wrong; here only the namespaces stay unknown.
+                .Err(_) => say(.Landed { cluster: id, namespaces: .None, ns: "" })
+            }
+        }
+        .Namespaces => if move (try namespaces(d, at.place)) is .Ok(.Some(list)) { say(.Namespaces { cluster: id, list }) }
+        .Kinds => match move (try kinds(d, at.place)) {
+            .Ok(list) => say(.Kinds { cluster: id, list: move list })
+            .Err(e) => say(.NoKinds { cluster: id, error: e.message() })
+        }
+        // Best effort: without an answer every kind stays open.
+        .Access { kinds, scope } => if move (try denied(d, at.place, kinds, scope)) is .Ok(ids) { say(.Denied { cluster: id, ids: move ids, scope }) }
+        .Version => if move (try version(d, at.place)) is .Ok(v) { say(.Version { cluster: id, version: move v }) }
+        .Health => while true {
+            let said = match move (try health(d, at.place)) { .Ok(bad) => bad, .Err(e) => e.message() }
+            say(.Health { cluster: id.clone(), error: said })
+            if (try std.tasks.sleep(std.time.seconds(10))) is .Err(_) { break }
+        }
+        .Connect => {
+            d.join(at.place)
+            // A failure comes as news, with the attempts counted.
+            if move (try d.client(at.place)) is .Ok(c) { c.close() }
+        }
+        .Leave => if move (try d.leave(at.place)) is .Err(e) { say(.Said { level: .Error, text: e.message() }) }
+        .Reconnect => d.reconnect(at.place)
+        .Mode { mode } => if move (try d.set_mode(id, mode)) is .Err(e) { say(.Said { level: .Error, text: e.message() }) }
+        .Browse { url } => browse(url)
+        .Save => {
+            // Closing the app saves too, so a cancelled wait loses nothing.
+            if (try std.tasks.sleep(std.time.millis(desk.SAVE_DELAY_MS.to_i64()))) is .Err(_) { return }
+            d.save()
+            say(.Saved)
+        }
+        .Keep => keep(d, say)
+        .CloseWindow => d.close_window(at.place.win)
+    }
+}
+
+fn land(d: desk.Desk, at: desk.Place, fallback: bool) -> (Option<Vec<res.NamespaceInfo>>, str) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    let list = res.list_namespaces_if_allowed(mut c)?
+    (list, if fallback { res.default_namespace(mut c) ?? "" } else { "" })
+}
+
+fn namespaces(d: desk.Desk, at: desk.Place) -> Option<Vec<res.NamespaceInfo>> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    res.list_namespaces_if_allowed(mut c)?
+}
+
+fn kinds(d: desk.Desk, at: desk.Place) -> Vec<res.ResourceKind> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    res.discover(mut c)?
+}
+
+/// What the user may not list: with several namespaces, what is denied in all of them.
+fn denied(d: desk.Desk, at: desk.Place, kinds: Vec<res.ResourceRef>, scope: Vec<str>) -> std.Set<str> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    let out: std.Set<str> = Set.new()
+    let all = res.check_access(mut c, kinds, if scope.is_empty() { .None } else { .Some(scope[0].clone()) })
+    for a in all { if !a.allowed { let _ = out.insert(a.id.clone()) } }
+    for i in 1..scope.len() {
+        for a in res.check_access(mut c, kinds, .Some(scope[i].clone())) { if a.allowed { let _ = out.remove(a.id) } }
+    }
+    out
+}
+
+fn version(d: desk.Desk, at: desk.Place) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at)?
+    defer c.close()
+    kube.server_version(c, 10_000)?
+}
+
+/// `""` if the cluster answers, else what is wrong.
+fn health(d: desk.Desk, at: desk.Place) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let p = d.prober(at)?
+    defer p.release()
+    match try p.health() { .Ok(bad) => bad, .Err(e) => fail .Net(e) }
+}
+
+/// Opens a page or a file with the system's app. Only these forms, so that nothing here is an option or another program.
+fn browse(url: str) needs { std.sys.Process } {
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("/")) { return }
+    let cmd = std.sys.command(if std.os.macos() { "/usr/bin/open" } else if std.os.windows() { "rundll32" } else { "xdg-open" })
+    if std.os.windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
+    std.sys.arg(mut cmd, url)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+const KEEP_EVERY_MS: i64 = 3_000
+
+/// Looks after the app until it closes.
+fn keep(d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    let mark = d.sources_mark()
+    let last = std.sys.Clock.wall().ns
+    let look = Dark {}
+    let turn: u64 = 0
+    while true {
+        if look.changed() is .Some(on) { say(.Dark { on }) }
+        if (try std.tasks.sleep(std.time.millis(KEEP_EVERY_MS))) is .Err(_) { break }
+        let now = std.sys.Clock.wall().ns
+        if now - last > (KEEP_EVERY_MS + 30_000) * 1_000_000 { say(.Woke) }
+        last = now
+        let m = d.sources_mark()
+        if m != mark {
+            mark = m
+            say(.FilesChanged)
+        }
+        turn = turn + 1
+        if turn % 10 == 0 { d.reap(true) }
+    }
+}
+
+/// Whether the system is dark. ponytail: macOS only, read from the preferences file, which follows a switch within seconds;
+/// elsewhere the app is dark unless the settings say light.
+struct Dark { mark: i64 = -1, on: Option<bool> = .None }
+
+fn Dark.changed(mut l: Dark) -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
+    if !std.os.macos() { return .None }
+    let path = "${std.sys.Env.var("HOME") ?? ""}/Library/Preferences/.GlobalPreferences.plist"
+    let mark = match try std.sys.Fs.stat(path) { .Ok(s) => s.modified.ns, .Err(_) => 0 }
+    if mark == l.mark { return .None }
+    l.mark = mark
+    let bytes: Vec<u8> = match move (try std.sys.Fs.read(path)) { .Ok(b) => b, .Err(_) => [] }
+    let on = is_dark(bytes)
+    if l.on == .Some(on) { return .None }
+    l.on = .Some(on)
+    .Some(on)
+}
+
+/// The key is in the file only while the system is dark; `…SwitchesAutomatically` is another one.
+fn is_dark(plist: Vec<u8>) -> bool {
+    let key = std.bytes.of_str("AppleInterfaceStyle")
+    let other = std.bytes.of_str("SwitchesAutomatically")
+    let i: u64 = 0
+    while i + key.len() <= plist.len() {
+        if plist[i] == key[0] && plist[i..i + key.len()] == key.view_of() {
+            let at = i + key.len()
+            if !(at + other.len() <= plist.len() && plist[at..at + other.len()] == other.view_of()) { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+test "the system's dark mode is read from its preferences" {
+    assert is_dark(std.bytes.of_str("xxAppleInterfaceStyleTDark"))
+    assert !is_dark(std.bytes.of_str("xxAppleInterfaceStyleSwitchesAutomaticallyx"))
+    assert is_dark(std.bytes.of_str("AppleInterfaceStyleSwitchesAutomaticallyAppleInterfaceStyle"))
+    assert !is_dark([])
+}

@@ -305,3 +305,13 @@ pub fn Desk.watching(d: Desk, at: Place) -> kube.Client needs { kube.Online, std
         }
     }
 }
+
+/// The prober all watches of a cluster share, for a watch that asks for one. Release it when done.
+pub fn Desk.prober(d: Desk, at: Place) -> kube.Prober needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.client(at)?.close()
+    let probers: Vec<kube.Prober> = []
+    d.links.with { mut all => if spot(all, at) is .Some(i) && all[i].prober is .Some(p) { probers.push(p.share()) } }
+    let found: Option<kube.Prober> = .None
+    for p in move probers { if move (std.mem.replace<Option<kube.Prober>>(mut found, .Some(move p))) is .Some(extra) { extra.release() } }
+    match move found { .Some(p) => p, .None => fail kube.said(SWITCHED) }
+}

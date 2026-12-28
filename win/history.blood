@@ -1,0 +1,72 @@
+/// Back and forward: where the user was in a window, as the view, the namespaces and the object in the panel.
+namespace win
+
+@derive(Eq)
+struct Spot { view: str, namespaces: Vec<str>, target: Option<front.Target> }
+
+struct History {
+    list: Vec<Spot> = []
+    at: u64 = 0
+    /// Until the remembered view is restored every place replaces the only one: the user did not go there.
+    settled: bool = false
+    /// Changes of only the namespaces until then are one step.
+    merge_until: i64 = 0
+}
+
+const HISTORY_MAX: u64 = 100
+const MERGE_MS: i64 = 1500
+
+fn History.can_go(h: History, back: bool) -> bool { h.settled && if back { h.at > 0 } else { h.at + 1 < h.list.len() } }
+
+fn History.record(mut h: History, move s: Spot, now: i64) {
+    if h.list.is_empty() || !h.settled {
+        h.list = [move s]
+        h.at = 0
+        return
+    }
+    if h.list[h.at] == s { return }
+    let only_ns = h.list[h.at].view == s.view && h.list[h.at].target == s.target
+    let keep = if only_ns && now < h.merge_until { h.at } else { h.at + 1 }
+    h.list.truncate(keep)
+    h.list.push(move s)
+    if h.list.len() > HISTORY_MAX {
+        let next: Vec<Spot> = []
+        let skip = h.list.len() - HISTORY_MAX
+        let i: u64 = 0
+        for x in move (std.mem.replace<Vec<Spot>>(mut h.list, [])) {
+            if i >= skip { next.push(move x) }
+            i = i + 1
+        }
+        h.list = move next
+    }
+    h.at = h.list.len() - 1
+    h.merge_until = if only_ns { now + MERGE_MS } else { 0 }
+}
+
+/// One step back or forward; recording the place it returns changes nothing.
+fn History.go(mut h: History, back: bool) -> Option<Spot> {
+    if !h.can_go(back) { return .None }
+    h.at = if back { h.at - 1 } else { h.at + 1 }
+    h.merge_until = 0
+    .Some(h.list[h.at].clone())
+}
+
+fn spot(view: str) -> Spot { Spot { view: view.clone(), namespaces: [], target: .None } }
+
+test "history goes back and forward and merges namespace steps" {
+    let h = History {}
+    h.record(spot("overview"), 0)
+    h.record(spot("v1/pods"), 0)
+    assert !h.can_go(true)
+    h.settled = true
+    h.record(spot("v1/nodes"), 0)
+    h.record(Spot { view: "v1/nodes", namespaces: ["a"], target: .None }, 10)
+    h.record(Spot { view: "v1/nodes", namespaces: ["a", "b"], target: .None }, 20)
+    assert h.list.len() == 3
+    assert (h.go(true) ?? spot("")).view == "v1/nodes"
+    assert (h.go(true) ?? spot("")).view == "v1/pods"
+    assert !h.can_go(true)
+    assert (h.go(false) ?? spot("")).view == "v1/nodes"
+    h.record(spot("helm"), 30)
+    assert !h.can_go(false) && h.list.len() == 3
+}

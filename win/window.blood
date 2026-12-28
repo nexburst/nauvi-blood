@@ -1,0 +1,752 @@
+/// One window: what it shows, and what happens when its parts, or the user, ask for something else.
+namespace win
+
+/// What happens in a window.
+pub enum Msg {
+    /// A job is over (sent by the loop itself).
+    Ended
+    Part { m: PartMsg }
+    Key { k: front.Command, ix: u64 }
+    /// The contexts were read; `mark` is of the files they are in.
+    Contexts { list: contexts.Catalog, start: bool }
+    /// A cluster is shown and its namespaces known (`None`: not allowed; `Err`: no answer).
+    Landed { cluster: str, namespaces: Option<Option<Vec<res.NamespaceInfo>>>, ns: str }
+    Namespaces { cluster: str, list: Vec<res.NamespaceInfo> }
+    Kinds { cluster: str, list: Vec<res.ResourceKind> }
+    NoKinds { cluster: str, error: str }
+    Denied { cluster: str, ids: std.Set<str>, scope: Vec<str> }
+    Version { cluster: str, version: str }
+    Failed { error: str }
+    Said { level: front.Level, text: str }
+    Saved
+    Health { cluster: str, error: str }
+    /// The kubeconfig files changed on disk.
+    FilesChanged
+    /// The computer slept.
+    Woke
+    /// The system went dark or light.
+    Dark { on: bool }
+    Tick
+    Hover { id: ui.Id, at: ui.Rect, text: str }
+    TipDue { id: ui.Id }
+    Resized { info: ui.WindowInfo }
+    CloseAsked
+    DismissNotice { id: u64 }
+    Discard { yes: bool }
+    Typed { change: ui.FieldChange }
+    Confirm { yes: bool }
+    /// A button of the notice.
+    NoticeAction { ix: u64 }
+    Retry { now: bool }
+    /// The width of the detail panel while its edge is dragged, and once it is let go.
+    PanelWidth { w: f32, done: bool }
+    DropTip
+}
+
+/// The window's own work.
+pub enum Job {
+    Part { j: PartJob }
+    /// Read the contexts; `start` for a window that opens.
+    Contexts { start: bool }
+    /// Connect to the cluster shown (`again`: log in anew) and see its namespaces.
+    Land { fallback: bool, again: bool }
+    Namespaces
+    Kinds
+    Access { kinds: Vec<res.ResourceRef>, scope: Vec<str> }
+    Version
+    /// Whether the cluster answers, for the views that watch nothing.
+    Health
+    Connect
+    Leave
+    Reconnect
+    Mode { mode: shell.ContextMode }
+    Browse { url: str }
+    /// Write the settings once they stood still.
+    Save
+    /// Looks after the app: idle clusters, changed files, sleep, dark mode. Until it is cancelled.
+    Keep
+    CloseWindow
+}
+
+/// The notice above the view.
+struct Notice { id: u64, ok: bool, text: str, actions: Vec<(str, front.Want)> }
+
+/// A change to a protected cluster that waits for its name.
+struct Pending { cluster: str, name: str, what: str, job: Option<front.Started<Msg, Job>> }
+
+struct Tip { id: ui.Id = ui.Id.none(), text: str = "", at: ui.Rect = NOWHERE, shown: bool = false, since: i64 = 0 }
+
+pub struct Win {
+    id: u64
+    c: front.Ctx
+    parts: Parts = Parts {}
+    out: front.Out<Msg, Job> = front.Out {}
+    history: History = History {}
+    notice: Option<Notice> = .None
+    /// Waits for "Discard changes?".
+    held: Vec<front.Want> = []
+    asking: bool = false
+    /// The window closes once the edits are given up.
+    closing: bool = false
+    closed: bool = false
+    pending: Vec<Pending> = []
+    typed: ui.TextField = ui.TextField {}
+    tip: Tip = Tip {}
+    title: str = "nauvi"
+    /// The cluster changed: the loop ends its streams.
+    cut: bool = false
+    saving: bool = false
+    /// Text for the clipboard, and windows to open: the loop does both.
+    copy: Option<str> = .None
+    windows: Vec<str> = []
+    serial: u64 = 0
+    dark: bool = true
+    zoom: u32 = 0
+    /// The cluster to show first, `""` for the remembered one.
+    first: str = ""
+    panel_w: f32 = 0.0
+    /// The settings this window has seen.
+    seen: u64 = 0
+}
+
+const NOTICE_MS: u64 = 6_000
+const NAMESPACES_MAX: u64 = 10
+
+fn Win.place(w: Win) -> desk.Place { desk.Place { win: w.id, cluster: w.c.cluster.clone() } }
+
+/// Hands an event to every part.
+fn Win.tell(mut w: Win, d: desk.Desk, e: front.Event) {
+    let o = front.Out.new<PartMsg, PartJob>()
+    tell_parts(mut w.parts, e, w.c, mut o)
+    w.adopt(d, move o)
+}
+
+/// Takes what the parts asked for. Their wants are met at once, which may lead to more.
+fn Win.adopt(mut w: Win, d: desk.Desk, move o: front.Out<PartMsg, PartJob>) {
+    let part = front.Out.new<Msg, Job>()
+    part.adopt("part", move o, { move m => .Part { m: move m } }, { move j => .Part { j: move j } })
+    let front.Out { jobs, stops, wants, later, focus } = part
+    for x in stops { w.out.stop(x) }
+    for x in move jobs { w.job(move x) }
+    for x in move later { w.out.later.push(move x) }
+    if focus is .Some(id) { w.out.focus = .Some(id) }
+    for x in move wants { w.want(d, move x) }
+}
+
+/// Starts a job, or asks first when it changes a protected cluster.
+fn Win.job(mut w: Win, move s: front.Started<Msg, Job>) {
+    let cluster = s.cluster.clone() ?? w.c.cluster.clone()
+    if s.change is .Some(what) && w.c.settings.context_mode(cluster) == .Protected {
+        let what = base.single_line(what)
+        let name = w.c.context_name(cluster)
+        w.pending.push(Pending { cluster, name, what, job: .Some(move s) })
+        if w.pending.len() == 1 { w.ask_name() }
+    } else { w.out.jobs.push(move s) }
+}
+
+fn Win.ask_name(mut w: Win) {
+    w.typed = ui.TextField {}
+    w.out.focus = .Some(ui.key("root").child("protected").child("place").child("dialog").child("name"))
+}
+
+fn Win.own(mut w: Win, move job: Job) { w.out.jobs.push(front.Started { job: move job }) }
+
+/// One of the window's own jobs that replaces the one before.
+fn Win.only(mut w: Win, name: str, move job: Job) { w.out.jobs.push(front.Started { job: move job, stream: name.clone() }) }
+
+fn Win.elsewhere(mut w: Win, id: str, move job: Job) { w.out.jobs.push(front.Started { job: move job, cluster: .Some(id.clone()) }) }
+
+fn Win.patch(mut w: Win, d: desk.Desk, p: desk.SettingsPatch) {
+    let had = w.seen == d.revision()
+    w.c.settings = d.update(p)
+    if had { w.seen = d.revision() }
+}
+
+/// Changes what is remembered of the cluster shown.
+fn Win.remember(mut w: Win, d: desk.Desk, change: (mut desk.ContextSettings) -> ()) {
+    if w.c.cluster.is_empty() { return }
+    let s = w.c.own()
+    change(mut s)
+    w.patch(d, desk.SettingsPatch { contexts: [(w.c.cluster.clone(), s)] })
+}
+
+fn Win.note(mut w: Win, level: front.Level, text: str, target: Option<front.Target>) {
+    if text.is_empty() { return }
+    w.serial = w.serial + 1
+    let n = front.Note { id: w.serial, at: w.c.now_ms, level, text: text.clone(), cluster: w.c.cluster.clone(), target: target.clone() }
+    if front.add_note(mut w.c.notes, move n) || w.c.unread == 0 { w.c.unread = w.c.unread + 1 }
+}
+
+fn Win.notice(mut w: Win, level: front.Level, text: str, actions: Vec<(str, front.Want)>) {
+    w.note(level, text, .None)
+    let ok = level == .Success || level == .Info
+    w.notice = .Some(Notice { id: w.serial, ok, text: text.clone(), actions: actions.clone() })
+    if ok { w.out.after(if actions.is_empty() { NOTICE_MS } else { 10_000 }, .DismissNotice { id: w.serial }) }
+}
+
+fn Win.error(mut w: Win, text: str) {
+    if !text.is_empty() && text != w.c.error { w.note(.Error, text, .None) }
+    w.c.error = text.clone()
+}
+
+fn Win.status(mut w: Win, ok: Option<bool>, text: str) {
+    // Rows of a watch that comes back without a new list are current again from now.
+    if w.c.updated_ms != 0 && ok is .Some(true) && !(w.c.status.ok is .Some(true)) { w.c.updated_ms = w.c.now_ms }
+    w.c.status = front.Status { ok, text: text.clone() }
+}
+
+/// What a want would throw away edits for.
+fn Win.leaves(w: Win, x: front.Want) -> bool {
+    match x {
+        .Go { .. } | .GoOnly { .. } | .ClosePanel | .Cluster { .. } | .Reconnect { .. } => true
+        .Open { target, .. } => if w.c.target is .Some(t) { !t.same(target) } else { true }
+        _ => false
+    }
+}
+
+fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
+    if w.c.unsaved.len() > 0 && w.leaves(x) {
+        w.held.push(move x)
+        w.asking = true
+        return
+    }
+    match move x {
+        .Go { view } => w.go(d, view, "")
+        .GoOnly { view, status } => w.go(d, view, status)
+        .Open { target, tab } => w.open(d, move target, tab)
+        .ClosePanel => if w.c.target.is_some() {
+            w.c.target = .None
+            w.c.wide = false
+            w.tell(d, .Target)
+        }
+        .Wide { on } => w.c.wide = on
+        .Namespaces { list } => w.namespaces(d, list)
+        .Search { text } => if text != w.c.search {
+            w.c.search = move text
+            w.tell(d, .Search)
+        }
+        .Only { status } => {
+            w.c.only = move status
+            w.tell(d, .Search)
+        }
+        .Cluster { id, view } => if id == w.c.cluster { if !view.is_empty() { w.go(d, view, "") } } else { w.show(d, id, view, false) }
+        .Connect { id } => w.elsewhere(id, .Connect)
+        .Disconnect { id } => if id != w.c.cluster {
+            w.gone(d, id)
+            w.elsewhere(id, .Leave)
+        }
+        .Reconnect { id } => {
+            w.gone(d, id)
+            if id == w.c.cluster { w.show(d, id, "", true) } else { w.elsewhere(id, .Reconnect) }
+            w.note(.Info, "Reconnected to ${w.c.label(id)}.", .None)
+        }
+        .NewWindow { id } => w.windows.push(move id)
+        .Refresh => {
+            w.only("namespaces", .Namespaces)
+            w.tell(d, .Refresh)
+        }
+        .Copy { text, what } => {
+            w.copy = .Some(move text)
+            if !what.is_empty() { w.notice(.Success, what, []) }
+        }
+        .Notice { level, text, actions } => w.notice(level, text, actions)
+        .Note { level, text, target } => w.note(level, text, target)
+        .Error { text } => w.error(text)
+        .Status { ok, text } => w.status(ok, text)
+        .OutOfReach { on } => w.c.out_of_reach = on
+        .RetryNow => {
+            let _ = d.retry_now(w.place())
+            w.want(d, .Refresh)
+        }
+        .Count { text } => w.c.count = move text
+        .Changed => w.c.updated_ms = w.c.now_ms
+        .Badge { view, badge } => match badge {
+            .Some(b) => w.c.badges.insert(move view, b.clone())
+            .None => { let _ = w.c.badges.shift_remove(view) }
+        }
+        .Forwards { list } => w.c.forwards = move list
+        .Browse { url } => w.elsewhere("", .Browse { url: move url })
+        .Settings { patch } => {
+            w.patch(d, patch)
+            w.tell(d, .Settings)
+        }
+        .Mode { id, mode } => w.elsewhere(id, .Mode { mode })
+        .Contexts => w.only("contexts", .Contexts { start: false })
+        .Dock { pane } => w.ask(d, { mut p, c, mut o => dock_open(mut p, pane, c, mut o) })
+        .Act { action, targets } => w.ask(d, { mut p, c, mut o => act_ask(mut p, action, targets, c, mut o) })
+        .Create { yaml } => w.ask(d, { mut p, c, mut o => act_create(mut p, yaml, c, mut o) })
+        .AskForward { target, port } => w.ask(d, { mut p, c, mut o => fwd_ask(mut p, target, port, c, mut o) })
+        .Palette { query } => w.ask(d, { mut p, c, mut o => prefs_palette(mut p, query, c, mut o) })
+        .Preferences { section } => w.ask(d, { mut p, c, mut o => prefs_preferences(mut p, section, c, mut o) })
+        .ClusterSettings { id } => w.ask(d, { mut p, c, mut o => fleet_settings(mut p, id, c, mut o) })
+        .AskAi { target } => w.ask(d, { mut p, c, mut o => prefs_ask_ai(mut p, target, c, mut o) })
+        .Berth { view } => w.berth(d, view)
+        .Column { on } => {
+            w.c.column = on
+            d.remember("sidebar.open", if on { "1" } else { "0" })
+        }
+        .Unsaved { part, on } => if on { let _ = w.c.unsaved.insert(move part) } else { let _ = w.c.unsaved.remove(part) }
+        .Remember { key, value } => {
+            d.remember(key, value)
+            w.c.memory = d.memory()
+        }
+    }
+}
+
+/// Lets a part do something, and takes what it asks for.
+fn Win.ask(mut w: Win, d: desk.Desk, f: (mut Parts, front.Ctx, mut front.Out<PartMsg, PartJob>) -> ()) {
+    let o = front.Out.new<PartMsg, PartJob>()
+    f(mut w.parts, w.c, mut o)
+    w.adopt(d, move o)
+}
+
+fn Win.berth(mut w: Win, d: desk.Desk, view: str) {
+    if !front.can_pin(view) { return }
+    if w.c.berths.find_index({ b => b == view }) is .Some(i) { let _ = try w.c.berths.remove(i) } else {
+        if w.c.berths.len() >= front.BERTHS_MAX { return }
+        w.c.berths.push(view.clone())
+    }
+    // `-` stands for no berths at all: an empty text is forgotten, and would bring the first ones back.
+    d.remember("berths", if w.c.berths.is_empty() { "-" } else { base.join(w.c.berths, " ") })
+}
+
+fn Win.go(mut w: Win, d: desk.Desk, view: str, only: str) {
+    let had = w.c.target.is_some()
+    w.c.target = .None
+    w.c.wide = false
+    w.c.view = view.clone()
+    w.c.only = only.clone()
+    w.c.count = ""
+    w.c.updated_ms = 0
+    w.c.out_of_reach = false
+    w.error("")
+    w.remember(d, { mut s => s.view = view.clone() })
+    if had { w.tell(d, .Target) }
+    w.tell(d, .View)
+    w.check_health()
+}
+
+/// Shows an object in its kind's view, beside its row.
+fn Win.open(mut w: Win, d: desk.Desk, move t: front.Target, tab: str) {
+    let kind = w.c.kinds.find({ k => k.resource.group == t.kind.group && k.resource.kind == t.kind.kind })
+    if kind is .Some(k) && k.id != w.c.view {
+        // The filter is shared by the tables: it stays only if the object's row is still there.
+        if !w.c.search.is_empty() && !t.name.contains(w.c.search) {
+            w.c.search = ""
+            w.tell(d, .Search)
+        }
+        w.go(d, k.id, "")
+    }
+    w.c.target = .Some(move t)
+    w.c.tab = tab.clone()
+    w.c.opened = w.c.opened + 1
+    w.tell(d, .Target)
+}
+
+fn Win.namespaces(mut w: Win, d: desk.Desk, list: Vec<str>) {
+    let next: Vec<str> = []
+    for raw in list {
+        let ns = raw.trim().clone()
+        if !ns.is_empty() && !next.contains(ns) && next.len() < NAMESPACES_MAX { next.push(ns) }
+    }
+    if next == w.c.selected { return }
+    if w.c.namespaces_forbidden {
+        for ns in next {
+            if !w.c.known.contains(ns) {
+                w.c.known.push(ns.clone())
+                w.c.known.sort()
+            }
+        }
+    }
+    let shown = if w.c.target is .Some(t) { t.ns.is_empty() || next.is_empty() || next.contains(t.ns) } else { true }
+    if !shown {
+        w.c.target = .None
+        w.c.wide = false
+        w.tell(d, .Target)
+    }
+    w.c.selected = next.clone()
+    let typed = if w.c.namespaces_forbidden { next.clone() } else { [] }
+    w.remember(d, { mut s =>
+        s.namespaces = next.clone()
+        for ns in typed { if !s.typed_namespaces.contains(ns) { s.typed_namespaces.push(ns.clone()) } }
+    })
+    w.check_access()
+    w.tell(d, .Namespaces)
+}
+
+fn Win.check_access(mut w: Win) {
+    if w.c.kinds.is_empty() { return }
+    let kinds: Vec<res.ResourceRef> = []
+    for k in w.c.kinds { kinds.push(k.resource.clone()) }
+    w.only("access", .Access { kinds, scope: w.c.selected.clone() })
+}
+
+/// A view that watches nothing asks now and then whether the cluster answers.
+fn Win.check_health(mut w: Win) {
+    if w.c.ready && !w.c.cluster.is_empty() && front.is_watchless(w.c.view) { w.only("health", .Health) } else { w.out.stop("health") }
+}
+
+/// The streams of a cluster end: it is disconnected or starts over.
+fn Win.gone(mut w: Win, d: desk.Desk, id: str) {
+    w.out.stops.push("@$id")
+    let _ = w.c.trouble.shift_remove(id)
+    w.tell(d, .Gone { cluster: id.clone() })
+}
+
+/// Shows a cluster from nothing: nothing of the one before stays.
+fn Win.show(mut w: Win, d: desk.Desk, id: str, view: str, again: bool) {
+    // What was asked on the old cluster in this turn is not asked of the new one.
+    let kept: Vec<front.Started<Msg, Job>> = []
+    for j in move (std.mem.replace<Vec<front.Started<Msg, Job>>>(mut w.out.jobs, [])) { if j.cluster.is_some() { kept.push(move j) } }
+    w.out.jobs = move kept
+    w.cut = true
+    w.history = History {}
+    w.c.cluster = id.clone()
+    w.c.ready = false
+    w.c.kinds = []
+    w.c.kinds_loaded = false
+    w.c.denied = Set.new()
+    w.c.denied_in = []
+    w.c.namespaces = []
+    w.c.namespaces_forbidden = false
+    w.c.known = []
+    w.c.selected = []
+    w.c.target = .None
+    w.c.wide = false
+    w.c.only = ""
+    w.c.count = ""
+    w.c.updated_ms = 0
+    w.c.badges = Map.new()
+    w.c.unsaved = Set.new()
+    w.c.error = ""
+    w.c.out_of_reach = false
+    w.c.status = front.Status {}
+    let s = w.c.own()
+    w.c.view = if !view.is_empty() { view.clone() } else if s.view.is_empty() { "overview" } else { s.view.clone() }
+    w.title = if id.is_empty() { "nauvi" } else { base.single_line(id) }
+    if w.c.main && w.c.settings.last_context != id { w.patch(d, desk.SettingsPatch { last_context: .Some(id.clone()) }) }
+    w.tell(d, .Cluster)
+    w.only("land", .Land { fallback: s.namespaces.is_empty() && s.default_namespace.is_empty(), again })
+}
+
+/// The cluster answered, or not: its namespaces and what was remembered of it.
+fn Win.landed(mut w: Win, d: desk.Desk, list: Option<Option<Vec<res.NamespaceInfo>>>, ns: str) {
+    let s = w.c.own()
+    let names: Vec<str> = []
+    if list is .Some(answer) {
+        match answer {
+            .Some(all) => {
+                w.c.namespaces = all.clone()
+                for n in all { names.push(n.name.clone()) }
+            }
+            .None => {
+                w.c.namespaces_forbidden = true
+                let own = if w.c.info(w.c.cluster) is .Some(i) { i.ns ?? "" } else { "" }
+                w.offer(own)
+                for n in s.typed_namespaces { w.offer(n) }
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    for n in s.namespaces { if w.c.namespaces_forbidden || names.contains(n) { kept.push(n.clone()) } }
+    if !kept.is_empty() { w.c.selected = move kept } else {
+        let first = if s.default_namespace.is_empty() { ns } else { s.default_namespace }
+        if !first.is_empty() {
+            w.c.selected = [first.clone()]
+            if w.c.namespaces_forbidden { w.offer(first) }
+        }
+    }
+    let now = w.c.now_ms
+    w.remember(d, { mut s => s.last_used = now.to_u64() })
+    w.c.ready = true
+    w.tell(d, .Namespaces)
+    w.tell(d, .View)
+    w.only("kinds", .Kinds)
+    w.own(.Version)
+    w.check_health()
+}
+
+/// Offers a namespace where they cannot be listed.
+fn Win.offer(mut w: Win, ns: str) {
+    if ns.is_empty() || w.c.known.contains(ns) { return }
+    w.c.known.push(ns.clone())
+    w.c.known.sort()
+}
+
+/// The contexts were read, for a window that opens or because the files changed.
+fn Win.contexts(mut w: Win, d: desk.Desk, move all: contexts.Catalog, start: bool) {
+    w.c.contexts = all.contexts.clone()
+    w.c.sources = all.sources.clone()
+    if !start {
+        w.tell(d, .Contexts)
+        if w.c.cluster.is_empty() && !w.c.contexts.is_empty() { w.start(d) }
+        return
+    }
+    w.start(d)
+}
+
+fn Win.has(w: Win, id: str) -> bool { w.c.contexts.any({ x => x.name == id }) }
+
+fn Win.start(mut w: Win, d: desk.Desk) {
+    let id = ""
+    for x in w.c.contexts { if x.current { id = x.name.clone() } }
+    if id.is_empty() && !w.c.contexts.is_empty() { id = w.c.contexts[0].name.clone() }
+    let last = w.c.settings.last_context.clone()
+    if w.c.main && !last.is_empty() && w.has(last) { id = last }
+    if !w.first.is_empty() && w.has(w.first) { id = w.first.clone() }
+    let welcome = w.c.main && w.first.is_empty() && (w.c.contexts.is_empty() || !w.c.settings.welcomed)
+    if id.is_empty() {
+        w.c.view = front.WELCOME
+        w.c.ready = true
+        w.c.status = front.Status { ok: .Some(false), text: "No contexts" }
+        w.tell(d, .Contexts)
+        w.tell(d, .View)
+        return
+    }
+    w.show(d, id, if welcome { front.WELCOME } else { "" }, false)
+}
+
+fn Win.has_kinds(mut w: Win, d: desk.Desk, move list: Vec<res.ResourceKind>) {
+    w.c.kinds = move list
+    w.c.kinds_loaded = true
+    w.settle(d)
+    w.check_access()
+    w.tell(d, .Kinds)
+}
+
+/// The view restored may be of a kind this cluster does not serve.
+fn Win.settle(mut w: Win, d: desk.Desk) {
+    if front.own_view(w.c.view).is_none() && w.c.kind().is_none() {
+        w.c.view = "overview"
+        w.tell(d, .View)
+    }
+    w.history.settled = true
+}
+
+fn Win.back(mut w: Win, d: desk.Desk, back: bool) {
+    if w.c.unsaved.len() > 0 {
+        w.asking = true
+        return
+    }
+    let .Some(s) = w.history.go(back) else { return }
+    if s.view != w.c.view { w.go(d, s.view, "") }
+    w.namespaces(d, s.namespaces)
+    match s.target {
+        .Some(t) => if w.c.target != .Some(t.clone()) { w.open(d, t.clone(), "") }
+        .None => w.want(d, .ClosePanel)
+    }
+}
+
+const ZOOM: [u32; 11] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]
+
+fn zoomed(now: u32, larger: bool) -> u32 {
+    let out = if larger { 200u32 } else { 50u32 }
+    for z in ZOOM {
+        if larger && z > now { return z }
+        if !larger && z < now { out = z }
+    }
+    out
+}
+
+fn Win.key(mut w: Win, d: desk.Desk, k: front.Command, ix: u64) {
+    let zoom: Option<u32> = match k {
+        .ZoomIn => .Some(zoomed(w.c.settings.zoom, true))
+        .ZoomOut => .Some(zoomed(w.c.settings.zoom, false))
+        .ZoomReset => .Some(100)
+        _ => Option<u32>.None
+    }
+    if zoom.is_some() {
+        w.want(d, .Settings { patch: desk.SettingsPatch { zoom } })
+        return
+    }
+    if w.asking || !w.pending.is_empty() { return }
+    let o = front.Out.new<PartMsg, PartJob>()
+    let took = key_parts(mut w.parts, k, ix, w.c, mut o)
+    w.adopt(d, move o)
+    if took { return }
+    match k {
+        .Back => w.back(d, true)
+        .Forward => w.back(d, false)
+        .Refresh => w.want(d, .Refresh)
+        .Escape => w.want(d, .ClosePanel)
+        .Widen => if w.c.target.is_some() { w.c.wide = !w.c.wide }
+        .Berth => if ix == 0 { w.want(d, .Go { view: "overview" }) } else if ix - 1 < w.c.berths.len() { w.want(d, .Go { view: w.c.berths[ix - 1].clone() }) }
+        .KeepBerth => w.berth(d, w.c.view.clone())
+        _ => ()
+    }
+}
+
+/// What the clusters of the window say about their connections.
+fn Win.news(mut w: Win, d: desk.Desk) {
+    let any = false
+    for n in d.take_news(w.id) {
+        any = true
+        match n {
+            .Connect { cluster, failed, error } => if failed == 0 { let _ = w.c.trouble.shift_remove(cluster) } else { w.c.trouble.insert(cluster.clone(), "$failed $error") }
+            .State { .. } => ()
+        }
+    }
+    let now = d.connected(w.id)
+    // The login works again: what was asked before it did is asked again.
+    if any && w.c.ready && w.c.kinds.is_empty() && w.c.trouble.lookup(w.c.cluster).is_none() {
+        w.only("kinds", .Kinds)
+        w.only("namespaces", .Namespaces)
+        w.own(.Version)
+    }
+    if any || now != w.c.connected {
+        w.c.connected = now
+        w.tell(d, .Contexts)
+    }
+}
+
+fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
+    match move m {
+        .Ended => ()
+        .Part { m: p } => {
+            let o = front.Out.new<PartMsg, PartJob>()
+            on_part(mut w.parts, move p, w.c, mut o)
+            w.adopt(d, move o)
+        }
+        .Key { k, ix } => w.key(d, k, ix)
+        .Contexts { list, start } => w.contexts(d, move list, start)
+        .Landed { cluster, namespaces, ns } => if cluster == w.c.cluster { w.landed(d, namespaces, ns) }
+        .Namespaces { cluster, list } => if cluster == w.c.cluster && !w.c.namespaces_forbidden { w.c.namespaces = move list }
+        .Kinds { cluster, list } => if cluster == w.c.cluster { w.has_kinds(d, move list) }
+        .NoKinds { cluster, error } => if cluster == w.c.cluster {
+            w.c.kinds_loaded = true
+            w.error("Could not discover the cluster's resource types: $error")
+            w.settle(d)
+            w.tell(d, .Kinds)
+        }
+        .Denied { cluster, ids, scope } => if cluster == w.c.cluster && scope == w.c.selected {
+            w.c.denied = move ids
+            w.c.denied_in = move scope
+        }
+        .Version { cluster, version } => w.c.versions.insert(move cluster, move version)
+        .Health { cluster, error } => if cluster == w.c.cluster && front.is_watchless(w.c.view) {
+            if error.is_empty() {
+                w.status(.Some(true), "Live")
+                if front.is_reachability_error(w.c.error) { w.error("") }
+            } else if front.is_probe_failure(error) {
+                w.status(.Some(false), "Cluster unreachable")
+                w.error(error)
+            } else {
+                let said = front.cluster_error(error)
+                w.status(.Some(false), said.status)
+                w.error(said.text)
+            }
+        }
+        .Failed { error } => w.error(error)
+        .Said { level, text } => w.notice(level, text, [])
+        .Saved => w.saving = false
+        .FilesChanged => w.only("contexts", .Contexts { start: false })
+        .Woke => w.tell(d, .Wake)
+        .Dark { on } => w.dark = on
+        .Tick => {
+            w.news(d)
+            w.tell(d, .Tick)
+        }
+        .Hover { id, at, text } => {
+            let warm = w.tip.shown || w.c.now_ms - w.tip.since < 600
+            w.tip = Tip { id, at, text: move text, shown: false, since: if w.tip.shown { w.c.now_ms } else { w.tip.since } }
+            if !id.is_none() { w.out.after(if warm { 60 } else { 300 }, .TipDue { id }) }
+        }
+        .TipDue { id } => if id == w.tip.id { w.tip.shown = true }
+        .Resized { info } => {
+            w.c.w = info.w
+            w.c.h = info.h
+            if w.c.main { d.remember("window", "${info.w.to_u64()} ${info.h.to_u64()}") }
+        }
+        .CloseAsked => if w.c.unsaved.len() > 0 {
+            w.asking = true
+            w.closing = true
+        } else {
+            w.closed = true
+            w.tell(d, .Closing)
+        }
+        .DismissNotice { id } => if w.notice is .Some(n) && n.id == id { w.notice = .None }
+        .Discard { yes } => {
+            w.asking = false
+            let held = std.mem.replace<Vec<front.Want>>(mut w.held, [])
+            let closing = w.closing
+            w.closing = false
+            if yes {
+                w.c.unsaved = Set.new()
+                w.tell(d, .Discard)
+                for x in move held { w.want(d, move x) }
+                if closing { w.on(d, .CloseAsked) }
+            }
+        }
+        .Typed { change } => { let _ = w.typed.apply_change(change) }
+        .Confirm { yes } => w.confirm(yes)
+        .Retry { now } => w.want(d, if now { .RetryNow } else { .Refresh })
+        .NoticeAction { ix } => if w.notice is .Some(n) && ix < n.actions.len() {
+            let act = n.actions[ix].1.clone()
+            w.notice = .None
+            w.want(d, move act)
+        }
+        .PanelWidth { w: to, done } => {
+            w.panel_w = panel_width(to, w.c.w)
+            if done { w.patch(d, desk.SettingsPatch { detail_width: .Some(w.panel_w.to_u32()) }) }
+        }
+        .DropTip => w.tip.shown = false
+    }
+    if w.seen != d.revision() {
+        w.seen = d.revision()
+        w.c.settings = d.settings()
+        w.tell(d, .Settings)
+    }
+    let dark = match w.c.settings.theme { .Dark => true, .Light => false, .System => w.dark }
+    if w.c.theme.dark != dark { w.c.theme = look.Theme.of(dark) }
+    if w.c.ready { w.history.record(Spot { view: w.c.view.clone(), namespaces: w.c.selected.clone(), target: w.c.target.clone() }, w.c.now_ms) }
+    if d.unsaved() && !w.saving {
+        w.saving = true
+        w.out.jobs.push(front.Started { job: .Save, cluster: .Some("") })
+    }
+}
+
+/// The name typed is right: what is typed is compared as it is shown, without characters nobody can type.
+fn Win.name_matches(w: Win) -> bool {
+    if w.pending.is_empty() { return false }
+    let want = base.single_line(w.pending[0].name)
+    if want.is_empty() { w.typed.value == w.pending[0].name } else { base.single_line(w.typed.value) == want }
+}
+
+fn Win.confirm(mut w: Win, yes: bool) {
+    if w.pending.is_empty() || (yes && !w.name_matches()) { return }
+    if move (try w.pending.remove(0)) is .Ok(p) {
+        let Pending { cluster: at, name, what: _, job } = p
+        if move job is .Some(j) {
+            let front.Started { job: work, stream, cluster, change: _, refused, .. } = j
+            // It never goes to another cluster than the one it was asked about.
+            if yes && (cluster.is_some() || at == w.c.cluster) {
+                w.out.jobs.push(front.Started { job: move work, stream: move stream, cluster: move cluster, confirm: move name })
+            } else if move refused is .Some(m) { w.out.after(0, move m) }
+        }
+    }
+    if !w.pending.is_empty() { w.ask_name() }
+}
+
+/// The panel's width for a wish of `w` in a window `win` wide.
+fn panel_width(w: f32, win: f32) -> f32 {
+    let most = std.num.max(320.0f32, win * 0.75)
+    if w <= 0.0 { return std.num.min(420.0f32, most) }
+    std.num.min(std.num.max(w, 320.0f32), most)
+}
+
+fn Win.new(id: u64, d: desk.Desk, first: str) -> Win {
+    let memory = d.memory()
+    let berths: Vec<str> = []
+    match memory.lookup("berths") {
+        .Some(text) => for b in words(text, " ") { if front.can_pin(b) { berths.push(b.clone()) } }
+        .None => berths = front.default_berths()
+    }
+    let settings = d.settings()
+    let wide = remembered_size(memory).w
+    let w = Win {
+        id, first: first.clone(), seen: d.revision(), panel_w: settings.detail_width.to_f32()
+        c: front.Ctx { win: id, main: id == 0, column: memory.lookup("sidebar.open").map({ move x => x == "1" }) ?? (wide >= 1200.0), berths, memory, settings }
+    }
+    w.c.theme = look.Theme.of(match w.c.settings.theme { .Light => false, _ => true })
+    w
+}

@@ -1,91 +1,26 @@
-/// The window: what is in it, and how its parts are wired together.
+/// The desktop app.
+///
+///     nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context ID]
+///
+/// `--play FILE` runs a script without a window on screen (see play.blood).
 namespace win
-
-pub enum Msg {
-    /// A job is over (sent by the loop itself).
-    Ended
-    Kinds { list: Vec<res.ResourceKind> }
-    Failed { error: str }
-    Sheet { m: sheet.Msg }
-}
-
-pub enum Job {
-    /// What there is in the cluster.
-    Start
-    Sheet { job: sheet.Job }
-}
-
-pub struct App {
-    ctx: front.Ctx
-    sheet: sheet.State = sheet.State {}
-    out: front.Out<Msg, Job> = front.Out {}
-    error: str = ""
-}
-
-fn run_job(move job: Job, d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online } {
-    match move job {
-        .Start => match move (try kinds(d)) {
-            .Ok(list) => say(.Kinds { list: move list })
-            .Err(e) => say(.Failed { error: e.message() })
-        }
-        .Sheet { job: j } => sheet.run(move j, d, { move m => say(.Sheet { m: move m }) })
-    }
-}
-
-fn kinds(d: desk.Desk) -> Vec<res.ResourceKind> needs { kube.Online } fails { kube.Error } {
-    let c = d.client()?
-    defer c.close()
-    res.discover(mut c)?
-}
-
-fn App.wanted(mut a: App, move _w: front.Want) {}
-
-fn to_sheet(mut a: App, move m: sheet.Msg) {
-    let part = front.Out.new<sheet.Msg, sheet.Job>()
-    sheet.on(mut a.sheet, move m, a.ctx, mut part)
-    a.out.adopt(move part, { move m => .Sheet { m: move m } }, { move j => .Sheet { job: move j } })
-}
-
-fn on(mut a: App, move m: Msg, mut _c: ui.Cmds<Msg>) {
-    match move m {
-        .Ended => {}
-        .Kinds { list } => {
-            a.ctx.kinds = move list
-            to_sheet(mut a, .Open { kind: "v1/pods" })
-        }
-        .Failed { error } => a.error = move error
-        .Sheet { m: s } => to_sheet(mut a, move s)
-    }
-}
-
-fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
-    let t = a.ctx.theme
-    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style.plain().with_bg(t.bg)) }) { mut v =>
-        v.text("h", if a.error.is_empty() { "Pods" } else { a.error }, v.style(look.ink(look.XL, look.SEMIBOLD, t.text)))
-        v.scope("sheet", { move m => .Sheet { m: move m } }) { mut v => sheet.draw(a.sheet, a.ctx, mut v) }
-    }
-}
-
-fn shell(_a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) { sh.window(ui.app.MAIN, "nauvi", 1280.0, 800.0) }
-
-fn set_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
-    r.font(look.MONO, "./fonts/IBMPlexMono-Regular.ttf")
-    r.font(look.MONO_MEDIUM, "./fonts/IBMPlexMono-Medium.ttf")
-    r.font(look.MONO_SEMIBOLD, "./fonts/IBMPlexMono-SemiBold.ttf")
-}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakePost } {
-        // ponytail: only --kubeconfig until the settings are ported.
         let args = std.os.args()
-        let file: Option<str> = .None
-        let script: Option<str> = .None
-        for i in 0..args.len() {
-            if args[i] == "--kubeconfig" && i + 1 < args.len() { file = .Some(args[i + 1].clone()) }
-            if args[i] == "--play" && i + 1 < args.len() { script = .Some(std.sys.Fs.read_text(args[i + 1]) ?? "") }
-        }
-        let d = desk.Desk.new(file, .None)
+        let dir = value(args, "--config-dir") ?? (provide { std.sys.Env.Snapshot } { std.path.parent(shell.app_settings_path() ?? "") ?? "" })
+        let script = value(args, "--play").map({ move f => std.sys.Fs.read_text(f) ?? "" })
+        let d = desk.Desk.open(dir, value(args, "--kubeconfig"))
         defer d.close()
-        run_window(App { ctx: front.Ctx {} }, d, script)
+        let app = App {}
+        app.open(d, value(args, "--context") ?? "")
+        for w in d.settings().windows { app.open(d, w) }
+        run_app(move app, d, script)
     }
+}
+
+fn value(args: Vec<str>, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { out = .Some(args[i + 1].clone()) } }
+    out
 }

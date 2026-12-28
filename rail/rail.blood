@@ -1,0 +1,25 @@
+/// The frame of the window: header, hotbar, berths, sidebar with the clusters and their kinds, footer.
+namespace rail
+
+pub struct State {}
+
+pub enum Msg { Nothing }
+
+pub enum Job { Nothing }
+
+pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+
+pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+
+
+pub fn head(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn foot(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

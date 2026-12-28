@@ -1,0 +1,31 @@
+/// Dialogs of actions: delete, scale, restart, drain, debug, node shells, and creating objects from YAML.
+namespace act
+
+pub struct State {}
+
+pub enum Msg { Nothing }
+
+pub enum Job { Nothing }
+
+pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+
+pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+
+/// Ask about an action and do it.
+pub fn ask(mut _s: State, _action: res.ActionId, _targets: Vec<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+/// Open the dialog that creates objects.
+pub fn create(mut _s: State, _yaml: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
+
+pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+
+pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}

@@ -1,0 +1,237 @@
+/// What things are called and which icon they have.
+namespace front
+
+/// A view that is not a kind's table.
+pub struct Own { id: str, name: str, code: str, icon: look.Icon }
+
+pub const WORKLOADS: str = "workloads"
+pub const APPLICATIONS: str = "applications"
+pub const HELM: str = "helm"
+pub const CHARTS: str = "helm-charts"
+pub const FORWARDS: str = "port-forwards"
+pub const CATALOG: str = "catalog"
+pub const WELCOME: str = "welcome"
+pub const SECURITY: str = "image-security"
+
+pub fn own_view(id: str) -> Option<Own> {
+    let id = id.clone()
+    match id.clone() {
+        "overview" => .Some(Own { id: move id, name: "Overview", code: "ov", icon: .Dashboard })
+        "workloads" => .Some(Own { id: move id, name: "Workloads", code: "wl", icon: .Bars })
+        "applications" => .Some(Own { id: move id, name: "Applications", code: "app", icon: .Apps })
+        "helm" => .Some(Own { id: move id, name: "Releases", code: "helm", icon: .Helm })
+        "helm-charts" => .Some(Own { id: move id, name: "Charts", code: "chrt", icon: .Package })
+        "port-forwards" => .Some(Own { id: move id, name: "Port Forwards", code: "pf", icon: .Forward })
+        "catalog" => .Some(Own { id: move id, name: "Catalog", code: "cat", icon: .Grid })
+        "welcome" => .Some(Own { id: move id, name: "Welcome", code: "hi", icon: .Shapes })
+        "image-security" => .Some(Own { id: move id, name: "Image security", code: "sec", icon: .Shield })
+        _ => .None
+    }
+}
+
+/// The views that watch nothing: a light check asks whether the cluster answers.
+pub fn is_watchless(view: str) -> bool { view == FORWARDS || view == HELM || view == CHARTS || view == CATALOG || view == WELCOME || view == SECURITY }
+
+const ICON_KINDS: [str; 46] = ["Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController", "Job", "CronJob", "Service", "Ingress", "IngressClass", "Endpoints", "EndpointSlice", "NetworkPolicy", "ConfigMap", "Secret", "HorizontalPodAutoscaler", "ResourceQuota", "LimitRange", "PodDisruptionBudget", "PriorityClass", "RuntimeClass", "Lease", "MutatingWebhookConfiguration", "ValidatingWebhookConfiguration", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding", "PersistentVolumeClaim", "PersistentVolume", "StorageClass", "Node", "Namespace", "Event", "ServiceAccount", "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding", "DeviceClass", "ResourceClaim", "ResourceClaimTemplate", "ResourceSlice", "DeviceTaintRule", "CustomResourceDefinition"]
+
+fn by_kind(kind: str) -> Option<look.Icon> {
+    match kind {
+        "Pod" => .Some(.Pod)
+        "Deployment" => .Some(.Deployment)
+        "StatefulSet" => .Some(.Database)
+        "DaemonSet" => .Some(.Daemon)
+        "ReplicaSet" => .Some(.Replicas)
+        "ReplicationController" => .Some(.Replicas)
+        "Job" => .Some(.Job)
+        "CronJob" => .Some(.Calendar)
+        "Service" => .Some(.Service)
+        "Ingress" => .Some(.Ingress)
+        "IngressClass" => .Some(.Tag)
+        "Endpoints" => .Some(.Target)
+        "EndpointSlice" => .Some(.Target)
+        "NetworkPolicy" => .Some(.Shield)
+        "ConfigMap" => .Some(.File)
+        "Secret" => .Some(.Secret)
+        "HorizontalPodAutoscaler" => .Some(.Scale)
+        "ResourceQuota" => .Some(.Pie)
+        "LimitRange" => .Some(.Sliders)
+        "PodDisruptionBudget" => .Some(.ShieldCheck)
+        "PriorityClass" => .Some(.Flag)
+        "RuntimeClass" => .Some(.Cpu)
+        "Lease" => .Some(.Hourglass)
+        "MutatingWebhookConfiguration" => .Some(.Plug)
+        "ValidatingWebhookConfiguration" => .Some(.Plug)
+        "ValidatingAdmissionPolicy" => .Some(.Shield)
+        "ValidatingAdmissionPolicyBinding" => .Some(.Link)
+        "MutatingAdmissionPolicy" => .Some(.Shield)
+        "MutatingAdmissionPolicyBinding" => .Some(.Link)
+        "PersistentVolumeClaim" => .Some(.VolumeClaim)
+        "PersistentVolume" => .Some(.Volume)
+        "StorageClass" => .Some(.Tag)
+        "Node" => .Some(.Node)
+        "Namespace" => .Some(.Namespace)
+        "Event" => .Some(.Activity)
+        "ServiceAccount" => .Some(.User)
+        "Role" => .Some(.Role)
+        "ClusterRole" => .Some(.Role)
+        "RoleBinding" => .Some(.Link)
+        "ClusterRoleBinding" => .Some(.Link)
+        "DeviceClass" => .Some(.Tag)
+        "ResourceClaim" => .Some(.Cpu)
+        "ResourceClaimTemplate" => .Some(.Cpu)
+        "ResourceSlice" => .Some(.Cpu)
+        "DeviceTaintRule" => .Some(.Cpu)
+        "CustomResourceDefinition" => .Some(.Braces)
+        _ => .None
+    }
+}
+
+/// The icon of a kind: its own for a built-in one, else its section's.
+pub fn kind_icon(k: res.ResourceKind) -> look.Icon {
+    if !k.crd { if by_kind(k.resource.kind) is .Some(i) { return i } }
+    match k.category {
+        .Workloads => .Pod
+        .Network => .Service
+        .Config => .File
+        .Storage => .Volume
+        .Cluster => .Node
+        .Access => .User
+        .Devices => .Cpu
+        .Custom | .Other => .Shapes
+    }
+}
+
+/// The icon of a view. One this cluster does not serve is guessed from its id.
+pub fn view_icon(view: str, kinds: Vec<res.ResourceKind>) -> look.Icon {
+    if own_view(view) is .Some(v) { return v.icon }
+    if kinds.find({ k => k.id == view }) is .Some(k) { return kind_icon(k) }
+    let plural = last_part(view)
+    for kind in ICON_KINDS {
+        let low = kind.lower()
+        if "${low}s" == plural || "${low}es" == plural { return by_kind(kind) ?? .Shapes }
+    }
+    .Shapes
+}
+
+fn last_part(view: str) -> str {
+    let out = view.clone()
+    for p in view.split("/") { out = p.clone() }
+    out
+}
+
+/// Keys 1 to 9: the overview is always the first, so eight are the user's.
+pub const BERTHS_MAX: u64 = 8
+
+pub fn default_berths() -> Vec<str> { ["v1/pods", "apps/v1/deployments", "v1/services"] }
+
+/// What a berth says, in at most four letters: kubectl's shortest name when it is that short, else the start of the label. A view
+/// this cluster does not serve goes by its id.
+pub fn berth_code(view: str, kinds: Vec<res.ResourceKind>) -> str {
+    if own_view(view) is .Some(v) { return v.code.clone() }
+    let .Some(k) = kinds.find({ k => k.id == view }) else { return three_letters(last_part(view)) }
+    let short = ""
+    for s in k.short_names { if short.is_empty() || s.len() < short.len() { short = s.clone() } }
+    if !short.is_empty() && short.len() <= 4 { return short.lower() }
+    three_letters(k.label)
+}
+
+fn three_letters(s: str) -> str {
+    let out = ""
+    for c in s.lower().chars() { if out.len() < 3 && c >= 97 && c <= 122 { out.push_scalar(c) } }
+    if out.is_empty() { "?" } else { out }
+}
+
+pub fn can_pin(view: str) -> bool { !view.is_empty() && view != CATALOG && view != WELCOME && view != "overview" }
+
+// Short names of clusters: cloud tools name a context after the whole identity of the cluster.
+
+/// Labels longer than this are cut in the middle.
+const MAX_LABEL: u64 = 24
+
+struct CloudName { name: str, qualifiers: Vec<str> }
+
+fn cloud_name(id: str) -> Option<CloudName> {
+    let p: Vec<str> = []
+    for x in id.split(":") { p.push(x.clone()) }
+    if p.len() >= 6 && p[0] == "arn" && p[1].starts_with("aws") && p[2] == "eks" && !p[3].is_empty() {
+        let rest = p[5].clone()
+        for i in 6..p.len() { rest = "$rest:${p[i]}" }
+        if rest.starts_with("cluster/") && rest.len() > 8 {
+            let q: Vec<str> = [p[3].clone()]
+            if !p[4].is_empty() { q.push(p[4].clone()) }
+            return .Some(CloudName { name: rest[8..].clone(), qualifiers: q })
+        }
+    }
+    if id.ends_with(".eksctl.io") {
+        if split2(id, "@") is .Some((user, host)) {
+            let h: Vec<str> = []
+            for x in host.split(".") { h.push(x.clone()) }
+            if h.len() == 4 && !user.is_empty() && !h[0].is_empty() && !h[1].is_empty() { return .Some(CloudName { name: h[0].clone(), qualifiers: [h[1].clone(), user.clone()] }) }
+        }
+    }
+    if id.starts_with("gke_") {
+        let g = id[4..]
+        if split2(g, "_") is .Some((project, rest)) {
+            if split2(rest, "_") is .Some((zone, name)) {
+                if !project.is_empty() && !zone.is_empty() && !name.is_empty() { return .Some(CloudName { name: name.clone(), qualifiers: [zone.clone(), project.clone()] }) }
+            }
+        }
+    }
+    let a: Vec<str> = []
+    for x in id.split("/") { a.push(x.clone()) }
+    if a.len() == 9 && a[1].lower() == "subscriptions" && a[3].lower() == "resourcegroups" && a[6].lower() == "microsoft.containerservice" && a[7].lower() == "managedclusters" {
+        return .Some(CloudName { name: a[8].clone(), qualifiers: [a[4].clone(), a[2].clone()] })
+    }
+    .None
+}
+
+/// `text` cut to `max` characters in the middle, keeping more of the end.
+pub fn cut_middle(text: str, max: u64) -> str {
+    let n = base.chars_len(text)
+    if n <= max { return text.clone() }
+    let keep = max - 1
+    let head = keep * 2 / 5
+    let out = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i == head { out = "$out…" }
+        if i < head || i >= n - (keep - head) { out.push_scalar(c) }
+        i = i + 1
+    }
+    out
+}
+
+fn first_label(id: str) -> str { cut_middle(if cloud_name(id) is .Some(c) { c.name.clone() } else { id.clone() }, MAX_LABEL) }
+
+fn qualified(id: str, n: u64) -> str {
+    let .Some(c) = cloud_name(id) else { return id.clone() }
+    let q: Vec<str> = []
+    for x in c.qualifiers { if q.len() < n { q.push(x.clone()) } }
+    "${cut_middle(c.name, MAX_LABEL)} (${base.join(q, ", ")})"
+}
+
+/// The short label of a cluster among all of them: its own name, qualified only as far as tells it from the others.
+pub fn short_label(ids: Vec<str>, id: str) -> str {
+    let out = label_in(ids, id)
+    for o in ids { if o != id && label_in(ids, o) == out { return id.clone() } }
+    out
+}
+
+fn label_in(ids: Vec<str>, id: str) -> str {
+    let mine = first_label(id)
+    let twins: Vec<str> = []
+    let plain: u64 = 0
+    for o in ids {
+        if first_label(o) == mine && !twins.contains(o) {
+            if cloud_name(o).is_some() { twins.push(o.clone()) } else { plain = plain + 1 }
+        }
+    }
+    if twins.len() + plain <= 1 { return mine }
+    if cloud_name(id).is_none() { return if plain == 1 { mine } else { id.clone() } }
+    for n in 1u64..3 {
+        let seen: Set<str> = Set.new()
+        for o in twins { let _ = seen.insert(qualified(o, n)) }
+        if seen.len() == twins.len() { return qualified(id, n) }
+    }
+    id.clone()
+}

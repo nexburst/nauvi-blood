@@ -1,0 +1,216 @@
+/// The keymap: every keyboard shortcut, as data. The window declares them all ([[bind_keys]]) and the help lists them.
+namespace front
+
+@derive(Eq, Copy)
+pub enum Command {
+    Palette, Help, Settings, FocusFilter, RowDown, RowUp, RowFirst, RowLast, OpenRow, ToggleRow, RowMenu, DeleteRows, RowLogs, RowShell, RowEdit
+    RowRestart, RowPrompt, RowKill, RowPreviousLogs, RowForward, RowOwner, RowNode, MarkRange, ClearMarks, SortBy, CommandMode, ProblemsOnly
+    DetailTab, ToggleDock, Chart, Berth, KeepBerth, Hotbar, Widen, NewLocalShell, Refresh, ZoomIn, ZoomOut, ZoomReset, TerminalSearch, Back, Forward, Escape
+}
+
+@derive(Eq, Copy)
+pub enum Group { General, Table, Panel, Terminal }
+
+pub fn Group.name(g: Group) -> str { match g { .General => "General", .Table => "Table", .Panel => "Detail panel", .Terminal => "Terminal" } }
+
+@derive(Eq, Copy)
+pub enum On { Both, Mac, Other }
+
+/// One way to press a command.
+pub struct Key {
+    /// A letter or a sign as typed, or the name of a key: `Enter`, `ArrowDown`, `F5`...
+    key: str
+    /// Cmd on macOS, Ctrl elsewhere.
+    cmd: bool = false
+    /// The Ctrl key everywhere.
+    ctrl: bool = false
+    shift: bool = false
+    alt: bool = false
+    on: On = .Both
+    /// Only with the k9s keys on, or only with them off.
+    k9s: Option<bool> = .None
+    /// How the help names it, when not by `key`.
+    name: str = ""
+}
+
+pub struct Binding {
+    command: Command
+    group: Group
+    label: str
+    keys: Vec<Key>
+    /// How the help writes the keys, when listing them would be long.
+    display: str = ""
+    /// Works from inside a terminal pane too, which otherwise keeps every key.
+    in_terminal: bool = false
+}
+
+fn digits(cmd: bool, alt: bool) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for d in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] { out.push(Key { key: d.clone(), cmd, alt }) }
+    out
+}
+
+pub fn keymap() -> Vec<Binding> {
+    [
+        Binding { command: .Palette, group: .General, label: "Command palette (> actions, ns namespaces, ctx contexts)", keys: [Key { key: "k", cmd: true, on: .Mac }, Key { key: "k", cmd: true, on: .Other, k9s: .Some(false) }, Key { key: "p", cmd: true }] }
+        Binding { command: .Help, group: .General, label: "Show these shortcuts", keys: [Key { key: "?" }] }
+        Binding { command: .Settings, group: .General, label: "Settings", keys: [Key { key: ",", cmd: true }] }
+        Binding { command: .Escape, group: .General, label: "Close the palette, menu, dialog or detail panel", keys: [Key { key: "Escape" }] }
+        Binding { command: .Chart, group: .General, label: "Kinds: type a kubectl name, Enter opens it", keys: [Key { key: "g" }] }
+        Binding { command: .Berth, group: .General, label: "Go to a pinned view (1 is the Overview)", keys: digits(false, false), display: "1…9" }
+        Binding { command: .KeepBerth, group: .General, label: "Pin this view, or unpin it", keys: [Key { key: "p" }] }
+        Binding { command: .Hotbar, group: .General, label: "Switch to a cluster on the hotbar", keys: digits(true, true), display: "Mod+Alt+1…9" }
+        Binding { command: .Widen, group: .Panel, label: "Give the object the whole sheet, or the table back", keys: [Key { key: "w" }] }
+        Binding { command: .FocusFilter, group: .Table, label: "Focus the table filter (then Enter, Esc or ↓: back to the rows)", keys: [Key { key: "/" }] }
+        Binding { command: .RowDown, group: .Table, label: "Next row", keys: [Key { key: "ArrowDown" }, Key { key: "j" }] }
+        Binding { command: .RowUp, group: .Table, label: "Previous row", keys: [Key { key: "ArrowUp" }, Key { key: "k" }] }
+        Binding { command: .RowFirst, group: .Table, label: "First row", keys: [Key { key: "Home" }] }
+        Binding { command: .RowLast, group: .Table, label: "Last row", keys: [Key { key: "End" }] }
+        Binding { command: .OpenRow, group: .Table, label: "Open the row's details (d: describe, as in k9s)", keys: [Key { key: "Enter" }, Key { key: "d" }] }
+        Binding { command: .ToggleRow, group: .Table, label: "Select or unselect the row", keys: [Key { key: " " }] }
+        Binding { command: .MarkRange, group: .Table, label: "Select every row from the last selected one to this one", keys: [Key { key: " ", ctrl: true }] }
+        Binding { command: .ClearMarks, group: .Table, label: "Clear the selection", keys: [Key { key: "\\", ctrl: true }] }
+        Binding { command: .RowMenu, group: .Table, label: "Open the row's menu", keys: [Key { key: "F10", shift: true }, Key { key: "ContextMenu" }] }
+        Binding { command: .DeleteRows, group: .Table, label: "Delete the selected rows, or the focused one (asks first)", keys: [Key { key: "Delete" }, Key { key: "Backspace", cmd: true, on: .Mac }, Key { key: "d", ctrl: true }] }
+        Binding { command: .RowPrompt, group: .Table, label: "Copy a prompt about the row, for your own agent", keys: [Key { key: "a" }] }
+        Binding { command: .ProblemsOnly, group: .Table, label: "Only the rows that need attention, or all again", keys: [Key { key: "z" }] }
+        Binding { command: .RowLogs, group: .Table, label: "Logs of the row (a pod or a workload)", keys: [Key { key: "l" }] }
+        Binding { command: .RowShell, group: .Table, label: "Shell in the row's pod", keys: [Key { key: "s" }] }
+        Binding { command: .RowEdit, group: .Table, label: "Edit the row's YAML", keys: [Key { key: "e" }, Key { key: "y" }] }
+        Binding { command: .RowRestart, group: .Table, label: "Restart the row's workload (asks first)", keys: [Key { key: "R", shift: true }, Key { key: "r" }] }
+        Binding { command: .RowKill, group: .Table, label: "Kill: force delete the row's pod (asks first)", keys: [Key { key: "k", ctrl: true, k9s: .Some(true) }] }
+        Binding { command: .RowPreviousLogs, group: .Table, label: "Logs of the pod's previous run", keys: [Key { key: "L", shift: true, k9s: .Some(true) }] }
+        Binding { command: .RowForward, group: .Table, label: "Port-forward the row", keys: [Key { key: "F", shift: true }] }
+        Binding { command: .RowOwner, group: .Table, label: "Jump to the row's owner", keys: [Key { key: "J", shift: true }] }
+        Binding { command: .RowNode, group: .Table, label: "Open the pod's node", keys: [Key { key: "o" }] }
+        // In the order of [[SORT_KEYS]].
+        Binding { command: .SortBy, group: .Table, label: "Sort by CPU, memory, name, age or status (again: the other way)", display: "Shift+C M N A S", keys: [Key { key: "C", shift: true }, Key { key: "M", shift: true }, Key { key: "N", shift: true }, Key { key: "A", shift: true }, Key { key: "S", shift: true }] }
+        Binding { command: .CommandMode, group: .General, label: "Go to a kind, as k9s's command mode (:pods, :deploy)", keys: [Key { key: ":" }] }
+        Binding { command: .DetailTab, group: .Panel, label: "Switch detail panel tab", keys: digits(true, false), display: "Mod+1…9" }
+        Binding { command: .ToggleDock, group: .General, label: "Show or hide the dock (logs and terminals)", keys: [Key { key: "`", ctrl: true }, Key { key: "j", cmd: true }], in_terminal: true }
+        Binding { command: .NewLocalShell, group: .General, label: "New local terminal, at the app's context and namespace", keys: [Key { key: "~", ctrl: true, shift: true, name: "`" }, Key { key: "j", cmd: true, shift: true }, Key { key: "t", cmd: true }], in_terminal: true }
+        Binding { command: .Refresh, group: .General, label: "Refresh", display: "F5|Mod+R", keys: [Key { key: "F5" }, Key { key: "F5", cmd: true }, Key { key: "F5", shift: true }, Key { key: "r", cmd: true }, Key { key: "r", cmd: true, shift: true }], in_terminal: true }
+        Binding { command: .ZoomIn, group: .General, label: "Zoom in", display: "Mod+=", keys: [Key { key: "=", cmd: true }, Key { key: "+", cmd: true }, Key { key: "+", cmd: true, shift: true }], in_terminal: true }
+        Binding { command: .ZoomOut, group: .General, label: "Zoom out", keys: [Key { key: "-", cmd: true }], in_terminal: true }
+        Binding { command: .ZoomReset, group: .General, label: "Reset the zoom", keys: [Key { key: "0", cmd: true }], in_terminal: true }
+        Binding { command: .TerminalSearch, group: .Terminal, label: "Search the terminal's output (from the terminal)", keys: [Key { key: "f", cmd: true, shift: true, on: .Other }, Key { key: "f", cmd: true, on: .Mac }], in_terminal: true }
+        Binding { command: .Back, group: .General, label: "Back to the previous view, namespaces or object (also mouse button 4)", keys: [Key { key: "ArrowLeft", alt: true, on: .Other }, Key { key: "[", cmd: true, on: .Mac }] }
+        Binding { command: .Forward, group: .General, label: "Forward again (also mouse button 5)", keys: [Key { key: "ArrowRight", alt: true, on: .Other }, Key { key: "]", cmd: true, on: .Mac }] }
+    ]
+}
+
+/// The column each key of `SortBy` sorts by.
+pub const SORT_KEYS: [str; 5] = ["cpu", "memory", "name", "age", "status"]
+
+pub fn on_mac() -> bool { std.os.macos() }
+
+/// Whether a key counts here: its platform and the k9s setting.
+pub fn Key.live(k: Key, mac: bool, k9s: bool) -> bool {
+    let here = match k.on { .Both => true, .Mac => mac, .Other => !mac }
+    let keys = if k.k9s is .Some(want) { want == k9s } else { true }
+    here && keys
+}
+
+fn code(key: str) -> ui.KeyIn {
+    match key {
+        "Enter" => .Enter
+        "Escape" => .Escape
+        "Backspace" => .Backspace
+        "Delete" => .Delete
+        "Home" => .Home
+        "End" => .End
+        "ArrowUp" => .Up
+        "ArrowDown" => .Down
+        "ArrowLeft" => .Left
+        "ArrowRight" => .Right
+        " " => .Space
+        "F5" => .F { n: 5 }
+        "F10" => .F { n: 10 }
+        _ => .Char { ch: first_char(key) }
+    }
+}
+
+/// Keys arrive as the lower-case letter, with shift beside it.
+fn first_char(s: str) -> u32 {
+    for c in s.lower().chars() { return c }
+    0
+}
+
+/// The key as the window system sends it.
+pub fn Key.input(k: Key, mac: bool) -> (ui.KeyIn, ui.Mods) {
+    (code(k.key), ui.Mods { cmd: k.cmd && mac, ctrl: k.ctrl || k.cmd && !mac, shift: k.shift, opt: k.alt })
+}
+
+/// Declares every shortcut on the root of the window. Fields and dialogs come first: what a focused field types never gets here.
+pub fn bind_keys<Msg>(mut v: ui.View<Msg>, k9s: bool, send: (Command, u64) -> Msg) {
+    let mac = on_mac()
+    for b in keymap() {
+        for i in 0..b.keys.len() {
+            let k = b.keys[i].clone()
+            if k.live(mac, k9s) && k.key != "ContextMenu" {
+                let (key, mods) = k.input(mac)
+                v.key(key, mods, send(b.command, i))
+                // Signs such as `?` and `:` are typed with shift on many keyboards.
+                if !k.shift && k.key.len() == 1 && !k.cmd && !k.ctrl && !k.alt && !is_word(k.key) && k.key != " " {
+                    v.key(key, ui.Mods { shift: true }, send(b.command, i))
+                }
+            }
+        }
+    }
+}
+
+/// The command a key press is, for a pane that takes every key itself and lets some through.
+pub fn command_of(key: ui.KeyIn, mods: ui.Mods, k9s: bool) -> Option<(Binding, u64)> {
+    let mac = on_mac()
+    for b in keymap() {
+        for i in 0..b.keys.len() {
+            if b.keys[i].live(mac, k9s) {
+                let (k, m) = b.keys[i].input(mac)
+                if k == key && m == mods { return .Some((b.clone(), i)) }
+            }
+        }
+    }
+    .None
+}
+
+fn one(k: Key, mac: bool) -> str {
+    let name = if !k.name.is_empty() { k.name } else {
+        match k.key {
+            " " => "Space"
+            "ArrowDown" => "↓"
+            "ArrowUp" => "↑"
+            "ArrowLeft" => "←"
+            "ArrowRight" => "→"
+            "Escape" => "Esc"
+            "ContextMenu" => "Menu"
+            _ => if k.key.len() == 1 { k.key.upper() } else { k.key }
+        }
+    }
+    if mac { return "${if k.ctrl { "⌃" } else { "" }}${if k.alt { "⌥" } else { "" }}${if k.shift { "⇧" } else { "" }}${if k.cmd { "⌘" } else { "" }}$name" }
+    "${if k.cmd || k.ctrl { "Ctrl+" } else { "" }}${if k.alt { "Alt+" } else { "" }}${if k.shift { "Shift+" } else { "" }}$name"
+}
+
+/// Every way to press a command, as the help writes it.
+pub fn Binding.shown(b: Binding, mac: bool, k9s: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !b.display.is_empty() {
+        for d in b.display.split("|") {
+            out.push(d.replace("Mod+Alt+", if mac { "⌥⌘" } else { "Ctrl+Alt+" }).replace("Mod+", if mac { "⌘" } else { "Ctrl+" }).replace("Shift+", if mac { "⇧" } else { "Shift+" }))
+        }
+        return out
+    }
+    for k in b.keys {
+        if !k.live(mac, k9s) { continue }
+        let plain = !k.cmd && !k.ctrl && !k.shift && k.key.len() == 1 && k.key != " "
+        out.push(if plain { k.key.clone() } else { one(k, mac) })
+    }
+    out
+}
+
+/// "⌃` or ⌘J": the keys of a command, for a tooltip.
+pub fn hint(c: Command, mac: bool, k9s: bool) -> str {
+    for b in keymap() { if b.command == c { return base.join(b.shown(mac, k9s), " or ") } }
+    ""
+}
+
+fn is_word(s: str) -> bool { let b = s.byte(0); b >= 48 && b <= 57 || b >= 97 && b <= 122 || b >= 65 && b <= 90 }

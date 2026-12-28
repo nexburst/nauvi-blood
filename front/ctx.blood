@@ -1,0 +1,75 @@
+/// Questions the parts ask about where they are.
+namespace front
+
+pub fn Ctx.info(c: Ctx, id: str) -> Option<contexts.ContextInfo> { c.contexts.find({ x => x.name == id }) }
+
+/// The name of a cluster's context in its kubeconfig: what a protected one asks to type.
+pub fn Ctx.context_name(c: Ctx, id: str) -> str { if c.info(id) is .Some(x) { x.context.clone() } else { id.clone() } }
+
+/// What the user calls a cluster, or a short name for it ([[short_label]]).
+pub fn Ctx.label(c: Ctx, id: str) -> str {
+    let own = c.settings.context(id).display_name.trim()
+    if !own.is_empty() { return base.single_line(own) }
+    let ids: Vec<str> = []
+    for x in c.contexts { ids.push(x.name.clone()) }
+    base.single_line(short_label(ids, id))
+}
+
+/// The settings of the cluster shown.
+pub fn Ctx.own(c: Ctx) -> desk.ContextSettings { c.settings.context(c.cluster) }
+
+pub fn Ctx.mode(c: Ctx) -> shell.ContextMode { c.settings.context_mode(c.cluster) }
+
+/// The kind of the view, if it is one.
+pub fn Ctx.kind(c: Ctx) -> Option<res.ResourceKind> { c.kinds.find({ k => k.id == c.view }) }
+
+/// The kind of an owner reference or an event: its own version, or any version of it.
+pub fn Ctx.kind_of(c: Ctx, api_version: str, kind: str) -> Option<res.ResourceKind> {
+    let (group, version) = split2(api_version, "/") ?? ("", api_version.clone())
+    if c.kinds.find({ k => k.resource.group == group && k.resource.kind == kind && k.resource.version == version }) is .Some(k) { return .Some(k) }
+    c.kinds.find({ k => k.resource.group == group && k.resource.kind == kind })
+}
+
+/// The name of a view: a kind's label or a name of its own.
+pub fn Ctx.view_name(c: Ctx, view: str) -> str {
+    if own_view(view) is .Some(v) { return v.name.clone() }
+    if c.kinds.find({ k => k.id == view }) is .Some(k) { return k.label.clone() }
+    view.clone()
+}
+
+/// The first namespace selected, `""` for all: for what takes a single one.
+pub fn Ctx.ns(c: Ctx) -> str { if c.selected.is_empty() { "" } else { c.selected[0].clone() } }
+
+/// Opening a denied kind makes sense when one namespace may allow what all of them do not.
+pub fn Ctx.can_open(c: Ctx, k: res.ResourceKind) -> bool { !c.denied.contains(k.id) || k.resource.namespaced && c.denied_in.is_empty() }
+
+/// Why a kind is greyed out.
+pub fn Ctx.denied_reason(c: Ctx, k: res.ResourceKind) -> str {
+    if !k.resource.namespaced { return "You are not allowed to list ${k.label}" }
+    match c.denied_in.len() {
+        0 => "${k.label}: not allowed across all namespaces — pick a namespace"
+        1 => "${k.label}: not allowed in namespace ${c.denied_in[0]}"
+        _ => "${k.label}: not allowed in namespaces ${join_names(c.denied_in)}"
+    }
+}
+
+/// "a and b", "a, b and c".
+pub fn join_names(list: Vec<str>) -> str {
+    let n = list.len()
+    if n == 0 { return "" }
+    if n == 1 { return list[0].clone() }
+    let out = ""
+    for i in 0..n - 1 { out = if i == 0 { list[i].clone() } else { "$out, ${list[i]}" } }
+    "$out and ${list[n - 1]}"
+}
+
+/// Whether a failed cluster is out of reach, for the empty state of a view: what the top bar says.
+pub fn Ctx.trouble_title(c: Ctx) -> Option<str> {
+    if c.status.ok is .Some(false) && !c.status.text.starts_with("Not allowed") { .Some(c.status.text.clone()) } else { Option<str>.None }
+}
+
+/// The two sides of the first `by`.
+fn split2(s: str, by: str) -> Option<(str, str)> {
+    let i = (try s.find(by)).ok()?
+    .Some((s[0..i].clone(), s[i + by.len()..s.len()].clone()))
+}

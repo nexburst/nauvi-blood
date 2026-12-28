@@ -1,0 +1,51 @@
+/// What a cluster that cannot connect says while it is tried again.
+namespace front
+
+/// `host:port` of a server's URL.
+fn host_port(server: str) -> str {
+    let s = server.trim().clone()
+    let rest = if s.starts_with("https://") { s[8..].clone() } else if s.starts_with("http://") { s[7..].clone() } else { return s }
+    let host = rest
+    for c in ["/", "?", "#"] { if (try host.find(c)) is .Ok(i) { host = host[..i].clone() } }
+    let tail = if host.contains("]") { host[(host.find("]") ?? 0)..].clone() } else { host.clone() }
+    if tail.contains(":") { host } else { "$host:${if s.starts_with("https://") { "443" } else { "80" }}" }
+}
+
+/// `trouble` is `<failed attempts> <error>`, as `Ctx.trouble` holds it: "Cannot reach 10.0.0.1:443: timed out after 30 s.
+/// Retrying (attempt 3)…".
+pub fn connecting_text(trouble: str, server: str) -> str {
+    let at = trouble.find(" ") ?? 0
+    let failed = std.num.parse_u64(trouble[..at]) ?? 0
+    "${connect_reason(trouble[at..].trim(), server)} Retrying (attempt ${failed + 1})…"
+}
+
+/// The reason, short. The server comes from the kubeconfig, never from the message, where anyone's name comes first.
+pub fn connect_reason(error: str, server: str) -> str {
+    let message = error.trim()
+    if !message.starts_with("Cannot reach the cluster") { return base.single_line(message) }
+    let address = host_port(server)
+    let whole = if address.is_empty() { "Cannot reach the cluster" } else { "Cannot reach ${base.single_line(address)}" }
+    let mark = "($server): "
+    let chain = if server.is_empty() { message.clone() } else { match (try message.find(mark)) { .Ok(i) => message[i + mark.len()..].clone(), .Err(_) => message.clone() } }
+    let m = chain.lower()
+    let waited = timeout_in(chain)
+        let cause = if !waited.is_empty() { "timed out after $waited" } else if says(m, ["connection refused"]) { "connection refused" } else if says(m, ["dns error", "failed to lookup address", "name or service not known"]) { "the name does not resolve" } else if says(m, ["no route to host", "network is unreachable"]) { "no route to the host" } else if says(m, ["timed out", "deadline has elapsed"]) { "timed out" } else { "no answer" }
+    "$whole: $cause."
+}
+
+fn says(m: str, any: Vec<str>) -> bool { any.any({ x => m.contains(x) }) }
+
+/// "30 s" of "(timed out after 30 s)" at the end.
+fn timeout_in(chain: str) -> str {
+    let mark = "(timed out after "
+    let at = chain.rfind(mark) ?? return ""
+    let rest = chain[at + mark.len()..]
+    if rest.ends_with(" s)") { rest[..rest.len() - 1].clone() } else { "" }
+}
+
+test "a cluster that cannot connect says why in a few words" {
+    let e = "Cannot reach the cluster \"a\" (https://10.0.0.1): timed out (timed out after 30 s)"
+    assert connecting_text("2 $e", "https://10.0.0.1") == "Cannot reach 10.0.0.1:443: timed out after 30 s. Retrying (attempt 3)…"
+    assert connect_reason("Cannot reach the cluster \"a\" (http://h:80/x): Connection refused", "http://h:80/x") == "Cannot reach h:80: connection refused."
+    assert connect_reason("You are not logged in", "") == "You are not logged in"
+}

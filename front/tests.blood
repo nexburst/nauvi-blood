@@ -1,0 +1,46 @@
+namespace front
+
+test "labels of clusters are short and tell them apart" {
+    let arn = "arn:aws:eks:eu-west-1:111122223333:cluster/prod"
+    let other = "arn:aws:eks:us-east-1:111122223333:cluster/prod"
+    assert short_label([arn.clone()], arn) == "prod"
+    assert short_label([arn.clone(), other.clone()], arn) == "prod (eu-west-1)"
+    assert short_label([arn.clone(), other.clone(), "prod"], "prod") == "prod"
+    assert short_label(["gke_acme_europe-west1-b_web", "gke_beta_europe-west1-b_web"], "gke_acme_europe-west1-b_web") == "web (europe-west1-b, acme)"
+    assert short_label(["ana@dev.eu-west-1.eksctl.io"], "ana@dev.eu-west-1.eksctl.io") == "dev"
+    assert short_label(["/subscriptions/s/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/aks1"], "/subscriptions/s/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/aks1") == "aks1"
+    assert cut_middle("a-really-long-context-name-for-staging", 24) == "a-really-…me-for-staging"
+    assert short_label(["kind-a", "kind-b"], "kind-b") == "kind-b"
+}
+
+test "berths" {
+    assert berth_code("apps/v1/deployments", []) == "dep"
+    assert berth_code("helm", []) == "helm"
+    assert !can_pin("overview") && can_pin("v1/pods")
+    assert view_icon("networking.k8s.io/v1/ingresses", []) == .Ingress
+}
+
+test "retries grow and stop after five minutes" {
+    let got: Vec<u64> = []
+    for n in 1u64..12 { if retry_delay(n) is .Some(ms) { got.push(ms / 1000) } }
+    assert got == [5, 10, 20, 40, 60, 60, 60]
+    assert stopped_message("no route") == "no route. Stopped retrying."
+    assert reconnect_stopped_message("Lost the connection to the cluster (x); retrying.") == "Lost the connection to the cluster (x). Stopped retrying."
+}
+
+test "the same note again is counted, not added" {
+    let list: Vec<Note> = []
+    assert add_note(mut list, Note { id: 1, at: 1, level: .Info, text: "a", cluster: "c" })
+    assert !add_note(mut list, Note { id: 2, at: 5, level: .Info, text: "a", cluster: "c" })
+    assert add_note(mut list, Note { id: 3, at: 6, level: .Error, text: "a", cluster: "c" })
+    assert list.len() == 2 && list[1].count == 2 && list[1].at == 5
+}
+
+test "keys are named as each platform writes them" {
+    assert hint(.Palette, true, false) == "⌘K or ⌘P"
+    assert hint(.Palette, false, false) == "Ctrl+K or Ctrl+P"
+    assert hint(.Palette, false, true) == "Ctrl+P"
+    assert hint(.ToggleDock, true, false) == "⌃` or ⌘J"
+    assert hint(.RowMenu, true, false) == "⇧F10 or Menu"
+    assert hint(.DetailTab, true, false) == "⌘1…9"
+}

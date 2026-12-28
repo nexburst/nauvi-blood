@@ -238,3 +238,7 @@ pub fn section<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, title: str, count: 
         if !count.is_empty() { pill(mut v, t, "count", count, t.red) }
     }
 }
+
+/// Call right after a control: the window shows `text` when the pointer rests on it. ponytail: it travels as the node's
+/// accessibility value, which a screen reader reads as its description.
+pub fn tip<Msg>(mut v: ui.View<Msg>, text: str) { if !text.is_empty() { v.describe(0u8, text) } }

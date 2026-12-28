@@ -1,89 +1,288 @@
-/// The contract between the window (`win`) and its views. A view is a package with four things:
+/// The contract between the window (`win`) and its parts. A part is a package with these, all of them on the UI
+/// thread except `run`:
 ///
 /// - `State`, what it remembers, and `Msg`, what can happen in it;
-/// - `Job`, work off the UI thread, and `run(job, desk, say)`, which does it and says any number of `Msg`;
+/// - `Job`, work off the UI thread, and `run(job, desk, at, say)`, which does it and says any number of `Msg`;
 /// - `on(mut s, msg, c, mut out)`, which changes the state and asks for more through `out`;
-/// - `draw(s, c, mut v)`, which shows it. It runs on the UI thread and never waits.
+/// - `tell(mut s, event, c, mut out)`, something changed around it; `key(mut s, command, ix, c, mut out) -> bool`, a shortcut;
+/// - `draw(s, c, mut v)`, which shows it, and `over(s, c, mut v)`, its dialogs and menus. They never wait.
 namespace front
 
-/// What the views read about the window they are in.
-pub struct Ctx {
-    theme: look.Theme = look.Theme.night()
-    /// Milliseconds since 1970, once per second: ages are counted from it.
-    now_ms: i64 = 0
-    /// The cluster shown: its catalog id, and its context's name.
-    cluster: str = ""
-    cluster_name: str = ""
-    kinds: Vec<res.ResourceKind> = []
-    /// The namespaces to show; none selected means all.
-    namespaces: Vec<str> = []
-    selected: Vec<str> = []
-    /// The size of the window in points.
-    w: f32 = 1280.0
-    h: f32 = 800.0
-}
+/// The connection of the view shown, as the top bar says it. `ok` is `None` while connecting.
+@derive(Eq)
+pub struct Status { ok: Option<bool> = .None, text: str = "Connecting…" }
+
+/// How many objects of a kind need attention, counted by a watch that ran anyway.
+@derive(Eq)
+pub struct Badge { count: u64, scope: str = "", live: bool = true, at: i64 = 0 }
 
 /// An object of the cluster shown.
 @derive(Eq)
 pub struct Target { kind: res.ResourceRef, ns: str, name: str }
 
-/// What a view asks of the window around it.
-pub enum Want {
-    /// Show another view: a kind's id, or the name of a view of its own.
-    Go { view: str }
-    /// Open an object's panel, on this tab (`""` for the first).
-    Open { target: Target, tab: str }
-    ClosePanel
-    /// Show only these namespaces.
-    Namespaces { list: Vec<str> }
-    /// Put text on the clipboard and say so.
-    Copy { text: str, what: str }
-    /// A line at the top of the view that goes away by itself; `bad` for an error.
-    Notice { text: str, bad: bool }
-    /// Open a web page or a file with the system's app.
-    Browse { url: str }
+/// `namespace/name`, or the name of a cluster-scoped object: the key of its row.
+pub fn Target.key(t: Target) -> str { if t.ns.is_empty() { t.name.clone() } else { "${t.ns}/${t.name}" } }
+
+pub fn Target.same(t: Target, o: Target) -> bool { t.kind.group == o.kind.group && t.kind.kind == o.kind.kind && t.ns == o.ns && t.name == o.name }
+
+pub fn Target.is_pod(t: Target) -> bool { t.kind.group.is_empty() && t.kind.kind == "Pod" }
+
+/// A port-forward that runs in this window.
+@derive(Eq)
+pub struct Forward { id: str, cluster: str, target: shell.ForwardTarget, remote: str, local: u16, error: str = "" }
+
+/// What the parts read about the window they are in. Only the window changes it.
+pub struct Ctx {
+    theme: look.Theme = look.Theme.night()
+    /// Milliseconds since 1970, once per second: ages are counted from it.
+    now_ms: i64 = 0
+    /// The window: its number, whether it is the main one, its size in points.
+    win: u64 = 0
+    main: bool = true
+    w: f32 = 1280.0
+    h: f32 = 800.0
+    settings: desk.Settings = desk.Settings {}
+    /// The contexts of every kubeconfig source, and the sources.
+    contexts: Vec<contexts.ContextInfo> = []
+    sources: Vec<contexts.SourceInfo> = []
+    /// The cluster shown: its id. `""` without any context.
+    cluster: str = ""
+    /// The clusters this window is connected to, the one shown included.
+    connected: Vec<str> = []
+    /// Why a cluster cannot connect while it is tried again, by id.
+    trouble: std.Map<str, str> = std.Map.new()
+    /// The Kubernetes version of a cluster, by id.
+    versions: std.Map<str, str> = std.Map.new()
+    /// What the cluster shown serves, and the kinds the user may not list in `denied_in` (empty: all namespaces).
+    kinds: Vec<res.ResourceKind> = []
+    kinds_loaded: bool = false
+    denied: std.Set<str> = std.Set.new()
+    denied_in: Vec<str> = []
+    namespaces: Vec<res.NamespaceInfo> = []
+    /// The user may not list namespaces: `known` ones are offered, and typed ones.
+    namespaces_forbidden: bool = false
+    known: Vec<str> = []
+    /// The namespaces shown; none means all.
+    selected: Vec<str> = []
+    /// The view shown: `overview`, a view of its own ([[VIEWS]]) or a kind's id.
+    view: str = "overview"
+    /// The window has its settings, cluster and namespaces.
+    ready: bool = false
+    /// The filter shared by the tables, and the status they are narrowed to.
+    search: str = ""
+    only: str = ""
+    /// The object in the panel, the tab it opens on, and how often one was opened.
+    target: Option<Target> = .None
+    tab: str = ""
+    opened: u64 = 0
+    /// The panel takes the whole sheet.
+    wide: bool = false
+    status: Status = Status {}
+    error: str = ""
+    out_of_reach: bool = false
+    /// The footer: a count of the view, and when it last changed (0: not yet).
+    count: str = ""
+    updated_ms: i64 = 0
+    /// What needs attention, by view.
+    badges: std.Map<str, Badge> = std.Map.new()
+    forwards: Vec<Forward> = []
+    /// The kinds kept at hand, and whether every kind shows as a column.
+    berths: Vec<str> = []
+    column: bool = true
+    notes: Vec<Note> = []
+    unread: u64 = 0
+    /// Parts with edits not saved.
+    unsaved: std.Set<str> = std.Set.new()
+    /// What parts asked to remember ([[Want.Remember]]).
+    memory: std.Map<str, str> = std.Map.new()
 }
 
-/// What a view asks for while it handles a message.
+/// Something changed around a part. The state it is about is in `Ctx` already.
+@derive(Eq)
+pub enum Event {
+    /// The window shows another cluster, or the same one from the start: forget everything about it. Its streams have ended.
+    Cluster
+    /// Another view, or the same one asked for again.
+    View
+    Namespaces
+    /// Refresh: ask for the data again.
+    Refresh
+    Kinds
+    Settings
+    /// The contexts, their sources, or which clusters are connected.
+    Contexts
+    /// The filter or the status filter.
+    Search
+    /// Another object in the panel, or none.
+    Target
+    /// Once a second.
+    Tick
+    /// The computer woke up or the network is back.
+    Wake
+    /// A cluster was disconnected or started over: its streams have ended.
+    Gone { cluster: str }
+    /// The user gave up the edits not saved.
+    Discard
+    /// The window closes; its streams end after this.
+    Closing
+}
+
+/// What a dock tab shows.
+@derive(Eq)
+pub enum Pane {
+    PodLogs { pod: Target, container: str, previous: bool }
+    WorkloadLogs { target: Target }
+    Shell { pod: Target, container: str }
+    Attach { pod: Target, container: str }
+    Debug { pod: Target, container: str, image: str }
+    NodeShell { node: str, ns: str }
+    LocalShell { ns: str }
+    /// An AI program at the shown cluster, started with a prompt.
+    AskAi { ns: str, cli: str, prompt: str, title: str }
+}
+
+/// What a part asks of the window around it.
+pub enum Want {
+    /// Show another view: a kind's id, or a view of its own.
+    Go { view: str }
+    /// Show a kind's table with only the rows of a status.
+    GoOnly { view: str, status: str }
+    /// Open an object in the panel beside its table, on this tab (`""` for the first), going to its kind's view if needed.
+    Open { target: Target, tab: str }
+    ClosePanel
+    Wide { on: bool }
+    /// Show only these namespaces; none means all.
+    Namespaces { list: Vec<str> }
+    /// The filter of the tables, and the status filter.
+    Search { text: str }
+    Only { status: str }
+    /// Show another cluster, and a view there (`""`: the one it had).
+    Cluster { id: str, view: str }
+    /// Connect to a cluster in the background; `Ctx.connected` and `Ctx.trouble` say how it went.
+    Connect { id: str }
+    Disconnect { id: str }
+    /// Start a cluster's connection over.
+    Reconnect { id: str }
+    NewWindow { id: str }
+    Refresh
+    /// Put text on the clipboard and say `what` was copied (`""`: say nothing).
+    Copy { text: str, what: str }
+    /// A line above the view that goes away by itself, kept in the notifications; with buttons that ask for something.
+    Notice { level: Level, text: str, actions: Vec<(str, Want)> }
+    /// Only for the notifications.
+    Note { level: Level, text: str, target: Option<Target> }
+    /// The error banner; `""` clears it.
+    Error { text: str }
+    Status { ok: Option<bool>, text: str }
+    /// The view shows by itself that the cluster cannot be reached: the banner steps aside.
+    OutOfReach { on: bool }
+    /// Try to connect to the cluster shown now, not after the wait.
+    RetryNow
+    /// What the footer counts.
+    Count { text: str }
+    /// The rows changed now.
+    Changed
+    Badge { view: str, badge: Option<Badge> }
+    Forwards { list: Vec<Forward> }
+    /// Open a web page or a file with the system's app.
+    Browse { url: str }
+    Settings { patch: desk.SettingsPatch }
+    Mode { id: str, mode: shell.ContextMode }
+    /// The kubeconfig files changed: read them again.
+    Contexts
+    /// Open a tab in the dock, or the one that shows the same.
+    Dock { pane: Pane }
+    /// Ask about an action on objects of one kind and do it: `delete`, `scale`, `restart`...
+    Act { action: res.ActionId, targets: Vec<Target> }
+    /// The dialog that creates objects from YAML.
+    Create { yaml: str }
+    /// Ask to forward a port (`""`: choose it).
+    AskForward { target: Target, port: str }
+    Palette { query: str }
+    /// The settings dialog, at a section (`""`: the first).
+    Preferences { section: str }
+    ClusterSettings { id: str }
+    /// Ask AI about an object, or about the view.
+    AskAi { target: Option<Target> }
+    Berth { view: str }
+    Column { on: bool }
+    /// This part has edits not saved, or no longer has.
+    Unsaved { part: str, on: bool }
+    /// Keep a small text for the next start, under a key of the part's own; `""` forgets it.
+    Remember { key: str, value: str }
+}
+
+/// Where a job works, and what the user typed to allow it on a protected cluster.
+pub struct At { place: desk.Place, confirm: str = "" }
+
+/// What a part asks for while it handles a message.
 pub struct Out<Msg, Job> {
-    jobs: Vec<Started<Job>> = []
+    jobs: Vec<Started<Msg, Job>> = []
     stops: Vec<str> = []
     wants: Vec<Want> = []
     later: Vec<Later<Msg>> = []
     focus: Option<ui.Id> = .None
 }
 
-/// A job, and the name of the stream it belongs to (`""`: none).
-pub struct Started<Job> { stream: str, job: Job }
+pub struct Started<Msg, Job> {
+    job: Job
+    /// The name of the stream it belongs to, `""` for none.
+    stream: str = ""
+    /// The cluster it works on; `None`: the one shown, and it ends when another one is.
+    cluster: Option<str> = .None
+    /// What it changes, for the question on a protected cluster; `None`: nothing.
+    change: Option<str> = .None
+    /// Said when the user does not allow it.
+    refused: Option<Msg> = .None
+    /// The name the user typed to allow it: the window sets it.
+    confirm: str = ""
+}
 
 /// A message to send after `ms`.
 pub struct Later<Msg> { ms: u64, msg: Msg }
 
 pub fn Out.new<Msg, Job>() -> Out<Msg, Job> { Out {} }
 
-/// Run a job off the UI thread. It ends by itself.
-pub fn Out.run<Msg, Job>(mut o: Out<Msg, Job>, move job: Job) { o.jobs.push(Started { stream: "", job: move job }) }
+/// Run a job off the UI thread on the cluster shown. What it says no longer arrives once another cluster is.
+pub fn Out.run<Msg, Job>(mut o: Out<Msg, Job>, move job: Job) { o.jobs.push(Started { job: move job }) }
+
+/// Run a job that changes the cluster. A protected one asks first, with `change` saying what it does; `refused` arrives if the
+/// user says no. The job still calls `desk.allow(at.place, .Change, at.confirm)` itself.
+pub fn Out.change<Msg, Job>(mut o: Out<Msg, Job>, change: str, move job: Job, move refused: Msg) {
+    o.jobs.push(Started { job: move job, change: .Some(change.clone()), refused: .Some(move refused) })
+}
 
 /// Run a job that goes on (a watch, a log) under a name. Starting a stream ends the one that had
 /// the name, and nothing it still says arrives.
 pub fn Out.stream<Msg, Job>(mut o: Out<Msg, Job>, name: str, move job: Job) { o.jobs.push(Started { stream: name.clone(), job: move job }) }
 
-/// End a stream.
-pub fn Out.stop<Msg, Job>(mut o: Out<Msg, Job>, name: str) { o.stops.push(name.clone()) }
+/// Any of these, on a cluster of its own: it goes on while the window shows another one, until the cluster is disconnected.
+pub fn Out.keep<Msg, Job>(mut o: Out<Msg, Job>, move s: Started<Msg, Job>) { o.jobs.push(move s) }
+
+/// End a stream, also one asked for a moment ago.
+pub fn Out.stop<Msg, Job>(mut o: Out<Msg, Job>, name: str) {
+    while o.jobs.find_index({ j => j.stream == name }) is .Some(i) { let _ = move (try o.jobs.swap_remove(i)) }
+    o.stops.push(name.clone())
+}
 
 pub fn Out.want<Msg, Job>(mut o: Out<Msg, Job>, move w: Want) { o.wants.push(move w) }
 
 /// Send yourself a message after `ms`.
 pub fn Out.after<Msg, Job>(mut o: Out<Msg, Job>, ms: u64, move msg: Msg) { o.later.push(Later { ms, msg: move msg }) }
 
-/// Hands what a part asked for to the `Out` of what is around it, in the outer types.
-pub fn Out.adopt<Msg, Job, M, J>(mut o: Out<Msg, Job>, move part: Out<M, J>, msg: (move M) -> Msg, job: (move J) -> Job) {
-    let Out { jobs, stops, wants, later, focus } = part
+/// Hands what a part asked for to the `Out` of what is around it, in the outer types. `part` keeps the names of its streams apart.
+pub fn Out.adopt<Msg, Job, M, J>(mut o: Out<Msg, Job>, part: str, move from: Out<M, J>, msg: (move M) -> Msg, job: (move J) -> Job) {
+    let Out { jobs, stops, wants, later, focus } = from
+    for x in stops { o.stop("$part/$x") }
     for x in move jobs {
-        let Started { stream, job: j } = x
-        o.jobs.push(Started { stream: move stream, job: job(move j) })
+        let Started { stream, job: j, cluster, change, refused, confirm } = x
+        o.jobs.push(Started {
+            stream: if stream.is_empty() { "" } else { "$part/$stream" }
+            job: job(move j), cluster: move cluster, change: move change, confirm: move confirm
+            refused: match move refused { .Some(m) => .Some(msg(move m)), .None => .None }
+        })
     }
-    for x in move stops { o.stops.push(move x) }
+
     for x in move wants { o.wants.push(move x) }
     for x in move later {
         let Later { ms, msg: m } = x

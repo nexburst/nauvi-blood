@@ -1,0 +1,94 @@
+/// The notifications of a window, and how failures are said and tried again.
+namespace front
+
+@derive(Eq, Copy, std.Show)
+pub enum Level { Success, Info, Warning, Error }
+
+@derive(Eq)
+pub struct Note {
+    id: u64
+    /// When it was last shown, milliseconds since 1970.
+    at: i64
+    level: Level
+    text: str
+    /// The cluster shown then.
+    cluster: str
+    target: Option<Target> = .None
+    /// How many times in a row it was shown.
+    count: u64 = 1
+}
+
+const NOTES_MAX: u64 = 200
+
+/// Adds a notification at the front. The same one again raises its count, and is nothing new to read: `false`.
+pub fn add_note(mut list: Vec<Note>, move n: Note) -> bool {
+    if !list.is_empty() && list[0].level == n.level && list[0].text == n.text && list[0].cluster == n.cluster && list[0].target == n.target {
+        list[0].at = n.at
+        list[0].count = list[0].count + 1
+        return false
+    }
+    let old = std.mem.replace(mut list, [n])
+    for x in move old { if list.len() < NOTES_MAX { list.push(move x) } }
+    true
+}
+
+pub const NO_KUBECONFIG_HINT: str = "Open the cluster catalog (the grid button in the header) to add a kubeconfig file or folder, or paste one."
+
+/// What the top bar and the banner say for a failure to load something of the cluster. The prefixes are those of `kube.Error.message`.
+pub struct Said { status: str, text: str }
+
+pub fn cluster_error(message: str) -> Said {
+    if message.starts_with("Login to `") { return Said { status: "Login failed", text: message.clone() } }
+    if message.starts_with("Certificate problem") { return Said { status: "Certificate problem", text: message.clone() } }
+    if message.starts_with("No kubeconfig found") { return Said { status: "No kubeconfig", text: "$message $NO_KUBECONFIG_HINT" } }
+    if message.starts_with("Cannot reach the cluster") { return Said { status: "Cluster unreachable", text: message.clone() } }
+    Said { status: "Cluster unreachable", text: "Could not reach the cluster: $message" }
+}
+
+/// The object is gone: the API server's "not found" for it.
+pub fn is_not_found(message: str, name: str) -> bool { message.ends_with("\"$name\" not found") }
+
+pub const RETRY_STOPPED: str = "Stopped retrying."
+pub const GIVE_UP_MS: u64 = 300_000
+
+/// How long to wait before a retry (1 for the first): 5 s, doubling up to a minute, and `None` once five minutes have passed.
+pub fn retry_delay(attempt: u64) -> Option<u64> {
+    let elapsed: u64 = 0
+    let delay: u64 = 5_000
+    let n: u64 = 1
+    loop {
+        if elapsed + delay > GIVE_UP_MS { return .None }
+        if n >= attempt { return .Some(delay) }
+        elapsed = elapsed + delay
+        delay = std.num.min(60_000, delay * 2)
+        n = n + 1
+    }
+}
+
+/// The message of a failure that is not tried again.
+pub fn stopped_message(error: str) -> str {
+    let e = error.trim()
+    if e.is_empty() { return RETRY_STOPPED }
+    let ends = e.ends_with(".") || e.ends_with("!") || e.ends_with("?") || e.ends_with(":")
+    if ends { "$e $RETRY_STOPPED" } else { "$e. $RETRY_STOPPED" }
+}
+
+/// The same for a watch that kept reconnecting: its text without "; retrying.".
+pub fn reconnect_stopped_message(error: str) -> str {
+    let e = error.trim()
+    for end in ["; retrying.", "; retrying", ", retrying.", ", retrying", ". retrying.", " retrying.", " retrying"] {
+        if e.lower().ends_with(end) { return stopped_message(e[0..e.len() - end.len()]) }
+    }
+    stopped_message(e)
+}
+
+/// The banner offers Retry: retrying stopped, or the view is not connected.
+pub fn offers_retry(error: str, ok: Option<bool>) -> bool { !error.is_empty() && (error.contains(RETRY_STOPPED) || ok is .Some(false)) }
+
+/// The probe's own "no answer", which is checked again; not a client that could not be built.
+pub fn is_probe_failure(message: str) -> bool { message.ends_with("; retrying.") }
+
+/// The banner only says that the cluster did not answer: it goes once it does.
+pub fn is_reachability_error(m: str) -> bool {
+    m.starts_with("Cannot reach the cluster") || m.starts_with("Could not reach the cluster") || m.starts_with("Lost the connection to the cluster") || m.starts_with("The API server is not answering") || is_probe_failure(m)
+}

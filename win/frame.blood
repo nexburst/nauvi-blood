@@ -1,0 +1,208 @@
+/// How the window is laid out: the header, then the rail beside the stage, the dock, the footer, and what lies over them.
+namespace win
+
+/// The view shown is not the table of a kind but a screen of its own.
+fn view(w: Win, mut v: ui.View<PartMsg>) {
+    if !w.c.ready { return }
+    match w.c.view {
+        "overview" => draw_home(w.parts, w.c, mut v)
+        "workloads" => draw_home(w.parts, w.c, mut v)
+        "applications" => draw_home(w.parts, w.c, mut v)
+        "welcome" => draw_home(w.parts, w.c, mut v)
+        "helm" => draw_packs(w.parts, w.c, mut v)
+        "helm-charts" => draw_packs(w.parts, w.c, mut v)
+        "port-forwards" => draw_fwd(w.parts, w.c, mut v)
+        "catalog" => draw_fleet(w.parts, w.c, mut v)
+        "image-security" => draw_vulns(w.parts, w.c, mut v)
+        _ => draw_sheet(w.parts, w.c, mut v)
+    }
+}
+
+fn has_toolbar(view: str) -> bool { !(view == front.CATALOG || view == "overview" || view == front.FORWARDS || view == front.WELCOME) }
+
+fn frame(w: Win, mut v: ui.View<Msg>) {
+    let t = w.c.theme
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg), ..ui.Style.plain() }) }) { mut v =>
+        front.bind_keys(mut v, w.c.settings.k9s_keys) { k, ix => .Key { k, ix } }
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            part(mut v) { mut v => head_rail(w.parts, w.c, mut v) }
+            v.row("main", ui.Box { h: .Fill }) { mut v =>
+                part(mut v) { mut v => side_rail(w.parts, w.c, mut v) }
+                stage(w, mut v)
+            }
+            part(mut v) { mut v => draw_dock(w.parts, w.c, mut v) }
+            part(mut v) { mut v => foot_rail(w.parts, w.c, mut v) }
+        }
+        part(mut v) { mut v =>
+            over_rail(w.parts, w.c, mut v)
+            over_sheet(w.parts, w.c, mut v)
+            over_home(w.parts, w.c, mut v)
+            over_packs(w.parts, w.c, mut v)
+            over_fwd(w.parts, w.c, mut v)
+            over_vulns(w.parts, w.c, mut v)
+            over_panel(w.parts, w.c, mut v)
+            over_dock(w.parts, w.c, mut v)
+            over_fleet(w.parts, w.c, mut v)
+            over_act(w.parts, w.c, mut v)
+            over_prefs(w.parts, w.c, mut v)
+        }
+        if w.asking { discard(t, mut v) }
+        if !w.pending.is_empty() { protected(w, w.pending[0], mut v) }
+        if w.tip.shown { tip(w, mut v) }
+    }
+}
+
+/// A part draws here.
+fn part(mut v: ui.View<Msg>, body: (mut ui.View<PartMsg>) -> ()) { v.scope("part", { move m => .Part { m: move m } }) { mut v => body(mut v) } }
+
+fn stage(w: Win, mut v: ui.View<Msg>) {
+    let t = w.c.theme
+    let panel = w.c.target.is_some() && w.c.kind().is_some()
+    if !(panel && w.c.wide) {
+        v.col("sheet", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            if has_toolbar(w.c.view) { part(mut v) { mut v => toolbar_sheet(w.parts, w.c, mut v) } }
+            if !w.c.out_of_reach { trouble(w, mut v) }
+            if w.notice is .Some(n) { notice(t, n, mut v) }
+            part(mut v) { mut v =>
+                banner_act(w.parts, w.c, mut v)
+                banner_prefs(w.parts, w.c, mut v)
+                banner_fleet(w.parts, w.c, mut v)
+                banner_packs(w.parts, w.c, mut v)
+                banner_vulns(w.parts, w.c, mut v)
+                banner_home(w.parts, w.c, mut v)
+                banner_fwd(w.parts, w.c, mut v)
+            }
+            // What is on screen may be out of date while the connection is down: it steps back.
+            let stale = w.c.status.ok is .Some(false) && !w.c.out_of_reach && w.c.view != front.WELCOME
+            v.col("view", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if stale { 0.55 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+                part(mut v) { mut v => view(w, mut v) }
+            }
+        }
+    }
+    if panel {
+        let width = panel_width(w.panel_w, w.c.w)
+        if !w.c.wide { edge(w, width, mut v) }
+        v.stack("panel", ui.Box { h: .Fill, w: if w.c.wide { .Fill } else { .Fixed { pt: width } } }) { mut v =>
+            v.col("body", ui.Box { h: .Fill }) { mut v => part(mut v) { mut v => draw_panel(w.parts, w.c, mut v) } }
+            // Beside the panel's close mark.
+            v.row("widen", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 8.0, right: 44.0 } }) { mut v =>
+                look.icon_button(mut v, t, "wide", if w.c.wide { .Restore } else { .Maximize }, if w.c.wide { "Show the table again" } else { "Give the object the whole sheet" }, w.c.wide, .Key { k: .Widen, ix: 0 })
+                look.tip(mut v, if w.c.wide { "Show the table again (W)" } else { "Give the object the whole sheet (W)" })
+            }
+        }
+    }
+    part(mut v) { mut v =>
+        side_act(w.parts, w.c, mut v)
+        side_prefs(w.parts, w.c, mut v)
+        side_fleet(w.parts, w.c, mut v)
+        side_packs(w.parts, w.c, mut v)
+        side_vulns(w.parts, w.c, mut v)
+        side_home(w.parts, w.c, mut v)
+        side_fwd(w.parts, w.c, mut v)
+    }
+}
+
+/// The left edge of the panel: drag it, or move it with the arrow keys.
+fn edge(w: Win, width: f32, mut v: ui.View<Msg>) {
+    let t = w.c.theme
+    let right = w.c.w
+    let st = ui.Style { bg: .Some(t.border), hover_bg: .Some(t.accent), ..ui.Style.plain() }
+    v.col("edge", ui.Box { h: .Fill, w: .Fixed { pt: 3.0 }, style: v.style(st) }) { mut v =>
+        v.on_drag({ e => match e.kind {
+            .Move => .Some(.PanelWidth { w: right - e.x, done: false })
+            .End => .Some(.PanelWidth { w: right - e.x, done: true })
+            _ => Option<Msg>.None
+        } })
+        v.on_key(.Left, ui.Mods {}, .PanelWidth { w: width + 16.0, done: true })
+        v.on_key(.Right, ui.Mods {}, .PanelWidth { w: width - 16.0, done: true })
+        v.on_key(.Left, ui.Mods { shift: true }, .PanelWidth { w: width + 64.0, done: true })
+        v.on_key(.Right, ui.Mods { shift: true }, .PanelWidth { w: width - 64.0, done: true })
+        v.describe_range(width, 320.0, std.num.max(320.0f32, right * 0.75), true, true)
+    }
+}
+
+/// The red band: why the cluster does not answer, or what went wrong.
+fn trouble(w: Win, mut v: ui.View<Msg>) {
+    let t = w.c.theme
+    let connecting: Option<str> = if w.c.error.contains(front.RETRY_STOPPED) { .None } else { w.c.trouble.lookup(w.c.cluster) }
+    let text = if connecting is .Some(why) { front.connecting_text(why, w.c.info(w.c.cluster).map({ move i => i.server }) ?? "") } else { base.multi_line(w.c.error) }
+    if text.is_empty() { return }
+    v.col("trouble", ui.Box { h: .Hug, style: v.style(ui.Style { bg: .Some(look.mix(t.red, 0.12, t.bg)), ..ui.Style.plain() }) }) { mut v =>
+        v.row("line", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(t.red), radius: 3.5, ..ui.Style.plain() }) })
+            v.text_box("message", text, .Fill, .Hug, v.style(look.ink(12.5, look.REGULAR, t.error_text)))
+            v.describe_live_polite()
+            if connecting is .Some(_) { look.button(mut v, t, "now", "Retry now", "Retry now", look.ButtonSpec { kind: .Danger }, .Retry { now: true }) } else if front.offers_retry(w.c.error, w.c.status.ok) {
+                look.button(mut v, t, "retry", "Retry", "Retry", look.ButtonSpec { kind: .Danger }, .Retry { now: false })
+            }
+        }
+        look.rule(mut v, "rule", look.mix(t.red, 0.4, t.bg), true)
+    }
+}
+
+fn notice(t: look.Theme, n: Notice, mut v: ui.View<Msg>) {
+    let color = if n.ok { t.green } else { t.red }
+    let st = ui.Style { bg: .Some(look.mix(color, if n.ok { 0.12 } else { 0.15 }, t.bg)), border_w: 1.0, border: .Some(color), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0), ..ui.Style.plain() }
+    v.col("notice", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0 } }) { mut v =>
+        v.row("card", ui.Box { h: .Hug, align: .Center, gap: 12.0, style: v.style(st) }) { mut v =>
+            v.text_box("text", n.text, .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, if n.ok { t.text } else { t.error_text })))
+            v.describe_live_polite()
+            for i in 0..n.actions.len() { look.button(mut v, t, "do$i", n.actions[i].0, n.actions[i].0, look.ButtonSpec {}, .NoticeAction { ix: i }) }
+            look.icon_button(mut v, t, "x", .Close, "Dismiss", false, .DismissNotice { id: n.id })
+        }
+    }
+}
+
+fn discard(t: look.Theme, mut v: ui.View<Msg>) {
+    look.dialog(mut v, t, "discard", "Discard changes?", 400.0, .Discard { yes: false }) { mut v =>
+        v.text_box("why", "You have edits that are not saved. They will be lost.", .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+            look.button(mut v, t, "keep", "Keep editing", "Keep editing", look.ButtonSpec {}, .Discard { yes: false })
+            look.button(mut v, t, "discard", "Discard changes", "Discard changes", look.ButtonSpec { kind: .Danger }, .Discard { yes: true })
+        }
+    }
+}
+
+fn protected(w: Win, p: Pending, mut v: ui.View<Msg>) {
+    let t = w.c.theme
+    let shown = base.single_line(p.name)
+    let ok = w.name_matches()
+    look.dialog(mut v, t, "protected", "", 440.0, .Confirm { yes: false }) { mut v =>
+        v.row("title", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            look.pill(mut v, t, "badge", "PROTECTED", t.amber)
+            v.text_box("name", shown, .Fill, .Hug, v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+        }
+        v.text_box("what", p.what, .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        v.text_box("why", "This cluster is protected. Type its context name to go ahead.", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        v.text_box("ask", "Type $shown to confirm", .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        look.input(mut v, t, "name-field", "Context name", w.typed, .Fill, 30.0, { move change => .Typed { change: move change } })
+        v.on_key(.Enter, ui.Mods {}, .Confirm { yes: true })
+        v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            look.button(mut v, t, "no", "Cancel", "Cancel", look.ButtonSpec {}, .Confirm { yes: false })
+            look.button(mut v, t, "yes", "Confirm", "Confirm", look.ButtonSpec { kind: .Primary, disabled: !ok }, .Confirm { yes: true })
+        }
+    }
+}
+
+/// The tip under what the pointer rests on, above it when there is no room.
+fn tip(w: Win, mut v: ui.View<Msg>) {
+    let t = w.c.theme
+    let lines = words(base.multi_line(w.tip.text), "\n")
+    let font = look.ink(look.SM, look.REGULAR, t.text).font
+    let widest: f32 = 0.0
+    for l in lines { widest = std.num.max(widest, v.measure_text(l, font)) }
+    let tw = std.num.min(widest, 340.0f32) + 17.0
+    let rows: f32 = 0.0
+    for l in lines { rows = rows + std.num.max(1.0f32, std.f32.ceil(v.measure_text(l, font) / 340.0)) }
+    let th = rows * 16.0 + 10.0
+    let at = w.tip.at
+    let x = std.num.max(4.0f32, std.num.min(at.x + at.w / 2.0 - tw / 2.0, w.c.w - tw - 4.0))
+    let below = at.y + at.h + 6.0
+    let y = if below + th + 4.0 <= w.c.h { below } else { std.num.max(4.0f32, at.y - 6.0 - th) }
+    v.col("tip", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: y }, ..ui.Style.plain() }) }) { mut v =>
+        let st = ui.Style { overlay: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border_strong), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.3, ..ui.Style.plain() }
+        v.col("card", ui.Box { w: .Fixed { pt: tw }, h: .Hug, style: v.style(st) }) { mut v =>
+            for i in 0..lines.len() { v.text_box("l$i", lines[i], .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.text))) }
+        }
+    }
+}

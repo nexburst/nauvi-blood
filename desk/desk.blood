@@ -38,7 +38,7 @@ pub fn Desk.open(dir: str, kubeconfig: Option<str>) -> Desk needs { std.sys.Fs }
     let proxies = load_proxies(in_dir(dir, "proxies.json"))
     Desk {
         dir: dir.clone(), kubeconfig: kubeconfig.clone(),
-        settings: std.sync.Mutex.new(Kept { now: settings, changes: 0, saved: 0 }),
+        settings: std.sync.Mutex.new(Kept { now: settings, changes: 0, saved: 0, memory: load_memory(in_dir(dir, "ui-state.json")) }),
         sources: std.sync.Mutex.new(Sources { approvals, proxies }),
         links: std.sync.Mutex.new<Vec<Link>>([]),
         news: std.sync.Mutex.new<Vec<(u64, News)>>([]),

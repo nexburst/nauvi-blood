@@ -1,0 +1,405 @@
+/// The parts of the window. Written by scripts/wire.py, not by hand.
+namespace win
+
+pub struct Parts {
+    act: act.State = act.State {}
+    prefs: prefs.State = prefs.State {}
+    fleet: fleet.State = fleet.State {}
+    rail: rail.State = rail.State {}
+    dock: dock.State = dock.State {}
+    panel: panel.State = panel.State {}
+    packs: packs.State = packs.State {}
+    vulns: vulns.State = vulns.State {}
+    home: home.State = home.State {}
+    fwd: fwd.State = fwd.State {}
+    sheet: sheet.State = sheet.State {}
+}
+
+pub enum PartMsg {
+    Act { m: act.Msg }
+    Prefs { m: prefs.Msg }
+    Fleet { m: fleet.Msg }
+    Rail { m: rail.Msg }
+    Dock { m: dock.Msg }
+    Panel { m: panel.Msg }
+    Packs { m: packs.Msg }
+    Vulns { m: vulns.Msg }
+    Home { m: home.Msg }
+    Fwd { m: fwd.Msg }
+    Sheet { m: sheet.Msg }
+}
+
+pub enum PartJob {
+    Act { j: act.Job }
+    Prefs { j: prefs.Job }
+    Fleet { j: fleet.Job }
+    Rail { j: rail.Job }
+    Dock { j: dock.Job }
+    Panel { j: panel.Job }
+    Packs { j: packs.Job }
+    Vulns { j: vulns.Job }
+    Home { j: home.Job }
+    Fwd { j: fwd.Job }
+    Sheet { j: sheet.Job }
+}
+
+fn run_part(move job: PartJob, d: desk.Desk, at: front.At, say: (move PartMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Act { j } => act.run(move j, d, at, { move m => say(.Act { m: move m }) })
+        .Prefs { j } => prefs.run(move j, d, at, { move m => say(.Prefs { m: move m }) })
+        .Fleet { j } => fleet.run(move j, d, at, { move m => say(.Fleet { m: move m }) })
+        .Rail { j } => rail.run(move j, d, at, { move m => say(.Rail { m: move m }) })
+        .Dock { j } => dock.run(move j, d, at, { move m => say(.Dock { m: move m }) })
+        .Panel { j } => panel.run(move j, d, at, { move m => say(.Panel { m: move m }) })
+        .Packs { j } => packs.run(move j, d, at, { move m => say(.Packs { m: move m }) })
+        .Vulns { j } => vulns.run(move j, d, at, { move m => say(.Vulns { m: move m }) })
+        .Home { j } => home.run(move j, d, at, { move m => say(.Home { m: move m }) })
+        .Fwd { j } => fwd.run(move j, d, at, { move m => say(.Fwd { m: move m }) })
+        .Sheet { j } => sheet.run(move j, d, at, { move m => say(.Sheet { m: move m }) })
+    }
+}
+
+fn on_act(mut s: Parts, move m: act.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<act.Msg, act.Job>()
+    act.on(mut s.act, move m, c, mut o)
+    out.adopt("act", move o, { move m => .Act { m: move m } }, { move j => .Act { j: move j } })
+}
+
+fn tell_act(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<act.Msg, act.Job>()
+    act.tell(mut s.act, e, c, mut o)
+    out.adopt("act", move o, { move m => .Act { m: move m } }, { move j => .Act { j: move j } })
+}
+
+fn key_act(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<act.Msg, act.Job>()
+    let took = act.key(mut s.act, k, ix, c, mut o)
+    out.adopt("act", move o, { move m => .Act { m: move m } }, { move j => .Act { j: move j } })
+    took
+}
+
+fn on_prefs(mut s: Parts, move m: prefs.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.on(mut s.prefs, move m, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
+fn tell_prefs(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.tell(mut s.prefs, e, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
+fn key_prefs(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    let took = prefs.key(mut s.prefs, k, ix, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+    took
+}
+
+fn on_fleet(mut s: Parts, move m: fleet.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<fleet.Msg, fleet.Job>()
+    fleet.on(mut s.fleet, move m, c, mut o)
+    out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
+}
+
+fn tell_fleet(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<fleet.Msg, fleet.Job>()
+    fleet.tell(mut s.fleet, e, c, mut o)
+    out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
+}
+
+fn key_fleet(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<fleet.Msg, fleet.Job>()
+    let took = fleet.key(mut s.fleet, k, ix, c, mut o)
+    out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
+    took
+}
+
+fn on_rail(mut s: Parts, move m: rail.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<rail.Msg, rail.Job>()
+    rail.on(mut s.rail, move m, c, mut o)
+    out.adopt("rail", move o, { move m => .Rail { m: move m } }, { move j => .Rail { j: move j } })
+}
+
+fn tell_rail(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<rail.Msg, rail.Job>()
+    rail.tell(mut s.rail, e, c, mut o)
+    out.adopt("rail", move o, { move m => .Rail { m: move m } }, { move j => .Rail { j: move j } })
+}
+
+fn key_rail(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<rail.Msg, rail.Job>()
+    let took = rail.key(mut s.rail, k, ix, c, mut o)
+    out.adopt("rail", move o, { move m => .Rail { m: move m } }, { move j => .Rail { j: move j } })
+    took
+}
+
+fn on_dock(mut s: Parts, move m: dock.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<dock.Msg, dock.Job>()
+    dock.on(mut s.dock, move m, c, mut o)
+    out.adopt("dock", move o, { move m => .Dock { m: move m } }, { move j => .Dock { j: move j } })
+}
+
+fn tell_dock(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<dock.Msg, dock.Job>()
+    dock.tell(mut s.dock, e, c, mut o)
+    out.adopt("dock", move o, { move m => .Dock { m: move m } }, { move j => .Dock { j: move j } })
+}
+
+fn key_dock(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<dock.Msg, dock.Job>()
+    let took = dock.key(mut s.dock, k, ix, c, mut o)
+    out.adopt("dock", move o, { move m => .Dock { m: move m } }, { move j => .Dock { j: move j } })
+    took
+}
+
+fn on_panel(mut s: Parts, move m: panel.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<panel.Msg, panel.Job>()
+    panel.on(mut s.panel, move m, c, mut o)
+    out.adopt("panel", move o, { move m => .Panel { m: move m } }, { move j => .Panel { j: move j } })
+}
+
+fn tell_panel(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<panel.Msg, panel.Job>()
+    panel.tell(mut s.panel, e, c, mut o)
+    out.adopt("panel", move o, { move m => .Panel { m: move m } }, { move j => .Panel { j: move j } })
+}
+
+fn key_panel(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<panel.Msg, panel.Job>()
+    let took = panel.key(mut s.panel, k, ix, c, mut o)
+    out.adopt("panel", move o, { move m => .Panel { m: move m } }, { move j => .Panel { j: move j } })
+    took
+}
+
+fn on_packs(mut s: Parts, move m: packs.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<packs.Msg, packs.Job>()
+    packs.on(mut s.packs, move m, c, mut o)
+    out.adopt("packs", move o, { move m => .Packs { m: move m } }, { move j => .Packs { j: move j } })
+}
+
+fn tell_packs(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<packs.Msg, packs.Job>()
+    packs.tell(mut s.packs, e, c, mut o)
+    out.adopt("packs", move o, { move m => .Packs { m: move m } }, { move j => .Packs { j: move j } })
+}
+
+fn key_packs(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<packs.Msg, packs.Job>()
+    let took = packs.key(mut s.packs, k, ix, c, mut o)
+    out.adopt("packs", move o, { move m => .Packs { m: move m } }, { move j => .Packs { j: move j } })
+    took
+}
+
+fn on_vulns(mut s: Parts, move m: vulns.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<vulns.Msg, vulns.Job>()
+    vulns.on(mut s.vulns, move m, c, mut o)
+    out.adopt("vulns", move o, { move m => .Vulns { m: move m } }, { move j => .Vulns { j: move j } })
+}
+
+fn tell_vulns(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<vulns.Msg, vulns.Job>()
+    vulns.tell(mut s.vulns, e, c, mut o)
+    out.adopt("vulns", move o, { move m => .Vulns { m: move m } }, { move j => .Vulns { j: move j } })
+}
+
+fn key_vulns(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<vulns.Msg, vulns.Job>()
+    let took = vulns.key(mut s.vulns, k, ix, c, mut o)
+    out.adopt("vulns", move o, { move m => .Vulns { m: move m } }, { move j => .Vulns { j: move j } })
+    took
+}
+
+fn on_home(mut s: Parts, move m: home.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<home.Msg, home.Job>()
+    home.on(mut s.home, move m, c, mut o)
+    out.adopt("home", move o, { move m => .Home { m: move m } }, { move j => .Home { j: move j } })
+}
+
+fn tell_home(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<home.Msg, home.Job>()
+    home.tell(mut s.home, e, c, mut o)
+    out.adopt("home", move o, { move m => .Home { m: move m } }, { move j => .Home { j: move j } })
+}
+
+fn key_home(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<home.Msg, home.Job>()
+    let took = home.key(mut s.home, k, ix, c, mut o)
+    out.adopt("home", move o, { move m => .Home { m: move m } }, { move j => .Home { j: move j } })
+    took
+}
+
+fn on_fwd(mut s: Parts, move m: fwd.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<fwd.Msg, fwd.Job>()
+    fwd.on(mut s.fwd, move m, c, mut o)
+    out.adopt("fwd", move o, { move m => .Fwd { m: move m } }, { move j => .Fwd { j: move j } })
+}
+
+fn tell_fwd(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<fwd.Msg, fwd.Job>()
+    fwd.tell(mut s.fwd, e, c, mut o)
+    out.adopt("fwd", move o, { move m => .Fwd { m: move m } }, { move j => .Fwd { j: move j } })
+}
+
+fn key_fwd(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<fwd.Msg, fwd.Job>()
+    let took = fwd.key(mut s.fwd, k, ix, c, mut o)
+    out.adopt("fwd", move o, { move m => .Fwd { m: move m } }, { move j => .Fwd { j: move j } })
+    took
+}
+
+fn on_sheet(mut s: Parts, move m: sheet.Msg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<sheet.Msg, sheet.Job>()
+    sheet.on(mut s.sheet, move m, c, mut o)
+    out.adopt("sheet", move o, { move m => .Sheet { m: move m } }, { move j => .Sheet { j: move j } })
+}
+
+fn tell_sheet(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<sheet.Msg, sheet.Job>()
+    sheet.tell(mut s.sheet, e, c, mut o)
+    out.adopt("sheet", move o, { move m => .Sheet { m: move m } }, { move j => .Sheet { j: move j } })
+}
+
+fn key_sheet(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    let o = front.Out.new<sheet.Msg, sheet.Job>()
+    let took = sheet.key(mut s.sheet, k, ix, c, mut o)
+    out.adopt("sheet", move o, { move m => .Sheet { m: move m } }, { move j => .Sheet { j: move j } })
+    took
+}
+
+fn on_part(mut s: Parts, move m: PartMsg, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    match move m {
+        .Act { m } => on_act(mut s, move m, c, mut out)
+        .Prefs { m } => on_prefs(mut s, move m, c, mut out)
+        .Fleet { m } => on_fleet(mut s, move m, c, mut out)
+        .Rail { m } => on_rail(mut s, move m, c, mut out)
+        .Dock { m } => on_dock(mut s, move m, c, mut out)
+        .Panel { m } => on_panel(mut s, move m, c, mut out)
+        .Packs { m } => on_packs(mut s, move m, c, mut out)
+        .Vulns { m } => on_vulns(mut s, move m, c, mut out)
+        .Home { m } => on_home(mut s, move m, c, mut out)
+        .Fwd { m } => on_fwd(mut s, move m, c, mut out)
+        .Sheet { m } => on_sheet(mut s, move m, c, mut out)
+    }
+}
+
+fn tell_parts(mut s: Parts, e: front.Event, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    tell_act(mut s, e, c, mut out)
+    tell_prefs(mut s, e, c, mut out)
+    tell_fleet(mut s, e, c, mut out)
+    tell_rail(mut s, e, c, mut out)
+    tell_dock(mut s, e, c, mut out)
+    tell_panel(mut s, e, c, mut out)
+    tell_packs(mut s, e, c, mut out)
+    tell_vulns(mut s, e, c, mut out)
+    tell_home(mut s, e, c, mut out)
+    tell_fwd(mut s, e, c, mut out)
+    tell_sheet(mut s, e, c, mut out)
+}
+
+/// Offers a shortcut to the parts until one takes it.
+fn key_parts(mut s: Parts, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) -> bool {
+    if key_act(mut s, k, ix, c, mut out) { return true }
+    if key_prefs(mut s, k, ix, c, mut out) { return true }
+    if key_fleet(mut s, k, ix, c, mut out) { return true }
+    if key_rail(mut s, k, ix, c, mut out) { return true }
+    if key_dock(mut s, k, ix, c, mut out) { return true }
+    if key_panel(mut s, k, ix, c, mut out) { return true }
+    if key_packs(mut s, k, ix, c, mut out) { return true }
+    if key_vulns(mut s, k, ix, c, mut out) { return true }
+    if key_home(mut s, k, ix, c, mut out) { return true }
+    if key_fwd(mut s, k, ix, c, mut out) { return true }
+    if key_sheet(mut s, k, ix, c, mut out) { return true }
+    false
+}
+
+fn dock_open(mut s: Parts, pane: front.Pane, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<dock.Msg, dock.Job>()
+    dock.open(mut s.dock, pane, c, mut o)
+    out.adopt("dock", move o, { move m => .Dock { m: move m } }, { move j => .Dock { j: move j } })
+}
+
+fn act_ask(mut s: Parts, action: res.ActionId, targets: Vec<front.Target>, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<act.Msg, act.Job>()
+    act.ask(mut s.act, action, targets, c, mut o)
+    out.adopt("act", move o, { move m => .Act { m: move m } }, { move j => .Act { j: move j } })
+}
+
+fn act_create(mut s: Parts, yaml: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<act.Msg, act.Job>()
+    act.create(mut s.act, yaml, c, mut o)
+    out.adopt("act", move o, { move m => .Act { m: move m } }, { move j => .Act { j: move j } })
+}
+
+fn fwd_ask(mut s: Parts, target: front.Target, port: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<fwd.Msg, fwd.Job>()
+    fwd.ask(mut s.fwd, target, port, c, mut o)
+    out.adopt("fwd", move o, { move m => .Fwd { m: move m } }, { move j => .Fwd { j: move j } })
+}
+
+fn prefs_palette(mut s: Parts, query: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.palette(mut s.prefs, query, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
+fn prefs_preferences(mut s: Parts, section: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.preferences(mut s.prefs, section, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
+fn prefs_ask_ai(mut s: Parts, target: Option<front.Target>, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<prefs.Msg, prefs.Job>()
+    prefs.ask_ai(mut s.prefs, target, c, mut o)
+    out.adopt("prefs", move o, { move m => .Prefs { m: move m } }, { move j => .Prefs { j: move j } })
+}
+
+fn fleet_settings(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<fleet.Msg, fleet.Job>()
+    fleet.settings(mut s.fleet, id, c, mut o)
+    out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
+}
+
+fn banner_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.banner(s.act, c, mut v) } }
+fn draw_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.draw(s.act, c, mut v) } }
+fn side_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.side(s.act, c, mut v) } }
+fn over_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.over(s.act, c, mut v) } }
+fn banner_prefs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("prefs", { move m => .Prefs { m: move m } }) { mut v => prefs.banner(s.prefs, c, mut v) } }
+fn draw_prefs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("prefs", { move m => .Prefs { m: move m } }) { mut v => prefs.draw(s.prefs, c, mut v) } }
+fn side_prefs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("prefs", { move m => .Prefs { m: move m } }) { mut v => prefs.side(s.prefs, c, mut v) } }
+fn over_prefs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("prefs", { move m => .Prefs { m: move m } }) { mut v => prefs.over(s.prefs, c, mut v) } }
+fn banner_fleet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fleet", { move m => .Fleet { m: move m } }) { mut v => fleet.banner(s.fleet, c, mut v) } }
+fn draw_fleet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fleet", { move m => .Fleet { m: move m } }) { mut v => fleet.draw(s.fleet, c, mut v) } }
+fn side_fleet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fleet", { move m => .Fleet { m: move m } }) { mut v => fleet.side(s.fleet, c, mut v) } }
+fn over_fleet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fleet", { move m => .Fleet { m: move m } }) { mut v => fleet.over(s.fleet, c, mut v) } }
+fn head_rail(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("rail", { move m => .Rail { m: move m } }) { mut v => rail.head(s.rail, c, mut v) } }
+fn side_rail(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("rail", { move m => .Rail { m: move m } }) { mut v => rail.side(s.rail, c, mut v) } }
+fn foot_rail(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("rail", { move m => .Rail { m: move m } }) { mut v => rail.foot(s.rail, c, mut v) } }
+fn over_rail(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("rail", { move m => .Rail { m: move m } }) { mut v => rail.over(s.rail, c, mut v) } }
+fn draw_dock(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("dock", { move m => .Dock { m: move m } }) { mut v => dock.draw(s.dock, c, mut v) } }
+fn over_dock(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("dock", { move m => .Dock { m: move m } }) { mut v => dock.over(s.dock, c, mut v) } }
+fn banner_panel(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("panel", { move m => .Panel { m: move m } }) { mut v => panel.banner(s.panel, c, mut v) } }
+fn draw_panel(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("panel", { move m => .Panel { m: move m } }) { mut v => panel.draw(s.panel, c, mut v) } }
+fn side_panel(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("panel", { move m => .Panel { m: move m } }) { mut v => panel.side(s.panel, c, mut v) } }
+fn over_panel(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("panel", { move m => .Panel { m: move m } }) { mut v => panel.over(s.panel, c, mut v) } }
+fn banner_packs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("packs", { move m => .Packs { m: move m } }) { mut v => packs.banner(s.packs, c, mut v) } }
+fn draw_packs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("packs", { move m => .Packs { m: move m } }) { mut v => packs.draw(s.packs, c, mut v) } }
+fn side_packs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("packs", { move m => .Packs { m: move m } }) { mut v => packs.side(s.packs, c, mut v) } }
+fn over_packs(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("packs", { move m => .Packs { m: move m } }) { mut v => packs.over(s.packs, c, mut v) } }
+fn banner_vulns(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("vulns", { move m => .Vulns { m: move m } }) { mut v => vulns.banner(s.vulns, c, mut v) } }
+fn draw_vulns(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("vulns", { move m => .Vulns { m: move m } }) { mut v => vulns.draw(s.vulns, c, mut v) } }
+fn side_vulns(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("vulns", { move m => .Vulns { m: move m } }) { mut v => vulns.side(s.vulns, c, mut v) } }
+fn over_vulns(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("vulns", { move m => .Vulns { m: move m } }) { mut v => vulns.over(s.vulns, c, mut v) } }
+fn banner_home(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("home", { move m => .Home { m: move m } }) { mut v => home.banner(s.home, c, mut v) } }
+fn draw_home(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("home", { move m => .Home { m: move m } }) { mut v => home.draw(s.home, c, mut v) } }
+fn side_home(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("home", { move m => .Home { m: move m } }) { mut v => home.side(s.home, c, mut v) } }
+fn over_home(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("home", { move m => .Home { m: move m } }) { mut v => home.over(s.home, c, mut v) } }
+fn banner_fwd(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fwd", { move m => .Fwd { m: move m } }) { mut v => fwd.banner(s.fwd, c, mut v) } }
+fn draw_fwd(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fwd", { move m => .Fwd { m: move m } }) { mut v => fwd.draw(s.fwd, c, mut v) } }
+fn side_fwd(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fwd", { move m => .Fwd { m: move m } }) { mut v => fwd.side(s.fwd, c, mut v) } }
+fn over_fwd(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("fwd", { move m => .Fwd { m: move m } }) { mut v => fwd.over(s.fwd, c, mut v) } }
+fn toolbar_sheet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("sheet", { move m => .Sheet { m: move m } }) { mut v => sheet.toolbar(s.sheet, c, mut v) } }
+fn draw_sheet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("sheet", { move m => .Sheet { m: move m } }) { mut v => sheet.draw(s.sheet, c, mut v) } }
+fn over_sheet(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("sheet", { move m => .Sheet { m: move m } }) { mut v => sheet.over(s.sheet, c, mut v) } }

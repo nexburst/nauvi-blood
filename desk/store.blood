@@ -1,7 +1,12 @@
 /// The settings in memory. The file follows shortly after a change ([[Desk.save]]).
 namespace desk
 
-struct Kept { now: Settings, changes: u64, saved: u64 }
+struct Kept { now: Settings, changes: u64, saved: u64, memory: Memory = Memory {}, memory_changed: bool = false }
+
+/// What the screens remember by themselves: which sidebar sections, the berths, the size of the window. Its own file, so that
+/// the settings stay the ones of the original.
+@derive(std.Json)
+struct Memory { items: std.Map<str, str> = std.Map.new() }
 
 /// How long to wait for more changes before writing the file.
 pub const SAVE_DELAY_MS: u64 = 400
@@ -17,12 +22,50 @@ pub fn Desk.update(d: Desk, patch: SettingsPatch) -> Settings {
     }
 }
 
-/// How many changes there were; a write is due once this stood still for [[SAVE_DELAY_MS]].
-pub fn Desk.changes(d: Desk) -> u64 { d.settings.with { mut k => k.changes } }
+/// Changes with every change of the settings, by any window.
+pub fn Desk.revision(d: Desk) -> u64 { d.settings.with { mut k => k.changes } }
+
+/// Something is not in the files yet; a write is due [[SAVE_DELAY_MS]] after the last change.
+pub fn Desk.unsaved(d: Desk) -> bool { d.settings.with { mut k => k.changes != k.saved || k.memory_changed } }
+
+/// What was remembered under each key.
+pub fn Desk.memory(d: Desk) -> std.Map<str, str> { d.settings.with { mut k => k.memory.items.clone() } }
+
+/// Remembers `value`; `""` forgets it.
+pub fn Desk.remember(d: Desk, key: str, value: str) {
+    d.settings.with { mut k =>
+        if value.is_empty() { let _ = k.memory.items.shift_remove(key) } else { k.memory.items.insert(key.clone(), value.clone()) }
+        k.memory_changed = true
+    }
+}
+
+fn Desk.save_memory(d: Desk) needs { std.sys.Fs } {
+    let pending = d.settings.with { mut k =>
+        let out = if k.memory_changed { Option<Memory>.Some(k.memory.clone()) } else { Option<Memory>.None }
+        k.memory_changed = false
+        out
+    }
+    if pending is .Some(m) {
+        let path = in_dir(d.dir, "ui-state.json")
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(m)).view_of())) is .Err(e) { d.log(.Warn, "could not save $path: $e") }
+    }
+}
+
+fn load_memory(path: str) -> Memory needs { std.sys.Fs } {
+    if path.is_empty() { return Memory {} }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return Memory {}
+    (try std.json.decode<Memory>(text)).ok() ?? Memory {}
+}
 
 /// Writes pending changes now.
 pub fn Desk.save(d: Desk) needs { std.sys.Fs } {
-    if d.dir.is_empty() { return }
+    if d.dir.is_empty() {
+        d.settings.with { mut k =>
+            k.saved = k.changes
+            k.memory_changed = false
+        }
+        return
+    }
     let pending = d.settings.with { mut k => if k.changes == k.saved { Option<(Settings, u64)>.None } else { Option<(Settings, u64)>.Some((k.now.clone(), k.changes)) } }
     if pending is .Some((s, n)) {
         let path = in_dir(d.dir, "settings.json")
@@ -33,6 +76,7 @@ pub fn Desk.save(d: Desk) needs { std.sys.Fs } {
         // Not tried again until the next change, as the original.
         d.settings.with { mut k => k.saved = n }
     }
+    d.save_memory()
 }
 
 /// Makes the context `id` read-only, protected or normal again, with the file it comes from, so
