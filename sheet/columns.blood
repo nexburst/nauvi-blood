@@ -37,6 +37,8 @@ pub struct Data {
     found: Option<bits.Findings> = .None
     /// Image security is on for the cluster.
     security: bool = false
+    /// How it is read: with another source or age the findings are read again.
+    by: desk.ImageSecuritySettings = desk.ImageSecuritySettings {}
 }
 
 @derive(Eq, Ord)

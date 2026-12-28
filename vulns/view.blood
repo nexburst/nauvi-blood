@@ -110,8 +110,8 @@ fn tabs(s: State, t: look.Theme, mut v: ui.View<Msg>) {
 }
 
 /// A list with nothing in it, and why.
-fn vacant(mut v: ui.View<Msg>, c: front.Ctx, key: str, title: str, detail: str, acts: Vec<(str, Msg)>) {
-    v.row(key, ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top: 48.0 } }) { mut v => bits.empty(mut v, c.theme, "e", .Buoy, title, detail, acts) }
+fn vacant(mut v: ui.View<Msg>, c: front.Ctx, key: str, title: str, detail: str, acts: Vec<(str, Msg)>, leads: bool = true) {
+    v.row(key, ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top: 48.0 } }) { mut v => bits.empty(mut v, c.theme, "e", .Buoy, title, detail, acts, leads) }
 }
 
 fn all_namespaces() -> (str, Msg) { ("All namespaces", .Want { w: .Namespaces { list: [] } }) }
@@ -209,7 +209,7 @@ fn draw_images(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     if state_message(l.list) is .Some((title, detail)) {
         let n = l.list.unscanned.to_u64()
         let more = if l.list.state == .NoReports && n > 0 { "\n$n running ${many(n, "image", "images")} not scanned yet." } else { "" }
-        vacant(mut v, c, "state", title, "$detail$more", if l.list.state == .Forbidden && !c.selected.is_empty() && l.list.all_namespaces_allowed { [all_namespaces()] } else { [] })
+        vacant(mut v, c, "state", title, "$detail$more", if l.list.state == .Forbidden && !c.selected.is_empty() && l.list.all_namespaces_allowed { [all_namespaces()] } else { [] }, false)
         return
     }
     summary(mut v, t, headline(p.rows), headline_detail(p.rows, s.set), "Read ${ago_text(s.now - l.read_at)}", p.reading, w)
@@ -267,13 +267,13 @@ fn draw_configs(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let p = s.conf
     let w = c.room.w - 32.0
     if !s.set.source.uses_cluster() {
-        vacant(mut v, c, "local", "Configuration checks come from the cluster", "They come from the Trivy Operator or Kubescape in the cluster. Source is set to a scanner on this computer only, so nauvi reads no reports from the cluster. Pick a Source with the cluster's reports in Settings → Image security to see them.", [("Settings…", .Want { w: .Preferences { section: "" } })])
+        vacant(mut v, c, "local", "Configuration checks come from the cluster", "They come from the Trivy Operator or Kubescape in the cluster. Source is set to a scanner on this computer only, so nauvi reads no reports from the cluster. Pick a Source with the cluster's reports in Settings → Image security to see them.", [("Settings…", .Want { w: .Preferences { section: "" } })], false)
         return
     }
     if !p.error.is_empty() { vacant(mut v, c, "error", "Could not read the configuration audits", p.error, [("Try again", .Again)]); return }
     let .Some(l) = p.list else { waiting(mut v, t, "Reading the Trivy Operator's ConfigAuditReports…"); return }
     if config_message(l.list) is .Some((title, detail)) {
-        vacant(mut v, c, "state", title, detail, if l.list.state == .Forbidden && !c.selected.is_empty() && l.list.all_namespaces_allowed { [all_namespaces()] } else { [] })
+        vacant(mut v, c, "state", title, detail, if l.list.state == .Forbidden && !c.selected.is_empty() && l.list.all_namespaces_allowed { [all_namespaces()] } else { [] }, false)
         return
     }
     summary(mut v, t, config_headline(p.rows), config_detail_text(p.rows, s.set), "Read ${ago_text(s.now - l.read_at)}", p.reading, w)

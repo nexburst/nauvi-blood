@@ -119,3 +119,19 @@ test "the wheel moves the table one way at a time, and it stops at its ends" {
         assert s.side == to
     }
 }
+
+test "findings are read again when image security is set to read them another way" {
+    let s = filled(["a"], "Running")
+    let k = kind_of("Pod", "", [("name", "text"), ("vulns", "vulns")])
+    let c = front.Ctx { cluster: "one", view: k.id.clone(), kinds: [k.clone()] }
+    c.settings.image_security.enabled = true
+    let reads: Vec<u64> = []
+    for step in 0..3u64 {
+        if step == 2 { c.settings.image_security.source = .Local }
+        let out = front.Out.new<Msg, Job>()
+        columns(mut s, c, mut out)
+        s.data.found = .Some(bits.Findings.of([], c.settings.image_security))
+        reads.push(out.jobs.len())
+    }
+    assert reads == [1, 0, 1]
+}

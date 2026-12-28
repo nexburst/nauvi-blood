@@ -62,9 +62,9 @@ pub fn empty_state(i: EmptyInput) -> Empty {
     Empty { why: .Nothing, title: if i.namespaced { "No ${i.label} in any namespace" } else { "No ${i.label} in this cluster" }, actions }
 }
 
-/// An empty state: a calm horizon beside a title, a line of detail and buttons, each with what it says; the first one leads. One per
+/// An empty state: a calm horizon beside a title, a line of detail and buttons, each with what it says; the first one leads, if `leads`. One per
 /// list, never two.
-pub fn empty<Msg: std.Clone>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, title: str, detail: str, actions: Vec<(str, Msg)>) {
+pub fn empty<Msg: std.Clone>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, title: str, detail: str, actions: Vec<(str, Msg)>, leads: bool = true) {
     let small = ui.Font.sized(look.BASE, look.REGULAR)
     let wide: Vec<f32> = []
     for a in actions { wide.push(v.measure_text(a.0, ui.Font.sized(look.SM, look.REGULAR)).ceil() + 22.0) }
@@ -84,7 +84,7 @@ pub fn empty<Msg: std.Clone>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark:
             for (from, to) in flow_rows(wide, 8.0, text) {
                 v.spacer("gap$from", .Fixed { pt: 1.0 }, .Fixed { pt: if from == 0 { 10.0 } else { 8.0 } })
                 v.row_at("actions", from, ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                    for i in from..to { look.button(mut v, t, "a$i", actions[i].0, "", look.ButtonSpec { kind: if i == 0 { .Primary } else { .Plain } }, actions[i].1.clone()) }
+                    for i in from..to { look.button(mut v, t, "a$i", actions[i].0, "", look.ButtonSpec { kind: if i == 0 && leads { .Primary } else { .Plain } }, actions[i].1.clone()) }
                 }
             }
         }

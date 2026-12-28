@@ -535,6 +535,8 @@ fn columns(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     s.data.hidden = c.settings.metrics_hidden(c.cluster)
     let had = s.data.security
     s.data.security = c.settings.image_security_enabled(c.cluster)
+    let other = s.data.by != c.settings.image_security
+    s.data.by = c.settings.image_security.clone()
     s.shown = shown_columns(s.cols, own, s.data)
     // What is off on this table and on no other still filters by its own words.
     s.how.cells = s.shown.map({ x => x.ix })
@@ -543,7 +545,7 @@ fn columns(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     s.rows.show(s.how, s.data)
     s.wide = []
     fit(mut s)
-    if s.data.security && (!had || s.data.found.is_none()) && s.shown.any({ x => x.kind == .Vulns }) { find(s, c, mut out) }
+    if s.data.security && (!had || other || s.data.found.is_none()) && s.shown.any({ x => x.kind == .Vulns }) { find(s, c, mut out) }
 }
 
 /// The settings changed: the columns, and the watches when they read other cells.
