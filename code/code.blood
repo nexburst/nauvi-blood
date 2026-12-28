@@ -1,0 +1,2 @@
+/// The code editor. Several parts use it: the object's YAML, the create dialog, Helm values.
+namespace code

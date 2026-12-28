@@ -1,0 +1,2 @@
+/// Small pieces of screen that several parts show. One file per piece.
+namespace bits

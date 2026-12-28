@@ -11,6 +11,8 @@ themes. Read `PORTING.md` first (commands, run rules, Blood gotchas, bugs of the
 | `look` | theme tokens, icons, controls, tips, menus, dialogs, long lists. `gallery` shows them |
 | `front` | the contract: `Ctx` (what a part reads), `Event`, `Out` and `Want` (what it asks), the keymap, names and icons of views, error texts |
 | `desk` | the backend: `Desk`, shared by all threads: settings, contexts, sessions, approvals, proxies, memory |
+| `bits` | small pieces several parts show: state glyphs, empty and out-of-reach states, code spans, container squares, sparklines, usage charts. One file per piece |
+| `code` | the YAML and text editor: highlighting, search, folding, side by side of changes |
 | `rail` | header, hotbar, berths, sidebar with the cluster tree, footer |
 | `sheet` | the table of a kind, its toolbar, row menu |
 | `act` | the dialogs of actions (delete, scale, drain, create...) and their side panels |
