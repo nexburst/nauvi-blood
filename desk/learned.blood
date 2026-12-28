@@ -20,6 +20,9 @@ struct Shared {
     tags: tags.TagCache
     /// Registries the user allowed for this run of the app.
     hosts: std.Set<str> = std.Set.new()
+    /// The scanners looked at, by path and state of the file, and what they said they are, by SHA-256.
+    scanners: std.Map<str, images.Inspected> = std.Map.new()
+    versions: std.Map<str, images.ScannerVersion> = std.Map.new()
 }
 
 const PROMETHEUS_FOUND_MS: u64 = 600_000
