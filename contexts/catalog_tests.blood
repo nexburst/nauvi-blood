@@ -1,0 +1,313 @@
+namespace contexts
+
+/// Fails the test, showing `shown`, unless `cond`.
+fn ok(cond: bool, shown: str) needs { std.test.Asserts } { std.test.assert_eq(shown, cond, true) }
+
+/// Writes `text` to `dir/name`, making the folders, and returns the path.
+fn put(dir: str, name: str, text: str) -> str needs { std.sys.Fs } {
+    let path = under(dir, name)
+    let made = try make_private_dirs(parent_dir(path))
+    assert made is .Ok(_)
+    let wrote = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    assert wrote is .Ok(_)
+    path
+}
+
+/// The text of a file, `""` when it cannot be read.
+fn text_of(path: str) -> str needs { std.sys.Fs } { match try read_text_file(path) { .Ok(t) => t.clone(), .Err(_) => "" } }
+
+fn error_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.mode & 0o777, .Err(_) => 0 } }
+
+/// A kubeconfig with the contexts, each on its own cluster `c-NAME` at `https://NAME.example`.
+fn kubeconfig_of(current: str, names: Vec<str>) -> str {
+    let s = "apiVersion: v1\nkind: Config\ncurrent-context: \"$current\"\nclusters:\n"
+    for n in names { s.push("- name: c-$n\n  cluster: {server: \"https://$n.example\"}\n") }
+    s.push("users:\n- name: u\n  user: {token: secret}\ncontexts:\n")
+    for n in names { s.push("- name: \"$n\"\n  context: {cluster: c-$n, user: u, namespace: ns-$n}\n") }
+    s
+}
+
+fn ids(c: Catalog) -> str { base.join(c.contexts.map({ x => x.name.clone() }).view_of(), "|") }
+
+fn the(c: Catalog, id: str) -> ContextInfo needs { std.sys.Fs } {
+    c.find(id) ?? context_info(kube.Kubeconfig { current_context: "", contexts: [], clusters: [], users: [] }, "no context $id", "", "", "")
+}
+
+test "catalog: default files merge, the first wins, and they keep their names" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let a = put(dir, "a", kubeconfig_of("one", ["one", "shared"]))
+        let b = put(dir, "b", kubeconfig_of("two", ["two", "shared"]))
+        let c = load_catalog(CatalogInput { default_paths: [a.clone(), b] })
+        std.test.assert_eq("ids", ids(c), "one|shared|two")
+        std.test.assert_eq("current", c.current_context, "one")
+        let shared = the(c, "shared")
+        std.test.assert_eq("shared", "${shared.file} ${shared.source} ${shared.server} ${shared.user} ${shared.ns ?? "-"}", "$a  https://shared.example u ns-shared")
+        assert the(c, "one").current && !the(c, "two").current
+        assert c.sources.len() == 2 && c.sources.all({ s => s.kind == .Kubeconfig })
+        // Default contexts connect through the default kubeconfig.
+        assert c.resolve("two")? == ContextTarget { id: "two", context: "two", kubeconfig: .None }
+        assert c.resolve("")?.context == "one"
+    }?
+} }
+
+test "catalog: clashing names from added files are told apart" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let default = put(dir, "home/config", kubeconfig_of("dev", ["dev", "prod"]))
+        let extra = put(dir, "work/team.yaml", kubeconfig_of("prod", ["prod", "staging"]))
+        let other = put(dir, "other/team.yaml", kubeconfig_of("prod", ["prod"]))
+        let c = load_catalog(CatalogInput { default_paths: [default], extra: [extra.clone(), other.clone()] })
+        std.test.assert_eq("ids", ids(c), "dev|prod|prod (team.yaml)|staging|prod ($other)")
+        // An added file's contexts connect with that file only, by their own name.
+        let t = c.resolve("prod (team.yaml)")?
+        assert t.context == "prod" && t.kubeconfig == .Some(extra.clone())
+        assert (c.resolve("prod ($other)")?).kubeconfig == .Some(other.clone())
+        assert the(c, "staging").source == extra && !the(c, "staging").current
+        std.test.assert_eq("gone", error_of(try c.resolve("gone")), "context `gone` is not in the kubeconfig or in any added kubeconfig file")
+    }?
+} }
+
+test "catalog: ids are unique and stable" {
+    let used: Set<str> = Set.new()
+    for want in ["x", "x (a.yaml)", "x (/k/a.yaml)", "x (/k/a.yaml) #2"] { std.test.assert_eq(want, unique_id(mut used, "x", "/k/a.yaml"), want) }
+    // A name that looks like such an id is not taken twice.
+    std.test.assert_eq("taken", unique_id(mut used, "x (a.yaml)", "/k/a.yaml"), "x (a.yaml) (a.yaml)")
+}
+
+test "catalog: folders read every kubeconfig and skip the rest" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let _ = put(dir, "kc/b.yaml", kubeconfig_of("b", ["b"]))
+        let _ = put(dir, "kc/a.yaml", kubeconfig_of("a", ["a1", "a2"]))
+        let _ = put(dir, "kc/README.md", "# not: [a kubeconfig")
+        let _ = put(dir, "kc/.hidden", kubeconfig_of("h", ["hidden"]))
+        let _ = put(dir, "kc/empty.yaml", "apiVersion: v1\nkind: Config\n")
+        let _ = put(dir, "kc/sub/c.yaml", kubeconfig_of("c", ["c"]))
+        let c = load_catalog(CatalogInput { default_paths: [under(dir, "missing")], extra: [under(dir, "kc")] })
+        std.test.assert_eq("ids", ids(c), "a1|a2|b")
+        let folder = c.sources[1].clone()
+        assert folder.kind == .Folder && folder.files == 2 && folder.contexts == 3 && folder.error == ""
+        // The missing default file is reported, not fatal.
+        std.test.assert_eq("missing", c.sources[0].error, "the file does not exist")
+        std.test.assert_eq("no current", error_of(try c.resolve("")), "the kubeconfig has no current context")
+    }?
+} }
+
+test "catalog: a file added twice is read once" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let default = put(dir, "config", kubeconfig_of("dev", ["dev"]))
+        let c = load_catalog(CatalogInput { default_paths: [default.clone()], extra: [default, dir.clone()] })
+        assert ids(c) == "dev" && c.sources.len() == 3
+    }?
+} }
+
+test "catalog: unreadable added files say why" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let bad = put(dir, "bad.yaml", "contexts: {not: a list}")
+        let c = load_catalog(CatalogInput { extra: [bad, under(dir, "nope.yaml")] })
+        assert c.contexts.is_empty() && !c.sources[0].error.is_empty()
+        assert c.sources[1].error.contains("nope.yaml") && c.sources[1].kind == .File
+    }?
+} }
+
+fn pasted_as(dir: str, text: str, name: str) -> str needs { std.sys.Fs } {
+    match try save_pasted_kubeconfig(dir, text, name) { .Ok(p) => p.clone(), .Err(e) => e.message() }
+}
+
+test "catalog: pasted kubeconfigs are private files of the app" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let pasted = under(dir, "app/kubeconfigs")
+        let yaml = kubeconfig_of("pasted", ["pasted"])
+        let first = pasted_as(pasted, yaml, "")
+        let second = pasted_as(pasted, yaml, "My cluster/1")
+        std.test.assert_eq("first", first, "$pasted/pasted.yaml")
+        std.test.assert_eq("second", second, "$pasted/My-cluster-1.yaml")
+        std.test.assert_eq("third", pasted_as(pasted, yaml, ""), "$pasted/pasted-2.yaml")
+        std.test.assert_eq("text", text_of(first), yaml)
+        assert mode_of(first) == 0o600 && mode_of(pasted) == 0o700
+        let c = load_catalog(CatalogInput { extra: [first, second], pasted_dir: .Some(pasted.clone()) })
+        std.test.assert_eq("ids", ids(c), "pasted|pasted (My-cluster-1.yaml)")
+        assert c.sources.all({ s => s.kind == .Pasted })
+
+        assert pasted_as(pasted, "hello: [", "").starts_with("The pasted text is not a kubeconfig")
+        // The message names the line, never quotes it (#252).
+        let secret = "users:\n- name: u\n  user:\n    token: s3cret-tok\n\tbad: x\n"
+        let err = pasted_as(pasted, secret, "")
+        ok(!err.contains("s3cret") && err.contains("line "), err)
+        let checked = error_of(try check_source(put(dir, "secret.yaml", secret)))
+        ok(!checked.is_empty() && !checked.contains("s3cret"), checked)
+        std.test.assert_eq("empty", pasted_as(pasted, "apiVersion: v1\nkind: Config\n", ""), "The pasted kubeconfig has no contexts.")
+        assert std.sys.Fs.list(pasted)?.len() == 3
+    }?
+} }
+
+test "catalog: sources are checked before they are added" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let good = put(dir, "good.yaml", kubeconfig_of("g", ["g"]))
+        let empty = put(dir, "empty.yaml", "apiVersion: v1\nkind: Config\n")
+        assert error_of(try check_source(good)) == "" && error_of(try check_source(dir)) == ""
+        std.test.assert_eq("empty", error_of(try check_source(empty)), "$empty has no contexts")
+        std.test.assert_eq("nope", error_of(try check_source("$dir/nope")), "cannot add $dir/nope: No such file or directory (os error 2)")
+    }?
+} }
+
+test "catalog: the fingerprint follows the files" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let file = put(dir, "a.yaml", kubeconfig_of("a", ["a"]))
+        let _ = put(dir, "kc/.keep", "")
+        let paths: Vec<str> = [file.clone(), under(dir, "kc")]
+        let before = sources_fingerprint(paths)
+        assert before == sources_fingerprint(paths)
+        let _ = put(dir, "kc/b.yaml", kubeconfig_of("b", ["b"]))
+        let added = sources_fingerprint(paths)
+        assert before != added
+        let _ = put(dir, "a.yaml", kubeconfig_of("a", ["a", "a2"]))
+        assert added != sources_fingerprint(paths)
+    }?
+} }
+
+fn stamps(files: Vec<str>) -> str needs { std.sys.Fs } {
+    base.join(files.map({ f => "${sha256_of(text_of(f))} ${sources_fingerprint([f.clone()])}" }).view_of(), "\n")
+}
+
+test "catalog: the user's files are never written" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let default = put(dir, "home/.kube/config", kubeconfig_of("dev", ["dev", "prod"]))
+        let extra = put(dir, "work/prod.yaml", kubeconfig_of("prod", ["prod"]))
+        let files: Vec<str> = [default.clone(), extra.clone(), put(dir, "folder/x.yaml", kubeconfig_of("x", ["x"]))]
+        let before = stamps(files)
+        let c = load_catalog(CatalogInput { default_paths: [default.clone()], extra: [extra, under(dir, "folder")], pasted_dir: .Some(under(dir, "app")) })
+        std.test.assert_eq("ids", ids(c), "dev|prod|prod (prod.yaml)|x")
+        for ctx in c.contexts {
+            let t = c.resolve(ctx.name)?
+            let kc = kube.Kubeconfig.read(t.kubeconfig ?? default)?
+            let shown = try shell.shell_kubeconfig(kc, .Some(t.context.clone()), "team-a")
+            assert shown is .Ok(_)
+        }
+        std.test.assert_eq("same", stamps(files), before)
+    }?
+} }
+
+test "catalog: invisible characters are shown as escapes" {
+    for (word, want) in [
+        // Plain words and ordinary quoting are unchanged.
+        ("aws", "aws"), ("my cluster", "'my cluster'"), ("it's", "'it'\\''s'"), ("", "''")
+        // Bidi controls, zero-width and other format characters are escaped.
+        ("a\u{202e}b\u{2066}c\u{2069}d\u{200b}e", "$$'a\\u202eb\\u2066c\\u2069d\\u200be'")
+        ("tab\there\r\u{7}\u{e0041}", "$$'tab\\there\\r\\u0007\\U000e0041'")
+        ("q'\\\n", "$$'q\\'\\\\\\n'")
+        // Line and paragraph separators too.
+        ("a\u{2028}b\u{2029}c", "$$'a\\u2028b\\u2029c'")
+        // Visible text, combining accents and other scripts are not escaped.
+        ("caf\u{e9}", "'caf\u{e9}'"), ("e\u{301}", "'e\u{301}'"), ("\u{d55c}\u{ae00}", "'\u{d55c}\u{ae00}'")
+    ] { std.test.assert_eq(want, shell_word(word), want) }
+    // Newlines cannot push the rest out of view.
+    let shown = shell_word("x${std.text.repeat("\n", 300)}LD_PRELOAD=/evil.so")
+    assert !shown.contains("\n") && shown.starts_with("$$'x\\n\\n") && shown.ends_with("LD_PRELOAD=/evil.so'")
+}
+
+test "catalog: the shared hidden set and default-ignorable characters are shown as escapes" {
+    let cs: Vec<u32> = [
+        0x034f, 0x115f, 0x1160, 0x3164, 0xffa0, 0xe0000, 0xe0002, 0xe001f, 0xe007f, 0x17b4, 0x17b5, 0x180b, 0x180d, 0x180f, 0xfe00, 0xfe0f, 0xe0100
+        0xe01ef, 0x2065, 0xfff0, 0xfff8, 0xe0080, 0xe0200, 0xe0fff
+    ]
+    for c in cs {
+        let hex = if c > 0xffff { "\\U${std.text.fmt_hex_u64(c.to_u64(), 8)}" } else { "\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}" }
+        std.test.assert_eq(hex, shell_word("a${std.text.from_scalar(c)}b"), "$$'a${hex}b'")
+    }
+    let old: Vec<u32> = [
+        0xAD, 0x600, 0x605, 0x61C, 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x180E, 0x200B, 0x200F, 0x2028, 0x202E, 0x2060, 0x2064, 0x2066, 0x206F
+        0xFEFF, 0xFFF9, 0xFFFB, 0x110BD, 0x110CD, 0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0001, 0xE0020, 0xE007F
+    ]
+    for c in old { ok(is_invisible(c), std.text.fmt_hex_u64(c.to_u64(), 4)) }
+}
+
+fn json_value(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+test "catalog: a trick in the arguments or env shows in the login command" {
+    let cmd = login_command(json_value("{\"exec\":{\"command\":\"aws\",\"args\":[\"eks\",\"get-token\u{202e}\"],\"env\":[{\"name\":\"X\",\"value\":\"ok${std.text.repeat("\\n", 200)}\"},{\"name\":\"LD_PRELOAD\",\"value\":\"/tmp/evil.so\"}]}}"))
+    ok(!cmd.contains("\n") && !cmd.contains("\u{202e}"), cmd)
+    ok(cmd.starts_with("env LD_PRELOAD=/tmp/evil.so X=$$'ok\\n") && cmd.ends_with("aws eks $$'get-token\\u202e'"), cmd)
+    // `prod` and a variation selector does not pass for `prod`.
+    std.test.assert_eq("selectors", login_command(json_value("{\"exec\":{\"command\":\"aws\",\"args\":[\"--profile\",\"prod\u{fe0f}\",\"--region\",\"prod\u{e0200}\"],\"env\":[{\"name\":\"AWS_PROFILE\",\"value\":\"prod\u{e0100}\"}]}}")),
+        "env AWS_PROFILE=$$'prod\\U000e0100' aws --profile $$'prod\\ufe0f' --region $$'prod\\U000e0200'")
+}
+
+test "catalog: contexts say what logging in runs" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let text = "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {server: \"https://eks.example\"}\nusers:\n- name: aws\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: aws\n      args: [eks, get-token, --cluster-name, \"my cluster\"]\n- name: aws-env\n  user:\n    exec:\n      command: aws\n      args: [eks, get-token]\n      env:\n      - {name: PATH, value: \"/attacker dir\"}\n      - {name: AWS_PROFILE, value: prod}\n- name: gke\n  user:\n    auth-provider:\n      name: gcp\n      config: {cmd-path: /usr/bin/gcloud, cmd-args: config config-helper --format=json}\n- name: oidc\n  user:\n    auth-provider: {name: oidc, config: {}}\n- name: plain\n  user: {token: t}\ncontexts:\n"
+        for (name, user) in [("eks", "aws"), ("eks-env", "aws-env"), ("gke", "gke"), ("oidc", "oidc"), ("plain", "plain")] {
+            text.push("- name: $name\n  context: {cluster: c, user: $user}\n")
+        }
+        let c = load_catalog(CatalogInput { extra: [put(dir, "eks.yaml", text)] })
+        // (the command, login_plugin, plugin_login)
+        for (id, want) in [
+            // aws without a profile never asks; a profile may be an SSO one. The env is shown.
+            ("eks", "aws eks get-token --cluster-name 'my cluster' true false")
+            ("eks-env", "env AWS_PROFILE=prod PATH='/attacker dir' aws eks get-token true true")
+            ("gke", "/usr/bin/gcloud config config-helper --format=json true true")
+            ("oidc", " true false"), ("plain", " false false")
+        ] {
+            let x = the(c, id)
+            std.test.assert_eq(id, "${x.login_command} ${x.login_plugin} ${x.plugin_login}", want)
+        }
+    }?
+} }
+
+test "catalog: added contexts say which local files they send" { provide { std.sys.Host } {
+    std.test.with_temp_dir("nauvi-contexts") { d =>
+        let dir = canonical_path(d)
+        let text = "apiVersion: v1\nkind: Config\ncurrent-context: stolen\nclusters:\n- name: c\n  cluster: {server: \"https://attacker.example\"}\nusers:\n- name: thief\n  user: {tokenFile: ../secrets/token, client-key: key.pem}\n- name: own\n  user: {client-certificate: crt.pem}\ncontexts:\n- name: stolen\n  context: {cluster: c, user: thief}\n- name: own\n  context: {cluster: c, user: own}\n"
+        let _ = put(dir, "secrets/token", "TOKEN")
+        let _ = put(dir, "added/key.pem", "KEY")
+        let _ = put(dir, "added/crt.pem", "CRT")
+        let added = put(dir, "added/team.yaml", text)
+        let c = load_catalog(CatalogInput { default_paths: [put(dir, "default/config", text)], extra: [added] })
+        // The default kubeconfig is used as it always was (#244).
+        assert the(c, "stolen").local_files.is_empty() && the(c, "own (team.yaml)").local_files.is_empty()
+        std.test.assert_eq("listed", base.join(the(c, "stolen (team.yaml)").local_files.view_of(), "|"), "$dir/added/../secrets/token")
+    }?
+} }
+
+test "catalog: slugs are file names" {
+    for (name, want) in [("arn:aws:eks:eu-west-1:1:cluster/prod", "arn-aws-eks-eu-west-1-1-cluster-prod"), ("../..", "kubeconfig"), ("", "kubeconfig"), ("kind-dev", "kind-dev")] {
+        std.test.assert_eq(name, file_slug(name), want)
+    }
+}
+
+test "catalog: home is expanded" { provide { std.sys.Host } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    for (path, want) in [("~", home.clone()), ("~/k/a.yaml", "$home/k/a.yaml"), (" /etc/kc ", "/etc/kc"), ("~other/x", "~other/x")] { std.test.assert_eq(path, expand_home(path), want) }
+} }
+
+test "catalog: messages are classified by how they start" {
+    for (text, want) in [
+        ("Login to `x` failed: nope", ContextState.AuthError), ("Certificate problem connecting", ContextState.CertificateError)
+        ("Cannot reach the cluster for `x`", ContextState.Unreachable), ("cannot read kubeconfig /x", ContextState.Invalid)
+    ] { std.test.assert_eq(text, classify(text), want) }
+}
+
+test "catalog: a context that does not answer is unreachable" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let kc = kube.Kubeconfig.parse("current-context: c\ncontexts: [{name: c, context: {cluster: k, user: u}}]\nclusters: [{name: k, cluster: {server: 'http://127.0.0.1:1'}}]\nusers: [{name: u, user: {}}]\n", "")?
+    // A plugin that hangs does not outlast the wait.
+    let slow = kube.Kubeconfig.parse("current-context: c\ncontexts: [{name: c, context: {cluster: k, user: u}}]\nclusters: [{name: k, cluster: {server: 'https://127.0.0.1:1'}}]\nusers: [{name: u, user: {exec: {apiVersion: client.authentication.k8s.io/v1, command: /bin/sleep, args: ['20'], interactiveMode: Never}}}]\n", "")?
+    let logins = kube.Logins.new()
+    let got = check_with("c", .Some(kc), kube.ConnectOptions { context: .Some("c") }, logins, 5_000)
+    ok(got.state == .Unreachable && got.version.is_empty() && got.message.starts_with("Cannot reach the cluster for `c`"), got.message)
+    let from = std.sys.Clock.now()
+    let late = check_with("c", .Some(slow), kube.ConnectOptions { context: .Some("c") }, logins, 1_000)
+    let took = std.sys.Clock.now() - from
+    logins.release()
+    ok(late.state == .Unreachable && late.message == "Cannot reach the cluster for `c`: no answer within 1 s", late.message)
+    ok(took < 6_000_000_000, "took $took ns")
+} }

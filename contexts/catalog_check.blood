@@ -1,0 +1,75 @@
+/// The catalog's status column: can nauvi log in to a context's cluster right now?
+namespace contexts
+
+/// Give up on a cluster that has not answered after this long.
+pub const CHECK_TIMEOUT_MS: u64 = 15_000
+
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "snake_case")
+pub enum ContextState {
+    Connected
+    /// The credentials or the exec plugin failed.
+    AuthError
+    CertificateError
+    Unreachable
+    /// The kubeconfig entry itself is broken.
+    Invalid
+    /// Logging in runs a command of an added kubeconfig the user has not allowed (set by the app).
+    NotAllowed
+    /// Logging in sends local files from outside an added kubeconfig's folder (set by the app).
+    LocalFiles
+}
+
+/// The result of checking one context.
+@derive(Eq, std.Json)
+pub struct ContextCheck {
+    /// The context id.
+    name: str
+    state: ContextState
+    /// The error, `""` when connected.
+    message: str
+    /// The API server's version, `""` unless connected.
+    version: str
+}
+
+/// The state an error message from building a client stands for.
+pub fn classify(message: str) -> ContextState {
+    if message.starts_with(kube.LOGIN_FAILED) { .AuthError }
+    else if message.starts_with(kube.CERTIFICATE_PROBLEM) { .CertificateError }
+    else if message.starts_with(kube.UNREACHABLE) { .Unreachable }
+    else { .Invalid }
+}
+
+/// Logs in to the context's cluster (never prompting) and asks its version.
+pub fn check_context(target: ContextTarget, logins: kube.Logins) -> ContextCheck needs { kube.Online, std.tasks.Tasks } {
+    check_with(target.id, .None, kube.ConnectOptions { kubeconfig: target.kubeconfig.clone(), context: .Some(target.context.clone()) }, logins, CHECK_TIMEOUT_MS)
+}
+
+/// [[check_context]] with the kubeconfig `kc` the caller read to allow the login command, and how to
+/// connect.
+pub fn check_with(id: str, kc: Option<kube.Kubeconfig>, o: kube.ConnectOptions, logins: kube.Logins, wait_ms: u64) -> ContextCheck
+    needs { kube.Online, std.tasks.Tasks } {
+    let version = ""
+    let state: ContextState = .Connected
+    let message = ""
+    provide { std.sys.Env.Snapshot } {
+        try {
+            version = with_timeout(std.time.millis(wait_ms.to_i64())) {
+                let c = match kc { .Some(kc) => kube.connect_kubeconfig(kc, o, logins)?, .None => kube.connect(o, logins)? }
+                let answer = try c.get("/version")
+                c.close()
+                match answer { .Ok(j) => j.text(j.root(), ["gitVersion"]), .Err(e) => fail e.clone() }
+            }
+        } catch {
+            std.tasks.Timeout {} => {
+                state = .Unreachable
+                message = "${kube.UNREACHABLE} for `$id`: no answer within ${wait_ms / 1000} s"
+            }
+            e => {
+                message = e.message()
+                state = classify(message)
+            }
+        }
+    }
+    ContextCheck { name: id.clone(), state, message, version }
+}

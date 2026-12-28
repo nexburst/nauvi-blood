@@ -1,0 +1,235 @@
+/// Usage lines and usage errors, as clap 4 words them.
+namespace nauvi
+
+priv fn bold(s: str) -> str { "\u{1b}[1m$s\u{1b}[0m" }
+priv fn green(s: str) -> str { "\u{1b}[32m$s\u{1b}[0m" }
+priv fn yellow(s: str) -> str { "\u{1b}[33m$s\u{1b}[0m" }
+
+/// `<NAME>`, `[NAME]`, `<PORT>...`.
+fn Arg.place(a: Arg, required: bool) -> str { "${if required { "<${a.value}>" } else { "[${a.value}]" }}${if a.many { "..." } else { "" }}" }
+
+/// `--output <OUTPUT>`, `--reveal`, `<KIND>`.
+fn Arg.shown(a: Arg) -> str {
+    if a.positional { a.place(a.required) } else if a.takes == .Flag { "--${a.id}" } else { "--${a.id} <${a.value}>" }
+}
+
+/// [[Arg.shown]] with the flag in bold.
+fn Arg.styled(a: Arg) -> str {
+    if a.positional { a.place(true) } else if a.takes == .Flag { bold("--${a.id}") } else { "${bold("--${a.id}")} <${a.value}>" }
+}
+
+/// The usage line of a command. `used`: the arguments given, for a line that shows them.
+priv fn usage_line(l: Level, used: Vec<str>) -> str {
+    let out = "${bold(l.path)} "
+    if used.is_empty() {
+        for a in l.cmd.args {
+            if !a.hidden && !a.required && !a.positional && a.id != "help" && a.id != "version" {
+                out.push("[OPTIONS] ")
+                break
+            }
+        }
+    }
+    // The group of the command's own arguments stands for all of them.
+    let grouped = used.contains(GROUP)
+    let shown: Vec<str> = []
+    for a in l.cmd.args { if a.required && !a.positional { shown.push(a.id.clone()) } }
+    for id in used { if !shown.contains(id) { shown.push(id.clone()) } }
+    for id in shown {
+        if l.arg(id) is .Some(a) { if !a.positional && !(grouped && l.is_own(id)) { out.push("${a.styled()} ") } }
+    }
+    if grouped {
+        let names: Vec<str> = []
+        for i in 0..l.own {
+            let a = l.cmd.args[i].clone()
+            names.push(if a.positional { a.value.clone() } else { a.shown() })
+        }
+        out.push("<${std.text.join(names, "|")}> ")
+    }
+    for a in l.places() {
+        if grouped && l.is_own(a.id) { continue }
+        let given = a.required || used.contains(a.id)
+        out.push(if a.last { "${bold("--")} ${a.place(true)} " } else { "${a.place(given)} " })
+    }
+    if !l.cmd.subs.is_empty() { out.push("<COMMAND>") }
+    out.trim_end()
+}
+
+priv const USAGE: str = "\u{1b}[1m\u{1b}[4mUsage:\u{1b}[0m"
+
+priv fn usage_of(l: Level, used: Vec<str>) -> str { "\n\n$USAGE ${usage_line(l, used)}" }
+
+/// `usage`: what [[usage_of]] gives, or nothing.
+priv fn usage_error(message: str, tips: [str], usage: str) -> Stop {
+    let text = "\u{1b}[1m\u{1b}[31merror:\u{1b}[0m $message"
+    if !tips.is_empty() { text.push("\n") }
+    for t in tips { text.push("\n  ${green("tip:")} $t") }
+    // `nauvi help help` takes no `--help`.
+    if usage.contains(" help\u{1b}[0m ") { return .Usage { text: "$text$usage\n" } }
+    .Usage { text: "$text$usage\n\nFor more information, try '${bold("--help")}'.\n" }
+}
+
+priv fn value_list(name: str, values: [str]) -> str {
+    let shown: Vec<str> = []
+    for v in values { shown.push(green(v)) }
+    if shown.is_empty() { "" } else { "\n  [$name: ${std.text.join(shown, ", ")}]" }
+}
+
+/// An unknown flag. `similar`: a flag with a name like it, `below` the subcommand that has it.
+priv fn unknown_flag(l: Level, name: str, similar: str, below: str, as_value: bool, usage: str) -> Stop {
+    let tips: Vec<str> = []
+    if !similar.is_empty() && below.is_empty() { tips.push("a similar argument exists: '${green(similar)}'") }
+    if as_value { tips.push("to pass '${yellow(name)}' as a value, use '${green("-- $name")}'") }
+    if !below.is_empty() { tips.push("'${green("$below $similar")}' exists") }
+    usage_error("unexpected argument '${yellow(name)}' found", tips, usage)
+}
+
+/// `--name` is no flag of `l`; `rest` are the words after it.
+priv fn unknown_long(l: Level, hits: Vec<Hit>, name: str, rest: [str]) -> Stop {
+    let (similar, below) = ("", "")
+    let near = similar_to(name, long_names(l.cmd.args))
+    if near.is_empty() {
+        let best = rest.len()
+        for c in l.cmd.subs {
+            let args = c.args.clone()
+            for a in l.cmd.args { if a.global || a.id == "help" { args.push(a.clone()) } }
+            let there = similar_to(name, long_names(args))
+            if there.is_empty() || c.name == "help" { continue }
+            for i in 0..best {
+                if rest[i] == c.name {
+                    best = i
+                    similar = there[there.len() - 1].clone()
+                    below = c.name.clone()
+                    break
+                }
+            }
+        }
+    } else { similar = near[near.len() - 1].clone() }
+    let used: Vec<str> = []
+    for h in hits { if l.arg(h.id) is .Some(a) { if !a.hidden { used.push(h.id.clone()) } } }
+    if !near.is_empty() && !used.contains(similar) { if !(l.arg(similar) ?? flag("", "")).hidden { used.push(similar.clone()) } }
+    let places = l.places()
+    let takes_rest = !places.is_empty() && places[places.len() - 1].last
+    unknown_flag(l, "--$name", if similar.is_empty() { "" } else { "--$similar" }, below, (similar.is_empty() || takes_rest) && !places.is_empty(), usage_of(l, used))
+}
+
+priv fn long_names(args: Vec<Arg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args { if !a.positional { out.push(a.id.clone()) } }
+    out
+}
+
+/// A word where none can be. Only commands with subcommands have no place for a first one.
+priv fn stray_word(l: Level, word: str, trailing: bool) -> Stop {
+    if trailing && l.sub(word).is_some() {
+        return usage_error("unexpected argument '${yellow(word)}' found", ["subcommand '${green(word)}' exists; to use it, remove the '${yellow("--")}' before it"], usage_of(l, []))
+    }
+    if l.cmd.subs.is_empty() { return unknown_flag(l, word, "", "", false, usage_of(l, [])) }
+    let near = similar_to(word, l.sub_names())
+    let tips: Vec<str> = []
+    let quoted: Vec<str> = []
+    for n in near { quoted.push("'${green(n)}'") }
+    if !near.is_empty() { tips.push("${if near.len() == 1 { "a similar subcommand exists" } else { "some similar subcommands exist" }}: ${std.text.join(quoted, ", ")}") }
+    usage_error("unrecognized subcommand '${yellow(word)}'", tips, usage_of(l, []))
+}
+
+/// `value` is empty or not one of the choices.
+priv fn bad_value(a: Arg, value: str) -> Stop {
+    let names: Vec<str> = []
+    for c in a.choices { names.push(c.0.clone()) }
+    let near = similar_to(value, names)
+    let tips: Vec<str> = []
+    if !near.is_empty() { tips.push("a similar value exists: '${green(near[near.len() - 1])}'") }
+    let what = if value.is_empty() { "a value is required for '${yellow(a.shown())}' but none was supplied" } else { "invalid value '${yellow(value)}' for '${bold(a.shown())}'" }
+    usage_error("$what${value_list("possible values", names)}", tips, "")
+}
+
+/// Why `value` cannot be given for `a`.
+priv fn value_problem(a: Arg, value: str) -> Option<Stop> {
+    match a.takes {
+        .Flag | .Text => return .None
+        .Path => return if value.is_empty() { .Some(bad_value(a, "")) } else { .None }
+        .Choice => {
+            for c in a.choices { if c.0 == value { return .None } }
+            return .Some(bad_value(a, value))
+        }
+        _ => ()
+    }
+    let why = match (try read_int(value, a.takes != .U64)) {
+        .Err(e) => e.text.clone()
+        .Ok(n) => {
+            let (low, high) = match a.takes { .I32 => ((true, 2147483648u64), 2147483647u64), .U32 => ((false, 0u64), 4294967295u64), _ => return .None }
+            let ok = if n.0 { low.0 && n.1 <= low.1 } else { n.1 <= high }
+            if ok { return .None }
+            "${if n.0 { "-" } else { "" }}${n.1} is not in ${if low.0 { "-" } else { "" }}${low.1}..=$high"
+        }
+    }
+    .Some(usage_error("invalid value '${yellow(value)}' for '${bold(a.shown())}': $why", [], ""))
+}
+
+struct NotInt { text: str }
+
+/// Whether the number is below zero, and its size, as Rust reads an `i64` (or `u64`).
+priv fn read_int(s: str, signed: bool) -> (bool, u64) fails { NotInt } {
+    if s.is_empty() { fail NotInt { text: "cannot parse integer from empty string" } }
+    let minus = signed && s.starts_with("-")
+    let from: u64 = if s.len() > 1 && (minus || s.starts_with("+")) { 1 } else { 0 }
+    let max = if !signed { std.u64.MAX } else if minus { 1u64 << 63 } else { (1u64 << 63) - 1 }
+    let n: u64 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { fail NotInt { text: "invalid digit found in string" } }
+        let d = (b - 48).to_u64()
+        if n > (max - d) / 10 { fail NotInt { text: if minus { "number too small to fit in target type" } else { "number too large to fit in target type" } } }
+        n = n * 10 + d
+    }
+    (minus && n > 0, n)
+}
+
+/// The names like `v`, the most similar last.
+priv fn similar_to(v: str, names: [str]) -> Vec<str> {
+    let found: Vec<(f64, str)> = []
+    for n in names {
+        let score = jaro(v, n)
+        if score <= 0.7 { continue }
+        let at: u64 = 0
+        while at < found.len() && found[at].0 <= score { at = at + 1 }
+        let _ = try found.insert(at, (score, n.clone()))
+    }
+    let out: Vec<str> = []
+    for f in found { out.push(f.1.clone()) }
+    out
+}
+
+/// The Jaro similarity of two texts, 0 to 1 (strsim's).
+priv fn jaro(a: str, b: str) -> f64 {
+    let x: Vec<std.text.Char> = []
+    let y: Vec<std.text.Char> = []
+    for c in a.chars() { x.push(c) }
+    for c in b.chars() { y.push(c) }
+    if x.is_empty() && y.is_empty() { return 1.0 }
+    if x.is_empty() || y.is_empty() { return 0.0 }
+    let half = std.num.max(x.len(), y.len()) / 2
+    let range = if half > 0 { half - 1 } else { 0 }
+    let taken = Vec.filled<bool>(y.len(), false)
+    let hits: Vec<std.text.Char> = []
+    for i in 0..x.len() {
+        let from = if i > range { i - range } else { 0 }
+        for j in from..std.num.max(from, std.num.min(y.len(), i + range + 1)) {
+            if x[i] == y[j] && !taken[j] {
+                taken[j] = true
+                hits.push(x[i])
+                break
+            }
+        }
+    }
+    if hits.is_empty() { return 0.0 }
+    let (k, swapped) = (0u64, 0u64)
+    for j in 0..y.len() {
+        if taken[j] {
+            if hits[k] != y[j] { swapped = swapped + 1 }
+            k = k + 1
+        }
+    }
+    let m = hits.len().to_f64()
+    (m / x.len().to_f64() + m / y.len().to_f64() + (m - (swapped / 2).to_f64()) / m) / 3.0
+}

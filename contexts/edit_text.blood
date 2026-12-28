@@ -1,0 +1,121 @@
+/// Taking entries out of a kubeconfig's text line by line, so the rest of the file stays as it is.
+///
+/// It knows the block layout kubectl writes and people edit: a top-level `contexts:` (`clusters:`,
+/// `users:`) followed by `- ` items, indented or not. Anything else gives `None`, and the caller
+/// writes the parsed YAML instead. The caller also checks that the result reads as planned.
+namespace contexts
+
+/// `text` without the items of each (list, name) in `removals`, and with `current-context: ""` if
+/// `clear_current`. A list left empty becomes `list: []`.
+fn remove_entries(text: str, removals: Vec<(str, str)>, clear_current: bool) -> Option<str> {
+    let lines = lines_with_ends(text)
+    // What to write for a line; `None` for a line taken out.
+    let out: Vec<Option<str>> = lines.map({ l => Option.Some(l.clone()) })
+    for r in removals {
+        let start = top_key_line(lines, r.0)?
+        let rest = lines[start][r.0.len() + 1..].trim()
+        if !rest.is_empty() && !rest.starts_with("#") { return .None }
+        let end = block_end_line(lines, start + 1)
+        let kept: u64 = 0
+        for item in block_items(lines, start + 1, end)? {
+            if item_name(lines, item.0, item.1)? == .Some(r.1.clone()) {
+                for i in item.0..item.1 { out[i] = .None }
+            } else { kept = kept + 1 }
+        }
+        if kept == 0 { out[start] = .Some("${r.0}: []${line_end(lines[start])}") }
+    }
+    if clear_current {
+        let at = top_key_line(lines, "current-context")?
+        out[at] = .Some("current-context: \"\"${line_end(lines[at])}")
+    }
+    let next = ""
+    for l in out { if l is .Some(s) { next.push(s) } }
+    .Some(next)
+}
+
+/// The lines of `text`, each with its line break.
+fn lines_with_ends(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            out.push(text[from..i + 1].clone())
+            from = i + 1
+        }
+    }
+    if from < text.len() { out.push(text[from..].clone()) }
+    out
+}
+
+fn line_end(line: str) -> str { if line.ends_with("\r\n") { "\r\n" } else if line.ends_with("\n") { "\n" } else { "" } }
+
+/// The one line that starts the top-level key `key`; `None` for none, or more than one.
+fn top_key_line(lines: Vec<str>, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].starts_with("$key:") {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n = n + 1 }
+    n
+}
+
+/// A line with nothing but blanks or a comment.
+fn is_filler(line: str) -> bool {
+    let t = line.trim()
+    t.is_empty() || t.starts_with("#")
+}
+
+fn is_item_at(line: str, at: u64) -> bool {
+    if indent_of(line) != at { return false }
+    let t = line[at..].trim_end()
+    t == "-" || t.starts_with("- ")
+}
+
+/// Where the block that starts at line `from` ends: at the next top-level line that is not an
+/// unindented item.
+fn block_end_line(lines: Vec<str>, from: u64) -> u64 {
+    for i in from..lines.len() {
+        let l = lines[i].clone()
+        if !is_filler(l) && indent_of(l) == 0 && !l.starts_with("\t") && !is_item_at(l, 0) { return i }
+    }
+    lines.len()
+}
+
+/// The items of the block, each as its lines (start, end) without the blank and comment lines that
+/// follow it.
+fn block_items(lines: Vec<str>, from: u64, to: u64) -> Option<Vec<(u64, u64)>> {
+    let first = from
+    while first < to && is_filler(lines[first]) { first = first + 1 }
+    if first >= to { return .None }
+    let at = indent_of(lines[first])
+    if !is_item_at(lines[first], at) { return .None }
+    let starts: Vec<u64> = []
+    for i in first..to {
+        if is_filler(lines[i]) { continue }
+        if lines[i].starts_with("\t") || indent_of(lines[i]) < at { return .None }
+        if is_item_at(lines[i], at) { starts.push(i) }
+    }
+    let out: Vec<(u64, u64)> = []
+    for n in 0..starts.len() {
+        let end = if n + 1 < starts.len() { starts[n + 1] } else { to }
+        while end > starts[n] + 1 && is_filler(lines[end - 1]) { end = end - 1 }
+        out.push((starts[n], end))
+    }
+    .Some(out)
+}
+
+/// The `name` of the item in the lines (`Some(None)`: it has none; `None`: it does not parse).
+fn item_name(lines: Vec<str>, from: u64, to: u64) -> Option<Option<str>> {
+    let at = indent_of(lines[from])
+    let text = "${std.text.repeat(" ", at + 1)}${lines[from][at + 1..]}"
+    for i in from + 1..to { text.push(lines[i]) }
+    match try helm.read_yaml(text, true) { .Ok(v) => .Some(edit_text_of(v, "name")), .Err(_) => .None }
+}

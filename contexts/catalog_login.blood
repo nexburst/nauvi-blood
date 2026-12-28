@@ -1,0 +1,192 @@
+/// What logging in to a context runs and sends: the command shown before it may run, whether it may
+/// ask the user, and the local files outside an added kubeconfig's folder.
+namespace contexts
+
+/// The command line logging in as the user entry `auth` runs, `""` for none: the exec plugin's, or
+/// the gcp auth provider's. A plugin's `env` is part of it (`env A=1 aws …`, sorted by name): it can
+/// change what runs.
+pub fn login_command(auth: std.json.Value) -> str {
+    let words: Vec<str> = []
+    if auth.get_view("exec") is .Some(exec) {
+        let env = exec_env(exec.to_owned())
+        env.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) })
+        if !env.is_empty() { words.push("env") }
+        for e in env { words.push("${shell_word(e.0)}=${shell_word(e.1)}") }
+        words.push(shell_word(kube.text_at(exec, "command")))
+        for a in text_items(exec.to_owned(), "args") { words.push(shell_word(a)) }
+    } else if auth.get_view("auth-provider") is .Some(p) {
+        if kube.text_at(p, "name") != "gcp" { return "" }
+        let config = kube.value_at(p, "config")
+        words.push(shell_word(field_text(config, "cmd-path") ?? return ""))
+        for a in std.text.split_whitespace(kube.text_at(config, "cmd-args")) { words.push(shell_word(a)) }
+    }
+    base.join(words.view_of(), " ")
+}
+
+/// The name and value of every `env` entry that has both.
+fn exec_env(exec: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if exec.get_view("env") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) {
+                if field_text(x.to_owned(), "name") is .Some(name) {
+                    if field_text(x.to_owned(), "value") is .Some(value) { out.push((name, value)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The texts of the list `v[key]`.
+fn text_items(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } } }
+    }
+    out
+}
+
+/// `word` quoted for a shell if it needs it. Characters that show as nothing or reorder text are
+/// written as escapes in bash's `$'…'` form, so they cannot hide the rest of the command.
+fn shell_word(word: str) -> str {
+    let plain = !word.is_empty()
+    let hidden = false
+    for c in word.chars() {
+        if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || "-_./:=,@%+".contains(std.text.from_scalar(c))) { plain = false }
+        if is_invisible(c) { hidden = true }
+    }
+    if plain { return word.clone() }
+    if !hidden { return "'${word.replace("'", "'\\''")}'" }
+    let out = "$$'"
+    for c in word.chars() {
+        match c {
+            '\\' => out.push("\\\\")
+            '\'' => out.push("\\'")
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            _ => if !is_invisible(c) { out.push_scalar(c) } else if c <= 0xffff {
+                out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+            } else { out.push("\\U${std.text.fmt_hex_u64(c.to_u64(), 8)}") }
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// Characters that show as nothing, move text or reorder it: the shared hidden set plus the line and
+/// paragraph separators.
+pub fn is_invisible(c: u32) -> bool { base.is_hidden(c) || c == 0x2028 || c == 0x2029 }
+
+/// Whether logging in as `auth` runs a plugin that may ask the user (a browser, a device code, a
+/// prompt): any exec plugin, unless the kubeconfig says it never asks or it is known not to, and the
+/// `gcp` and `azure` auth providers. The app never disconnects such a cluster when it is idle.
+pub fn plugin_login(auth: std.json.Value) -> bool {
+    if auth.get_view("exec") is .Some(exec) { return !never_asks(exec.to_owned()) }
+    if auth.get_view("auth-provider") is .Some(p) {
+        let name = kube.text_at(p, "name")
+        return name == "gcp" || name == "azure"
+    }
+    false
+}
+
+fn never_asks(exec: std.json.Value) -> bool {
+    if kube.text_at(exec, "interactiveMode") == "Never" { return true }
+    let args = text_items(exec, "args")
+    match program_name(kube.text_at(exec, "command")) {
+        "aws-iam-authenticator" | "gke-gcloud-auth-plugin" => true
+        // A profile may be an SSO one, which asks for a browser login.
+        "aws" => {
+            let profile = args.any({ a => a == "--profile" || a.starts_with("--profile=") }) || exec_env(exec).any({ e => e.0 == "AWS_PROFILE" })
+            args.len() >= 2 && args[0] == "eks" && args[1] == "get-token" && !profile
+        }
+        // The modes that never ask: a service principal, managed and workload identities, the Azure CLI.
+        "kubelogin" => match login_mode(args) { .Some(m) => m == "spn" || m == "msi" || m == "workloadidentity" || m == "azurecli", .None => false }
+        _ => false
+    }
+}
+
+/// The value of `--login`/`-l`.
+fn login_mode(args: Vec<str>) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == "--login" || args[i] == "-l" {
+            if i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+        } else if args[i].starts_with("--login=") { return .Some(args[i][8..].clone()) }
+    }
+    .None
+}
+
+/// `command`'s file name in lower case, without a Windows `.exe` (a kubeconfig is copied around).
+fn program_name(command: str) -> str {
+    let name = std.path.file_name(command) ?? command
+    let back = name.rfind("\\") ?? name.len()
+    let own = std.text.lower(if back < name.len() { name[back + 1..].clone() } else { name })
+    (own.strip_suffix(".exe") ?? own).clone()
+}
+
+/// The `tokenFile`, `client-certificate` and `client-key` of the user entry `auth` that are outside
+/// `folder`, links resolved, or do not exist: logging in sends them.
+pub fn local_files_outside(auth: kube.Entry, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let real = real_path(folder)
+    let out: Vec<str> = []
+    for key in ["tokenFile", "client-certificate", "client-key"] {
+        let named = field_text(auth.body, key) ?? continue
+        let path = kube.config_path(auth.dir, named)
+        let inside = match (real, real_path(path)) { (.Some(dir), .Some(file)) => file == dir || file.starts_with(under(dir, "")), _ => false }
+        if !inside && !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// [[local_files_outside]] for `context` of `kc`, read from `file`: those outside the file's folder.
+pub fn context_local_files(kc: kube.Kubeconfig, context: str, file: str) -> Vec<str> needs { std.sys.Fs } {
+    match user_of(kc, context) { .Some(auth) => local_files_outside(auth, parent_dir(file)), .None => [] }
+}
+
+/// The command logging in to `context` of `kc` runs, `""` for none.
+pub fn context_login_command(kc: kube.Kubeconfig, context: str) -> str {
+    match user_of(kc, context) { .Some(auth) => login_command(auth.body), .None => "" }
+}
+
+/// `context` of `kc` (read from `file`) on its own, with only its cluster and user, for programs
+/// that would read the file again after the user allowed its login command. A relative exec command
+/// with a folder in it is made absolute, as kubectl resolves it. [[shell.kubeconfig_yaml]] writes it.
+pub fn flatten_context(kc: kube.Kubeconfig, context: str, file: str) -> kube.Kubeconfig fails { kube.Error } {
+    let named = kc.contexts.find({ c => c.name == context }) ?? fail kube.said("context ${kube.debug_text(context)} is not in $file")
+    if named.body.is_null() { fail kube.said("context ${kube.debug_text(context)} in $file is empty") }
+    let out = kube.Kubeconfig { current_context: context.clone(), current_set: true, kind: "Config", api_version: "v1", contexts: [named.clone()], clusters: [], users: [] }
+    let cluster = kube.text_at(named.body, "cluster")
+    if kc.clusters.find({ c => c.name == cluster }) is .Some(c) { out.clusters.push(c) }
+    if field_text(named.body, "user") is .Some(user) {
+        if kc.users.find({ u => u.name == user }) is .Some(u) { out.users.push(with_absolute_command(u, parent_dir(file))) }
+    }
+    out
+}
+
+fn with_absolute_command(user: kube.Entry, dir: str) -> kube.Entry {
+    let out = user.clone()
+    if user.body.get_view("exec") is .Some(exec) {
+        let command = kube.text_at(exec, "command")
+        if command.contains("/") && !command.starts_with("/") {
+            out.body = with_field(user.body, "exec", with_field(exec.to_owned(), "command", .Str(under(dir, command))))
+        }
+    }
+    out
+}
+
+/// Object `v` with the field `key` set.
+fn with_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let set = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                o.push(key, value.clone())
+                set = true
+            } else { o.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    if !set { o.push(key, value.clone()) }
+    o.finish()
+}

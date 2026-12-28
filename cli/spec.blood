@@ -1,0 +1,307 @@
+/// The commands and flags of the `nauvi` binary: one table for the parser, the usage errors and
+/// the help texts.
+namespace nauvi
+
+/// What a value must be.
+@derive(Copy, Eq)
+enum Takes { Flag, Text, Path, I32, I64, U32, U64, Choice }
+
+struct Arg {
+    /// The long flag, or the lower-case name of a positional.
+    id: str
+    /// 0 for none.
+    short: u8 = 0
+    /// The name of the value in help, `""` for a flag.
+    value: str = ""
+    help: str = ""
+    takes: Takes = .Text
+    positional: bool = false
+    required: bool = false
+    /// May be given again (a flag), or takes every value that follows (a positional).
+    many: bool = false
+    /// Split at commas.
+    commas: bool = false
+    /// Only after `--`.
+    last: bool = false
+    hidden: bool = false
+    global: bool = false
+    default: str = ""
+    conflicts: str = ""
+    /// The values allowed, and what each means (`""`: nothing to say).
+    choices: Vec<(str, str)> = []
+}
+
+struct Cmd {
+    name: str
+    about: str
+    args: Vec<Arg> = []
+    /// More text of `--help`.
+    more: str = ""
+    alias: str = ""
+    subs: Vec<Cmd> = []
+}
+
+priv fn flag(id: str, help: str) -> Arg { Arg { id: id.clone(), help: help.clone(), takes: .Flag } }
+
+priv fn opt(id: str, value: str, help: str) -> Arg { Arg { id: id.clone(), value: value.clone(), help: help.clone() } }
+
+/// A positional; `value` in brackets is optional.
+priv fn pos(value: str, help: str) -> Arg {
+    let required = !value.starts_with("[")
+    let name = if required { value.clone() } else { value[1..value.len() - 1].clone() }
+    Arg { id: std.text.ascii_lower_str(name), value: name, help: help.clone(), positional: true, required }
+}
+
+priv fn ns(help: str) -> Arg { Arg { short: 'n', ..opt("namespace", "NAMESPACE", help) } }
+
+priv fn all_ns() -> Arg { Arg { short: 'A', conflicts: "namespace", ..flag("all-namespaces", "All namespaces (the default; accepted for kubectl habits)") } }
+
+priv fn choices(names: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for n in names { out.push((n.clone(), "")) }
+    out
+}
+
+priv const NS_CONTEXT: str = "Namespace (default: the context's namespace)"
+priv const NS_DEFAULT: str = "Namespace (default: `default`)"
+priv const POD_NS_DEFAULT: str = "Pod namespace (default: `default`)"
+priv const OBJECT: str = "`<kind>/<name>`, or the kind followed by the name"
+priv const OBJECT_NAME: str = "The object's name, when the kind is given on its own"
+priv const NODE: str = "The node's name"
+
+/// The flags every command takes.
+priv fn globals() -> Vec<Arg> {
+    [
+        Arg { global: true, ..opt("context", "NAME", "Kubeconfig context to use (default: the current context)") }
+        Arg { global: true, takes: .Path, ..opt("kubeconfig", "PATH", "Kubeconfig file to read (default: KUBECONFIG, then ~/.kube/config)") }
+    ]
+}
+
+priv fn root() -> Cmd {
+    Cmd {
+        name: "nauvi", about: "A Lens alternative written in Rust", args: globals()
+        subs: [
+            Cmd { name: "pods", about: "List pods (all namespaces by default)", args: [ns("Only list pods in this namespace")] }
+            Cmd { name: "namespaces", about: "List namespaces" }
+            Cmd {
+                name: "get", about: "List or show any resource type, including CRDs (like kubectl get)"
+                args: [
+                    pos("KIND", "Resource type: plural, kind or short name (deploy, svc, widgets.example.com), or `<kind>/<name>` for one object")
+                    pos("[NAME]", "Show only this object")
+                    ns("Only list this namespace (default: all namespaces; for one named object, the context's namespace)")
+                    Arg { help: "List all namespaces (the default; accepted for kubectl habits)", ..all_ns() }
+                    Arg {
+                        short: 'o', takes: .Choice, default: "table"
+                        choices: [
+                            ("table", "The same columns as the app"), ("wide", "The table plus IP addresses (pods, nodes) and labels")
+                            ("yaml", "One YAML document (a `List` for several objects)"), ("json", "Like yaml, as JSON")
+                            ("name", "`kind[.group]/name`, one per line")
+                        ]
+                        ..opt("output", "OUTPUT", "Output format")
+                    }
+                    Arg { short: 'l', ..opt("selector", "SELECTOR", "Label selector, e.g. `app=web,tier!=db`") }
+                    opt("field-selector", "FIELD_SELECTOR", "Field selector, e.g. `status.phase=Running`")
+                    flag("reveal", "Show Secret values in yaml and json output")
+                ]
+            }
+            Cmd {
+                name: "describe"
+                about: "Show one object of any kind like kubectl describe: metadata, owners, labels, conditions and events"
+                args: [pos("TARGET", OBJECT), pos("[NAME]", OBJECT_NAME), ns(NS_CONTEXT)]
+            }
+            Cmd {
+                name: "link"
+                about: "Print an object's nauvi:// link, the same as the app's Copy link. In the app's Ask AI terminal, clicking it opens the object"
+                args: [pos("TARGET", OBJECT), pos("[NAME]", OBJECT_NAME), ns(NS_CONTEXT)]
+            }
+            Cmd {
+                name: "show"
+                about: "Open an object, or a kind's table, in the nauvi app: only from its Ask AI terminal, with Settings, AI, \"Let Ask AI open views\" on. Elsewhere it prints the link"
+                args: [
+                    pos("TARGET", "`<kind>/<name>` for one object, or a kind for its table"), pos("[NAME]", OBJECT_NAME)
+                    ns("Namespace (default for an object: the context's namespace; for a table: the namespaces the app shows)")
+                ]
+            }
+            Cmd {
+                name: "problems"
+                about: "Only what is wrong, and why: crash-looping, failed, not ready or pending pods, recent restarts, workloads short of replicas, failed Jobs, not-ready Nodes, lost PVCs (the same findings as the MCP `problems` tool)"
+                args: [
+                    ns("Only this namespace (default: all namespaces)"), all_ns()
+                    Arg {
+                        short: 'k', many: true, commas: true
+                        ..opt("kind", "KIND", "Only these kinds (pods, deployments, statefulsets, daemonsets, replicasets, jobs, nodes, persistentvolumeclaims); repeat or separate with commas")
+                    }
+                    Arg { takes: .U64, default: "50", ..opt("limit", "LIMIT", "At most this many rows") }
+                ]
+            }
+            Cmd {
+                name: "mcp", about: "Serve the Model Context Protocol on stdio for AI assistants (read-only unless --allow-writes)"
+                args: [
+                    flag("allow-writes", "Also offer the tools that change the cluster: scale, restart, delete and apply (RBAC still applies). `apply` can create workloads that read Secrets; `delete` of a Namespace or CRD deletes everything under it")
+                    Arg { hidden: true, takes: .Path, ..opt("mode-file", "PATH", "") }
+                ]
+            }
+            Cmd {
+                name: "watch", about: "Stream live changes to any resource type (until Ctrl-C)"
+                args: [Arg { default: "pods", ..pos("[RESOURCE]", "What to watch: pods, nodes, deployments, a CRD, ...") }, ns("Only watch this namespace")]
+            }
+            Cmd { name: "nodes", about: "List nodes" }
+            Cmd {
+                name: "logs", about: "Show the last lines of a pod's logs, or of every pod of a workload"
+                args: [
+                    pos("NAME", "Pod name, or `deploy/<name>`, `sts/<name>`, `ds/<name>`, `job/<name>` to merge the logs of all its pods (`[pod] line`)")
+                    ns("Pod namespace")
+                    Arg { takes: .I64, default: "200", ..opt("tail", "TAIL", "Number of lines from the end of the logs") }
+                    Arg { short: 'c', ..opt("container", "CONTAINER", "Container name (including init containers); default container if omitted") }
+                    Arg { short: 'p', ..flag("previous", "Show the logs of the previous (crashed) container instance") }
+                    Arg { short: 'f', ..flag("follow", "Stream new log lines until interrupted") }
+                ]
+            }
+            Cmd {
+                name: "tags"
+                about: "Show the newer tags of an image in its registry: newer patch, minor and major versions with the same variant (`7.0.1-jammy` -> `7.0.2-jammy`). Reads the registry over HTTPS, anonymously or with your docker credentials (`docker login`); it does not use the cluster"
+                args: [
+                    pos("IMAGE", "The image, e.g. `mongo:7.0.1` or `ghcr.io/org/app:v1.2.3`")
+                    opt("image-id", "ID", "The `imageID` a pod reports for it (`docker.io/library/mongo@sha256:…`): says whether the tag was pushed again since")
+                    flag("json", "Print JSON instead of text")
+                ]
+            }
+            Cmd {
+                name: "top", about: "Show CPU/memory usage (like kubectl top)"
+                args: [Arg { default: "pods", ..pos("[RESOURCE]", "What to show: pods or nodes") }, ns("Only show pods in this namespace")]
+            }
+            Cmd {
+                name: "vulns"
+                about: "Known vulnerabilities of the running images, from the Trivy Operator's VulnerabilityReports: one row per image with its counts by severity, how many have a fix, and the workloads that use it. nauvi scans nothing itself; the data is as old as the last scan"
+                args: [
+                    pos("[IMAGE]", "Show this image's vulnerabilities and the package upgrades that fix them: a reference as listed (`nginx:1.27`) or a digest (at least 12 characters)")
+                    ns("Only this namespace (default: all namespaces you may read)"), all_ns()
+                    Arg {
+                        takes: .Choice, choices: choices(["unknown", "low", "medium", "high", "critical"])
+                        ..opt("severity", "SEVERITY", "Only images (and vulnerabilities) of this severity or worse")
+                    }
+                    flag("fixable", "Only vulnerabilities that have a fixed version")
+                    Arg {
+                        short: 'o', takes: .Choice, default: "table"
+                        choices: [("table", "Aligned columns"), ("json", "The whole result as JSON (stable field names)")]
+                        ..opt("output", "OUTPUT", "Output format")
+                    }
+                ]
+            }
+            Cmd {
+                name: "scale", about: "Set the replica count of a Deployment, StatefulSet or ReplicaSet"
+                args: [
+                    pos("TARGET", "`<kind>/<name>`, e.g. `deploy/web`")
+                    Arg { required: true, takes: .I32, ..opt("replicas", "REPLICAS", "The new number of replicas") }, ns(NS_DEFAULT)
+                ]
+            }
+            Cmd {
+                name: "restart", about: "Restart the pods of a Deployment, StatefulSet or DaemonSet"
+                args: [pos("TARGET", "`<kind>/<name>`, e.g. `deploy/web`"), ns(NS_DEFAULT)]
+            }
+            Cmd { name: "cordon", about: "Mark a node unschedulable", args: [pos("NODE", NODE)] }
+            Cmd { name: "uncordon", about: "Mark a node schedulable again", args: [pos("NODE", NODE)] }
+            Cmd {
+                name: "drain", about: "Cordon a node and evict its pods (respects PodDisruptionBudgets)"
+                args: [
+                    pos("NODE", NODE), Arg { takes: .U64, default: "300", ..opt("timeout", "TIMEOUT", "Give up after this many seconds") }
+                    opt("pod-selector", "POD_SELECTOR", "Only evict pods matching this label selector")
+                ]
+            }
+            Cmd { name: "trigger", about: "Create a Job from a CronJob now", args: [pos("TARGET", "`cronjob/<name>`"), ns(NS_DEFAULT)] }
+            Cmd { name: "suspend", about: "Suspend a CronJob", args: [pos("TARGET", "`cronjob/<name>`"), ns(NS_DEFAULT)] }
+            Cmd { name: "resume", about: "Resume a suspended CronJob", args: [pos("TARGET", "`cronjob/<name>`"), ns(NS_DEFAULT)] }
+            Cmd {
+                name: "evict", about: "Evict a pod through the Eviction API (respects PodDisruptionBudgets)"
+                args: [pos("POD", "The pod's name, or `pod/<name>`"), ns(NS_DEFAULT)]
+            }
+            Cmd {
+                name: "delete", about: "Delete an object of any kind"
+                args: [pos("TARGET", "`<kind>/<name>`"), ns(NS_DEFAULT), flag("force", "Grace period 0, for pods stuck terminating (pods only)")]
+            }
+            Cmd {
+                name: "apply", about: "Create or update objects from a YAML file (like kubectl apply -f)"
+                args: [
+                    Arg { short: 'f', required: true, ..opt("file", "FILE", "Manifest file, or `-` for stdin; may hold many documents") }
+                    ns("Namespace for objects that have none (default: the context's)"), flag("dry-run", "Validate on the server only; store nothing")
+                ]
+            }
+            Cmd {
+                name: "yaml", about: "Print an object of any kind as YAML (Secret values hidden)"
+                args: [pos("TARGET", "`<kind>/<name>` (`deploy/web`), or a pod name"), ns(NS_CONTEXT), flag("reveal", "Show Secret values instead of a placeholder")]
+            }
+            Cmd {
+                name: "port-forward"
+                about: "Forward ports of a pod, Service or workload to localhost (until Ctrl-C). A Service or workload forward picks a ready pod for each connection, so it keeps working when pods restart"
+                args: [
+                    pos("TARGET", "A pod name, `pod/<name>`, `svc/<name>`, or `deploy/`, `sts/`, `rs/`, `ds/<name>`")
+                    Arg { id: "ports", many: true, ..pos("PORT", "`<remote>`, `<local>:<remote>` or `:<remote>` (random local port). The remote port may be a port name. With only `<remote>` the local port is the same if it is free and at least 1024, otherwise random") }
+                    ns(NS_CONTEXT)
+                ]
+            }
+            Cmd {
+                name: "exec", about: "Run a command in a pod (non-interactive)"
+                more: "Exits with the command's exit code, like `kubectl exec`: 0 when it succeeds, its own code when it exits non-zero, and 1 when it cannot be run (no such pod, container or executable)."
+                args: [
+                    pos("NAME", "Pod name"), ns("Pod namespace")
+                    Arg { short: 'c', ..opt("container", "CONTAINER", "Container name (defaults to the pod's only container)") }
+                    Arg { many: true, last: true, ..pos("COMMAND", "Command to run (after --)") }
+                ]
+            }
+            Cmd {
+                name: "attach"
+                about: "Attach to the main process of a pod's container (its stdin and output), like `kubectl attach -it`. The container must have been started with `stdin: true`; detaching (Ctrl-C without a TTY, or closing the terminal) leaves the process running"
+                args: [
+                    pos("POD", "Pod name"), ns(POD_NS_DEFAULT)
+                    Arg { short: 'c', ..opt("container", "CONTAINER", "Container (default: the pod's default container, else its first)") }
+                ]
+            }
+            Cmd {
+                name: "debug"
+                about: "Open a shell in a pod through an ephemeral debug container that shares a container's processes. Works on images without a shell; the container cannot be removed and stays until the pod is deleted"
+                args: [
+                    pos("POD", "Pod name"), ns(POD_NS_DEFAULT)
+                    Arg { short: 'c', ..opt("container", "CONTAINER", "Container whose processes the debug container sees (default: the pod's first container)") }
+                    Arg { default: shell.DEFAULT_DEBUG_IMAGE, ..opt("image", "IMAGE", "Image of the debug container, e.g. `nicolaka/netshoot` for network tools") }
+                ]
+            }
+            Cmd {
+                name: "node-shell", about: "Open a root shell on a node through a privileged pod (deleted when the shell exits)"
+                args: [
+                    pos("NODE", NODE), Arg { default: shell.NODE_SHELL_NAMESPACE, ..ns("Namespace of the privileged pod; it must allow privileged pods") }
+                    Arg { default: shell.NODE_SHELL_IMAGE, ..opt("image", "IMAGE", "Image of the pod; it needs `nsenter`") }
+                ]
+            }
+            Cmd {
+                name: "helm", about: "Helm releases, read from the cluster (no helm binary needed)"
+                subs: [
+                    Cmd {
+                        name: "list", alias: "ls", about: "List releases with their chart, revision and status"
+                        args: [ns("Only this namespace (default: all namespaces)")]
+                    }
+                    Cmd {
+                        name: "get", about: "Show one release: its status, values, manifest, notes or history"
+                        args: [
+                            pos("RELEASE", "The release's name")
+                            Arg {
+                                takes: .Choice, default: "all"
+                                choices: [
+                                    ("all", "Status, chart, history and notes"), ("values", "The user-supplied values (with --all, merged with the chart defaults)")
+                                    ("manifest", "The rendered manifest (Secret values hidden unless --reveal)"), ("notes", "The chart's notes"), ("history", "The stored revisions")
+                                ]
+                                ..pos("[SECTION]", "")
+                            }
+                            ns(NS_CONTEXT), Arg { takes: .U32, ..opt("revision", "REVISION", "Revision to show (default: the newest)") }
+                            flag("all", "Values: include the chart defaults"), flag("reveal", "Manifest: show Secret values instead of a placeholder")
+                        ]
+                    }
+                ]
+            }
+            Cmd {
+                name: "completions"
+                about: "Print a shell completion script, e.g. `nauvi completions bash > ~/.local/share/bash-completion/completions/nauvi`"
+                args: [Arg { takes: .Choice, choices: choices(["bash", "elvish", "fish", "powershell", "zsh"]), ..pos("SHELL", "") }]
+            }
+        ]
+    }
+}

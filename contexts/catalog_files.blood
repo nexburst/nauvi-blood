@@ -1,0 +1,141 @@
+/// The files behind the catalog: the kubeconfig files in a folder, pasted kubeconfigs and a
+/// fingerprint to notice changes.
+namespace contexts
+
+/// Files in a folder source larger than this are not kubeconfigs.
+priv const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024
+
+/// `~` or `~/…` at the start of `path` is the home directory.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let path = path.trim()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return path }
+    if path == "~" || path == "~/" || path == "~\\" { return home }
+    if path.starts_with("~/") || path.starts_with("~\\") { return under(home, path[2..].clone()) }
+    path
+}
+
+/// `rel` in the folder `dir`; an absolute `rel` as it is.
+fn under(dir: str, rel: str) -> str {
+    if rel.starts_with("/") || dir.is_empty() { rel.clone() } else if dir.ends_with("/") { "$dir$rel" } else { "$dir/$rel" }
+}
+
+/// The folder of the file `path`, `""` when it names none.
+fn parent_dir(path: str) -> str { if path.contains("/") { std.path.parent(path) ?? "" } else { "" } }
+
+fn trimmed_dir(dir: str) -> str {
+    let out: str = dir.clone()
+    while out.len() > 1 && out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+}
+
+/// `path` with links resolved, or `None` when there is nothing there.
+fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    if std.sys.Fs.exists(real) ?? false { .Some(real) } else { .None }
+}
+
+fn canonical_path(path: str) -> str needs { std.sys.Fs } { real_path(path) ?? path.clone() }
+
+/// `v[key]` when it is text.
+fn field_text(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+/// The files of a folder source, by name: regular files, not hidden, not too large to be a
+/// kubeconfig. Subfolders are not read.
+pub fn folder_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") { continue }
+        let path = under(dir, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(s) { if s.kind == .File && s.len <= MAX_FILE_SIZE { out.push(path) } }
+    }
+    out.sort()
+    out
+}
+
+/// Fails with what is wrong with `path` as a new source: it must be a folder, or a kubeconfig file
+/// with contexts.
+pub fn check_source(path: str) needs { std.sys.Fs } fails { kube.Error } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { e => fail kube.said("cannot add $path: ${kube.io_text(e)}") }
+    if stat.kind == .Dir {
+        if (try std.sys.Fs.list(path)) is .Err(e) { fail kube.said("cannot read the folder $path: ${kube.io_text(e)}") }
+        return
+    }
+    let kc = try { kube.Kubeconfig.read(path)? } catch { e => fail kube.said("$path is not a kubeconfig file: $e") }
+    if kc.contexts.is_empty() { fail kube.said("$path has no contexts") }
+}
+
+/// Saves a pasted kubeconfig in `dir` (created if needed) as a new file only the user can read, and
+/// returns its path. `name` names the file, else the first context does. Writes nothing unless the
+/// text is a kubeconfig with a context.
+pub fn save_pasted_kubeconfig(dir: str, text: str, name: str) -> str needs { std.sys.Fs } fails { kube.Error } {
+    let kc = try { kube.Kubeconfig.parse(text, "")? } catch { e => fail kube.said("The pasted text is not a kubeconfig: $e") }
+    if kc.contexts.is_empty() { fail kube.said("The pasted kubeconfig has no contexts.") }
+    let stem = file_slug(if name.trim().is_empty() { kc.contexts[0].name.clone() } else { name.clone() })
+    try { make_private_dirs(dir)? } catch { e => fail kube.said("cannot create $dir: ${kube.io_text(e)}") }
+    for n in 1..1000u32 {
+        let path = under(dir, if n == 1 { "$stem.yaml" } else { "$stem-$n.yaml" })
+        match try write_new_file(path, std.bytes.of_str(text).view_of(), 0o600) {
+            .Ok(_) => return path
+            .Err(e) => if e.kind != .Exists { fail kube.said("cannot save $path: ${kube.io_text(e)}") }
+        }
+    }
+    fail kube.said("cannot save the kubeconfig in $dir: too many files")
+}
+
+/// Writes `bytes` to the new file `path` with `mode`, flushed to disk. Never an existing file or a
+/// link. What was written stays when it fails halfway.
+fn write_new_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail e.clone() }
+}
+
+/// Creates `path` and its parents; new ones only the user can open.
+fn make_private_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || is_dir(path) { return }
+    make_private_dirs(parent_dir(trimmed_dir(path)))?
+    if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) { if !is_dir(path) { fail e.clone() } }
+}
+
+/// A file name from `name`: letters, digits, `-`, `_` and `.`; at most 60.
+fn file_slug(name: str) -> str {
+    let s = ""
+    let n: u64 = 0
+    for c in name.chars() {
+        if n == 60 { break }
+        n = n + 1
+        let plain = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' || c == '.')
+        s.push_scalar(if plain { c } else { '-' })
+    }
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && (s.byte(from) == '-' || s.byte(from) == '.') { from = from + 1 }
+    while to > from && (s.byte(to - 1) == '-' || s.byte(to - 1) == '.') { to = to - 1 }
+    if from == to { "kubeconfig" } else { s[from..to].clone() }
+}
+
+/// Changes when any of the files (or, for folders, their entries) is added, removed, resized or
+/// touched.
+pub fn sources_fingerprint(paths: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let all = ""
+    for path in paths {
+        push_stamp(mut all, path)
+        if is_dir(path) { for f in folder_files(path) ?? [] { push_stamp(mut all, f) } }
+    }
+    std.crypto.siphash13(0, 0, std.bytes.of_str(all).view_of())
+}
+
+fn push_stamp(mut all: str, path: str) needs { std.sys.Fs } {
+    all.push("${path.len()}:$path ")
+    if (try std.sys.Fs.stat(path)) is .Ok(s) { all.push("${s.len} ${s.modified.ns}") }
+    all.push("\n")
+}
