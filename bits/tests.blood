@@ -183,3 +183,130 @@ test "sparkline points, colours and the summary line" {
     assert css_color("").is_none() && css_color("red").is_none() && css_color("#12345g").is_none()
     assert summary_line(["3/3 ready", "", "RollingUpdate 25%/25%", "revision 4"]) == "3/3 ready · RollingUpdate 25%/25% · revision 4" && summary_line([]) == ""
 }
+
+fn counts(critical: u32, high: u32, medium: u32, low: u32, unknown: u32) -> images.SeverityCounts { images.SeverityCounts { critical, high, medium, low, unknown } }
+
+fn runs(kind: str, ns: str, name: str, container: str) -> images.Workload { images.Workload { kind: kind.clone(), ns: ns.clone(), name: name.clone(), container: container.clone() } }
+
+fn scan_of(image: str, digest: str, c: images.SeverityCounts, fixable: images.SeverityCounts, workloads: Vec<images.Workload>) -> images.ImageVulns {
+    images.ImageVulns { image: image.clone(), digest: digest.clone(), running: true, scanned: true, counts: c, fixable, workloads: workloads.clone() }
+}
+
+const NONE_OF: images.SeverityCounts = images.SeverityCounts {}
+
+fn some_images() -> Vec<images.ImageVulns> {
+    let worker = scan_of("worker:3", "", NONE_OF, NONE_OF, [runs("Deployment", "team-a", "worker", "main")])
+    worker.scanned = false
+    [
+        scan_of("nginx:1.27", "sha256:1111", counts(2, 5, 3, 0, 0), counts(2, 4, 0, 0, 0), [runs("Deployment", "demo", "web", "nginx"), runs("Deployment", "demo", "web", "proxy")]),
+        scan_of("envoy:1.31", "sha256:2222", counts(0, 0, 1, 0, 0), NONE_OF, [runs("Deployment", "demo", "web", "sidecar")]),
+        worker,
+        scan_of("secret:1", "sha256:3333", counts(9, 0, 0, 0, 0), counts(9, 0, 0, 0, 0), [runs("Deployment", "kube-system", "dns", "main")]),
+    ]
+}
+
+fn no_system() -> desk.ImageSecuritySettings { desk.ImageSecuritySettings { excluded_namespaces: ["kube-system"] } }
+
+test "the sentence of an image" {
+    let s = desk.ImageSecuritySettings {}
+    let all = some_images()
+    let nginx = verdict(all[0], s)
+    assert nginx.text == "2 critical and 5 high. 6 of 7 have a fix." && nginx.alarm == .Critical && nginx.counted == 7 && nginx.fixable == 6
+    let redis = verdict(scan_of("redis:7.2", "", counts(0, 2, 0, 0, 0), NONE_OF, []), s)
+    assert redis.text == "2 high. None has a fix yet." && redis.alarm == .High
+    assert verdict(scan_of("busybox", "", NONE_OF, NONE_OF, []), s) == Verdict { kind: .Clean, text: "No known vulnerabilities." }
+    let app = scan_of("app:2.1", "", counts(0, 0, 4, 2, 0), counts(0, 0, 1, 0, 0), [])
+    assert verdict(app, s).text == "No high or critical vulnerabilities; 6 lower ones."
+    assert verdict(all[2], s).text == "Not scanned yet."
+    // Red only for a critical one that has a fix.
+    assert verdict(scan_of("x", "", counts(3, 2, 0, 0, 0), NONE_OF, []), s).alarm == .High
+    let medium = verdict(app, desk.ImageSecuritySettings { min_severity: .Medium })
+    assert medium.alarm == .Neutral && medium.text == "4 medium. 1 of 4 has a fix."
+    let only = desk.ImageSecuritySettings { only_fixable: true }
+    assert verdict(all[0], only).text == "2 critical and 4 high. Each has a fix."
+    assert verdict(scan_of("redis:7.2", "", counts(0, 2, 0, 0, 0), NONE_OF, []), only).text == "No high or critical vulnerabilities with a fix."
+    // Kubescape does not say what has a fix.
+    let k = all[0].clone()
+    k.fixable = NONE_OF
+    k.fixes_known = false
+    assert verdict(k, s).text == "2 critical and 5 high. Open it to see which have a fix." && verdict(k, s).alarm == .High && verdict(k, only).counted == 7
+    let seen = app.clone()
+    seen.kev = 1
+    seen.ignored = counts(0, 2, 5, 0, 0)
+    assert verdict(seen, s).text == "1 known to be exploited in the wild. No high or critical vulnerabilities; 6 lower ones. 2 ignored." && verdict(seen, s).alarm == .Critical
+}
+
+test "a listing is joined by workload and by image" {
+    let f = Findings.of(some_images(), no_system())
+    let web = f.of_workload("Deployment", "demo", "web")
+    assert web == [Found { at: 0, containers: ["nginx", "proxy"] }, Found { at: 1, containers: ["sidecar"] }]
+    assert f.of_workload("Deployment", "kube-system", "dns").is_empty()
+    assert digest_of("docker.io/library/nginx@sha256:1111") == "sha256:1111" && digest_of("sha256:1111") == ""
+    for (ns, image, id, want) in [("demo", "nginx:1.27", "docker.io/library/nginx@sha256:1111", "nginx:1.27"), ("demo", "nginx:1.27", "docker.io/library/nginx@sha256:9999", ""), ("team-a", "worker:3", "", "worker:3"), ("kube-system", "secret:1", "x@sha256:3333", ""), ("other", "nginx:1.27", "x@sha256:1111", "")] {
+        assert (f.of_container(ns, image, id).map({ move r => r.image }) ?? "") == want
+    }
+    for (name, owner, kind, of) in [("web-5d8f-abc", "ReplicaSet/web-5d8f", "Deployment", "web"), ("my-app-5d8f-abc", "ReplicaSet/my-app-5d8f", "Deployment", "my-app"), ("db-0", "StatefulSet/db", "StatefulSet", "db"), ("static", "", "Pod", "static"), ("cache-old-x1", "ReplicaSet/cache-old", "ReplicaSet", "cache-old")] {
+        assert pod_workload(name, owner, { _, _ => false }) == (kind.clone(), of.clone())
+    }
+    // A bare ReplicaSet the listing names keeps its own pods; a CronJob has its Jobs' too, by their controller.
+    let all = some_images()
+    all.push(scan_of("redis:7", "sha256:5555", counts(0, 0, 0, 1, 0), NONE_OF, [runs("ReplicaSet", "demo", "web-5d8f", "redis")]))
+    let job = runs("Job", "demo", "nightly-29384100", "main")
+    job.cron_job = "nightly"
+    all.push(scan_of("alpine:3.20", "sha256:6666", counts(0, 1, 0, 0, 0), NONE_OF, [runs("CronJob", "demo", "nightly", "main"), job]))
+    all.push(scan_of("lookalike:1", "", NONE_OF, NONE_OF, [runs("Job", "demo", "nightly-1732700000", "x")]))
+    let g = Findings.of(all, no_system())
+    assert g.of_row("Pod", "demo", "web-5d8f-abc", "ReplicaSet/web-5d8f") == [Found { at: 4, containers: ["redis"] }]
+    assert g.of_row("Pod", "demo", "web-7c9b-xyz", "ReplicaSet/web-7c9b").len() == 2
+    assert g.of_row("CronJob", "demo", "nightly", "") == [Found { at: 5, containers: ["main"] }]
+    assert g.of_row("Pod", "demo", "nightly-29384100-x", "Job/nightly-29384100") == [Found { at: 5, containers: ["main"] }]
+}
+
+test "the Vulns cell" {
+    let f = Findings.of(some_images(), no_system())
+    let cell = f.cell(f.of_workload("Deployment", "demo", "web"))
+    assert cell.text == "2C 5H" && cell.tip == "nginx:1.27 (nginx, proxy): 2 critical and 5 high. 6 of 7 have a fix.\nenvoy:1.31 (sidecar): No high or critical vulnerabilities; 1 lower one."
+    assert f.cell(f.of_workload("Deployment", "team-a", "worker")).text == "Not scanned" && f.cell([Found { at: 1, containers: ["x"] }]).text == "None" && f.cell([]).text == ""
+    let known = scan_of("k", "", counts(0, 0, 0, 1, 0), NONE_OF, [])
+    known.kev = 1
+    let both = scan_of("k", "", counts(0, 2, 0, 0, 0), NONE_OF, [])
+    both.kev = 1
+    let g = Findings.of([scan_of("a", "", counts(1, 0, 0, 0, 0), NONE_OF, []), scan_of("b", "", counts(0, 99, 0, 0, 0), NONE_OF, []), known, both], no_system())
+    let cells: Vec<VulnsCell> = []
+    for at in 0..4u64 { cells.push(g.cell([Found { at, containers: ["c"] }])) }
+    assert cells[0].rank > cells[1].rank && cells[2].rank > cells[0].rank && cells[2].text == "KEV" && cells[3].text == "KEV 2H"
+    assert short_counts(counts(0, 1, 0, 0, 2)) == "1H 2?"
+}
+
+fn tag_list(list: Vec<str>) -> tags.TagGroup {
+    let out = tags.TagGroup {}
+    for t in list { out.tags.push(tags.TagInfo { tag: t.clone() }) }
+    out
+}
+
+const MONGO: str = "docker.io/library/mongo:7.0.1"
+const EXPORTER: str = "ghcr.io/org/exporter:2.0.0"
+
+test "the badge of newer tags" {
+    let base_report = tags.TagReport { registry: "docker.io", version: "7.0.1" }
+    let newer = tags.TagCheckResult { image: MONGO, report: tags.TagReport { patch: tag_list(["7.0.6", "7.0.5"]), major: tag_list(["8.0.3"]), ..base_report.clone() } }
+    let same = tags.TagCheckResult { image: MONGO, report: base_report }
+    let failed = tags.TagCheckResult { image: MONGO, error: "Docker Hub did not answer within 60 s." }
+    let other = tags.TagCheckResult { image: EXPORTER, report: tags.TagReport { version: "2.0.0", minor: tag_list(["2.1.0"]) } }
+    let found: std.Map<str, tags.TagCheckResult> = std.Map.new()
+    assert tag_badge([MONGO], found).is_none()
+    found.insert(MONGO.clone(), newer)
+    assert tag_badge([MONGO], found) == .Some(TagBadge { text: "↑7.0.6", step: .Some(.Patch), tip: "mongo:7.0.1: newer patch 7.0.6, 7.0.5; major 8.0.3" })
+    found.insert(MONGO.clone(), same)
+    assert tag_badge([MONGO], found).is_none()
+    found.insert(EXPORTER.clone(), other)
+    assert (tag_badge([MONGO, EXPORTER], found).map({ move b => b.text }) ?? "") == "↑exporter:2.1.0"
+    found.insert(MONGO.clone(), failed)
+    let digest = "sha256:${"b".repeat(64)}"
+    let quiet = tag_badge(["$MONGO@$digest"], found) ?? TagBadge { text: "", step: .None, tip: "" }
+    assert quiet.text == "?" && quiet.step.is_none() && quiet.tip.contains("Docker Hub did not answer")
+    assert check_note(6, 1, 0) == "Checked 6 images, 1 could not be checked" && check_note(50, 0, 3) == "Checked 50 images, 3 more not asked (at most 50 per check)"
+    assert waiting_on(["mongo:7", "ghcr.io/a/b:1", "docker.io/library/nginx:1", "ghcr.io/c:2"]) == ["Docker Hub", "ghcr.io"]
+    assert check_label(0, 0) == "Checking…" && check_label(12, 31) == "Checking 12/31…"
+    assert check_tip(2, 5, ["Docker Hub", "ghcr.io"]) == "Checked 2 of 5 images, waiting for Docker Hub, ghcr.io" && check_tip(5, 5, []) == "Checked 5 of 5 images"
+}

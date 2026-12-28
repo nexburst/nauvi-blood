@@ -1,0 +1,195 @@
+/// What a listing of image vulnerabilities says about an image and about a workload: the sentence, the Vulns cell, the lookups. Never
+/// "problems": a vulnerability is not an outage, and red is only for a critical one that has a fix, or one known to be exploited.
+namespace bits
+
+@derive(Eq, Copy)
+pub enum Judged { Findings, Clean, Unscanned }
+
+@derive(Eq, Copy)
+pub enum Alarm { Critical, High, Neutral }
+
+/// The sentence an image leads with: "2 critical and 5 high. 6 of 7 have a fix."
+@derive(Eq)
+pub struct Verdict { kind: Judged, alarm: Alarm = .Neutral, text: str, counted: u32 = 0, fixable: u32 = 0 }
+
+fn only_from(c: images.SeverityCounts, min: images.Severity) -> images.SeverityCounts {
+    let keep = images.SeverityCounts {}
+    if min != .Critical { keep.high = c.high }
+    if min != .Critical && min != .High { keep.medium = c.medium }
+    if min == .Low || min == .Unknown { keep.low = c.low }
+    if min == .Unknown { keep.unknown = c.unknown }
+    keep.critical = c.critical
+    keep
+}
+
+/// What an image is judged by: its findings, or only those with a fix, as bad as the settings ask or worse.
+pub fn counted_of(row: images.ImageVulns, s: desk.ImageSecuritySettings) -> images.SeverityCounts {
+    // Kubescape's summaries do not say which have a fix: all of them count.
+    only_from(if s.only_fixable && row.fixes_known { row.fixable } else { row.counts }, s.min_severity)
+}
+
+/// "2 critical and 5 high", "1 medium".
+pub fn counts_text(c: images.SeverityCounts) -> str {
+    let parts: Vec<str> = []
+    for s in images.SEVERITIES { if c.get(s) > 0 { parts.push("${c.get(s)} ${s.label()}") } }
+    front.join_names(parts)
+}
+
+/// What a severity or worse is called in a sentence.
+pub fn scope_words(min: images.Severity) -> str {
+    match min { .Critical => "critical", .High => "high or critical", .Medium => "medium, high or critical", .Low => "low or worse", .Unknown => "known" }
+}
+
+pub fn verdict(row: images.ImageVulns, s: desk.ImageSecuritySettings) -> Verdict {
+    let v = count_verdict(row, s)
+    if !row.scanned { return v }
+    if row.kev > 0 {
+        v.kind = .Findings
+        v.alarm = .Critical
+        v.text = "${row.kev} known to be exploited in the wild. ${v.text}"
+    }
+    let ignored = only_from(row.ignored, s.min_severity).total()
+    if ignored > 0 { v.text = "${v.text} $ignored ignored." }
+    v
+}
+
+fn count_verdict(row: images.ImageVulns, s: desk.ImageSecuritySettings) -> Verdict {
+    if !row.scanned { return Verdict { kind: .Unscanned, text: "Not scanned yet." } }
+    let counted = counted_of(row, s)
+    let n = counted.total()
+    let fixable = only_from(row.fixable, s.min_severity).total()
+    let words = scope_words(s.min_severity)
+    if n == 0 {
+        let lower = row.counts.total()
+        let text = if lower == 0 { "No known vulnerabilities." } else if s.only_fixable && row.fixes_known { "No $words vulnerabilities with a fix." } else { "No $words vulnerabilities; $lower lower ${if lower == 1 { "one" } else { "ones" }}." }
+        return Verdict { kind: .Clean, text }
+    }
+    let bad: Alarm = if counted.critical + counted.high > 0 { .High } else { .Neutral }
+    if !row.fixes_known { return Verdict { kind: .Findings, alarm: bad, text: "${counts_text(counted)}. Open it to see which have a fix.", counted: n } }
+    let one = n == 1
+    let fix = if s.only_fixable { if one { "It has a fix." } else { "Each has a fix." } }
+        else if fixable == 0 { if one { "It has no fix yet." } else { "None has a fix yet." } }
+        else if fixable == n { if one { "It has a fix." } else { "All $n have a fix." } }
+        else { "$fixable of $n ${if fixable == 1 { "has" } else { "have" }} a fix." }
+    Verdict { kind: .Findings, alarm: if row.fixable.critical > 0 { .Critical } else { bad }, text: "${counts_text(counted)}. $fix", counted: n, fixable }
+}
+
+/// An image a workload runs: its place in [[Findings.images]], and the containers that run it.
+@derive(Eq)
+pub struct Found { at: u64, containers: Vec<str> }
+
+/// A listing, joined for lookups. A namespace the settings exclude is left out.
+pub struct Findings {
+    images: Vec<images.ImageVulns> = []
+    priv by_workload: std.Map<str, Vec<Found>> = std.Map.new()
+    priv by_digest: std.Map<str, u64> = std.Map.new()
+    priv by_image: std.Map<str, u64> = std.Map.new()
+    settings: desk.ImageSecuritySettings = desk.ImageSecuritySettings {}
+}
+
+pub fn Findings.of(list: Vec<images.ImageVulns>, s: desk.ImageSecuritySettings) -> Findings {
+    let f = Findings { images: list.clone(), settings: s.clone() }
+    for i in 0..list.len() {
+        let ours = list[i].workloads.filter({ w => !s.excluded_namespaces.contains(w.ns) })
+        if ours.is_empty() && !list[i].workloads.is_empty() { continue }
+        if list[i].digest.is_empty() { if !f.by_image.contains(list[i].image) { f.by_image.insert(list[i].image.clone(), i) } }
+        else if !f.by_digest.contains(list[i].digest) { f.by_digest.insert(list[i].digest.clone(), i) }
+        for w in ours {
+            f.put(w.kind, w.ns, w.name, i, w.container)
+            // The pods of a CronJob are its Job's: under the CronJob too, by the Job's controller, never by the Job's name.
+            if w.kind == "Job" && !w.cron_job.is_empty() { f.put("CronJob", w.ns, w.cron_job, i, w.container) }
+        }
+    }
+    f
+}
+
+fn Findings.put(mut f: Findings, kind: str, ns: str, name: str, at: u64, container: str) {
+    let key = "$ns/$kind/$name"
+    let list = f.by_workload.lookup(key) ?? []
+    if list.find_index({ x => x.at == at }) is .Some(i) { if !list[i].containers.contains(container) { list[i].containers.push(container.clone()) } }
+    else { list.push(Found { at, containers: [container.clone()] }) }
+    f.by_workload.insert(key, list)
+}
+
+pub fn Findings.of_workload(f: Findings, kind: str, ns: str, name: str) -> Vec<Found> { f.by_workload.lookup("$ns/$kind/$name") ?? [] }
+
+/// The repository digest of a container's `imageID`, `""` without one.
+pub fn digest_of(image_id: str) -> str {
+    let at = image_id.rfind("@") ?? return ""
+    let d = image_id[at + 1..].clone()
+    if d.starts_with("sha256:") && d.len() > 7 { d } else { "" }
+}
+
+/// The image a container of a pod in `ns` runs: by digest, else as named; only when the listing saw it in that namespace.
+pub fn Findings.of_container(f: Findings, ns: str, image: str, image_id: str) -> Option<images.ImageVulns> {
+    if f.settings.excluded_namespaces.contains(ns) { return .None }
+    let d = digest_of(image_id)
+    let at = if d.is_empty() { f.by_image.lookup(image) } else { f.by_digest.lookup(d) }
+    let i = at ?? return .None
+    let row = f.images[i].clone()
+    if !row.workloads.is_empty() && !row.workloads.any({ w => w.ns == ns }) { return .None }
+    .Some(row)
+}
+
+/// The workload a pod belongs to, from its Controlled By cell (`ReplicaSet/web-5f6b7c`): the Deployment of a ReplicaSet named after
+/// a template hash, unless the listing names that ReplicaSet itself (`known`).
+pub fn pod_workload(name: str, owner: str, known: (str, str) -> bool) -> (str, str) {
+    let slash = owner.find("/") ?? return ("Pod", name.clone())
+    let kind = owner[..slash].clone()
+    let of = owner[slash + 1..].clone()
+    if kind == "ReplicaSet" && !known(kind, of) {
+        let dash = of.rfind("-") ?? 0
+        if dash > 0 && is_template_hash(of[dash + 1..].clone()) { return ("Deployment", of[..dash].clone()) }
+    }
+    (kind, of)
+}
+
+fn is_template_hash(s: str) -> bool {
+    if s.is_empty() || s.len() > 10 { return false }
+    for i in 0..s.len() { if !"bcdfghjklmnpqrstvwxz2456789".contains(std.text.from_scalar(s.byte(i).to_u32())) { return false } }
+    true
+}
+
+/// The images of a row: a pod's by its owner, a workload's by itself.
+pub fn Findings.of_row(f: Findings, kind: str, ns: str, name: str, owner: str) -> Vec<Found> {
+    if kind != "Pod" { return f.of_workload(kind, ns, name) }
+    let (k, n) = pod_workload(name, owner, { a, b => f.by_workload.contains("$ns/$a/$b") })
+    f.of_workload(k, ns, n)
+}
+
+/// A cell of the Vulns column. Worse sorts higher; -1 not scanned, -2 not in the listing.
+@derive(Eq)
+pub struct VulnsCell { text: str = "", rank: f64 = -2.0, tip: str = "" }
+
+/// "2C 5H": the severities counted, worst first.
+pub fn short_counts(c: images.SeverityCounts) -> str {
+    let parts: Vec<str> = []
+    let marks = ["C", "H", "M", "L", "?"]
+    for i in 0..5u64 { if c.get(images.SEVERITIES[i]) > 0 { parts.push("${c.get(images.SEVERITIES[i])}${marks[i]}") } }
+    base.join(parts, " ")
+}
+
+/// An image of a workload in a sentence: "nginx:1.27 (web): 2 critical and 5 high. All 7 have a fix."
+pub fn Findings.line(f: Findings, w: Found) -> str { "${f.images[w.at].image} (${base.join(w.containers, ", ")}): ${verdict(f.images[w.at], f.settings).text}" }
+
+/// The counts of a workload's images, added up.
+pub fn Findings.cell(f: Findings, list: Vec<Found>) -> VulnsCell {
+    if list.is_empty() { return VulnsCell {} }
+    let tip = base.join(list.map({ w => f.line(w) }), "\n")
+    let sum = images.SeverityCounts {}
+    let scanned = false
+    let kev = false
+    for w in list {
+        if !f.images[w.at].scanned { continue }
+        scanned = true
+        kev = kev || f.images[w.at].kev > 0
+        let c = counted_of(f.images[w.at], f.settings)
+        sum = images.SeverityCounts { critical: sum.critical + c.critical, high: sum.high + c.high, medium: sum.medium + c.medium, low: sum.low + c.low, unknown: sum.unknown + c.unknown }
+    }
+    if !scanned { return VulnsCell { text: "Not scanned", rank: -1.0, tip } }
+    if sum.total() == 0 && !kev { return VulnsCell { text: "None", rank: 0.0, tip } }
+    // Each severity outweighs all below it, and a known exploited image all of them.
+    let rank: f64 = 0.0
+    for s in images.SEVERITIES { rank = rank * 1000.0 + std.num.min(sum.get(s), 999).to_f64() }
+    VulnsCell { text: if kev { "KEV ${short_counts(sum)}".trim() } else { short_counts(sum) }, rank: if kev { rank + 1.0e16 } else { rank }, tip }
+}
