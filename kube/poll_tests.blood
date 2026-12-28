@@ -34,7 +34,7 @@ fn told(all: Vec<Update<Thing>>) -> str {
     std.text.join(out, " ")
 }
 
-test "poll: lists become a snapshot, then changes, and a failure is told once" {
+test "poll: lists become a snapshot, then changes, and a failure is told once" { provide { std.sys.Host } {
     let p: Poller<Thing> = Poller.new(POLL_INTERVAL_MS, "")
     std.test.assert_eq("first", told(p.step(.Ok([thing("x", "Running"), thing("y", "Running")]))), "=[x:Running,y:Running] polling(30)")
     std.test.assert_eq("changes", told(p.step(.Ok([thing("y", "Failed"), thing("z", "Pending")]))), "-x +y:Failed +z:Pending")
@@ -46,7 +46,7 @@ test "poll: lists become a snapshot, then changes, and a failure is told once" {
     std.test.assert_eq("lost", told(p.lost("The API server is not answering")), "reconnecting(The API server is not answering)")
     std.test.assert_eq("forbidden", told(p.step(.Err(api_error(403, "componentstatuses is forbidden")))), "forbidden(componentstatuses is forbidden)")
     assert p.done
-}
+} }
 
 @timeout(ms: 20000)
 test "poll: lists again and again until it is forbidden" { provide { std.sys.Host, std.tasks.PoolTasks } {

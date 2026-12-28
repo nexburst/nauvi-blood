@@ -52,13 +52,14 @@ fn Poller.new<T: Keyed + std.Clone>(interval_ms: u64, server: str) -> Poller<T> 
     Poller { interval_secs: std.num.clamp(interval_ms / 1000, 1, 4_294_967_295).to_u32(), server: server.clone(), known: .None, failing: false, announced: false, done: false }
 }
 
-fn Poller.step<T: Keyed + std.Clone>(mut p: Poller<T>, listed: Result<Vec<T>, Error>) -> Vec<Update<T>> {
+fn Poller.step<T: Keyed + std.Clone>(mut p: Poller<T>, listed: Result<Vec<T>, Error>) -> Vec<Update<T>> needs { std.sys.Stdio, std.sys.Clock } {
     let rows = match listed {
         .Err(e) => {
             if e.code() == 403 {
                 p.done = true
                 return [.State { state: .Forbidden { error: e.message() } }]
             }
+            log_failure(e, p.server, "")
             return p.lost(failure_text(e, p.server))
         }
         .Ok(rows) => rows

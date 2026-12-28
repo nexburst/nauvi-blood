@@ -1,10 +1,11 @@
 /// JSON requests to the API server and the one error type of the port.
 namespace kube
 
-/// The host access a request needs: also files and processes, for tokens and login plugins.
+/// The host access a request needs: also files and processes, for tokens and login plugins, and
+/// stderr, for [[log_warn]].
 pub bundle Online = {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
-    std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
 }
 
 /// The API server's `Status` answer.
@@ -51,7 +52,7 @@ pub fn Reply.error(r: Reply) -> Error {
             code: if code == 0 { r.status } else { code }, reason: j.text(root, ["reason"]), message: j.text(root, ["message"]), body: text,
         } }
     }
-    .Api { status: Status { code: r.status, reason: "Failed to parse error data", message: text, body: "" } }
+    .Api { status: Status { code: r.status, reason: "Failed to parse error data", message: text.trim(), body: "" } }
 }
 
 /// Sends `r`; an answer of 400 or more is an error.

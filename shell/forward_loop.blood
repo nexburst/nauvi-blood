@@ -46,6 +46,8 @@ priv struct Local {
     again: bool
     /// Multiplexing did not work for it: one upgrade per connection from now on, if that does.
     fallback: bool
+    /// Why, for the log.
+    why: str = ""
     readable: bool
     writable: bool
     /// The client ended its side.
@@ -160,7 +162,7 @@ fn Forwarding.set_error(f: Forwarding, text: str) { Shared.with_mutex(f.status) 
 priv fn Forwarding.local(f: Forwarding, id: u64) -> Option<u64> { f.locals.find_index({ l => l.id == id && l.stage != .Gone }) }
 
 /// Takes what a task found.
-fn Forwarding.done(mut f: Forwarding, move found: Found) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn Forwarding.done(mut f: Forwarding, move found: Found) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let now = std.sys.Clock.now()
     match move found {
         .Seen { change } => f.cache.saw(change)
@@ -192,7 +194,8 @@ fn Forwarding.done(mut f: Forwarding, move found: Found) needs { std.sys.Net, st
                     if i is .Some(i) { f.open_stream(i, f.links.len() - 1, true) }
                 }
                 .TimedOut => if i is .Some(i) { f.attempt_failed(i, timed_out(f.limit_ms)) }
-                .Refused => if i is .Some(i) {
+                .Refused { why } => if i is .Some(i) {
+                    f.locals[i].why = why.clone()
                     f.locals[i].fallback = true
                     f.locals[i].stage = .Opening
                 }
@@ -208,7 +211,10 @@ fn Forwarding.done(mut f: Forwarding, move found: Found) needs { std.sys.Net, st
                     let _ = try socket.register(mut f.poll, conn | TUNNEL_BIT)
                     f.tunnels.push(Tunnel.new(socket, conn, port))
                     if i is .Some(i) {
-                        if f.locals[i].fallback { f.per_connection = true }
+                        if f.locals[i].fallback && !f.per_connection {
+                            f.per_connection = true
+                            kube.log_info("nauvi::portforward::mux", "port-forward: one upgrade per connection from now on: cannot multiplex: ${f.locals[i].why}")
+                        }
                         f.connected(i)
                     }
                 }
@@ -312,7 +318,10 @@ priv fn Forwarding.stream_failed(mut f: Forwarding, i: u64) needs { std.sys.Cloc
     }
     f.locals[i].link = 0
     f.locals[i].stage = .Opening
-    if f.locals[i].fresh || f.locals[i].again { f.locals[i].fallback = true }
+    if f.locals[i].fresh || f.locals[i].again {
+        f.locals[i].fallback = true
+        f.locals[i].why = "cannot open a stream"
+    }
     f.locals[i].again = true
 }
 

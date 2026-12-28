@@ -117,7 +117,11 @@ pub fn Prober.probe(p: Prober) -> str needs { Online } fails { NetError } {
 
 priv fn Prober.ask(p: Prober, mut client: Client) -> str needs { Online } fails { NetError } {
     client.give_up_at = deadline_in(p.timeout_ms)
-    match move (try client.send(Request { path: "/readyz" })) {
+    let sent = try client.send(Request { path: "/readyz" })
+    if sent is .Err(e) { if !(e is .Cancelled) && !(e is .Login { .. }) {
+        log_warn("nauvi::liveness", "liveness probe failed", [("server", debug_text(p.server)), ("error", "$e")])
+    } }
+    match move sent {
         .Ok(_) => ""
         .Err(.Cancelled) => fail NetError.Cancelled
         // A failed login is not a connection problem, and the watches report it themselves.

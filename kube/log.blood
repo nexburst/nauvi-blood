@@ -1,0 +1,39 @@
+/// The log lines of the original (`tracing`), on stderr: what went wrong and was handled.
+namespace kube
+
+/// `target` is the original's module. The fields follow the message as `name=value`.
+pub fn log_warn(target: str, message: str, fields: [(str, str)]) needs { std.sys.Stdio, std.sys.Clock } { log_line("WARN", target, message, fields) }
+
+pub fn log_info(target: str, message: str) needs { std.sys.Stdio, std.sys.Clock } { log_line("INFO", target, message, []) }
+
+fn log_line(level: str, target: str, message: str, fields: [(str, str)]) needs { std.sys.Stdio, std.sys.Clock } {
+    let time = log_time(std.time.wall_ns())
+    // Coloured on a terminal, whatever NO_COLOR says, as the original.
+    let line = if std.sys.Stdio.is_tty(2) {
+        "\x1b[2m$time\x1b[0m \x1b[${if level == "WARN" { "33" } else { "32" }}m $level\x1b[0m \x1b[2m$target\x1b[0m\x1b[2m:\x1b[0m ${log_text(message)}"
+    } else { "$time  $level $target: ${log_text(message)}" }
+    for f in fields {
+        line.push(if std.sys.Stdio.is_tty(2) { " \x1b[3m${f.0}\x1b[0m\x1b[2m=\x1b[0m" } else { " ${f.0}=" })
+        line.push(log_text(f.1))
+    }
+    std.sys.Stdio.eprintln(line)
+}
+
+/// `2026-01-02T03:04:05.678901Z`
+fn log_time(ns: i64) -> str {
+    let secs = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    let out = "${secs[..19]}."
+    std.text.push_u64_pad_start(mut out, (ns % 1_000_000_000 / 1000).to_u64(), 6, std.text.Char('0'))
+    "${out}Z"
+}
+
+/// Nothing a server says may steer the terminal.
+fn log_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 0x1b || c == 0x07 || c == 0x08 || c == 0x0c || c == 0x7f { out.push("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}") } else if c >= 0x80 && c <= 0x9f {
+            out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}")
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}

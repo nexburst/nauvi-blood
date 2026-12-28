@@ -1,0 +1,6 @@
+namespace kube
+
+test "log: the time and the text as tracing prints them" {
+    std.test.assert_eq("time", log_time(1767323045000678901), "2026-01-02T03:04:05.000678Z")
+    std.test.assert_eq("escapes", log_text("a\x1b[2J\u{9b}é\n"), "a\\x1b[2J\\u{9b}é\n")
+}
