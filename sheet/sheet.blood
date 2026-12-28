@@ -110,7 +110,7 @@ const POLL_MS: i64 = 20_000
 const SLOW_LOAD_MS: u64 = 400
 /// A changed row lights up this long, then fades.
 const FLASH_MS: u64 = 120
-const FIT_ROWS: u64 = 1000
+const FIT_ROWS: u64 = 10_000
 const FIT_TEXTS: u64 = 12
 
 pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {

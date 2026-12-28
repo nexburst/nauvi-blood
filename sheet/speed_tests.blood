@@ -1,0 +1,47 @@
+namespace sheet
+
+/// What a table of 10,000 pods costs, on a line with NAUVI_SPEED=1. The limits are for a debug build on a busy machine: they catch
+/// work that grows with the square of the rows, not a slow day.
+test "10,000 pods: listing, sorting, filtering, a hundred changes and the widths of the columns" {
+    provide { std.sys.Host } { speed() }
+}
+
+fn speed() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let all: Vec<res.ResourceRow> = []
+    for i in 0..10_000u64 { all.push(pod("team-${i % 40}", "svc-${i % 700}-${i * 7919 % 10_007}", "${i % 13}", 1_700_000_000 - i.to_i64(), if i % 211 == 0 { "CrashLoopBackOff" } else { "Running" })) }
+    let s = State { kind: "v1/pods", rows: Rows {} }
+    s.how = how("restarts", true, "", "")
+    let marks: Vec<Column> = []
+    let said: Vec<str> = []
+    let t = std.time.Timer.start()
+    let _ = s.rows.take(batch(true, all, []), "", s.how, Data {}, marks)
+    said.push("list ${t.elapsed_ns() / 1000}")
+    assert s.rows.len() == 10_000
+    t = std.time.Timer.start()
+    s.how = how("name", false, "", "")
+    s.rows.show(s.how, Data {})
+    said.push("sort ${t.elapsed_ns() / 1000}")
+    t = std.time.Timer.start()
+    s.how = how("name", false, "svc-42", "")
+    s.rows.sort(s.how)
+    said.push("filter ${t.elapsed_ns() / 1000}")
+    assert s.rows.len() > 100 && s.rows.len() < 1_000
+    s.how = how("name", false, "", "")
+    s.rows.sort(s.how)
+    let some: Vec<res.ResourceRow> = []
+    for i in 0..100u64 {
+        let r = all[i * 97].clone()
+        r.cells[1] = "99"
+        some.push(r)
+    }
+    t = std.time.Timer.start()
+    let _ = s.rows.take(batch(false, some, []), "", s.how, Data {}, marks)
+    said.push("100 changes ${t.elapsed_ns() / 1000}")
+    s.shown = columns_of(s.how.kind)
+    t = std.time.Timer.start()
+    fit(mut s)
+    said.push("widths ${t.elapsed_ns() / 1000}")
+    let total = t.elapsed_ms()
+    if std.sys.Env.var("NAUVI_SPEED") is .Some(_) { std.sys.Stdio.eprintln("microseconds: ${base.join(said, ", ")}") }
+    assert total < 2_000
+}

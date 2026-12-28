@@ -50,7 +50,7 @@ fn lay(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Laid {
         let col = s.shown[i].clone()
         let sorted = own.sort_key == col.key
         let w = std.f32.ceil(v.measure_text(col.label, head_font())).to_i64() + CELL_PAD + if sorted { 13 } else { 0 }
-        let font = if col.end || col.kind == .PodCpu { num_font() } else { cell_font() }
+        let font = if col.end || col.kind == .PodCpu || col.kind == .PodMemory { num_font() } else { cell_font() }
         if i < s.wide.len() { for x in s.wide[i].texts { w = std.num.max(w, col.wide(x, false, { t => v.measure_text(t, font) })) } }
         if col.fit.age { w = std.num.max(w, col.wide("9m59s", false, { t => v.measure_text(t, font) })) }
         let user = match s.drag { .Some(d) => if d.key == col.key { d.now } else { own.widths.lookup(col.key).map({ move x => x.to_i64() }) ?? 0 }, .None => own.widths.lookup(col.key).map({ move x => x.to_i64() }) ?? 0 }
