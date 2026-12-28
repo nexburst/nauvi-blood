@@ -50,3 +50,4 @@ ts	id	event	commit	hash	note	result
 2026-12-28T15:51:31Z	request-names-object	run	ff452ab	3aff7a74ab9599e3	exit 0, 1.4 s	holds
 2026-12-28T15:51:33Z	words-to-request	run	ff452ab	1ce17612c1a08f41	exit 0, 3.4 s	holds
 2026-12-28T15:51:36Z	server-lost	run	ff452ab	61f3ea1a89839535	exit 0, 5.1 s	holds
+2026-12-28T16:00:46Z	waived-scripts-race-py	waive	778ed0d		Comparison script: it is the check itself. Shown to say THE ANSWERS DIFFER and exit 1 on a planted difference, and to pass on equal answers. Nothing here ships.	waived

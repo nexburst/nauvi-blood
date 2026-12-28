@@ -178,20 +178,18 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
 }
 
 pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
-    match e {
-        .Tick => {
-            if !c.ready { return }
-            if !s.started {
-                s.started = true
-                out.keep(front.Started { cluster: .Some(""), job: .Start { main: c.main } })
-                s.look_for_ai(mut out)
-                if c.main && c.settings.tips_left > 0 {
-                    s.tips = true
-                    patch(mut out, move desk.SettingsPatch { tips_left: .Some(c.settings.tips_left - 1) })
-                }
-            }
-            s.tick_updates(c, false, mut out)
+    // With the first thing that happens once the window has its settings: the tips push the page down, so not later.
+    if c.ready && !s.started {
+        s.started = true
+        out.keep(front.Started { cluster: .Some(""), job: .Start { main: c.main } })
+        s.look_for_ai(mut out)
+        if c.main && c.settings.tips_left > 0 {
+            s.tips = true
+            patch(mut out, move desk.SettingsPatch { tips_left: .Some(c.settings.tips_left - 1) })
         }
+    }
+    match e {
+        .Tick => if c.ready { s.tick_updates(c, false, mut out) }
         .Wake => s.tick_updates(c, true, mut out)
         // The palette is about the cluster it was opened on.
         .Cluster => { s.palette = .None; s.ask = .None }
