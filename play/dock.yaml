@@ -34,7 +34,7 @@ spec:
     - name: app
       image: busybox:1.36
       command: [sh, -c]
-      args: ["awk 'BEGIN{for(i=0;i<100000;i++) printf \"line %d of the flood GET /item/%d 200 in %dms user=alice trace=0123456789abcdef\\n\", i, i, i%977}'; sleep 100000"]
+      args: ["awk 'BEGIN{for(i=0;i<100000;i++) printf \"line %d GET /item/%d 200 in %dms\\n\", i, i, i%977}'; sleep 100000"]
 ---
 apiVersion: v1
 kind: Pod

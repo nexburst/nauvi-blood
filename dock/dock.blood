@@ -98,7 +98,7 @@ fn State.sight(mut s: State, mut out: front.Out<Msg, Job>) {
         s.adopt_log(i, move o, mut out)
     }
     let ids: Vec<ui.Id> = []
-    if on && !s.tabs[s.active].log.is_empty() { ids.push(pane_id(s.tabs[s.active].n)) }
+    if on && !s.tabs[s.active].log.is_empty() { let n = s.tabs[s.active].n; ids = menu_ids(n); ids.push(pane_id(n)) }
     out.want(.Watch { part: "dock", ids: move ids })
 }
 

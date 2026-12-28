@@ -33,13 +33,10 @@ fn btn_frame(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, tip: s
     look.tip(mut v, tip)
 }
 
-/// Opens a menu at a node, from the pointer or the keyboard.
-fn opens(mut v: ui.View<LogMsg>, send: look.Spot -> LogMsg) {
-    v.on_input({ move e => match e.kind {
-        .Down { button: .Left, .. } => .Send(send(look.Spot { x: e.rect.x, y: e.rect.y + e.rect.h, w: e.rect.w }))
-        .Key { key, .. } => if key is .Enter | .Space | .Down { .Send(send(look.Spot { x: e.rect.x, y: e.rect.y + e.rect.h, w: e.rect.w })) } else { .Pass }
-        _ => .Pass
-    } })
+/// Opens a menu, from the pointer or the keyboard.
+fn Log.opens(l: Log, mut v: ui.View<LogMsg>, msg: LogMsg) {
+    v.on_click(msg.clone())
+    if l.pick.is_none() { v.on_key(.Down, ui.Mods {}, msg.clone()) }
 }
 
 /// `.mini` for a choice of a few.
@@ -55,7 +52,7 @@ fn Log.choice(l: Log, mut v: ui.View<LogMsg>, t: look.Theme, key: str, name: str
         v.text("now", look.cut(mut v, now, w - 32.0, font(look.SM)), v.style(look.ink(look.SM, look.REGULAR, t.text)))
         look.icon(mut v, "down", .ChevronDown, 13.0, t.text)
     }
-    if !off { opens(mut v, { at => .Open { pick: p, at } }) }
+    if !off { l.opens(mut v, .Open { pick: p }) }
     v.describe_click_label("$name: $now")
     look.tip(mut v, name)
 }
@@ -143,8 +140,8 @@ fn Log.right(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>) {
     let tip = if l.previous { "A finished run cannot be followed" } else if l.paused { "Paused: new lines wait. Click to show them and follow the newest" } else if l.follow { "Keeping the newest line in view. Click to pause" } else { "Click to show the newest line and keep it in view" }
     btn(mut v, t, "follow", if l.previous { "Follow" } else if l.paused { "Paused" } else if l.follow { "Following" } else { "Follow" }, tip, Btn { on, amber: l.paused && !l.previous, off: l.previous, w: 78.0 }, .Follow)
     let n = l.options_set()
-    btn_frame(mut v, t, "options", "Options", "Lines, time, timestamps, wrap, exclude, level, context, jump to time, clear${if n > 0 { " ($n changed)" } else { "" }}", Btn { on: l.options.is_some() || n > 0, down: true, count: n })
-    opens(mut v, { at => .Options { at } })
+    btn_frame(mut v, t, "options", "Options", "Lines, time, timestamps, wrap, exclude, level, context, jump to time, clear${if n > 0 { " ($n changed)" } else { "" }}", Btn { on: l.options || n > 0, down: true, count: n })
+    l.opens(mut v, .Options)
     btn(mut v, t, "download", "Download", "Save these logs, as the cluster sent them, to Downloads", Btn {}, .Download)
 }
 
@@ -280,18 +277,20 @@ fn write<M>(mut v: ui.View<M>, g: Geo, s: str, from: u64, to: u64, col: u64, y: 
 
 // ---- The menus ----
 
-pub fn Log.menus(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>) {
-    if l.options is .Some(at) { l.options_menu(c, mut v, at) }
-    if l.pick is .Some((p, at)) {
+pub fn Log.menus(l: Log, n: u64, c: front.Ctx, mut v: ui.View<LogMsg>) {
+    if l.options && spot_of(n, c, .None) is .Some(at) { l.options_menu(c, mut v, at) }
+    if l.pick is .Some(p) && spot_of(n, c, .Some(p)) is .Some(at) {
         let now = l.picked(p)
         let all = l.choices(p)
         let items: Vec<look.Item> = []
         for i in 0..all.len() { items.push(look.Item { label: all[i].clone(), checked: i == now }) }
-        v.scope("keys", { move m => move m }) { mut v =>
+        look.menu(mut v, c.theme, "pick", at, ui.Size { w: c.w, h: c.h }, items, .Some(l.lit), .Shut, { i => .Choose { i } })
+        // Over the menu, or it would keep them.
+        v.stack("keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
             v.key(.Down, ui.Mods {}, .Lit { down: true })
             v.key(.Up, ui.Mods {}, .Lit { down: false })
             v.key(.Enter, ui.Mods {}, .Choose { i: l.lit })
-            look.menu(mut v, c.theme, "pick", at, ui.Size { w: c.w, h: c.h }, items, .Some(l.lit), .Shut, { i => .Choose { i } })
+            v.key(.Space, ui.Mods {}, .Choose { i: l.lit })
         }
     }
 }
@@ -316,12 +315,12 @@ fn option_row(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, h: f3
 fn Log.options_menu(l: Log, c: front.Ctx, mut v: ui.View<LogMsg>, at: look.Spot) {
     let t = c.theme
     let x = std.num.max(at.x + at.w - 300.0, 8.0f32)
-    v.stack("options", ui.Box { h: .Fill }) { mut v =>
+    v.stack("options", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Shut)
-        v.rect("beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) })
+        v.rect("beside", ui.Box { h: .Fill })
         v.on_click(.Shut)
         v.decorative()
-        v.col("place", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: std.num.min(at.y + 4.0, std.num.max(c.h - 240.0, 0.0f32)) }, ..ui.Style.plain() }) }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: std.num.min(at.y + 4.0, std.num.max(c.h - 240.0, 0.0f32)) } }) { mut v =>
             let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.xy(13.0, 11.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, ..ui.Style.plain() })
             v.col("box", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 8.0, style: st }) { mut v =>
                 option_row(mut v, t, "show", "Show", 24.0) { mut v =>

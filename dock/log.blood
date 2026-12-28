@@ -150,8 +150,8 @@ pub struct Log {
     /// Go one match on or back once the search is done.
     going: Option<bool> = .None
     // Its menus.
-    options: Option<look.Spot> = .None
-    pick: Option<(Pick, look.Spot)> = .None
+    options: bool = false
+    pick: Option<Pick> = .None
     lit: u64 = 0
 }
 
@@ -186,8 +186,8 @@ pub enum LogMsg {
     JumpGo
     Clear
     Download
-    Options { at: look.Spot }
-    Open { pick: Pick, at: look.Spot }
+    Options
+    Open { pick: Pick }
     Choose { i: u64 }
     Lit { down: bool }
     /// The menu on top goes away.
@@ -519,14 +519,14 @@ pub fn on_log(mut l: Log, move m: LogMsg, c: front.Ctx, mut out: front.Out<LogMs
         .JumpGo => l.jump_to(c)
         .Clear => l.clear()
         .Download => l.save(c, mut out)
-        .Options { at } => { l.options = if l.options.is_some() { .None } else { .Some(at) }; l.pick = .None }
-        .Open { pick, at } => { l.pick = .Some((pick, at)); l.lit = l.picked(pick) }
+        .Options => { l.options = !l.options; l.pick = .None }
+        .Open { pick } => { l.pick = if l.pick == .Some(pick) { .None } else { .Some(pick) }; l.lit = l.picked(pick) }
         .Lit { down } => {
-            let n = if l.pick is .Some(p) { l.choices(p.0).len() } else { 0 }
+            let n = if l.pick is .Some(p) { l.choices(p).len() } else { 0 }
             if n > 0 { l.lit = (l.lit + if down { 1 } else { n - 1 }) % n }
         }
         .Choose { i } => l.chose(i, mut out)
-        .Shut => { if l.pick.is_some() { l.pick = .None } else { l.options = .None } }
+        .Shut => { if l.pick.is_some() { l.pick = .None } else { l.options = false } }
         .Pane { e, geo } => { l.geo = geo; l.pointer(e, mut out) }
         .Pull { n } => if n == l.pulls && l.drag.is_some() { l.pull(mut out) }
     }
@@ -576,7 +576,7 @@ pub fn Log.picked(l: Log, p: Pick) -> u64 {
 }
 
 fn Log.chose(mut l: Log, i: u64, mut out: front.Out<LogMsg, LogJob>) {
-    let .Some((p, _)) = l.pick else { return }
+    let .Some(p) = l.pick else { return }
     let was = l.picked(p)
     l.pick = .None
     if i == was { return }
