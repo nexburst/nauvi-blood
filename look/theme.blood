@@ -134,6 +134,11 @@ pub const MONO_MEDIUM: u8 = ui.FACE_USER + 1u8
 pub const MONO_SEMIBOLD: u8 = ui.FACE_USER + 2u8
 /// The italic of `ui.FACE_MONO`.
 pub const CODE_ITALIC: u8 = ui.FACE_USER + 3u8
+/// The terminals' font, CSS's `monospace`: Menlo on a Mac.
+pub const TERM: u8 = ui.FACE_USER + 4u8
+pub const TERM_BOLD: u8 = ui.FACE_USER + 5u8
+pub const TERM_ITALIC: u8 = ui.FACE_USER + 6u8
+pub const TERM_BOLD_ITALIC: u8 = ui.FACE_USER + 7u8
 
 /// A text style: size, face and colour.
 pub fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style {
