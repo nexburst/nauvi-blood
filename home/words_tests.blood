@@ -1,0 +1,165 @@
+namespace home
+
+const GIB: u64 = 1_073_741_824
+
+fn cap() -> insight.Capacity {
+    insight.Capacity {
+        cpu_requests_millicores: 1200, cpu_limits_millicores: 2000, cpu_allocatable_millicores: 8000, cpu_usage_millicores: 900
+        memory_requests_bytes: 3 * GIB, memory_limits_bytes: 20 * GIB, memory_allocatable_bytes: 16 * GIB, memory_usage_bytes: 4 * GIB
+        metrics: true, pods: 105, pods_allocatable: 110
+    }
+}
+
+fn no_pods() -> insight.PodCounts { insight.PodCounts { ns: .None } }
+
+fn a_kind(group: str, version: str, kind: str, namespaced: bool) -> res.ResourceKind {
+    let plural = "${kind.lower()}s"
+    res.ResourceKind { resource: res.ResourceRef { group: group.clone(), version: version.clone(), kind: kind.clone(), plural: plural.clone(), namespaced }, id: if group.is_empty() { "$version/$plural" } else { "$group/$version/$plural" }, label: "${kind}s", category: .Workloads, crd: false, verbs: [], short_names: [], columns: [], actions: [] }
+}
+
+fn an_event(api: str, kind: str, name: str) -> insight.EventInfo {
+    insight.EventInfo { key: "demo/e", kind: "Warning", reason: "BackOff", message: "", object: "$kind/$name", object_api_version: api.clone(), object_kind: kind.clone(), object_namespace: "demo", object_name: name.clone(), time: 100, count: 1 }
+}
+
+test "percent rounds, caps and survives a zero total" {
+    assert percent(1, 3) == 33 && percent(5, 4) == 100 && percent(5, 0) == 0
+    assert raw_percent(5, 4) == 125 && raw_percent(5, 0) == 0
+}
+
+test "capacity: requests, use and limits" {
+    let b = capacity_bars(cap())
+    let texts = [b[0].text.clone(), b[0].usage.clone(), b[0].limits.clone(), b[1].text.clone(), b[1].usage.clone(), b[1].limits.clone(), b[2].text.clone(), b[2].limits.clone()]
+    let want = ["1.2 / 8 requested (15%)", "900m used (11%)", "2 limits (25%)", "3 GiB / 16 GiB requested (19%)", "4 GiB used (25%)", "20 GiB limits (125%)", "105 / 110 (95%)", ""]
+    for i in 0..want.len() { assert texts[i] == want[i] }
+    assert !b[0].high() && b[2].high() && b[0].limit_at == .Some(25) && !b[0].over && !b[0].partial
+    // 20 GiB of limits on 16: the marker stops at the end.
+    assert b[1].limit_at == .Some(100) && b[1].over && b[2].limit_at.is_none()
+    let none = cap()
+    none.cpu_limits_millicores = 0
+    assert capacity_bars(none)[0].limit_at.is_none() && capacity_bars(none)[0].limits == "no limits"
+    let free = cap()
+    free.cpu_unlimited_containers = 1
+    free.memory_unlimited_containers = 14
+    let f = capacity_bars(free)
+    assert f[0].limits == "2 limits (25%) · 1 container without a limit" && f[0].partial && f[0].limit_at == .Some(25)
+    assert f[1].limits == "20 GiB limits (125%) · 14 containers without a limit"
+    let quiet = cap()
+    quiet.metrics = false
+    assert capacity_bars(quiet)[0].usage.is_empty() && capacity_bars(quiet)[1].usage.is_empty()
+}
+
+test "cards flag errors and failures" {
+    let p = insight.PodCounts { total: 5, running: 3, pending: 1, waiting_errors: 1, ..no_pods() }
+    let said = base.join(pod_cards(p).map({ k => "${k.label} ${k.value} ${k.alert} ${k.status} ${k.quiet}" }), "\n")
+    assert said == "Running 3 false Running false\nPending 1 false Pending false\nErrors 1 true needs attention false\nFailed 0 false Failed true\nSucceeded 0 false Succeeded true"
+    p.failed = 2
+    assert pod_cards(p)[3].alert && !pod_cards(p)[3].quiet
+    assert overview_count(.Some(p.clone()), .Some(insight.NodeCounts { total: 2, ready: 2 })) == "5 pods, 2 nodes" && overview_count(.Some(p), .None) == "5 pods" && overview_count(.None, .None) == ""
+}
+
+test "an event's object by group and version, or by group alone" {
+    let c = front.Ctx { kinds: [a_kind("", "v1", "Pod", true), a_kind("apps", "v1", "Deployment", true), a_kind("", "v1", "Node", false)] }
+    for (api, kind, name, want) in [("v1", "Pod", "web", "pods demo/web"), ("", "Pod", "web", "pods demo/web"), ("apps/v1", "Deployment", "web", "deployments demo/web"), ("apps/v1beta2", "Deployment", "web", "deployments demo/web"), ("v1", "Node", "n1", "nodes n1"), ("example.com/v1", "Widget", "w", ""), ("v1", "Pod", "", "")] {
+        assert (match event_target(c, an_event(api, kind, name)) { .Some(t) => "${t.kind.plural} ${t.key()}", .None => "" }) == want
+    }
+}
+
+test "the headline and the line above it" {
+    assert headline(.Some(0), "kind-dev") == ("No problems in kind-dev", true) && headline(.Some(0), "") == ("No problems", true)
+    assert headline(.Some(1), "kind-dev") == ("1 pod needs a look", false) && headline(.Some(3), "kind-dev") == ("3 pods need a look", false)
+    assert headline(.None, "kind-dev") == ("Pods are not visible here", true)
+    for (cluster, list, want) in [("kind-dev", Vec.new<str>(), "kind-dev · all namespaces"), ("kind-dev", ["team-a"], "kind-dev · namespace team-a"), ("", ["a", "b"], "namespaces a and b")] { assert kicker(cluster, list) == want }
+}
+
+fn a_group(count: u64, owner_pods: u64, restarts: i64) -> insight.ProblemGroup { insight.ProblemGroup { key: "k", ns: "demo", owner_kind: "Deployment", owner_name: "web", reason: "CrashLoopBackOff", error: true, count, owner_pods, restarts } }
+
+test "Problem groups count pods and restarts, and link to the rest" {
+    for (n, of, r, want) in [(18u64, 20u64, 340i64, "18 of 20 pods · 340 restarts"), (1, 1, 1, "1 of 1 pod · 1 restart"), (18, 20, 0, "18 of 20 pods")] { assert group_counts(a_group(n, of, r)) == want }
+    assert group_counts(insight.ProblemGroup { owner_kind: "", owner_name: "", ..a_group(1, 1, 12) }) == "12 restarts" && group_counts(insight.ProblemGroup { owner_kind: "", owner_name: "", ..a_group(1, 1, 0) }) == ""
+    let five: Vec<insight.ProblemGroup> = []
+    for _ in 0..5u64 { five.push(a_group(10, 10, 0)) }
+    assert see_all_problems(insight.PodCounts { groups: [a_group(2, 2, 0)], groups_total: 1, problems_total: 2, ..no_pods() }) == ""
+    assert see_all_problems(insight.PodCounts { groups: five, groups_total: 11, problems_total: 166, ..no_pods() }) == "See all 166 problem pods →"
+    // All groups are there, but one has more pods than were counted.
+    assert see_all_problems(insight.PodCounts { groups: [a_group(3, 3, 0)], groups_total: 1, problems_total: 4, ..no_pods() }) == "See all 4 problem pods →"
+}
+
+test "badges of Pods and Nodes, narrowed or not" {
+    let o = insight.Overview { namespaces: .None, nodes: .Some(insight.NodeCounts { total: 3, ready: 2 }), pods: .Some(insight.PodCounts { problems_total: 2, ..no_pods() }), capacity: .None, events: .None, notes: [] }
+    assert overview_badges(o) == [("v1/pods", 2, "across all namespaces"), ("v1/nodes", 1, "")]
+    o.nodes = .None
+    o.pods = .Some(insight.PodCounts { ns: .Some("team-a") })
+    assert overview_badges(o) == [("v1/pods", 0, "in team-a")]
+}
+
+const UID: str = "3f2a9c1e-0b4d-4e5f-8a6b-7c8d9e0f1a2b"
+
+fn ev(key: str, kind: str, name: str, reason: str, job: str, time: i64, count: i64) -> insight.EventInfo {
+    insight.EventInfo { key: key.clone(), reason: reason.clone(), time, count, owner_kind: if job.is_empty() { "" } else { "Job" }, owner_name: job.clone(), ..an_event("v1", kind, name) }
+}
+
+test "one reason on the pods of one owner is one Warning group, the newest first" {
+    let g = group_warnings([
+        ev("a", "Pod", "job-x-1", "FailedScheduling", "job-x", 50, 3)
+        ev("b", "Pod", "job-x-2", "FailedScheduling", "job-x", 90, 1)
+        ev("c", "Pod", "job-x-2", "FailedScheduling", "job-x", 80, 1)
+        ev("d", "Pod", "job-x-1", "FailedMount", "job-x", 200, 1)
+        ev("e", "Deployment", "api", "FailedCreate", "", 10, 1)
+        ev("f", "Deployment", "db", "FailedCreate", "", 20, 1)
+    ])
+    assert base.join(g.map({ x => "${x.reason} ${x.objects} ${x.count} ${x.time} ${x.events.len()}" }), "\n") == "FailedMount 1 1 200 1\nFailedScheduling 2 5 90 3\nFailedCreate 1 1 20 1\nFailedCreate 1 1 10 1"
+    assert g[1].events[0].key == "b" && g[1].subject() == "2 pods of Job job-x" && g[0].subject() == "Pod job-x-1" && g[2].subject() == "Deployment db"
+    assert group_warnings([]).is_empty()
+}
+
+test "the words of a Warning group" {
+    assert strip_pod_ids("Back-off restarting failed container app in pod web-5d8f-abc_demo($UID)") == "Back-off restarting failed container app in pod web-5d8f-abc"
+    assert strip_pod_ids("a_b($UID) and c_d($UID).") == "a and c."
+    assert strip_pod_ids("exceeded quota: compute, requested: cpu=1") == "exceeded quota: compute, requested: cpu=1"
+    let g = group_warnings([insight.EventInfo { message: "Back-off restarting failed container app in pod web_demo($UID)", count: 212, ..an_event("v1", "Pod", "p") }])
+    assert g[0].words() == "Back-off restarting" && g[0].summary() == "Container app keeps failing; restarting it after a delay" && times_text(g[0].count) == "212×" && times_text(1) == ""
+    assert group_warnings([insight.EventInfo { reason: "FailedCreate", message: "exceeded quota", ..an_event("v1", "Pod", "p") }])[0].summary() == ""
+}
+
+test "a problem pod in one line" {
+    let p = insight.ProblemPod { ns: "demo", name: "p", status: "CrashLoopBackOff", reason: "CrashLoopBackOff", restarts: 6, created: 0, owner_kind: "", owner_name: "" }
+    for (n, want) in [(6i64, "CrashLoopBackOff · 6 restarts"), (1, "CrashLoopBackOff · 1 restart"), (0, "CrashLoopBackOff")] { p.restarts = n; assert problem_line(p) == want }
+}
+
+// ---- Workloads and applications ----
+
+fn deployments(problems: u64, kind: str, group: str) -> insight.KindCounts {
+    insight.KindCounts { group: group.clone(), kind: kind.clone(), total: 3, problems, statuses: [insight.StatusCount { status: .Running, count: 2 }, insight.StatusCount { status: .Pending, count: 1 }, insight.StatusCount { status: .Failed, count: 0 }] }
+}
+
+test "failures and errors are red, what is suspended or scheduled is not" {
+    for (s, want) in [(res.WorkloadStatus.Error, Look.Bad), (.Failed, .Bad), (.Succeeded, .Done), (.Suspended, .Idle), (.Scheduled, .Idle), (.Running, .Ok), (.Pending, .Progress)] { assert look_of(s) == want }
+    assert !needs_attention(deployments(1, "Deployment", "apps"))
+    assert needs_attention(insight.KindCounts { group: "apps", kind: "Deployment", statuses: [insight.StatusCount { status: .Failed, count: 1 }] })
+    let kinds: Vec<res.ResourceKind> = [a_kind("apps", "v1", "Deployment", true), a_kind("batch", "v1", "Job", true), a_kind("", "v1", "Pod", true)]
+    assert workload_kind(kinds, "batch", "Job").is_some() && workload_kind(kinds, "", "Deployment").is_none()
+}
+
+test "how many workloads need a look, and where the rest is" {
+    assert workloads_headline(41, "kind-dev") == ("41 workloads need a look", false) && workloads_headline(1, "kind-dev").0 == "1 workload needs a look"
+    assert workloads_headline(0, "kind-dev") == ("No workload problems in kind-dev", true) && workloads_headline(0, "").0 == "No workload problems"
+    let p = insight.ProblemWorkload { group: "apps", kind: "Deployment", ns: "a", name: "b", status: .Failed, reason: "0 of 1 ready", created: 0 }
+    let o = insight.WorkloadsOverview { kinds: [deployments(38, "Deployment", "apps"), deployments(0, "Job", "batch"), deployments(3, "CronJob", "batch")], problems: [p.clone(), p.clone(), p.clone(), p.clone(), p], problems_total: 41, events: [], notes: [] }
+    assert see_all_workloads(o) == [SeeAll { group: "apps", kind: "Deployment", count: 38, status: "needs attention" }, SeeAll { group: "batch", kind: "CronJob", count: 3, status: "Suspended" }]
+    o.problems_total = 5
+    assert see_all_workloads(o).is_empty()
+}
+
+fn a_workload(kind: str, name: str) -> insight.AppWorkload { insight.AppWorkload { group: if kind == "Job" { "batch" } else { "apps" }, kind: kind.clone(), ns: "demo", name: name.clone(), status: .Running, problem: "" } }
+
+fn an_app(name: str, health: insight.AppHealth, created: i64) -> insight.Application { insight.Application { key: "demo/$name", ns: "demo", name: name.clone(), source: .Instance, health, workloads: [a_workload("Deployment", name)], created } }
+
+test "applications: filter, sort, words" {
+    let list: Vec<insight.Application> = [an_app("web", .Healthy, 300), insight.Application { workloads: [a_workload("Deployment", "api"), a_workload("Job", "migrate")], ..an_app("shop", .Degraded, 100) }, insight.Application { versions: ["15.2"], ..an_app("db", .Progressing, 200) }]
+    for (q, by, desc, want) in [("", AppSort.Name, false, "db shop web"), ("", .Health, false, "shop db web"), ("", .Workloads, true, "shop db web"), ("", .Age, false, "web db shop"), ("MIGRATE", .Name, false, "shop"), ("15.2", .Name, false, "db"), ("object", .Name, false, "")] {
+        assert base.join(visible_apps(list, q, by, desc).map({ i => list[i].name.clone() }), " ") == want
+    }
+    assert health_look(.Healthy) == .Ok && health_look(.Progressing) == .Progress && health_look(.Degraded) == .Bad && health_look(.Suspended) == .Idle
+    assert source_label(.Helm) == "Helm release" && source_label(.Name) == "name label"
+    assert workload_summary(insight.Application { workloads: [a_workload("Deployment", "a"), a_workload("Deployment", "b"), a_workload("Job", "c")], ..an_app("a", .Healthy, 0) }) == "2 Deployments, 1 Job"
+}

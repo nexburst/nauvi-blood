@@ -1,0 +1,89 @@
+/// The words and orders of the Workloads overview and of the applications.
+namespace home
+
+const PROBLEMS_SHOWN: u64 = 5
+
+/// How a status is coloured.
+@derive(Eq, Copy, std.Show)
+enum Look { Ok, Progress, Bad, Done, Idle }
+
+fn look_of(s: res.WorkloadStatus) -> Look { match s { .Running => .Ok, .Pending => .Progress, .Error | .Failed => .Bad, .Succeeded => .Done, _ => .Idle } }
+
+fn Look.color(l: Look, t: look.Theme) -> ui.Color { match l { .Ok => t.green, .Progress => t.amber, .Bad => t.red, .Done => t.accent, .Idle => t.muted } }
+
+/// A kind's row needs attention: something failed or has errors.
+fn needs_attention(k: insight.KindCounts) -> bool { k.statuses.any({ s => s.count > 0 && look_of(s.status) == .Bad }) }
+
+/// The kind of a workload, if the cluster serves it.
+fn workload_kind(kinds: Vec<res.ResourceKind>, group: str, kind: str) -> Option<res.ResourceKind> { kinds.find({ k => k.resource.group == group && k.resource.kind == kind }) }
+
+fn workload_target(c: front.Ctx, group: str, kind: str, ns: str, name: str) -> Option<front.Target> { .Some(front.Target { kind: workload_kind(c.kinds, group, kind)?.resource.clone(), ns: ns.clone(), name: name.clone() }) }
+
+fn workloads_headline(problems: u64, cluster: str) -> (str, bool) {
+    if problems == 0 { return (if cluster.is_empty() { "No workload problems" } else { "No workload problems in $cluster" }, true) }
+    ("$problems workload${if problems == 1 { " needs" } else { "s need" }} a look", false)
+}
+
+/// A kind's table with only its problems.
+@derive(Eq)
+struct SeeAll { group: str, kind: str, count: u64, status: str }
+
+/// Where "See all" goes when not every problem is listed: each kind with problems, most first.
+fn see_all_workloads(o: insight.WorkloadsOverview) -> Vec<SeeAll> {
+    if o.problems_total <= std.num.min(o.problems.len(), PROBLEMS_SHOWN) { return [] }
+    // A suspended cron job is no problem of its row.
+    let out = o.kinds.filter({ k => k.problems > 0 }).map({ k => SeeAll { group: k.group.clone(), kind: k.kind.clone(), count: k.problems, status: if k.kind == "CronJob" { "Suspended" } else { bits.NEEDS_ATTENTION } } })
+    out.sort_by({ (a: SeeAll, b: SeeAll) -> std.Ordering => b.count.cmp(a.count) })
+    out
+}
+
+// ---- Applications ----
+
+fn health_look(h: insight.AppHealth) -> Look { match h { .Healthy => .Ok, .Progressing => .Progress, .Degraded => .Bad, .Suspended => .Idle } }
+
+fn health_name(h: insight.AppHealth) -> str { match h { .Healthy => "Healthy", .Progressing => "Progressing", .Degraded => "Degraded", .Suspended => "Suspended" } }
+
+fn source_label(s: insight.AppSource) -> str { match s { .Helm => "Helm release", .Instance => "instance label", .Name => "name label" } }
+
+/// What the filter searches: the fields and the names of the workloads.
+fn app_text(a: insight.Application) -> str {
+    let parts: Vec<str> = [a.key.clone(), source_label(a.source), health_name(a.health)]
+    for list in [a.components.clone(), a.versions.clone(), a.managed_by.clone()] { for x in list { parts.push(x.clone()) } }
+    for w in a.workloads { parts.push("${w.kind} ${w.name}") }
+    std.text.lower(base.join(parts, " "))
+}
+
+@derive(Eq, Copy)
+pub enum AppSort { Name, Ns, Health, Workloads, Age }
+
+fn health_rank(h: insight.AppHealth) -> u64 { match h { .Degraded => 0, .Progressing => 1, .Healthy => 2, .Suspended => 3 } }
+
+fn app_order(a: insight.Application, b: insight.Application, by: AppSort) -> std.Ordering {
+    match by {
+        .Name => a.name.cmp(b.name)
+        .Ns => a.ns.cmp(b.ns)
+        .Health => health_rank(a.health).cmp(health_rank(b.health))
+        .Workloads => a.workloads.len().cmp(b.workloads.len())
+        // The youngest first.
+        .Age => b.created.cmp(a.created)
+    }
+}
+
+/// The places of the applications the filter leaves, sorted; the same ones by key.
+fn visible_apps(list: Vec<insight.Application>, search: str, by: AppSort, desc: bool) -> Vec<u64> {
+    let q = std.text.lower(search.trim())
+    let out: Vec<u64> = []
+    for i in 0..list.len() { if q.is_empty() || app_text(list[i]).contains(q) { out.push(i) } }
+    out.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        let o = if desc { app_order(list[b], list[a], by) } else { app_order(list[a], list[b], by) }
+        match o { .Equal => list[a].key.cmp(list[b].key), x => x }
+    })
+    out
+}
+
+/// "2 Deployments, 1 StatefulSet".
+fn workload_summary(a: insight.Application) -> str {
+    let kinds: Vec<(str, u64)> = []
+    for w in a.workloads { if kinds.find_index({ (k: (str, u64)) -> bool => k.0 == w.kind }) is .Some(i) { kinds[i].1 += 1 } else { kinds.push((w.kind.clone(), 1)) } }
+    base.join(kinds.map({ (k: (str, u64)) -> str => "${k.1} ${k.0}${s_of(k.1)}" }), ", ")
+}
