@@ -175,8 +175,8 @@ fn shown_version(git_version: str) -> str fails { Error } {
     fail said("Not a Kubernetes version: ${debug_text(shown)}.")
 }
 
-/// `s` in quotes with what cannot be seen written as an escape.
-fn debug_text(s: str) -> str {
+/// `s` in quotes with what cannot be seen written as an escape (Rust's `{:?}`).
+pub fn debug_text(s: str) -> str {
     let out = "\""
     for c in s.chars() {
         match c {

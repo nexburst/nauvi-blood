@@ -1,0 +1,258 @@
+/// Per-context read-only and protected modes (#338). A read-only context refuses every change to its
+/// cluster, a protected one needs its name typed first. A change is anything that writes to the API
+/// server, or hands out a shell that could. Logs and port-forwards only read.
+namespace shell
+
+/// How much a context lets the app change. Read one from a file with [[ContextMode.read]].
+@derive(Eq, Copy, std.Json, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum ContextMode {
+    Normal
+    /// Every change is refused.
+    ReadOnly
+    /// Every change needs the context's name typed as a confirmation.
+    Protected
+}
+
+/// The mode at `n`. What is not a known mode (a typo, a mode of a newer version) is read-only, the
+/// safest one.
+pub fn ContextMode.read(j: base.Json, n: u32) -> ContextMode {
+    match j.kind(n) {
+        .Missing | .Null => .Normal
+        .Text => if j.is(n, "normal") { .Normal } else if j.is(n, "protected") { .Protected } else { .ReadOnly }
+        _ => .ReadOnly
+    }
+}
+
+pub fn ContextMode.label(m: ContextMode) -> str { match m { .Normal => "normal", .ReadOnly => "read-only", .Protected => "protected" } }
+
+/// Why a change to `context` is refused, or `None` when it may go ahead. `confirm` is what the user
+/// typed: in protected mode it must be the context's name exactly.
+pub fn refusal(mode: ContextMode, context: str, confirm: str) -> Option<str> {
+    match mode {
+        .Normal => .None
+        .ReadOnly => .Some(read_only_reason(context))
+        .Protected => if !context.is_empty() && confirm == context { .None } else if confirm.is_empty() {
+            .Some("$context is protected: type the context name to confirm this change")
+        } else {
+            .Some("$context is protected: the confirmation does not match the context name, so nothing was changed")
+        }
+    }
+}
+
+/// The reason given for anything refused on a read-only context.
+pub fn read_only_reason(context: str) -> str { "$context is read-only: changes to this cluster are turned off" }
+
+/// Whether the object action `id` (an action in camelCase, or the panel's `logs`, `shell`, `edit`)
+/// changes the cluster or opens a shell.
+pub fn action_mutates(id: str) -> bool { id != "logs" && id != "portForward" }
+
+/// The access answers with the mode applied: on a read-only context every change is refused with the
+/// mode as the reason, whatever RBAC said.
+pub fn apply_to_access(mode: ContextMode, context: str, access: Vec<res.ActionAccess>) -> Vec<res.ActionAccess> {
+    let out = access.clone()
+    for i in 0..out.len() {
+        if mode == .ReadOnly && action_mutates(out[i].id) {
+            out[i].allowed = false
+            out[i].reason = read_only_reason(context)
+        }
+    }
+    out
+}
+
+/// The app's settings file, as the desktop app keeps it, for `nauvi mcp`.
+pub fn app_settings_path() -> Option<str> needs { std.sys.Env } {
+    let home = env_or_empty("HOME")
+    let dir = if std.os.macos() { if home.is_empty() { "" } else { "$home/Library/Application Support" } }
+        else if std.os.windows() { env_or_empty("APPDATA") }
+        else if !env_or_empty("XDG_CONFIG_HOME").is_empty() { env_or_empty("XDG_CONFIG_HOME") }
+        else if home.is_empty() { "" } else { "$home/.config" }
+    if dir.is_empty() { .None } else { .Some(std.path.join(std.path.join(dir, "com.nauvi.app"), "settings.json")) }
+}
+
+fn env_or_empty(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// The settings file, or the mode without one: normal when it is missing, read-only when it cannot
+/// be read.
+priv fn settings_at(path: str) -> Result<base.Json, ContextMode> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Err(e) => .Err(if e.kind == .NotFound { .Normal } else { .ReadOnly })
+        .Ok(bytes) => settings_of(bytes)
+    }
+}
+
+priv fn settings_of(move bytes: Vec<u8>) -> Result<base.Json, ContextMode> {
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { return .Err(.ReadOnly) }
+    match try base.Json.parse(bytes) { .Ok(j) => .Ok(j), .Err(_) => .Err(.ReadOnly) }
+}
+
+/// The mode of context `id` in the app's settings at `path`.
+pub fn mode_in_settings(path: str, id: str) -> ContextMode needs { std.sys.Fs } {
+    match settings_at(path) { .Ok(j) => mode_at(j, id), .Err(m) => m }
+}
+
+priv fn mode_at(j: base.Json, id: str) -> ContextMode {
+    let mode = j.at(j.root(), ["contexts", id.clone(), "mode"])
+    if mode == base.NONE { .Normal } else { ContextMode.read(j, mode) }
+}
+
+/// The mode the app gives a context the CLI reaches, or why it cannot be told.
+@derive(Eq, std.Show)
+pub enum CliMode {
+    Known { mode: ContextMode }
+    /// The app has settings, but its catalog has no such context.
+    Unknown { why: str }
+}
+
+/// Where a mode was set: the kubeconfig file the context came from and its name in that file. The app
+/// stores it with the mode (`mode_source`).
+@derive(Eq, std.Json, std.Show)
+pub struct ModeSource {
+    /// The file with links resolved.
+    file: str = ""
+    /// The file as the app's catalog names it.
+    given: str = ""
+    /// The context's name in that file.
+    context: str = ""
+}
+
+pub fn ModeSource.new(file: str, context: str) -> ModeSource needs { std.sys.Fs } {
+    ModeSource { file: canonical(file), given: file.clone(), context: context.clone() }
+}
+
+/// The files the app's catalog is built from.
+pub struct CatalogFiles {
+    default_paths: Vec<str>
+    /// The added files and folders.
+    extra: Vec<str>
+    /// Where pasted kubeconfigs are saved.
+    pasted_dir: str
+}
+
+/// A context of the app's catalog and the file it is from.
+pub struct CatalogEntry { context: str, file: str }
+
+/// The files the CLI reads contexts from (`--kubeconfig`, else the default ones), links resolved.
+priv fn cli_files(kubeconfig: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if kubeconfig is .Some(p) { out.push(canonical(p)) } else { for p in kube.default_paths() { out.push(canonical(p)) } }
+    out
+}
+
+/// Whether the app's catalog has `context` from one of `files`: built with the CLI's default
+/// kubeconfig, with `~/.kube/config` and with none, as the CLI cannot see which one the app has.
+priv fn app_has(sources: Vec<str>, pasted_dir: str, files: Vec<str>, context: str, catalog: (CatalogFiles) -> Vec<CatalogEntry>) -> bool
+    needs { std.sys.Fs, std.sys.Env } {
+    let defaults: Vec<Vec<str>> = [kube.default_paths(), []]
+    let home = env_or_empty("HOME")
+    if !home.is_empty() { defaults.push(["$home/.kube/config"]) }
+    for paths in defaults {
+        let found = catalog(CatalogFiles { default_paths: paths.clone(), extra: sources.clone(), pasted_dir: pasted_dir.clone() })
+        for c in found { if c.context == context && has_path(files, canonical(c.file)) { return true } }
+    }
+    false
+}
+
+priv fn has_path(files: Vec<str>, path: str) -> bool { files.any({ f => f == path }) }
+
+/// The modes stored for `context` from one of `files` (links resolved): those whose [[ModeSource]]
+/// has that name and that file. An entry without a source counts for every context of its name: its
+/// id is the name, or the name followed by ` (`.
+priv fn stored_modes(j: base.Json, context: str, files: Vec<str>) -> Vec<ContextMode> needs { std.sys.Fs } {
+    let out: Vec<ContextMode> = []
+    let contexts = j.get(j.root(), "contexts")
+    if j.kind(contexts) != .Object { return out }
+    for entry in j.items(contexts) {
+        let mode = j.get(entry, "mode")
+        if mode == base.NONE { continue }
+        let source = source_at(j, j.get(entry, "mode_source"))
+        let matches = if source.file.is_empty() && source.given.is_empty() {
+            let id = j.key(entry)
+            id == context || id.starts_with("$context (")
+        } else {
+            let gone = true
+            let same = false
+            for p in [source.file.clone(), source.given.clone()] { if !p.is_empty() {
+                if resolved(p).is_some() { gone = false }
+                if has_path(files, canonical(p)) { same = true }
+            } }
+            // Neither path exists any more: the file was moved. Match by name alone, to be strict.
+            source.context == context && (gone || same)
+        }
+        if matches { out.push(ContextMode.read(j, mode)) }
+    }
+    out
+}
+
+/// The source at `n`; empty when a field is not text.
+priv fn source_at(j: base.Json, n: u32) -> ModeSource {
+    for key in ["file", "given", "context"] {
+        let kind = j.kind(j.get(n, key))
+        if kind != .Missing && kind != .Text { return ModeSource {} }
+    }
+    ModeSource { file: j.text(n, ["file"]), given: j.text(n, ["given"]), context: j.text(n, ["context"]) }
+}
+
+/// The strictest of `modes`: read-only, then protected, then normal.
+pub fn strictest(modes: [ContextMode]) -> ContextMode {
+    if modes.any({ m => m == .ReadOnly }) { .ReadOnly } else if modes.any({ m => m == .Protected }) { .Protected } else { .Normal }
+}
+
+/// The mode of `context` from `kubeconfig` in the app's settings at `settings_path`: the strictest of
+/// those stored for that context of that file. Without a settings file: normal. A file that cannot
+/// be read: read-only. No stored mode and a context the app does not have: [[CliMode.Unknown]], which
+/// `nauvi mcp` treats as refusing writes. `catalog` lists the contexts the app's catalog has.
+pub fn mode_for_cli(settings_path: str, kubeconfig: Option<str>, context: str, catalog: (CatalogFiles) -> Vec<CatalogEntry>) -> CliMode
+    needs { std.sys.Fs, std.sys.Env } {
+    mode_for_files(settings_path, cli_files(kubeconfig), kubeconfig, context, catalog)
+}
+
+/// The mode `nauvi mcp` applies to `context` (#376): the strictest of the one found through the
+/// client's own kubeconfig files and the one found through `mode_file`, the file the app knows the
+/// context from. Naming a `mode_file` can only make it stricter. An Ask AI terminal's temp kubeconfig,
+/// which no catalog has, is left out of the client's files. Without a `mode_file` this is
+/// [[mode_for_cli]].
+pub fn mode_for_mcp(settings_path: str, kubeconfig: Option<str>, mode_file: Option<str>, context: str, catalog: (CatalogFiles) -> Vec<CatalogEntry>) -> CliMode
+    needs { std.sys.Fs, std.sys.Env } {
+    if mode_file.is_none() { return mode_for_cli(settings_path, kubeconfig, context, catalog) }
+    let known: Vec<ContextMode> = []
+    match mode_for_cli(settings_path, mode_file, context, catalog) {
+        .Known { mode } => known.push(mode)
+        other => return other
+    }
+    let client: Vec<str> = []
+    for f in cli_files(kubeconfig) { if !is_temp_kubeconfig(f) { client.push(f.clone()) } }
+    if !client.is_empty() {
+        match mode_for_files(settings_path, client, kubeconfig, context, catalog) {
+            .Known { mode } => known.push(mode)
+            other => return other
+        }
+    }
+    .Known { mode: strictest(known) }
+}
+
+/// [[mode_for_cli]] for `files`; `kubeconfig` names them in the message.
+priv fn mode_for_files(settings_path: str, files: Vec<str>, kubeconfig: Option<str>, context: str, catalog: (CatalogFiles) -> Vec<CatalogEntry>) -> CliMode
+    needs { std.sys.Fs, std.sys.Env } {
+    let j = match settings_at(settings_path) { .Ok(j) => j, .Err(mode) => return .Known { mode } }
+    let stored = stored_modes(j, context, files)
+    if !stored.is_empty() { return .Known { mode: strictest(stored) } }
+    let sources: Vec<str> = []
+    let listed = j.get(j.root(), "kubeconfig_sources")
+    if j.kind(listed) == .List { for s in j.items(listed) { if j.kind(s) == .Text { sources.push(expand_home(j.str_of(s))) } } }
+    // Where the app keeps pasted kubeconfigs.
+    let pasted = std.path.join(std.path.parent(settings_path) ?? "", "kubeconfigs")
+    if app_has(sources, pasted, files, context, catalog) { return .Known { mode: .Normal } }
+    let label = if kubeconfig is .Some(p) { " of $p" } else { "" }
+    .Unknown { why: "context $context$label is not in nauvi's cluster catalog, so its read-only or protected setting cannot be checked" }
+}
+
+/// `~` or `~/…` at the start of `path` is the home directory.
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let path = path.trim()
+    let home = env_or_empty("HOME")
+    if home.is_empty() { return path.clone() }
+    if path == "~" { return home }
+    if path.starts_with("~/") || path.starts_with("~\\") { return "$home/${path[2..path.len()]}" }
+    path.clone()
+}

@@ -1,0 +1,46 @@
+namespace shell
+
+test "node shell: the pod is privileged on the node" {
+    let j = base.Json.of(node_shell_pod("node-shell-w-abcde", "w", "busybox:1.37"))
+    let root = j.root()
+    std.test.assert_eq("name", j.text(root, ["metadata", "name"]), "node-shell-w-abcde")
+    std.test.assert_eq("managed", j.text(root, ["metadata", "labels", MANAGED_BY]), "nauvi")
+    std.test.assert_eq("label", j.text(root, ["metadata", "labels", NODE_SHELL_LABEL]), "true")
+    let spec = j.get(root, "spec")
+    std.test.assert_eq("node", j.text(spec, ["nodeName"]), "w")
+    for key in ["hostPID", "hostNetwork", "hostIPC"] { assert j.flag(spec, [key.clone()]) }
+    std.test.assert_eq("tolerations", std.text.from_utf8_lossy(j.raw(j.get(spec, "tolerations"))), r#"[{"operator":"Exists"}]"#)
+    std.test.assert_eq("restart", j.text(spec, ["restartPolicy"]), "Never")
+    std.test.assert_eq("container", std.text.from_utf8_lossy(j.raw(j.get(spec, "containers"))),
+        r#"[{"name":"shell","image":"busybox:1.37","command":["sleep","14400"],"securityContext":{"privileged":true}}]"#)
+}
+
+test "node shell: the image is pinned by digest" {
+    let at = NODE_SHELL_IMAGE.find("@sha256:")?
+    assert NODE_SHELL_IMAGE.starts_with("busybox:")
+    std.test.assert_eq("digest", NODE_SHELL_IMAGE.len() - at - 8, 64)
+}
+
+test "node shell: the pod's name fits 63 characters" {
+    std.test.assert_eq("short", node_shell_name("w", "abcde"), "node-shell-w-abcde")
+    let n = node_shell_name(std.text.repeat("a", 80), "abcde")
+    std.test.assert_eq("long", n.len(), 63)
+    assert n.ends_with("a-abcde")
+    assert !node_shell_name("${std.text.repeat("x", 46)}.b", "abcde").contains(".-")
+}
+
+test "node shell: enters the host and prefers bash" {
+    let cmd = node_shell_command()
+    std.test.assert_eq("nsenter", std.text.join(std.slice.to_vec(cmd[0..11]), " "), "nsenter -t 1 -m -u -i -n -p -- sh -c")
+    let bash = cmd[11].find("exec bash")?
+    let ash = cmd[11].find("exec ash")?
+    let sh = cmd[11].find("exec sh")?
+    assert bash < ash && ash < sh
+}
+
+test "node shell: forbidden messages suggest another namespace" {
+    let psa = describe_node_shell_status(403, "pods \"x\" is forbidden: violates PodSecurity \"baseline:latest\": privileged", "team-a")
+    assert psa.starts_with("Pod Security Admission does not allow") && psa.contains("team-a")
+    let rbac = describe_node_shell_status(403, "pods is forbidden: User \"u\"", "kube-system")
+    assert rbac.starts_with("Not allowed") && rbac.contains("privileged pods")
+}

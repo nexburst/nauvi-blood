@@ -1,0 +1,184 @@
+namespace shell
+
+fn status_of(text: str) -> Ended { ended_status(json_of(text)) }
+
+test "exec: a non-zero exit passes its code on without a message" {
+    let s = status_of(r#"{"status": "Failure", "reason": "NonZeroExitCode",
+        "message": "command terminated with non-zero exit code: command terminated with exit code 3",
+        "details": {"causes": [{"reason": "ExitCode", "message": "3"}]}}"#)
+    std.test.assert_eq("failure", failure_of(s), (3i32, ""))
+}
+
+test "exec: a command that cannot run reports why once" {
+    let s = status_of(r#"{"status": "Failure", "reason": "InternalError",
+        "message": "Internal error occurred: Internal error occurred: exec: \"nope\": executable file not found in $PATH"}"#)
+    std.test.assert_eq("failure", failure_of(s), (1i32, "Internal error occurred: exec: \"nope\": executable file not found in $$PATH"))
+}
+
+test "exec: an unusable exit code is a plain failure" {
+    for code in ["x", "0", "99999999999"] {
+        let s = status_of("{\"status\": \"Failure\", \"reason\": \"NonZeroExitCode\", \"message\": \"command terminated\", \"details\": {\"causes\": [{\"reason\": \"ExitCode\", \"message\": \"$code\"}]}}")
+        std.test.assert_eq(code, failure_of(s), (1i32, "command terminated"))
+    }
+    std.test.assert_eq("none", failure_of(status_of(r#"{"status": "Failure"}"#)), (1i32, "the command could not be run"))
+}
+
+fn exit_with(code: str) -> Ended {
+    status_of("{\"status\": \"Failure\", \"reason\": \"NonZeroExitCode\", \"details\": {\"causes\": [{\"reason\": \"ExitCode\", \"message\": \"$code\"}]}}")
+}
+
+test "exec: a shell exits on its own with any code, but not when it is killed or cannot start" {
+    assert exited_on_its_own(.Some(status_of(r#"{"status": "Success"}"#)))
+    assert exited_on_its_own(.Some(exit_with("130")))
+    for (code, signal) in [("137", "SIGKILL"), ("143", "SIGTERM")] {
+        assert !exited_on_its_own(.Some(exit_with(code)))
+        std.test.assert_eq(code, exit_with(code).killed_by() ?? "", signal)
+    }
+    assert exit_with("130").killed_by().is_none() && exit_with("130").stopped_note().is_none()
+    std.test.assert_eq("137", stopped_note(137) ?? "", "The shell ended with exit code 137 (SIGKILL): the pod may have been deleted or its container stopped.")
+    assert (stopped_note(143) ?? "").contains("143 (SIGTERM)")
+    assert stopped_note(0).is_none()
+    assert !exited_on_its_own(.Some(status_of(r#"{"status": "Failure", "reason": "InternalError", "message": "exec: \"/bin/sh\": stat /bin/sh: no such file or directory"}"#)))
+    // The connection dropped before any status came.
+    assert !exited_on_its_own(.None)
+}
+
+test "exec: the pod shell prefers bash, then ash, then sh, and parses in a POSIX sh" { provide { std.sys.Host } {
+    let script = SHELL_SCRIPT
+    std.test.assert_eq("shell", std.text.join(shell_command().to_vec(), " "), "/bin/sh -c $script")
+    // The same script with each `exec` turned into an echo. Every branch replaces the script's shell.
+    std.test.assert_eq("execs", std.text.split(script, "exec ").count({ _ => true }), 4)
+    let probe = std.text.replace(std.text.replace(script, "exec /bin/sh", "echo sh"), "exec ", "echo ")
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, probe)
+    let got = std.sys.Process.run(cmd)?.stdout
+    assert got == "bash\n" || got == "ash\n" || got == "sh\n"
+} }
+
+/// A pod whose session `act` plays, after the handshake with `protocol`; what the client sent.
+@inline
+fn session_with(protocol: str, act: (std.os.Fd, mut std.bytes.Bytes) -> str, ask: (mut kube.Client) -> ()) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let seen = ""
+    scope {
+        let server = fork {
+            match move (try std.sys.Net.accept(listener)) {
+                .Err(_) => ""
+                .Ok(fd) => {
+                    let rx = std.bytes.Bytes.new()
+                    let head = read_request(fd, mut rx)
+                    upgrade(fd, head, protocol)
+                    let said = act(fd, mut rx)
+                    std.sys.Net.close_quiet(move fd)
+                    "${std.text.lines(head)[0]}\n$said"
+                }
+            }
+        }
+        let c = local_client(port)
+        ask(mut c)
+        c.close()
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    seen
+}
+
+@timeout(ms: 30000)
+test "exec: a command's output, error output and exit code" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let got = ""
+    let seen = session_with("v5.channel.k8s.io", { fd, mut _ =>
+        for c in [1u8, 2, 3] { send_frame(fd, [c], []) }
+        send_frame(fd, [1], b"out ")
+        send_frame(fd, [2], b"err")
+        send_frame(fd, [1], b"put")
+        send_frame(fd, [3], b"{\"status\":\"Failure\",\"reason\":\"NonZeroExitCode\",\"details\":{\"causes\":[{\"reason\":\"ExitCode\",\"message\":\"7\"}]}}")
+        ""
+    }) { mut c =>
+        match try exec_command(mut c, "n s", "p", "", ["sh", "-c", "a b&c"]) {
+            .Ok(r) => got = "${r.stdout}|${r.stderr}|${r.success}|${r.exit_code}|${r.error}"
+            .Err(e) => got = "$e"
+        }
+    }?
+    std.test.assert_eq("result", got, "out put|err|false|7|")
+    assert seen.starts_with("GET /api/v1/namespaces/n%20s/pods/p/exec?&stdout=true&stderr=true&command=sh&command=-c&command=a%20b%26c HTTP/1.1")
+} }
+
+@timeout(ms: 30000)
+test "exec: a session that ends without a status, and one that breaks" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let got = ""
+    let closing = session_with("v4.channel.k8s.io", { fd, mut _ =>
+        send_frame(fd, [1], b"x\xff")
+        let _ = try std.sys.Net.send(fd, [0x88, 0])
+        ""
+    }) { mut c => if (try exec_command(mut c, "n", "p", "c", ["x"])) is .Ok(r) { got = "${r.stdout}|${r.exit_code}|${r.error}" } }?
+    assert closing.contains("&container=c&command=x")
+    std.test.assert_eq("closed", got, "|0|")
+    let _ = session_with("v4.channel.k8s.io", { fd, mut _ => "" }) { mut c =>
+        if (try exec_command(mut c, "n", "p", "", ["x"])) is .Ok(r) { got = "${r.exit_code}|${r.error}" }
+    }?
+    std.test.assert_eq("broken", got, "1|failed to receive a WebSocket message: WebSocket protocol error: Connection reset without closing handshake")
+} }
+
+/// The channel messages a client sends until `n` came or it closes.
+fn sent_by(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64) -> str needs { std.sys.Net } {
+    let out = ""
+    for _ in 0..n {
+        match read_frame(fd, mut rx) {
+            .Some(f) => out.push("${f.0} ${std.enc.hex_str(f.1.view_of())};")
+            .None => return "${out}gone"
+        }
+    }
+    out
+}
+
+@timeout(ms: 30000)
+test "process: input, the window's size and the end of the input" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for (protocol, end) in [("v5.channel.k8s.io", "2 ff00;"), ("v4.channel.k8s.io", "8 ;")] {
+        let seen = session_with(protocol, { fd, mut rx => sent_by(fd, mut rx, 3) }) { mut c =>
+            match move (try attach_process(mut c, "n", "p", Streams.interactive("c", true))) {
+                .Err(_) => ()
+                .Ok(p) => {
+                    let p: Process = p
+                    let _ = try p.resize(80, 24)
+                    let _ = try p.write(b"ls\n")
+                    let _ = try p.close_stdin()
+                    let _ = try p.write(b"late")
+                    let _ = try p.next(kube.deadline_in(100))
+                    p.close()
+                }
+            }
+        }?
+        // Resize is JSON on channel 4, stdin channel 0; nothing follows the end.
+        std.test.assert_eq(protocol, seen, "GET /api/v1/namespaces/n/pods/p/attach?&stdin=true&stdout=true&tty=true&container=c HTTP/1.1\n2 ${std.enc.hex_str(b"\x04{\"Width\":80,\"Height\":24}")};2 006c730a;$end")
+    }
+} }
+
+@timeout(ms: 30000)
+test "end shell: types the keys until the shell exits, and gives up after the wait" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for exits in [true, false] {
+        let ended = !exits
+        let ms: u64 = 0
+        let seen = session_with("v5.channel.k8s.io", { fd, mut rx =>
+            // The shell exits on the second Ctrl-D (a nested shell, say).
+            let typed = sent_by(fd, mut rx, if exits { 2 } else { 100 })
+            if exits { send_frame(fd, [3], b"{\"status\":\"Success\"}") }
+            typed
+        }) { mut c =>
+            match move (try exec_pod(mut c, "n", "p", "")) {
+                .Err(_) => ()
+                .Ok(p) => {
+                    let p: Process = p
+                    let from = std.sys.Clock.now()
+                    ended = p.end_shell()
+                    ms = (std.sys.Clock.now() - from) / 1_000_000
+                    p.close()
+                }
+            }
+        }?
+        std.test.assert_eq("ended", ended, exits)
+        let keys = std.text.split(seen, "2 000304;").count({ _ => true }) - 1
+        // Once at 0 ms and every 300 ms, until 2 s.
+        if exits { assert keys == 2 && ms >= 290 && ms < 1500 } else { assert keys >= 5 && keys <= 7 && ms >= 1990 }
+    }
+} }

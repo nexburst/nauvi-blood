@@ -1,0 +1,82 @@
+/// Attaching to a container's main process (`kubectl attach -it`): its stdin and output instead of
+/// a new shell. Detaching leaves the process running, unless the container sets `stdinOnce`.
+namespace shell
+
+/// `kubectl`'s annotation naming the container commands default to.
+pub const DEFAULT_CONTAINER: str = "kubectl.kubernetes.io/default-container"
+
+/// The container an attach connects to, and how.
+@derive(Eq, std.Show)
+pub struct AttachTarget {
+    container: str
+    /// The container has a TTY: the session gets one too.
+    tty: bool
+    /// Detaching closes the container's stdin (`stdinOnce`).
+    stdin_once: bool
+}
+
+/// The containers of a pod, then its ephemeral ones.
+priv fn all_containers(j: base.Json) -> Vec<u32> {
+    let out = j.items(j.at(j.root(), ["spec", "containers"]))
+    for c in j.items(j.at(j.root(), ["spec", "ephemeralContainers"])) { out.push(c) }
+    out
+}
+
+fn names_of(j: base.Json, containers: [u32]) -> str {
+    let names: Vec<str> = []
+    for c in containers { names.push(j.text(c, ["name"])) }
+    joined(names)
+}
+
+/// Which container of pod `j` to attach to: `requested`, the one its annotation names, or its first.
+/// It must keep its stdin open and be running.
+pub fn attach_target(j: base.Json, requested: str) -> AttachTarget fails { kube.Error } {
+    let root = j.root()
+    if j.get(root, "spec") == base.NONE { fail kube.said("the pod has no spec") }
+    let containers = all_containers(j)
+    let noted = j.at(root, ["metadata", "annotations", DEFAULT_CONTAINER])
+    let named = !requested.is_empty() || noted != base.NONE
+    let wanted = if requested.is_empty() { j.str_of(noted) } else { requested.clone() }
+    let c = if named {
+        containers.find({ c => j.text(c, ["name"]) == wanted })
+            ?? fail kube.said("the pod has no container named $wanted (it has: ${names_of(j, containers)})")
+    } else { containers.get(0) ?? fail kube.said("the pod has no containers") }
+    let name = j.text(c, ["name"])
+    if !j.flag(c, ["stdin"]) {
+        fail kube.said("container $name was not started with stdin open (stdin: true in its spec), so there is no input to attach to. Use Shell to run a new shell in it, or Logs to see its output.")
+    }
+    let state = j.get(j.find(j.at(root, ["status", "containerStatuses"]), "name", name), "state")
+    if state == base.NONE { state = ephemeral_state(j, name) }
+    if !has(j, state, "running") {
+        let why = j.text(state, ["waiting", "reason"])
+        if why.is_empty() && has(j, state, "terminated") {
+            why = j.text(state, ["terminated", "reason"])
+            if why.is_empty() { why = "Terminated" }
+        }
+        if why.is_empty() { why = "not started" }
+        fail kube.said("container $name is not running ($why): there is no process to attach to")
+    }
+    AttachTarget { container: name, tty: j.flag(c, ["tty"]), stdin_once: j.flag(c, ["stdinOnce"]) }
+}
+
+/// The note shown when the session starts.
+pub fn attach_note(pod: str, t: AttachTarget, detach: str) -> str {
+    let after = if t.stdin_once { "This container closes its stdin when you detach (stdinOnce), which usually ends its process." } else { "The process keeps running." }
+    let tty = if t.tty { "If you don't see a prompt, press Enter." } else { "The container has no TTY: what you type is not echoed." }
+    "Attached to $pod/${t.container}. $detach $after $tty"
+}
+
+/// Plain words for a failed attach.
+pub fn describe_attach_error(e: kube.Error) -> str {
+    match res.api_error(e) {
+        .Some(x) => if x.0 == 403 { "Not allowed: attaching needs permission to create pods/attach. ${x.1}" } else { res.describe_status(x.0, x.1) }
+        .None => e.message()
+    }
+}
+
+/// Looks the pod up, checks the container ([[attach_target]]) and attaches to it.
+pub fn attach_pod(mut c: kube.Client, ns: str, pod: str, container: str) -> (AttachTarget, Process) needs { kube.Online } fails { kube.Error } {
+    let target = attach_target(get_pod(mut c, ns, pod)?, container)?
+    let p = attach_process(mut c, ns, pod, Streams.interactive(target.container, target.tty))?;
+    (target, p)
+}

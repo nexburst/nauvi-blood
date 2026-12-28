@@ -385,6 +385,9 @@ pub fn Conn.watch(mut c: Conn, fd: std.os.BorrowedFd, token: u64) needs { std.sy
     } catch { e => fail NetError.Protocol { detail: io_text(e) } }
 }
 
+/// Whether the last [[Conn.wait]] found the descriptor watched as `token` readable (or at its end).
+pub fn Conn.readable(c: Conn, token: u64) -> bool { c.events.any({ e => e.token.raw == token && (e.readable || e.hangup) }) }
+
 /// Undoes [[Conn.watch]], before the descriptor is closed.
 pub fn Conn.unwatch(mut c: Conn, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
     let _ = try std.sys.Poll.deregister_fd(mut c.poll, fd)

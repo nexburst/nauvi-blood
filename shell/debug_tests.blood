@@ -1,0 +1,132 @@
+namespace shell
+
+fn with_debugger(state: str, deleting: bool) -> Option<base.Json> {
+    let gone = if deleting { ", \"deletionTimestamp\": \"2026-11-30T00:00:00Z\"" } else { "" }
+    .Some(json_of("{\"metadata\": {\"name\": \"web\"$gone}, \"status\": {\"ephemeralContainerStatuses\": [{\"name\": \"debugger-x\", \"state\": $state}]}}"))
+}
+
+test "debug: a shell stopped with its pod is not an exit" {
+    let running = r#"{"running": {}}"#
+    assert debug_stop_note(with_debugger(r#"{"terminated": {"exitCode": 0}}"#, false), "debugger-x").is_none()
+    assert debug_stop_note(with_debugger(running, false), "debugger-x").is_none()
+    std.test.assert_eq("gone", debug_stop_note(.None, "debugger-x") ?? "", "The debug shell was stopped: the pod was deleted.")
+    std.test.assert_eq("going", debug_stop_note(with_debugger(running, true), "debugger-x") ?? "", "The debug shell was stopped: the pod is being deleted.")
+    assert (debug_stop_note(with_debugger(r#"{"terminated": {"exitCode": 137}}"#, false), "debugger-x") ?? "").contains("exit code 137 (SIGKILL)")
+}
+
+test "debug: the container targets the chosen one" {
+    // No command: the image's own shell runs.
+    std.test.assert_eq("tty", debug_container_spec("debugger-abcde", "app", "busybox:1.37", true).encode(),
+        r#"{"name":"debugger-abcde","image":"busybox:1.37","stdin":true,"stdinOnce":false,"targetContainerName":"app","terminationMessagePolicy":"File","tty":true}"#)
+    // Piped stdin ends the shell, not the attach.
+    std.test.assert_eq("piped", debug_container_spec("d", "", "x", false).encode(),
+        r#"{"name":"d","image":"x","stdin":true,"stdinOnce":true,"terminationMessagePolicy":"File","tty":false}"#)
+    std.test.assert_eq("name", debug_container_name("abcde"), "debugger-abcde")
+}
+
+test "debug: where a container is on its way to running" {
+    for (state, want) in [
+        ("null", StartState.Waiting { reason: "" })
+        (r#"{"running": {}}"#, StartState.Running)
+        (r#"{"waiting": {"reason": "ContainerCreating", "message": ""}}"#, StartState.Waiting { reason: "ContainerCreating" })
+        (r#"{"waiting": {"reason": "ImagePullBackOff", "message": " Back-off pulling image \"nope:1\""}}"#,
+            StartState.Failed { text: "the image could not be pulled (ImagePullBackOff): Back-off pulling image \"nope:1\"" })
+        (r#"{"waiting": {"reason": "CreateContainerError"}}"#, StartState.Failed { text: "the container could not be created (CreateContainerError)" })
+        (r#"{"terminated": {"exitCode": 127, "reason": "Error"}}"#, StartState.Failed { text: "the container exited (Error, exit code 127)" })
+        (r#"{"terminated": {"exitCode": 1, "message": "boom\n"}}"#, StartState.Failed { text: "the container exited (Terminated, exit code 1): boom" })
+    ] {
+        let j = json_of("{\"state\": $state}")
+        std.test.assert_eq(state, start_state(j, j.get(j.root(), "state")), want)
+    }
+}
+
+test "debug: errors are plain words" {
+    assert describe_debug_status(403, "pods \"p\" is forbidden").contains("pods/ephemeralcontainers")
+    assert describe_debug_status(404, "the server could not find the requested resource").starts_with("Ephemeral containers are not available")
+    assert describe_debug_status(404, "pods \"p\" not found").starts_with("Already gone")
+}
+
+test "debug: the target defaults to the first container" {
+    let p = json_of(r#"{"spec": {"containers": [{"name": "app"}, {"name": "side"}]}}"#)
+    std.test.assert_eq("first", pick_target(p, "")?, "app")
+    std.test.assert_eq("side", pick_target(p, "side")?, "side")
+    std.test.assert_eq("missing", said_of(try pick_target(p, "x")), "the pod has no container named x (it has: app, side)")
+    std.test.assert_eq("none", said_of(try pick_target(json_of("{}"), "")), "the pod has no containers")
+}
+
+/// Answers every request with the next of `replies`, one connection each; the requests.
+fn replies_from(listener: std.os.Fd, replies: Vec<(u16, str)>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    for r in replies {
+        match move (try std.sys.Net.accept(listener)) {
+            .Err(_) => break
+            .Ok(fd) => {
+                let rx = std.bytes.Bytes.new()
+                seen.push(read_request(fd, mut rx))
+                send_text(fd, "HTTP/1.1 ${r.0} X\r\nconnection: close\r\ncontent-length: ${r.1.len()}\r\n\r\n${r.1}")
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+    seen
+}
+
+@inline
+fn against(replies: Vec<(u16, str)>, ask: (mut kube.Client) -> ()) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let seen: Vec<str> = []
+    scope {
+        let server = fork { replies_from(listener, replies) }
+        let c = local_client(port)
+        ask(mut c)
+        c.close()
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    seen
+}
+
+@timeout(ms: 30000)
+test "debug: adds the container and waits until it runs" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let told = ""
+    let got = ""
+    // The name is random: the pod lists no state for it, so the server only gets asked until the
+    // pod is gone.
+    let seen = against([
+        (200, r#"{"spec": {"containers": [{"name": "app"}]}, "status": {"phase": "Running"}}"#), (200, "{}"), (200, "{}")
+        (404, r#"{"kind": "Status", "code": 404, "message": "pods \"p\" not found"}"#)
+    ]) { mut c =>
+        got = said_of(try add_debug_container(mut c, "n", "p", "", " ", true, { r => told.push(r) }))
+    }?
+    assert got.starts_with("debug container debugger-") && got.ends_with(": pods \"p\" not found")
+    assert seen[1].starts_with("PATCH /api/v1/namespaces/n/pods/p/ephemeralcontainers?fieldManager=nauvi HTTP/1.1")
+    assert seen[1].contains("content-type: application/strategic-merge-patch+json")
+    assert seen[1].contains("\"image\":\"busybox:1.37\"") && seen[1].contains("\"targetContainerName\":\"app\"")
+    std.test.assert_eq("requests", seen.len(), 4)
+} }
+
+@timeout(ms: 30000)
+test "debug: waiting reports each reason once and says why it stopped" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let told: Vec<str> = []
+    let got = ""
+    let waiting = r#"{"state": {"waiting": {"reason": "ContainerCreating"}}}"#
+    let _ = against([(200, waiting.clone()), (200, waiting.clone()), (200, waiting)]) { mut c =>
+        got = said_of(try wait_container(mut c, "n", "p", 700, { j => j.get(j.root(), "state") }, { r => told.push(r.clone()) }))
+    }?
+    std.test.assert_eq("told", std.text.join(told, ","), "ContainerCreating")
+    std.test.assert_eq("timeout", got, "the container did not start within 0s (still ContainerCreating)")
+} }
+
+@timeout(ms: 30000)
+test "node shell: a pod that does not start is deleted again" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let got = ""
+    let seen = against([
+        (200, "{}"), (201, "{}")
+        (200, r#"{"status": {"containerStatuses": [{"state": {"terminated": {"reason": "Error", "exitCode": 1}}}]}}"#), (200, "{}")
+    ]) { mut c => got = said_of(try create_node_shell(mut c, "w", "n", "node-shell-w-x", "", { _ => () })) }?
+    std.test.assert_eq("error", got, "node shell pod n/node-shell-w-x: the container exited (Error, exit code 1)")
+    assert seen[1].starts_with("POST /api/v1/namespaces/n/pods HTTP/1.1")
+    assert seen[3].starts_with("DELETE /api/v1/namespaces/n/pods/node-shell-w-x HTTP/1.1") && seen[3].ends_with("{\"gracePeriodSeconds\":0}")
+    let _ = against([(404, "{\"kind\":\"Status\",\"code\":404}")]) { mut c => got = said_of(try create_node_shell(mut c, "zz", "n", "x", "", { _ => () })) }?
+    std.test.assert_eq("node", got, "there is no node named zz")
+} }

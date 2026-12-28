@@ -1,0 +1,188 @@
+namespace shell
+
+test "context mode: normal allows everything, read-only nothing" {
+    assert refusal(.Normal, "prod", "").is_none()
+    std.test.assert_eq("read-only", refusal(.ReadOnly, "prod", "prod") ?? "", "prod is read-only: changes to this cluster are turned off")
+}
+
+test "context mode: protected needs the exact name" {
+    assert refusal(.Protected, "prod", "prod").is_none()
+    std.test.assert_eq("missing", refusal(.Protected, "prod", "") ?? "", "prod is protected: type the context name to confirm this change")
+    for wrong in ["Prod", "prod ", " prod", "pro", "dev"] {
+        std.test.assert_eq(wrong, refusal(.Protected, "prod", wrong) ?? "", "prod is protected: the confirmation does not match the context name, so nothing was changed")
+    }
+    // A context without a name can never be confirmed.
+    assert refusal(.Protected, "", "").is_some()
+}
+
+test "context mode: unknown modes read as read-only" {
+    for (text, want) in [
+        ("\"normal\"", ContextMode.Normal), ("null", ContextMode.Normal), ("\"readOnly\"", ContextMode.ReadOnly)
+        ("\"protected\"", ContextMode.Protected), ("\"readonly\"", ContextMode.ReadOnly), ("\"locked\"", ContextMode.ReadOnly)
+        ("true", ContextMode.ReadOnly), ("{}", ContextMode.ReadOnly)
+    ] {
+        let j = json_of("[$text]")
+        std.test.assert_eq(text, ContextMode.read(j, j.first(j.root())), want)
+    }
+    std.test.assert_eq("json", std.json.encode(ContextMode.ReadOnly), "\"readOnly\"")
+    std.test.assert_eq("label", ContextMode.ReadOnly.label(), "read-only")
+}
+
+test "context mode: logs and port-forwards do not mutate" {
+    assert !action_mutates("logs") && !action_mutates("portForward")
+    for id in ["delete", "scale", "shell", "attach", "edit", "nodeShell", "debug"] { assert action_mutates(id) }
+}
+
+test "context mode: read-only overrides RBAC for changes only" {
+    let rbac: Vec<res.ActionAccess> = [
+        res.ActionAccess { id: "logs", allowed: true, reason: "" }, res.ActionAccess { id: "delete", allowed: true, reason: "" }
+        res.ActionAccess { id: "scale", allowed: false, reason: "Not allowed: you can't patch" }
+        res.ActionAccess { id: "portForward", allowed: false, reason: "Not allowed: you can't create" }
+    ]
+    let shown = ""
+    for mode in [ContextMode.Protected, ContextMode.ReadOnly] { for a in apply_to_access(mode, "prod", rbac) { shown.push("${a.id}:${a.allowed}:${a.reason};") } }
+    std.test.assert_eq("access", shown, "logs:true:;delete:true:;scale:false:Not allowed: you can't patch;portForward:false:Not allowed: you can't create;logs:true:;delete:false:${read_only_reason("prod")};scale:false:${read_only_reason("prod")};portForward:false:Not allowed: you can't create;")
+}
+
+/// A settings file with these `(id, mode, source file, context)` entries.
+fn settings(entries: Vec<(str, str, str, str)>) -> str needs { std.sys.Fs } {
+    let items: Vec<str> = []
+    for e in entries {
+        let source = if e.2.is_empty() { "" } else { ",\"mode_source\":${std.json.encode(ModeSource.new(e.2, e.3))}" }
+        items.push("${json_str(e.0)}:{\"mode\":\"${e.1}\"$source}")
+    }
+    "{\"contexts\":{${std.text.join(items, ",")}}}"
+}
+
+fn modes(text: str, context: str, file: str) -> str needs { std.sys.Fs } {
+    let shown: Vec<str> = []
+    for m in stored_modes(json_of(text), context, [canonical(file)]) { shown.push(m.label()) }
+    std.text.join(shown, ",")
+}
+
+fn touch(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")
+    let _ = try std.sys.write_text(path, "x")
+}
+
+test "context mode: stored modes are matched by file and context" { provide { std.sys.Host } {
+    in_dir { dir =>
+        let work = "$dir/work.yaml"
+        let other = "$dir/other.yaml"
+        touch(work)
+        touch(other)
+        // The app called work.yaml's `prod` "prod (work.yaml)"; the CLI only knows it as `prod`.
+        let text = settings([("prod", "normal", other.clone(), "prod"), ("prod (work.yaml)", "protected", work.clone(), "prod")])
+        std.test.assert_eq("work", modes(text, "prod", work), "protected")
+        std.test.assert_eq("other", modes(text, "prod", other), "normal")
+        // The id does not matter.
+        std.test.assert_eq("id", modes(settings([("prod ($work) #3", "readOnly", work.clone(), "prod")]), "prod", work), "read-only")
+        // Names with " (" and "#" are compared whole.
+        let odd = "prod (eu) #2"
+        let text = settings([(odd.clone(), "readOnly", work.clone(), odd.clone())])
+        std.test.assert_eq("odd", modes(text, odd, work), "read-only")
+        for name in ["prod", "prod (eu)", "dev"] { std.test.assert_eq(name, modes(text, name, work), "") }
+        let text = settings([("prod", "protected", work.clone(), "prod"), ("prod (work.yaml)", "readOnly", work.clone(), "prod")])
+        std.test.assert_eq("two", modes(text, "prod", work), "protected,read-only")
+        // An entry without a source counts for every context of its name.
+        let text = settings([("prod (somewhere)", "protected", "", "")])
+        std.test.assert_eq("no source", modes(text, "prod", work), "protected")
+        std.test.assert_eq("another", modes(text, "dev", work), "")
+        // Two files with the same name are told apart.
+        touch("$dir/a/work.yaml")
+        touch("$dir/b/work.yaml")
+        let text = settings([("prod (work.yaml)", "readOnly", "$dir/a/work.yaml", "prod")])
+        std.test.assert_eq("a", modes(text, "prod", "$dir/a/work.yaml"), "read-only")
+        std.test.assert_eq("b", modes(text, "prod", "$dir/b/work.yaml"), "")
+    }?
+} }
+
+test "context mode: a moved kubeconfig keeps its mode" { provide { std.sys.Host } {
+    in_dir { dir =>
+        touch("$dir/work.yaml")
+        let text = settings([("prod (work.yaml)", "protected", "$dir/work.yaml", "prod")])
+        let _ = try std.sys.Fs.make_dir_all("$dir/moved")
+        let _ = try std.sys.Fs.rename("$dir/work.yaml", "$dir/moved/prod.yaml")
+        // Neither stored path exists: matched by the context's name alone.
+        std.test.assert_eq("moved", modes(text, "prod", "$dir/moved/prod.yaml"), "protected")
+        std.test.assert_eq("another", modes(text, "dev", "$dir/moved/prod.yaml"), "")
+        // While the stored file exists, another file does not match.
+        touch("$dir/work.yaml")
+        std.test.assert_eq("back", modes(text, "prod", "$dir/moved/prod.yaml"), "")
+    }?
+} }
+
+test "context mode: a linked kubeconfig matches its target" { provide { std.sys.Host } {
+    in_dir { dir =>
+        touch("$dir/cfg.yaml")
+        let _ = try std.sys.Fs.make_dir_all("$dir/kc")
+        let _ = try std.sys.Fs.symlink("$dir/cfg.yaml", "$dir/kc/work.yaml")
+        let text = settings([("prod (work.yaml)", "protected", "$dir/kc/work.yaml", "prod")])
+        std.test.assert_eq("link", modes(text, "prod", "$dir/kc/work.yaml"), "protected")
+        std.test.assert_eq("target", modes(text, "prod", "$dir/cfg.yaml"), "protected")
+        let text = settings([("prod", "readOnly", "$dir/cfg.yaml", "prod")])
+        std.test.assert_eq("saved with the target", modes(text, "prod", "$dir/kc/work.yaml"), "read-only")
+    }?
+} }
+
+test "context mode: the strictest mode wins" {
+    std.test.assert_eq("protected", strictest([.Normal, .Protected, .Normal]), .Protected)
+    std.test.assert_eq("read-only", strictest([.Protected, .ReadOnly]), .ReadOnly)
+    std.test.assert_eq("normal", strictest([.Normal]), .Normal)
+    std.test.assert_eq("none", strictest([]), .Normal)
+}
+
+test "context mode: read from the app's settings" { provide { std.sys.Host } {
+    in_dir { dir =>
+        let path = "$dir/settings.json"
+        std.test.assert_eq("missing", mode_in_settings(path, "prod"), .Normal)
+        let _ = try std.sys.write_text(path, r#"{"contexts":{"prod":{"mode":"protected"},"ro":{"mode":"readOnly"},"dev":{"view":"overview"},"odd":{"mode":"bogus"}}}"#)
+        for (id, want) in [("prod", ContextMode.Protected), ("ro", ContextMode.ReadOnly), ("dev", ContextMode.Normal), ("missing", ContextMode.Normal), ("odd", ContextMode.ReadOnly)] {
+            std.test.assert_eq(id, mode_in_settings(path, id), want)
+        }
+        let _ = try std.sys.write_text(path, "{not json")
+        std.test.assert_eq("broken", mode_in_settings(path, "prod"), .ReadOnly)
+    }?
+} }
+
+fn cli_mode(m: CliMode) -> str { match m { .Known { mode } => mode.label(), .Unknown { why } => why.clone() } }
+
+test "context mode: what the CLI and the MCP server apply" { provide { std.sys.Host } {
+    in_dir { dir =>
+        let path = "$dir/app/settings.json"
+        let work = "$dir/work.yaml"
+        let other = "$dir/other.yaml"
+        for f in [path.clone(), work.clone(), other.clone()] { touch(f) }
+        let none = "$dir/none.json"
+        std.test.assert_eq("no app", cli_mode(mode_for_cli(none, .Some(work.clone()), "prod", { _ => [] })), "normal")
+        std.test.assert_eq("broken", cli_mode(mode_for_cli(path, .Some(work.clone()), "prod", { _ => [] })), "read-only")
+        let text = settings([("prod", "protected", work.clone(), "prod"), ("prod (2)", "readOnly", other.clone(), "prod")])
+        let _ = try std.sys.write_text(path, text)
+        std.test.assert_eq("stored", cli_mode(mode_for_cli(path, .Some(work.clone()), "prod", { _ => [] })), "protected")
+        std.test.assert_eq("unknown", cli_mode(mode_for_cli(path, .Some(work.clone()), "dev", { _ => [] })),
+            "context dev of $work is not in nauvi's cluster catalog, so its read-only or protected setting cannot be checked")
+        std.test.assert_eq("known", cli_mode(mode_for_cli(path, .Some(work.clone()), "dev", { _ => [CatalogEntry { context: "dev", file: work.clone() }] })), "normal")
+        std.test.assert_eq("other file", cli_mode(mode_for_cli(path, .Some(work.clone()), "dev", { _ => [CatalogEntry { context: "dev", file: other.clone() }] })).starts_with("context dev of"), true)
+        // Naming the file the app knows can only make it stricter.
+        std.test.assert_eq("stricter", cli_mode(mode_for_mcp(path, .Some(work.clone()), .Some(other.clone()), "prod", { _ => [] })), "read-only")
+        std.test.assert_eq("not relaxed", cli_mode(mode_for_mcp(path, .Some(other.clone()), .Some(work.clone()), "prod", { _ => [] })), "read-only")
+        std.test.assert_eq("temp file", cli_mode(mode_for_mcp(path, .Some("${std.sys.temp_dir()}/nauvi-shell-1-1.yaml"), .Some(work.clone()), "prod", { _ => [] })), "protected")
+        std.test.assert_eq("same as cli", cli_mode(mode_for_mcp(path, .Some(work.clone()), .None, "prod", { _ => [] })), "protected")
+    }?
+} }
+
+test "context mode: the sources of the catalog" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    std.sys.Env.Test.set("HOME", "/h")
+    std.sys.Env.Test.set("KUBECONFIG", "/k1")
+    in_dir { dir =>
+        let _ = try std.sys.write_text("$dir/settings.json", r#"{"kubeconfig_sources": ["~/a", "/b", 3]}"#)
+        let asked = ""
+        let _ = mode_for_cli("$dir/settings.json", .None, "x", { files =>
+            asked.push("${std.text.join(files.default_paths, ",")};${std.text.join(files.extra, ",")};${files.pasted_dir == "$dir/kubeconfigs"}|")
+            let none: Vec<CatalogEntry> = []
+            none
+        })
+        std.test.assert_eq("asked", asked, "/k1;/h/a,/b;true|;/h/a,/b;true|/h/.kube/config;/h/a,/b;true|")
+    }?
+    if std.os.macos() { std.test.assert_eq("path", app_settings_path() ?? "", "/h/Library/Application Support/com.nauvi.app/settings.json") }
+} } }

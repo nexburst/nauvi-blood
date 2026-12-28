@@ -1,0 +1,96 @@
+/// What the session tests share: a small API server on 127.0.0.1.
+namespace shell
+
+fn listen_here() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(l) ?? 0
+    (l, port)
+}
+
+fn local_client(port: u16) -> kube.Client needs { std.sys.Fs } {
+    kube.Client.sharing(kube.Target {
+        context: "t", server: "http://127.0.0.1:$port", ns: "default", prefix: "", login: .None, impersonate: []
+        endpoint: kube.Endpoint { host: "127.0.0.1", port, secure: false, server_name: "127.0.0.1", ca_pem: [], cert_pem: [], key_pem: [] }
+    }, kube.Logins.new())
+}
+
+/// Receives until there are `n` bytes; false when the client is gone.
+fn at_least(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64) -> bool needs { std.sys.Net } {
+    while rx.len() < n { if (std.sys.Net.recv(fd, mut rx) ?? 0) == 0 { return false } }
+    true
+}
+
+/// A request's head and body.
+fn read_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } {
+    while true {
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if text.contains("\r\n\r\n") {
+            let end = (text.find("\r\n\r\n") ?? 0) + 4
+            let more: u64 = 0
+            for l in std.text.lines(text) { if l.starts_with("content-length: ") { more = std.text.parse_u64(l[16..l.len()]) ?? 0 } }
+            if !at_least(fd, mut rx, end + more) { return "" }
+            let all = std.text.from_utf8_lossy(rx.view_of()[0..end + more])
+            rx.consume(end + more)
+            return all
+        }
+        if (std.sys.Net.recv(fd, mut rx) ?? 0) == 0 { return "" }
+    }
+    ""
+}
+
+fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(fd, std.bytes.of_str(text).view_of()) }
+
+fn answer(fd: std.os.Fd, code: u16, body: str) needs { std.sys.Net } {
+    send_text(fd, "HTTP/1.1 $code X\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+}
+
+/// Answers the handshake `head` asks for, with subprotocol `protocol`.
+fn upgrade(fd: std.os.Fd, head: str, protocol: str) needs { std.sys.Net } {
+    let key = ""
+    for l in std.text.lines(head) { if l.starts_with("sec-websocket-key: ") { key = l[19..l.len()].clone() } }
+    let accept = std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").view_of()), .Standard)
+    send_text(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $protocol\r\n\r\n")
+}
+
+/// The next frame of a client: its opcode and payload.
+fn read_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
+    if !at_least(fd, mut rx, 6) { return .None }
+    let n = (rx.view_of()[1] & 0x7f).to_u64()
+    let from: u64 = 6
+    if n >= 126 {
+        let wide: u64 = if n == 126 { 2 } else { 8 }
+        if !at_least(fd, mut rx, 6 + wide) { return .None }
+        n = 0
+        for i in 0..wide { n = (n << 8) | rx.view_of()[2 + i].to_u64() }
+        from = 6 + wide
+    }
+    if !at_least(fd, mut rx, from + n) { return .None }
+    let v = rx.view_of()
+    let body: Vec<u8> = []
+    for i in 0..n { body.push(v[from + i] ^ v[from - 4 + i % 4]) }
+    let op = v[0] & 0x0f
+    rx.consume(from + n)
+    .Some((op, body))
+}
+
+/// Sends one binary frame: `head`, then `body`.
+fn send_frame(fd: std.os.Fd, head: [u8], body: [u8]) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let n = head.len() + body.len()
+    out.push_byte(0x82)
+    if n < 126 { out.push_byte(n.to_u8()) } else {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    }
+    out.push_bytes(head)
+    out.push_bytes(body)
+    let _ = try std.sys.Net.send(fd, out.view_of())
+}
+
+fn json_of(text: str) -> base.Json { base.Json.parse_text(text) ?? base.Json.empty() }
+
+fn said_of<T>(r: Result<T, kube.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+fn refused(code: u16, message: str) -> kube.Error { .Api { status: kube.Status { code, reason: "x", message: message.clone(), body: "" } } }
+
+fn in_dir(body: (str) -> ()) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.test.with_temp_dir("nauvi-shell") { d => body(canonical(d)) }? }

@@ -1,0 +1,128 @@
+/// Running commands and interactive shells in pods.
+namespace shell
+
+/// What [[exec_pod]] runs: the best shell the container has (`dash`, Debian's `/bin/sh`, has no line
+/// editing). `exec` leaves no extra process behind. Never put user or cluster input into it.
+pub const SHELL_SCRIPT: str = "if command -v bash >/dev/null 2>&1; then exec bash; elif command -v ash >/dev/null 2>&1; then exec ash; else exec /bin/sh; fi"
+
+pub fn shell_command() -> [str; 3] { ["/bin/sh", "-c", SHELL_SCRIPT] }
+
+/// An interactive shell with a TTY in a pod.
+pub fn exec_pod(mut c: kube.Client, ns: str, pod: str, container: str) -> Process needs { kube.Online } fails { kube.Error } {
+    exec_process(mut c, ns, pod, Streams.interactive(container, true), shell_command())?
+}
+
+/// What [[Process.end_shell]] types: Ctrl-C stops the foreground command and drops a half-typed line,
+/// Ctrl-D ends the shell at its prompt.
+pub const END_SHELL_KEYS: [u8; 2] = [3, 4]
+
+/// How often it types them: once per nested shell or interrupted command.
+pub const END_SHELL_INTERVAL_MS: u64 = 300
+
+/// How long it waits for the shell to exit.
+pub const END_SHELL_WAIT_MS: u64 = 2_000
+
+/// Ends an interactive shell before its connection is closed, the way typing `exit` would: the
+/// container runtime keeps a TTY process alive without its connection. Drops what the shell still
+/// writes. False when the program ignores the keys (an editor, say).
+pub fn Process.end_shell(mut p: Process) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let last = kube.deadline_in(END_SHELL_WAIT_MS)
+    let type_at = 0u64
+    while std.sys.Clock.now() < last {
+        if std.sys.Clock.now() >= type_at {
+            let _ = try p.write(END_SHELL_KEYS)
+            type_at = kube.deadline_in(END_SHELL_INTERVAL_MS)
+        }
+        match try p.next(std.num.min(type_at, last)) {
+            .Ok(.Ended) | .Err(_) => return true
+            .Ok(_) => ()
+        }
+    }
+    false
+}
+
+/// What a non-interactive command did.
+pub struct ExecResult {
+    stdout: str
+    stderr: str
+    success: bool
+    /// 0, the command's own code, or 1 when it could not be run.
+    exit_code: i32
+    /// Why the command could not be run; empty when it ran.
+    error: str
+}
+
+/// Whether a session's process exited on its own (any exit code), rather than not starting, being
+/// killed ([[Ended.killed_by]]) or losing its connection (no status). A tab whose shell exited can
+/// close; the others keep their message.
+pub fn exited_on_its_own(status: Option<Ended>) -> bool {
+    match status {
+        .Some(s) => s.status == "Success" || s.exit_code.is_some() && s.killed_by().is_none()
+        .None => false
+    }
+}
+
+/// The signal that killed the process: what the runtime sends when the pod is deleted or the
+/// container stops.
+pub fn Ended.killed_by(s: Ended) -> Option<str> { kill_signal(s.exit_code ?? 0) }
+
+priv fn kill_signal(code: i32) -> Option<str> {
+    match code {
+        137 => .Some("SIGKILL")
+        143 => .Some("SIGTERM")
+        _ => .None
+    }
+}
+
+/// The note for a shell whose exit code says it was killed. It names the code: a shell can also
+/// `exit 137` on its own.
+pub fn stopped_note(code: i32) -> Option<str> {
+    kill_signal(code).map({ move signal => "The shell ended with exit code $code ($signal): the pod may have been deleted or its container stopped." })
+}
+
+pub fn Ended.stopped_note(s: Ended) -> Option<str> { stopped_note(s.exit_code ?? 0) }
+
+/// The message without the prefix the API server repeats.
+priv fn status_message(msg: str) -> str {
+    let prefix = "Internal error occurred: "
+    let msg = msg.trim().clone()
+    while msg.starts_with("$prefix$prefix") { msg = msg[prefix.len()..msg.len()].clone() }
+    msg
+}
+
+/// The exit code and, when the command could not be run, the reason.
+priv fn failure_of(s: Ended) -> (i32, str) {
+    if s.exit_code is .Some(code) { return (code, "") }
+    let msg = status_message(s.message)
+    (1, if msg.is_empty() { "the command could not be run" } else { msg })
+}
+
+/// Runs a command in a pod without a TTY and collects what it writes.
+pub fn exec_command(mut c: kube.Client, ns: str, pod: str, container: str, command: [str]) -> ExecResult
+    needs { kube.Online } fails { kube.Error } {
+    let p = exec_process(mut c, ns, pod, Streams { container: container.clone() }, command)?
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let r = try { while true {
+        match p.next(0)? {
+            .Stdout { bytes } => stdout.push_bytes(bytes.view_of())
+            .Stderr { bytes } => stderr.push_bytes(bytes.view_of())
+            .Ended => break
+            .Quiet => ()
+        }
+    } }
+    let status = p.status.clone()
+    p.close()
+    let (exit_code, error) = match status {
+        .Some(s) => if s.status == "Failure" { failure_of(s) } else { (0i32, "") }
+        .None => match r {
+            .Err(.Cancelled) => fail kube.Error.Net { error: .Cancelled }
+            .Err(e) => (1i32, "$e")
+            .Ok(_) => (0i32, "")
+        }
+    }
+    // Output that is not UTF-8 is dropped whole, as in the original.
+    ExecResult { stdout: text_of(stdout), stderr: text_of(stderr), success: exit_code == 0, exit_code, error }
+}
+
+priv fn text_of(b: std.bytes.Bytes) -> str { std.text.from_utf8(b.view_of().to_vec()) ?? "" }

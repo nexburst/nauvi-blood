@@ -1,0 +1,37 @@
+/// Requests and small helpers the sessions share.
+namespace shell
+
+fn pod_path(ns: str, pod: str) -> str { "/api/v1/namespaces/${kube.quote(ns)}/pods/${kube.quote(pod)}" }
+
+fn get_pod(mut c: kube.Client, ns: str, pod: str) -> base.Json needs { kube.Online } fails { kube.Error } { c.get(pod_path(ns, pod))? }
+
+/// A 404 is `None`.
+fn get_opt(mut c: kube.Client, path: str) -> Option<base.Json> needs { kube.Online } fails { kube.Error } {
+    match try c.get(path) {
+        .Ok(j) => .Some(j)
+        .Err(e) => if e.code() == 404 { .None } else { fail e }
+    }
+}
+
+/// `e` with what was being done in front (anyhow's `context`). An API error keeps its code.
+fn with_context(what: str, e: kube.Error) -> kube.Error {
+    match e {
+        .Api { status } => .Api { status: kube.Status {
+            code: status.code, reason: status.reason.clone(), message: "$what: ${e.message()}", body: status.body.clone(),
+        } }
+        .Net { error: .Cancelled } => e.clone()
+        _ => kube.said("$what: ${e.message()}")
+    }
+}
+
+fn joined(items: [str]) -> str { std.text.join(items.to_vec(), ", ") }
+
+fn has(j: base.Json, n: u32, key: str) -> bool { j.kind(j.get(n, key)) == .Object }
+
+/// `s` as a JSON string, quotes included.
+fn json_str(s: str) -> str { std.json.Value.Str(s.clone()).encode() }
+
+fn json_value(text: str) -> std.json.Value {
+    let j = base.Json.parse_text(text) ?? base.Json.empty()
+    j.value(j.root())
+}

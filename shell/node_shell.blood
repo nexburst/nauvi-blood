@@ -1,0 +1,114 @@
+/// A root shell on a node: a privileged pod pinned to the node, in which `nsenter` enters the host's
+/// namespaces. The pod is deleted when the shell ends; [[leftover_node_shells]] finds what a crash
+/// left behind.
+namespace shell
+
+/// Pod Security Admission usually lets this namespace run privileged pods.
+pub const NODE_SHELL_NAMESPACE: str = "kube-system"
+/// Pinned by digest: the pod is privileged and enters the host.
+pub const NODE_SHELL_IMAGE: str = "busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+/// Every node shell pod carries this label (value `true`).
+pub const NODE_SHELL_LABEL: str = "nauvi.dev/node-shell"
+pub const MANAGED_BY: str = "app.kubernetes.io/managed-by"
+/// The pod outlives a forgotten session by at most this long.
+priv const KEEP_ALIVE_SECS: u32 = 14400
+priv const NODE_START_TIMEOUT_MS: u64 = 120_000
+priv const MAX_NAME: u64 = 63
+
+/// Enters every namespace of the host's init process, then starts the best shell the host has.
+pub fn node_shell_command() -> [str; 12] {
+    ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c",
+        "if command -v bash >/dev/null 2>&1; then exec bash -l; elif command -v ash >/dev/null 2>&1; then exec ash -l; else exec sh -l; fi"]
+}
+
+/// `node-shell-<node>-<suffix>`, with the node part shortened to fit 63 characters.
+pub fn node_shell_name(node: str, suffix: str) -> str {
+    let head = "node-shell-$node"
+    // Node names are ASCII.
+    let keep = std.num.min(MAX_NAME.saturating_sub(suffix.len() + 1), head.len())
+    while keep > 0 && (head.byte(keep - 1) == '-' || head.byte(keep - 1) == '.') { keep -= 1 }
+    "${head[0..keep]}-$suffix"
+}
+
+/// The privileged pod for a shell on `node`.
+pub fn node_shell_pod(name: str, node: str, image: str) -> std.json.Value {
+    json_value("""
+        {"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": ${json_str(name)}, "labels": {"$MANAGED_BY": "nauvi", "$NODE_SHELL_LABEL": "true"}},
+        "spec": {
+            "nodeName": ${json_str(node)}, "hostPID": true, "hostNetwork": true, "hostIPC": true, "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 0, "automountServiceAccountToken": false, "enableServiceLinks": false,
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [{
+                "name": "shell", "image": ${json_str(image)}, "command": ["sleep", "$KEEP_ALIVE_SECS"], "securityContext": {"privileged": true}
+            }]
+        }}
+        """)
+}
+
+/// Plain words for a failure to create the node shell pod in `ns`.
+pub fn describe_node_shell_status(code: u16, message: str, ns: str) -> str {
+    let hint = "Try a namespace whose Pod Security level allows privileged pods."
+    if message.contains("PodSecurity") { return "Pod Security Admission does not allow a privileged pod in $ns. $hint $message" }
+    if code == 403 { return "Not allowed: a node shell needs permission to create pods (and pods/exec) in $ns. $hint $message" }
+    res.describe_status(code, message)
+}
+
+pub fn describe_node_shell_error(e: kube.Error, ns: str) -> str {
+    match res.api_error(e) {
+        .Some(x) => describe_node_shell_status(x.0, x.1, ns)
+        .None => e.message()
+    }
+}
+
+/// A fresh name for a node shell pod on `node`.
+pub fn new_node_shell_name(node: str) -> str needs { std.sys.Random } { node_shell_name(node, res.random_suffix()) }
+
+/// Creates the node shell pod `name` on `node` and waits until it runs; it is deleted again on any
+/// failure after that. The caller picks the name first, so it can delete the pod even when this is
+/// cancelled.
+pub fn create_node_shell(mut c: kube.Client, node: str, ns: str, name: str, image: str, progress: (str) -> ())
+    needs { kube.Online } fails { kube.Error } {
+    // A pod bound to a missing node would wait forever. Users who may not read nodes skip the check.
+    if (try get_opt(mut c, "/api/v1/nodes/${kube.quote(node)}")) is .Ok(.None) { fail kube.said("there is no node named $node") }
+    let image = if image.trim().is_empty() { NODE_SHELL_IMAGE } else { image.trim() }
+    let _ = c.ask(kube.Request {
+        method: "POST", path: "/api/v1/namespaces/${kube.quote(ns)}/pods",
+        headers: [kube.Header { name: "content-type", value: "application/json" }],
+        body: std.bytes.of_str(node_shell_pod(name, node, image).encode()),
+    })?
+    try {
+        wait_container(mut c, ns, name, NODE_START_TIMEOUT_MS, { j => j.get(j.first(j.at(j.root(), ["status", "containerStatuses"])), "state") }, progress)?
+    } catch { e => {
+        let _ = try delete_node_shell(mut c, ns, name)
+        fail with_context("node shell pod $ns/$name", e)
+    } }
+}
+
+/// The shell itself, with a TTY or with plain pipes.
+pub fn exec_node_shell(mut c: kube.Client, ns: str, pod: str, tty: bool) -> Process needs { kube.Online } fails { kube.Error } {
+    exec_process(mut c, ns, pod, Streams.interactive("shell", tty), node_shell_command())?
+}
+
+/// Deletes a node shell pod right away. Already gone is fine.
+pub fn delete_node_shell(mut c: kube.Client, ns: str, pod: str) needs { kube.Online } fails { kube.Error } {
+    let r = try c.ask(kube.Request {
+        method: "DELETE", path: pod_path(ns, pod),
+        headers: [kube.Header { name: "content-type", value: "application/json" }], body: std.bytes.of_str("{\"gracePeriodSeconds\":0}"),
+    })
+    if r is .Err(e) { if e.code() != 404 { fail with_context("cannot delete node shell pod $ns/$pod", e) } }
+}
+
+/// A node shell pod still in the cluster.
+@derive(Eq, std.Json, std.Show)
+pub struct NodeShellPod { r#namespace: str, name: str, node: str }
+
+/// Node shell pods in any namespace: left behind by a crash, or open in another window.
+pub fn leftover_node_shells(mut c: kube.Client) -> Vec<NodeShellPod> needs { kube.Online } fails { kube.Error } {
+    let j = c.get("/api/v1/pods?labelSelector=${kube.quote("$NODE_SHELL_LABEL=true")}")?
+    let out: Vec<NodeShellPod> = []
+    for p in j.items(j.get(j.root(), "items")) {
+        out.push(NodeShellPod { r#namespace: j.text(p, ["metadata", "namespace"]), name: j.text(p, ["metadata", "name"]), node: j.text(p, ["spec", "nodeName"]) })
+    }
+    out
+}

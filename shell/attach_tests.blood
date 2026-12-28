@@ -1,0 +1,59 @@
+namespace shell
+
+fn pod_with(containers: str, statuses: str, notes: str) -> base.Json {
+    json_of("{\"metadata\": {\"name\": \"p\", \"namespace\": \"n\", \"annotations\": {$notes}}, \"spec\": {\"containers\": [$containers]}, \"status\": {\"phase\": \"Running\", \"containerStatuses\": [$statuses]}}")
+}
+
+fn up(name: str) -> str { "{\"name\": \"$name\", \"state\": {\"running\": {}}}" }
+
+test "attach: picks an interactive running container" {
+    let p = pod_with(r#"{"name": "sidecar"}, {"name": "app", "stdin": true, "tty": true}"#, "${up("sidecar")}, ${up("app")}", "")
+    std.test.assert_eq("app", attach_target(p, "app")?, AttachTarget { container: "app", tty: true, stdin_once: false })
+    // The first container by default; it has no stdin.
+    let first = said_of(try attach_target(p, ""))
+    assert first.contains("container sidecar was not started with stdin open") && first.contains("Use Shell")
+    std.test.assert_eq("missing", said_of(try attach_target(p, "nope")), "the pod has no container named nope (it has: sidecar, app)")
+}
+
+test "attach: honours the default container annotation" {
+    let p = pod_with(r#"{"name": "sidecar"}, {"name": "app", "stdin": true, "stdinOnce": true}"#, "${up("sidecar")}, ${up("app")}", "\"$DEFAULT_CONTAINER\": \"app\"")
+    let t = attach_target(p, "")?
+    std.test.assert_eq("target", t, AttachTarget { container: "app", tty: false, stdin_once: true })
+    std.test.assert_eq("note", attach_note("p", t, "Close the tab to detach."),
+        "Attached to p/app. Close the tab to detach. This container closes its stdin when you detach (stdinOnce), which usually ends its process. The container has no TTY: what you type is not echoed.")
+}
+
+test "attach: refuses a container that is not running" {
+    for (state, why) in [
+        (r#"{"waiting": {"reason": "CrashLoopBackOff"}}"#, "CrashLoopBackOff"), (r#"{"terminated": {"reason": "Error"}}"#, "Error")
+        (r#"{"terminated": {}}"#, "Terminated"), (r#"{"waiting": {}}"#, "not started"), ("{}", "not started")
+    ] {
+        let p = pod_with(r#"{"name": "app", "stdin": true, "tty": true}"#, "{\"name\": \"app\", \"state\": $state}", "")
+        std.test.assert_eq(state, said_of(try attach_target(p, "")), "container app is not running ($why): there is no process to attach to")
+    }
+    std.test.assert_eq("note", attach_note("p", AttachTarget { container: "app", tty: true, stdin_once: false }, "X."),
+        "Attached to p/app. X. The process keeps running. If you don't see a prompt, press Enter.")
+}
+
+test "attach: an ephemeral container can be attached to" {
+    let p = json_of(r#"{"spec": {"containers": [{"name": "app"}], "ephemeralContainers": [{"name": "dbg", "stdin": true, "tty": true}]},
+        "status": {"ephemeralContainerStatuses": [{"name": "dbg", "state": {"running": {}}}]}}"#)
+    std.test.assert_eq("dbg", attach_target(p, "dbg")?.container, "dbg")
+    std.test.assert_eq("names", said_of(try attach_target(p, "x")), "the pod has no container named x (it has: app, dbg)")
+}
+
+test "attach: errors name the missing permission" {
+    std.test.assert_eq("403", describe_attach_error(refused(403, "pods \"p\" is forbidden")),
+        "Not allowed: attaching needs permission to create pods/attach. pods \"p\" is forbidden")
+    std.test.assert_eq("404", describe_attach_error(refused(404, "x")), "Already gone: the object no longer exists.")
+    std.test.assert_eq("own", describe_attach_error(kube.said("why")), "why")
+}
+
+test "terminal: ctrl-p ctrl-q detaches even across reads" {
+    assert detach_typed(.None, b"\x10\x11")
+    assert detach_typed(.Some('a'), b"ls\x10\x11")
+    assert detach_typed(.Some(0x10), b"\x11")
+    assert !detach_typed(.None, b"\x10")
+    assert !detach_typed(.Some(0x11), b"\x10")
+    assert !detach_typed(.None, b"echo hi\r")
+}

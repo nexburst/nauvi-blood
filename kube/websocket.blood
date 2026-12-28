@@ -241,6 +241,9 @@ pub fn Socket.wait(mut s: Socket, deadline: u64) -> bool needs { std.sys.Poll, s
 /// See [[Conn.watch]].
 pub fn Socket.watch(mut s: Socket, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { NetError } { s.conn.watch(fd, token)? }
 
+/// See [[Conn.readable]].
+pub fn Socket.readable(s: Socket, token: u64) -> bool { s.conn.readable(token) }
+
 pub fn Socket.unwatch(mut s: Socket, fd: std.os.BorrowedFd) needs { std.sys.Poll } { s.conn.unwatch(fd) }
 
 /// See [[Conn.waker]].

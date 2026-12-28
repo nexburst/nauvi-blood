@@ -1,0 +1,153 @@
+/// Ephemeral debug containers (`kubectl debug`): a container with a shell added to a running pod,
+/// sharing the process namespace of one of its containers. For images without a shell.
+namespace shell
+
+/// Small, and has `sh`, `ps`, `wget`, `nslookup`.
+pub const DEFAULT_DEBUG_IMAGE: str = "busybox:1.37"
+
+/// How long the container may take to start (image pulls included).
+pub const DEBUG_START_TIMEOUT_MS: u64 = 180_000
+
+/// Shown before a debug session starts, in the UI and the CLI.
+pub const EPHEMERAL_NOTE: str = "Ephemeral containers cannot be removed: the debug container stays in the pod until the pod is deleted."
+
+pub fn debug_container_name(suffix: str) -> str { "debugger-$suffix" }
+
+/// The ephemeral container added to the pod; it joins the process namespace of `target`. `tty` is
+/// false for piped stdin: then `stdinOnce` keeps the output attached until the shell exits (#452).
+pub fn debug_container_spec(name: str, target: str, image: str, tty: bool) -> std.json.Value {
+    let joins = if target.is_empty() { "" } else { "\"targetContainerName\":${json_str(target)}," }
+    json_value("{\"name\":${json_str(name)},\"image\":${json_str(image)},\"stdin\":true,\"stdinOnce\":${!tty},$joins\"terminationMessagePolicy\":\"File\",\"tty\":$tty}")
+}
+
+/// Where a container is on its way to running.
+@derive(Eq, std.Show)
+pub enum StartState {
+    Running
+    /// Still starting; the waiting reason, if any.
+    Waiting { reason: str }
+    /// Will not start: the reason in plain words.
+    Failed { text: str }
+}
+
+/// Waiting reasons that mean the container will not start without a change.
+priv const FATAL_WAITING: [str; 7] = [
+    "ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull", "CreateContainerError", "CreateContainerConfigError",
+    "RunContainerError",
+]
+
+/// What the container state at `state` (`base.NONE` for none yet) means.
+pub fn start_state(j: base.Json, state: u32) -> StartState {
+    if has(j, state, "running") { return .Running }
+    if has(j, state, "terminated") {
+        let t = j.get(state, "terminated")
+        let reason = j.text(t, ["reason"])
+        if reason.is_empty() { reason = "Terminated" }
+        let msg = j.text(t, ["message"])
+        let more = if msg.trim().is_empty() { "" } else { ": ${msg.trim()}" }
+        return .Failed { text: "the container exited ($reason, exit code ${j.int_or(t, ["exitCode"], 0)})$more" }
+    }
+    let reason = j.text(state, ["waiting", "reason"])
+    if !FATAL_WAITING.any({ r => r == reason }) { return .Waiting { reason } }
+    let what = if reason.contains("Image") { "the image could not be pulled" } else { "the container could not be created" }
+    let msg = j.text(state, ["waiting", "message"])
+    .Failed { text: if msg.trim().is_empty() { "$what ($reason)" } else { "$what ($reason): ${msg.trim()}" } }
+}
+
+/// The state of ephemeral container `name` of pod `j`.
+fn ephemeral_state(j: base.Json, name: str) -> u32 {
+    j.get(j.find(j.at(j.root(), ["status", "ephemeralContainerStatuses"]), "name", name), "state")
+}
+
+/// Why a debug shell's attach ended other than by its shell exiting, from the pod read afterwards
+/// (`None`: it is gone): the pod was or is being deleted, or the container was killed.
+pub fn debug_stop_note(pod: Option<base.Json>, container: str) -> Option<str> {
+    match pod {
+        .None => .Some("The debug shell was stopped: the pod was deleted.")
+        .Some(j) => {
+            if j.at(j.root(), ["metadata", "deletionTimestamp"]) != base.NONE { return .Some("The debug shell was stopped: the pod is being deleted.") }
+            stopped_note(j.int_or(ephemeral_state(j, container), ["terminated", "exitCode"], 0).to_i32())
+        }
+    }
+}
+
+/// [[debug_stop_note]] with the pod read once. A pod that cannot be read for another reason counts
+/// as an exit.
+pub fn debug_shell_stopped(mut c: kube.Client, ns: str, pod: str, container: str) -> Option<str> needs { kube.Online } {
+    match try get_opt(mut c, pod_path(ns, pod)) {
+        .Ok(found) => debug_stop_note(found, container)
+        .Err(_) => .None
+    }
+}
+
+/// Reads the pod every half a second until the container state `state_of` finds says it runs. Tells
+/// `progress` each new waiting reason.
+fn wait_container(mut c: kube.Client, ns: str, pod: str, timeout_ms: u64, state_of: (base.Json) -> u32, progress: (str) -> ())
+    needs { kube.Online } fails { kube.Error } {
+    let deadline = kube.deadline_in(timeout_ms)
+    let last = ""
+    while true {
+        let j = get_pod(mut c, ns, pod)?
+        match start_state(j, state_of(j)) {
+            .Running => return
+            .Failed { text } => fail kube.said(text)
+            .Waiting { reason } => if !reason.is_empty() && reason != last {
+                progress(reason)
+                last = reason.clone()
+            }
+        }
+        if std.sys.Clock.now() > deadline {
+            fail kube.said("the container did not start within ${timeout_ms / 1000}s${if last.is_empty() { "" } else { " (still $last)" }}")
+        }
+        try { kube.nap(500)? } catch { e => fail kube.Error.Net { error: e } }
+    }
+}
+
+/// Plain words for a failure to add the debug container.
+pub fn describe_debug_status(code: u16, message: str) -> str {
+    // A server without ephemeral containers has no such subresource; a missing pod is named.
+    if code == 404 && !message.contains("pods \"") {
+        return "Ephemeral containers are not available on this cluster (the pods/ephemeralcontainers subresource is missing). $message"
+    }
+    if code == 403 { return "Not allowed: adding a debug container needs permission to patch pods/ephemeralcontainers. $message" }
+    res.describe_status(code, message)
+}
+
+pub fn describe_debug_error(e: kube.Error) -> str {
+    match res.api_error(e) {
+        .Some(x) => describe_debug_status(x.0, x.1)
+        .None => e.message()
+    }
+}
+
+/// The container to target: `requested`, or the pod's first regular one for `""`.
+pub fn pick_target(j: base.Json, requested: str) -> str fails { kube.Error } {
+    let containers = j.items(j.at(j.root(), ["spec", "containers"]))
+    if requested.is_empty() { return j.text(containers.get(0) ?? fail kube.said("the pod has no containers"), ["name"]) }
+    if !containers.any({ c => j.text(c, ["name"]) == requested }) {
+        fail kube.said("the pod has no container named $requested (it has: ${names_of(j, containers)})")
+    }
+    requested.clone()
+}
+
+/// Adds a debug container to `pod`, targeting `target` (`""`: the first container), and waits until
+/// it runs. Returns the container's name.
+pub fn add_debug_container(mut c: kube.Client, ns: str, pod: str, target: str, image: str, tty: bool, progress: (str) -> ()) -> str
+    needs { kube.Online } fails { kube.Error } {
+    let current = get_pod(mut c, ns, pod)?
+    let target = pick_target(current, target)?
+    if current.text(current.root(), ["status", "phase"]) != "Running" {
+        fail kube.said("the pod is not running: a debug container can only join a running pod")
+    }
+    let image = if image.trim().is_empty() { DEFAULT_DEBUG_IMAGE } else { image.trim() }
+    let name = debug_container_name(res.random_suffix())
+    let patch = "{\"spec\":{\"ephemeralContainers\":[${debug_container_spec(name, target, image, tty).encode()}]}}"
+    let _ = c.ask(kube.Request {
+        method: "PATCH", path: "${pod_path(ns, pod)}/ephemeralcontainers?fieldManager=nauvi",
+        headers: [kube.Header { name: "content-type", value: "application/strategic-merge-patch+json" }], body: std.bytes.of_str(patch),
+    })?
+    try { wait_container(mut c, ns, pod, DEBUG_START_TIMEOUT_MS, { j => ephemeral_state(j, name) }, progress)? } catch {
+        e => fail with_context("debug container $name", e)
+    }
+    name
+}

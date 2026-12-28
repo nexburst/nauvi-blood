@@ -1,0 +1,172 @@
+/// Exec, attach, debug, node shell, terminal and port-forward.
+///
+/// This file: a process in a container, its streams and how it ended (kube's `AttachedProcess`).
+namespace shell
+
+/// Which streams a session connects to, and the container (`""` for the default one).
+pub struct Streams { container: str = "", stdin: bool = false, stdout: bool = true, stderr: bool = true, tty: bool = false }
+
+/// The streams of a session a person types into; a TTY merges stderr into stdout.
+pub fn Streams.interactive(container: str, tty: bool) -> Streams { Streams { container: container.clone(), stdin: true, stderr: !tty, tty } }
+
+/// How a process ended, from the `Status` the API server sends last.
+@derive(Eq, std.Show)
+pub struct Ended { status: str = "", reason: str = "", message: str = "", exit_code: Option<i32> = .None }
+
+pub enum Output {
+    Stdout { bytes: Vec<u8> }
+    Stderr { bytes: Vec<u8> }
+    /// The session is over; [[Process.status]] says how, unless the connection dropped.
+    Ended
+    /// Nothing yet: the deadline passed, or a watched descriptor or a waker ended the wait.
+    Quiet
+}
+
+/// An attached or exec'd process. One task drives it: [[Process.write]] what goes in, then
+/// [[Process.next]]. Another task that has input wakes it with [[Process.waker]].
+pub struct Process {
+    socket: kube.Socket
+    /// How it ended, once [[Output.Ended]] came with a status.
+    status: Option<Ended>
+    tty: bool
+    priv over: bool
+    priv stdin_open: bool
+    priv ping_at: u64
+}
+
+/// An idle session is pinged this often.
+priv const PING_MS: u64 = 60_000
+
+fn process_query(streams: Streams, command: [str]) -> str {
+    let out = ""
+    for (on, name) in [(streams.stdin, "stdin"), (streams.stdout, "stdout"), (streams.stderr, "stderr"), (streams.tty, "tty")] {
+        if on { out.push("&$name=true") }
+    }
+    if !streams.container.is_empty() { out.push("&container=${kube.quote(streams.container)}") }
+    for c in command { out.push("&command=${kube.quote(c)}") }
+    out
+}
+
+fn open_process(mut c: kube.Client, ns: str, pod: str, verb: str, streams: Streams, command: [str]) -> Process
+    needs { kube.Online } fails { kube.Error } {
+    let path = "${pod_path(ns, pod)}/$verb?${process_query(streams, command)}"
+    let socket = c.open_socket(path, kube.CHANNEL_PROTOCOLS)?
+    Process { socket, status: .None, tty: streams.tty, over: false, stdin_open: streams.stdin, ping_at: kube.deadline_in(PING_MS) }
+}
+
+/// Runs `command` in a container.
+pub fn exec_process(mut c: kube.Client, ns: str, pod: str, streams: Streams, command: [str]) -> Process
+    needs { kube.Online } fails { kube.Error } { open_process(mut c, ns, pod, "exec", streams, command)? }
+
+/// Connects to a container's main process.
+pub fn attach_process(mut c: kube.Client, ns: str, pod: str, streams: Streams) -> Process
+    needs { kube.Online } fails { kube.Error } { open_process(mut c, ns, pod, "attach", streams, [])? }
+
+/// Queues `bytes` for the process's stdin; [[Process.next]] sends them.
+pub fn Process.write(mut p: Process, bytes: [u8]) needs { std.sys.Random } fails { kube.NetError } {
+    if p.stdin_open && !p.over && !bytes.is_empty() { p.socket.queue([0], bytes)? }
+}
+
+/// Stdin ends. An old API server cannot close one stream: there the whole session ends.
+pub fn Process.close_stdin(mut p: Process) needs { std.sys.Random } fails { kube.NetError } {
+    if !p.stdin_open || p.over { return }
+    p.stdin_open = false
+    if p.socket.protocol == "v5.channel.k8s.io" { p.socket.queue([255, 0], [])? } else { p.socket.end(0)? }
+}
+
+/// Tells the process the size of its terminal. Only with a TTY.
+pub fn Process.resize(mut p: Process, cols: u16, rows: u16) needs { std.sys.Random } fails { kube.NetError } {
+    if p.tty && !p.over { p.socket.queue([4], std.bytes.of_str("{\"Width\":$cols,\"Height\":$rows}").view_of())? }
+}
+
+/// Bytes on their way to the process. Stop reading input while this is large.
+pub fn Process.queued(p: Process) -> u64 { p.socket.queued() }
+
+/// What the process wrote next. Waits until `deadline` ([[kube.deadline_in]]), at most once: see
+/// [[Output.Quiet]].
+pub fn Process.next(mut p: Process, deadline: u64) -> Output
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { kube.NetError } {
+    for turn in 0..2u64 {
+        if p.over { return .Ended }
+        if p.take()? is .Some(o) { return o.clone() }
+        if std.sys.Clock.now() >= p.ping_at {
+            p.socket.ping()?
+            p.ping_at = kube.deadline_in(PING_MS)
+        }
+        try { let _ = p.socket.flush()? } catch { e => fail told("failed to send a stdin data", e) }
+        let until = if deadline == 0 { p.ping_at } else { std.num.min(deadline, p.ping_at) }
+        if turn == 0 { let _ = p.socket.wait(until)? }
+    }
+    .Quiet
+}
+
+priv fn told(what: str, e: kube.NetError) -> kube.NetError {
+    match e {
+        .Cancelled | .Lost { .. } => e.clone()
+        _ => kube.NetError.Protocol { detail: "$what: $e" }
+    }
+}
+
+priv fn Process.take(mut p: Process) -> Option<Output> needs { std.sys.Net, std.sys.Random } fails { kube.NetError } {
+    while true {
+        match try p.socket.take() {
+            .Err(e) => fail told("failed to receive a WebSocket message", e)
+            .Ok(.None) => return .None
+            .Ok(.Some(.Text { .. })) => ()
+            .Ok(.Some(.Closed { .. })) => {
+                p.over = true
+                return .Some(.Ended)
+            }
+            // One byte is only the channel's number, sent when it opens.
+            .Ok(.Some(.Binary { bytes })) => if bytes.len() > 1 {
+                let body = std.slice.to_vec(bytes.view_of()[1..])
+                match bytes[0] {
+                    1 => return .Some(.Stdout { bytes: body })
+                    2 => return .Some(.Stderr { bytes: body })
+                    3 => {
+                        p.status = .Some(ended_of(body)?)
+                        p.over = true
+                        return .Some(.Ended)
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Ends the connection. The process keeps running if it did not end itself.
+pub fn Process.close(move p: Process) needs { std.sys.Net, std.sys.Poll } {
+    let Process { socket, .. } = p
+    socket.close()
+}
+
+/// Makes [[Process.next]] end when `fd` can be read; see [[kube.Conn.watch]].
+pub fn Process.watch(mut p: Process, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { kube.NetError } { p.socket.watch(fd, token)? }
+
+/// Whether the last wait found `token`'s descriptor readable.
+pub fn Process.readable(p: Process, token: u64) -> bool { p.socket.readable(token) }
+
+pub fn Process.unwatch(mut p: Process, fd: std.os.BorrowedFd) needs { std.sys.Poll } { p.socket.unwatch(fd) }
+
+/// Lets another task end a [[Process.next]]. Release it.
+pub fn Process.waker(mut p: Process) -> std.sys.Waker fails { kube.NetError } { p.socket.waker()? }
+
+/// A session's `Status` object.
+fn ended_of(move body: Vec<u8>) -> Ended fails { kube.NetError } {
+    let j = try { base.Json.parse(body)? } catch { e => fail kube.NetError.Protocol { detail: "failed to deserialize status object: $e" } }
+    ended_status(j)
+}
+
+fn ended_status(j: base.Json) -> Ended {
+    let root = j.root()
+    let out = Ended { status: j.text(root, ["status"]), reason: j.text(root, ["reason"]), message: j.text(root, ["message"]) }
+    // A command that ran and exited non-zero says its code in a cause.
+    if out.reason == "NonZeroExitCode" {
+        let cause = j.find(j.at(root, ["details", "causes"]), "reason", "ExitCode")
+        let code = std.text.parse_i64(j.text(cause, ["message"]).trim()) ?? 0
+        if code != 0 && code >= -2147483648 && code <= 2147483647 { out.exit_code = .Some(code.to_i32()) }
+    }
+    out
+}

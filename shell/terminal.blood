@@ -1,0 +1,185 @@
+/// Interactive sessions on the CLI: `nauvi attach`, `nauvi debug` and `nauvi node-shell`. Connects
+/// the local terminal (raw mode, window size) or plain pipes to an attached or exec'd process.
+namespace shell
+
+/// What a CLI session needs of the host.
+pub bundle Terminal = { kube.Online, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks }
+
+/// Whether the session gets a TTY: only when stdin and stdout are terminals.
+pub fn use_tty() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }
+
+/// Ctrl-P Ctrl-Q, like `docker attach` and `kubectl attach`.
+priv const DETACH_KEYS: [u8; 2] = [0x10, 0x11]
+
+/// Whether `bytes`, typed after `prev` (the last byte of the previous read), complete the detach keys.
+pub fn detach_typed(prev: Option<u8>, bytes: [u8]) -> bool {
+    let last = prev ?? 0
+    for b in bytes {
+        if last == DETACH_KEYS[0] && b == DETACH_KEYS[1] { return true }
+        last = b
+    }
+    false
+}
+
+/// The size of the terminal on stdout.
+priv fn local_size() -> Option<(u16, u16)> needs { std.sys.Tty } {
+    let out = std.os.from_raw(1)
+    let size = try std.sys.Tty.winsize(out)
+    let _ = std.os.into_raw(move out)
+    match size {
+        .Ok(w) => if w.cols > 0 { .Some((w.cols, w.rows)) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// How often the size of the window is looked at. There is no SIGWINCH in the standard library.
+priv const SIZE_MS: u64 = 250
+priv const STDIN_TOKEN: u64 = 7
+/// Stop reading stdin while this much waits to be sent.
+priv const MAX_QUEUED: u64 = 1 << 16
+
+/// Connects the local terminal to `p` until it exits. With `detach`, Ctrl-P Ctrl-Q ends the session
+/// and leaves the process running. Close `p` afterwards.
+pub fn run_attached(mut p: Process, detach: bool) needs { Terminal } fails { kube.Error } {
+    let input = std.os.from_raw(0)
+    let saved: Option<std.sys.TtyMode> = if p.tty { (try std.sys.Tty.raw_mode(input)).ok() } else { .None }
+    let detached = try pump(mut p, input, detach)
+    if saved is .Some(mode) { let _ = try std.sys.Tty.restore(input, mode) }
+    let _ = std.os.into_raw(move input)
+    match detached {
+        .Ok(true) => std.sys.Stdio.eprintln("\r\nDetached; the process keeps running.")
+        .Err(.Cancelled) => fail kube.Error.Net { error: .Cancelled }
+        // A lost connection ends the session without a word, as in the original; a non-zero exit of
+        // the shell is the user's business.
+        _ => if p.status is .Some(s) {
+            if s.status == "Failure" && s.reason != "NonZeroExitCode" { fail kube.said(if s.message.is_empty() { "session failed" } else { s.message }) }
+        }
+    }
+}
+
+/// True when the user detached.
+priv fn pump(mut p: Process, input: std.os.Fd, detach: bool) -> bool needs { Terminal } fails { kube.NetError } {
+    let size = if p.tty { local_size() } else { Option.None<(u16, u16)> }
+    if size is .Some(s) { p.resize(s.0, s.1)? }
+    // A file is always readable, and pollers refuse it.
+    let waits = match std.sys.Stdio.stdin_stat() { .Some(s) => s.kind != .File, .None => true }
+    let open = true
+    let watched = false
+    let prev: Option<u8> = .None
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let room = open && p.queued() < MAX_QUEUED
+        if room && waits && !watched {
+            // Watching anew reports what is there already: a read never blocks, and nothing is missed.
+            waits = (try p.watch(input.borrow(), STDIN_TOKEN)).is_ok()
+            watched = waits
+        }
+        // Input that is there already does not wait: 1 is long past.
+        match p.next(if room && !waits { 1 } else { kube.deadline_in(if p.tty { SIZE_MS } else { 60_000 }) })? {
+            .Stdout { bytes } => { let _ = try std.sys.Stdio.write_out(bytes.view_of()) }
+            .Stderr { bytes } => { let _ = try std.sys.Stdio.write_err_bytes(bytes.view_of()) }
+            .Ended => return false
+            .Quiet => if p.tty {
+                let now = local_size()
+                if now is .Some(s) { if size != now {
+                    p.resize(s.0, s.1)?
+                    size = now
+                } }
+            }
+        }
+        if !room || waits && !p.readable(STDIN_TOKEN) { continue }
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf, 1024) ?? 0
+        if watched { p.unwatch(input.borrow()) }
+        watched = false
+        if n == 0 {
+            // The remote side sees the end of the input.
+            open = false
+            p.close_stdin()?
+            continue
+        }
+        if detach && detach_typed(prev, buf.view_of()) { return true }
+        prev = .Some(buf.view_of()[n - 1])
+        p.write(buf.view_of())?
+    }
+    false
+}
+
+/// Runs `work` until it is done or Ctrl-C (outside raw mode) or SIGTERM comes, which cancels it.
+/// True when that happened.
+@inline
+priv fn interruptible(work: () -> ()) -> bool needs { Terminal } {
+    let stopped = false
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { provide { std.sys.Signals.Live } {
+            match move (try std.sys.Signals.open([.Int, .Term])) {
+                .Err(_) => false
+                .Ok(w) => {
+                    let got = false
+                    while !got && !std.tasks.scope_cancelled() { got = (std.sys.Signals.wait(w, .Some(100_000_000)) ?? .None).is_some() }
+                    if got { token.cancel() }
+                    let _ = try std.sys.Signals.close(move w)
+                    got
+                }
+            }
+        } }
+        work()
+        token.cancel()
+        stopped = std.tasks.Task.join_ok(move watcher)
+    }
+    stopped
+}
+
+/// `nauvi debug <pod> [-c container] [--image]`.
+pub fn cli_debug(mut c: kube.Client, ns: str, pod: str, container: str, image: str) needs { Terminal } fails { kube.Error } {
+    let tty = use_tty()
+    let at = "pod/$ns/$pod"
+    std.sys.Stdio.eprintln(EPHEMERAL_NOTE)
+    let name = try { add_debug_container(mut c, ns, pod, container, image, tty, { reason => std.sys.Stdio.eprintln("debug container: $reason") })? } catch {
+        e => fail kube.said("$at: ${describe_debug_error(e)}")
+    }
+    std.sys.Stdio.eprintln("Attached to $name in $at. If you don't see a prompt, press Enter.")
+    let p = try { attach_process(mut c, ns, pod, Streams.interactive(name, tty))? } catch { e => fail kube.said("$at: ${describe_debug_error(e)}") }
+    let r = try run_attached(mut p, false)
+    p.close()
+    r?
+}
+
+/// `nauvi attach <pod> [-c container]`. A TTY is used when the container has one and the local
+/// terminal is one too.
+pub fn cli_attach(mut c: kube.Client, ns: str, pod: str, container: str) needs { Terminal } fails { kube.Error } {
+    let at = "pod/$ns/$pod"
+    let target = try { attach_target(get_pod(mut c, ns, pod)?, container)? } catch { e => fail kube.said("$at: ${describe_attach_error(e)}") }
+    let tty = target.tty && use_tty()
+    std.sys.Stdio.eprintln(attach_note(pod, target, if tty { "Press Ctrl-P Ctrl-Q to detach." } else { "Press Ctrl-P Ctrl-Q or Ctrl-C to detach." }))
+    let p = try { attach_process(mut c, ns, pod, Streams.interactive(target.container, tty))? } catch { e => fail kube.said("$at: ${describe_attach_error(e)}") }
+    let failed: Option<kube.Error> = .None
+    let stopped = interruptible({ => failed = (try run_attached(mut p, true)).err() })
+    p.close()
+    if !stopped { if failed is .Some(e) { fail e.clone() } }
+}
+
+/// `nauvi node-shell <node>`: the pod is deleted however the session ends (exit, error, Ctrl-C,
+/// SIGTERM).
+pub fn cli_node_shell(mut c: kube.Client, node: str, ns: str, image: str) needs { Terminal } fails { kube.Error } {
+    let tty = use_tty()
+    let pod = new_node_shell_name(node)
+    let failed: Option<kube.Error> = .None
+    let stopped = interruptible({ => failed = (try node_session(mut c, node, ns, pod, image, tty)).err() })
+    let deleted = try delete_node_shell(mut c, ns, pod)
+    if stopped { fail kube.said("interrupted") }
+    if failed is .Some(e) { fail e.clone() }
+    deleted?
+}
+
+priv fn node_session(mut c: kube.Client, node: str, ns: str, pod: str, image: str, tty: bool) needs { Terminal } fails { kube.Error } {
+    let p = try {
+        create_node_shell(mut c, node, ns, pod, image, { reason => std.sys.Stdio.eprintln("node shell pod: $reason") })?
+        std.sys.Stdio.eprintln("Shell on node/$node (pod $ns/$pod, deleted when the shell exits).")
+        exec_node_shell(mut c, ns, pod, tty)?
+    } catch { e => fail kube.said("node/$node: ${describe_node_shell_error(e, ns)}") }
+    let r = try run_attached(mut p, false)
+    p.close()
+    r?
+}
