@@ -101,10 +101,18 @@ fn remembered_size(memory: std.Map<str, str>) -> ui.app.Size {
     ui.app.Size { w, h }
 }
 
-fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost } {
-    r.font(look.MONO, "./fonts/IBMPlexMono-Regular.ttf")
-    r.font(look.MONO_MEDIUM, "./fonts/IBMPlexMono-Medium.ttf")
-    r.font(look.MONO_SEMIBOLD, "./fonts/IBMPlexMono-SemiBold.ttf")
+fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let dir = fonts_dir()
+    r.font(look.MONO, "$dir/IBMPlexMono-Regular.ttf")
+    r.font(look.MONO_MEDIUM, "$dir/IBMPlexMono-Medium.ttf")
+    r.font(look.MONO_SEMIBOLD, "$dir/IBMPlexMono-SemiBold.ttf")
+}
+
+/// In the app's bundle, beside the program, or in the project's folder.
+fn fonts_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let at = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    for d in ["$at/../Resources/fonts", "$at/fonts"] { if std.sys.Fs.exists(d) ?? false { return d.clone() } }
+    "./fonts"
 }
 
 const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -258,11 +266,19 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
     let on_it = s.session.scene.hovered()
     let (text, at) = if on_it == app.wins[w].tip.id { ("", Option<ui.Rect>.None) } else { (described(s.session.scene, on_it), s.session.scene.rect_of(on_it)) }
     r.restore_slot(slot, move s)
+    let cursor: ui.PointerCursor = if on_it == panel_edge() || text == look.WIDTH_GRIP { .ResizeEW } else if text == look.HEIGHT_GRIP { .ResizeNS } else { .Default }
+    if on_it != app.wins[w].tip.id && cursor != app.wins[w].cursor {
+        app.wins[w].cursor = cursor
+        let _ = r.with_window(id, { mut win => { let _ = win.set_cursor(cursor) } })
+    }
     if on_it == app.wins[w].tip.id { return }
-    let next = if text.is_empty() { ui.Id.none() } else { on_it }
+    let next = if text.is_empty() || cursor != .Default { ui.Id.none() } else { on_it }
     if next == app.wins[w].tip.id { return }
     let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: at ?? NOWHERE, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
 }
+
+/// The edge of the detail panel, whose own value is its width.
+fn panel_edge() -> ui.Id { ui.key("root").child("page").child("main").child("edge") }
 
 /// What a node is described with: its tip ([[look.tip]]).
 fn described(s: ui.Scene<Root>, id: ui.Id) -> str {

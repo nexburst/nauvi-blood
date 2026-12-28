@@ -93,6 +93,7 @@ pub struct Win {
     pending: Vec<Pending> = []
     typed: ui.TextField = ui.TextField {}
     tip: Tip = Tip {}
+    cursor: ui.PointerCursor = .Default
     title: str = "nauvi"
     /// The cluster changed: the loop ends its streams.
     cut: bool = false

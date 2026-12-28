@@ -239,6 +239,10 @@ pub fn section<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, title: str, count: 
     }
 }
 
+/// Given to [[tip]] for something that is dragged sideways or up and down: the pointer shows it, there is no tip.
+pub const WIDTH_GRIP: str = "↔"
+pub const HEIGHT_GRIP: str = "↕"
+
 /// Call right after a control: the window shows `text` when the pointer rests on it. ponytail: it travels as the node's
 /// accessibility value, which a screen reader reads as its description.
 pub fn tip<Msg>(mut v: ui.View<Msg>, text: str) { if !text.is_empty() { v.describe(0u8, text) } }
