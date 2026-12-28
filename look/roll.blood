@@ -81,6 +81,18 @@ pub fn fold<Msg>(mut v: ui.View<Msg>, s: str, w: f32, font: ui.Font) -> str {
     fold_with(s, w - 1.0, { move p => v.measure_text(p, font) })
 }
 
+/// A command the user is asked about: all of it, never cut, in a box `w` wide that scrolls when it is long. Each line is drawn by itself:
+/// two lines in one text box are painted as one.
+pub fn command<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: str, w: f32) {
+    v.scroll(key, ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+        let n: u64 = 0
+        for l in fold(mut v, s, w - 16.0, ui.Font.sized(SM, MONO)).split("\n") {
+            v.row_ix(n, ui.Box { h: .Fixed { pt: 15.0 }, align: .Center }) { mut v => v.text("t", l, v.style(ink(SM, MONO, t.text))) }
+            n = n + 1
+        }
+    }
+}
+
 pub fn fold_with(s: str, w: f32, wide: (move str) -> f32) -> str {
     let out = ""
     let line: f32 = 0.0

@@ -146,7 +146,7 @@ pub fn draw_ask(f: SourceForm, c: front.Ctx, mut v: ui.View<SourceMsg>, w: f32) 
         for i in 0..f.ask.len() {
             let x = f.ask[i].clone()
             v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
-                v.scroll("code", ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v => v.text_box("t", look.fold(mut v, base.multi_line(x.command), w - 42.0, ui.Font.sized(look.SM, look.MONO)), .Fixed { pt: w - 42.0 }, .Hug, v.style(inked(look.SM, look.MONO, t.text))) }
+                look.command(mut v, t, "code", base.multi_line(x.command), inner)
                 let files: Vec<str> = []
                 for u in x.contexts { if c.info(u) is .Some(info) { for p in info.local_files { if !files.contains(p) { files.push(p.clone()) } } } }
                 wrapped(mut v, "used", look.fold(mut v, "Used by ${base.join(x.contexts.map({ u => base.single_line(u) }), ", ")}", inner, ui.Font.sized(look.SM, look.REGULAR)), look.SM, t.muted)

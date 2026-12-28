@@ -30,7 +30,8 @@ key enter
 quiet
 wait 300
 shot target/play/fleet-07-settings.png
-wheel 640 500 5000
+# Over a field too.
+wheel 780 185 -5000
 quiet
 shot target/play/fleet-08-network.png
 key escape

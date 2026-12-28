@@ -261,20 +261,20 @@ fn consent(n: Node, c: front.Ctx, id: str, w: f32, mut v: ui.View<Msg>) {
     let inner = w - 22.0
     v.col("ask", ui.Box { h: .Hug, pad: ui.Insets { top: 4.0, right: 4.0, bottom: 8.0 } }) { mut v =>
         v.col("box", ui.Box { h: .Hug, gap: 8.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.all(9.0), ..ui.Style.plain() }) }) { mut v =>
-            v.text_box("who", "${base.single_line(n.source)} logs in by running ${if many { "these commands" } else { "this command" }} on this computer, as you:", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            v.text_box("who", look.fold(mut v, "${base.single_line(n.source)} logs in by running ${if many { "these commands" } else { "this command" }} on this computer, as you:", inner, ui.Font.sized(look.SM, look.REGULAR)), .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.text)))
             for i in 0..n.ask.len() {
                 let x = n.ask[i].clone()
                 v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
                     // The command stays as it is, hidden characters shown as what they are not: spaces.
-                    v.scroll("code", ui.Box { h: .Hug, max_h: 160.0, style: v.style(ui.Style { bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() }) }) { mut v => v.text_box("t", base.multi_line(x.command), .Fixed { pt: inner - 16.0 }, .Hug, v.style(look.ink(look.SM, look.MONO, t.text))) }
+                    look.command(mut v, t, "code", base.multi_line(x.command), inner)
                     let names: Vec<str> = []
                     let files: Vec<str> = []
                     for u in x.contexts {
                         names.push(base.single_line(u))
                         if c.info(u) is .Some(info) { for f in info.local_files { if !files.contains(f) { files.push(f.clone()) } } }
                     }
-                    say(mut v, "used", "Used by ${base.join(names, ", ")}", look.SM, t.muted)
-                    if !files.is_empty() { say(mut v, "files", "Also sends local files: ${base.single_line(base.join(files, ", "))}", look.SM, t.text) }
+                    say(mut v, "used", look.fold(mut v, "Used by ${base.join(names, ", ")}", inner, ui.Font.sized(look.SM, look.REGULAR)), look.SM, t.muted)
+                    if !files.is_empty() { say(mut v, "files", look.fold(mut v, "Also sends local files: ${base.single_line(base.join(files, ", "))}", inner, ui.Font.sized(look.SM, look.REGULAR)), look.SM, t.text) }
                 }
             }
             say(mut v, "note", "Allow ${if many { "them" } else { "it" }} only if you trust where this kubeconfig came from. nauvi remembers your answer for this source.", look.SM, t.muted)

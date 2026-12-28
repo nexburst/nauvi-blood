@@ -49,7 +49,7 @@ pub fn settings(mut s: State, id: str, c: front.Ctx, mut out: front.Out<Msg, Job
     s.page = .Some(p)
     s.menu = .None
     go(mut out, .Proxy { id: id.clone() })
-    out.focus = .Some(page_id().child("all").child("head").child("close"))
+    out.focus = .Some(page_id().child("all").child("top").child("head").child("close"))
     out.want(.Watch { part: "fleet", ids: [page_id().child("all").child("images").child("line").child("mode")] })
 }
 
@@ -186,17 +186,18 @@ fn draw_page(p: Page, c: front.Ctx, mut v: ui.View<Msg>) {
                 v.describe_dialog()
                 v.describe_pane_title("Cluster settings")
                 v.col("all", ui.Box { h: .Hug, gap: 16.0, pad: ui.Insets.xy(21.0, 17.0) }) { mut v =>
-                    v.row("head", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        let font = ui.Font.sized(look.MD, look.BOLD)
-                        v.text("title", look.cut(mut v, display_name(p.id, p.text("name")), inner - 70.0, font), v.style(look.ink(look.MD, look.BOLD, t.text)))
-                        v.describe_heading()
-                        look.button(mut v, t, "close", "Close", "", look.ButtonSpec { h: 24.0 }, page(.Close))
-                    }
-                    if c.info(p.id) is .Some(x) {
-                        // The gap to the head is 6 there, not 16.
-                        v.col("about", ui.Box { h: .Hug }) { mut v =>
-                            let one = v.measure_text("0000000000", ui.Font.sized(look.XS, look.MONO)) / 10.0
-                            for l in path_lines(base.single_line("Context ${x.context} · ${if x.server.is_empty() { "no server" } else { x.server }} · ${x.file}"), (inner / one).to_u64()) { para(mut v, l, l, look.XS, look.MONO, t.muted) }
+                    v.col("top", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                        v.row("head", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            let font = ui.Font.sized(look.MD, look.BOLD)
+                            v.text("title", look.cut(mut v, display_name(p.id, p.text("name")), inner - 70.0, font), v.style(look.ink(look.MD, look.BOLD, t.text)))
+                            v.describe_heading()
+                            look.button(mut v, t, "close", "Close", "", look.ButtonSpec { h: 24.0 }, page(.Close))
+                        }
+                        if c.info(p.id) is .Some(x) {
+                            v.col("about", ui.Box { h: .Hug }) { mut v =>
+                                let one = v.measure_text("0000000000", ui.Font.sized(look.XS, look.MONO)) / 10.0
+                                for l in path_lines(base.single_line("Context ${x.context} · ${if x.server.is_empty() { "no server" } else { x.server }} · ${x.file}"), (inner / one).to_u64()) { para(mut v, l, l, look.XS, look.MONO, t.muted) }
+                            }
                         }
                     }
                     set(mut v, t, "nauvi", "In nauvi") { mut v =>
