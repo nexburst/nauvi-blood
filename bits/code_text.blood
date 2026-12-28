@@ -73,7 +73,8 @@ pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size:
     let widths: Vec<f32> = []
     for p in list { widths.push(v.measure_text(p.text, if p.code { code } else { plain })) }
     let gap = v.measure_text("a b", plain) - v.measure_text("ab", plain)
-    let lines = wrap_pieces(list, widths, gap, w)
+    // A joined line may be a little wider than its pieces.
+    let lines = wrap_pieces(list, widths, gap, w - 3.0)
     v.col(key, ui.Box { w: .Hug, h: .Hug, max_w: w, align: if centre { .Center } else { .Start } }) { mut v =>
         for n in 0..lines.len() {
             v.row("l$n", ui.Box { w: .Hug, h: .Fixed { pt: line_h }, align: .Center }) { mut v =>
@@ -82,8 +83,10 @@ pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size:
                     // Pieces of one font are one text, spaces included.
                     let from = i
                     let s = ""
+                    // The space before a code piece is as wide as the text's.
+                    if list[from].code && list[from].space && from > lines[n].0 { v.spacer("s$from", .Fixed { pt: gap }, .Fixed { pt: 1.0 }) }
                     while i < lines[n].1 && list[i].code == list[from].code {
-                        s = "$s${if list[i].space && i > lines[n].0 { " " } else { "" }}${list[i].text}"
+                        s = "$s${if list[i].space && i > lines[n].0 && !(i == from && list[i].code) { " " } else { "" }}${list[i].text}"
                         i = i + 1
                     }
                     v.text("t$from", s, v.style(ui.Style { font: if list[from].code { code } else { plain }, color: .Some(color), ..ui.Style.plain() }))
