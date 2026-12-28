@@ -131,6 +131,8 @@ pub struct Ctx {
     dock_open: bool = false
     /// Where the nodes of [[Want.Watch]] are in the window, as they were drawn last.
     laid: Vec<(ui.Id, ui.Rect)> = []
+    /// What the table says is wrong with the object in the panel, with its restarts: the panel leads with it.
+    verdict: str = ""
 }
 
 pub fn Ctx.rect(c: Ctx, id: ui.Id) -> Option<ui.Rect> { for x in c.laid { if x.0 == id { return .Some(x.1) } }; .None }
@@ -310,6 +312,8 @@ pub enum Want {
     NamespacesAgain
     /// Say where these nodes lie, now and whenever it changes ([[Event.Laid]]); none ends it. For a view that scrolls to its own parts.
     Watch { part: str, ids: Vec<ui.Id> }
+    /// From the table: what is wrong with the object in the panel, as its row says it ([[Ctx.verdict]]); `""`: nothing.
+    Verdict { text: str }
 }
 
 @derive(Eq, Copy)

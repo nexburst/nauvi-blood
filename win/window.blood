@@ -354,6 +354,7 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             w.watched.retain({ (x: (str, Vec<ui.Id>)) -> bool => x.0 != part })
             if !ids.is_empty() { w.watched.push((part, ids)) }
         }
+        .Verdict { text } => w.c.verdict = move text
     }
 }
 
