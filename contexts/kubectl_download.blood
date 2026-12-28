@@ -1,0 +1,220 @@
+/// A kubectl that matches a cluster's version, for the app's local terminal (#331).
+///
+/// kubectl supports API servers one minor version older or newer than itself. When the user's is
+/// further away (or missing), the app offers to download the matching release from `dl.k8s.io`;
+/// [[download_kubectl]] is called only after the user's click. What keeps it safe:
+/// - Only `https://dl.k8s.io`; the fetcher refuses plain http and redirects to other hosts.
+/// - The binary's SHA-256 must equal the `.sha256` file published next to it, else nothing is saved.
+///   That catches a corrupted download, not a compromised dl.k8s.io.
+/// - The checksum is saved next to the binary and checked by [[installed_kubectl]] before every use.
+/// - Version strings come from the API server, so only the numbers in them go into URLs and paths,
+///   and nothing older than [[MIN_MINOR]] is downloaded or used: a hostile cluster could otherwise
+///   get the user an old kubectl with known security bugs.
+/// - The binary is written to a private temporary file, synced, then renamed into place.
+namespace contexts
+
+/// The only host kubectl is downloaded from.
+pub const KUBECTL_HOST: str = "dl.k8s.io"
+/// The most a kubectl binary may be (they are about 50-60 MB).
+pub const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024
+/// The most a `.sha256` file may be (it is 64 hex digits).
+pub const MAX_CHECKSUM_BYTES: u64 = 1024
+/// The oldest kubectl minor (`1.27`) that is downloaded or used. Every known `kubectl cp`
+/// path-traversal fix is in 1.16.
+pub const MIN_MINOR: u32 = 27
+
+/// Refuses to download (or run a downloaded) kubectl older than [[MIN_MINOR]], saying why.
+pub fn check_downloadable(v: KubeVersion) fails { kube.Error } {
+    if v.major != 1 || v.minor < MIN_MINOR {
+        fail kube.said("the cluster reports ${v.tag()}; nauvi only downloads kubectl 1.$MIN_MINOR or newer (older ones have known security bugs). Your own kubectl is used.")
+    }
+}
+
+/// A Kubernetes release, `vMAJOR.MINOR.PATCH`, as numbers only.
+@derive(Eq, Copy)
+pub struct KubeVersion { major: u32, minor: u32, patch: u32 }
+
+/// The release of a `gitVersion` as the API server or kubectl reports it: `v1.31.2`, `v1.31.2+k3s1`,
+/// `v1.30.5-eks-ce1d5eb`. A vendor suffix is dropped. Anything else is refused.
+pub fn KubeVersion.parse(git_version: str) -> KubeVersion fails { kube.Error } {
+    let shown = ""
+    let n: u64 = 0
+    for c in git_version.chars() {
+        if n < 64 { shown.push_scalar(c) }
+        n = n + 1
+    }
+    let bad = "Not a Kubernetes version: ${kube.debug_text(shown)}."
+    let rest = git_version.trim().strip_prefix("v") ?? fail kube.said(bad)
+    let end: u64 = 0
+    while end < rest.len() && (std.text.is_ascii_digit(rest.byte(end)) || rest.byte(end) == '.') { end = end + 1 }
+    if end < rest.len() && rest.byte(end) != '+' && rest.byte(end) != '-' { fail kube.said(bad) }
+    let numbers: Vec<u32> = []
+    for part in std.text.split(rest[..end].clone(), ".") {
+        // No empty parts, no leading zeros, at most 3 digits.
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { fail kube.said(bad) }
+        numbers.push(std.num.parse_u32(part) ?? fail kube.said(bad))
+    }
+    if numbers.len() != 3 { fail kube.said(bad) }
+    if numbers[0] != 1 { fail kube.said("Kubernetes $shown is not a 1.x release; there is no kubectl to download for it.") }
+    KubeVersion { major: numbers[0], minor: numbers[1], patch: numbers[2] }
+}
+
+/// The release tag, `v1.31.2`. Only digits and dots.
+pub fn KubeVersion.tag(v: KubeVersion) -> str { "v${v.major}.${v.minor}.${v.patch}" }
+
+/// Whether kubectl `client` (`None`: none installed) is more than one minor version, or another major
+/// version, away from `server`.
+pub fn skew_too_large(client: Option<KubeVersion>, server: KubeVersion) -> bool {
+    match client {
+        .None => true
+        .Some(c) => c.major != server.major || c.minor > server.minor + 1 || server.minor > c.minor + 1
+    }
+}
+
+/// The version in `kubectl version --client -o json`'s output.
+pub fn parse_client_version(json: str) -> Option<KubeVersion> {
+    let v = std.json.decode<std.json.Value>(json) ?? return .None
+    match try KubeVersion.parse(kube.text_at(kube.value_at(v, "clientVersion"), "gitVersion")) { .Ok(k) => .Some(k), .Err(_) => .None }
+}
+
+/// The version of `kubectl` (a name looked up on `PATH`, or a path), or `None` if it does not run or
+/// says something else. Waits at most 10 s.
+pub fn kubectl_version(kubectl: str) -> Option<KubeVersion> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = images.run_capped(kubectl, ["version", "--client", "-o", "json"], ".", std.sys.Env.vars().map({ v => "${v.0}=${v.1}" }), 1024 * 1024, 10) ?? return .None
+    parse_client_version(std.text.from_utf8_lossy(out.stdout.view_of()))
+}
+
+/// An OS and CPU kubectl is released for, as dl.k8s.io names them.
+@derive(Eq)
+pub struct Platform { os: str, arch: str }
+
+/// The platform of `os` (`linux`, `macos`, `windows`) and `arch` (`x86_64`, `aarch64`).
+pub fn Platform.of(os: str, arch: str) -> Platform fails { kube.Error } {
+    let released = match os { "linux" | "windows" => os.clone(), "macos" => "darwin", _ => fail kube.said("kubectl is not released for $os.") }
+    Platform { os: released, arch: match arch { "x86_64" => "amd64", "aarch64" => "arm64", _ => fail kube.said("kubectl downloads are not offered for $arch CPUs.") } }
+}
+
+/// This machine's platform.
+pub fn Platform.current() -> Platform needs { std.sys.Env } fails { kube.Error } {
+    let os = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else if std.os.linux() { "linux" } else { "this system" }
+    Platform.of(os, match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "aarch64", .None => "other" })?
+}
+
+/// `kubectl`, or `kubectl.exe` on Windows.
+pub fn Platform.binary_name(p: Platform) -> str { if p.os == "windows" { "kubectl.exe" } else { "kubectl" } }
+
+/// Where kubectl is downloaded from: `https://dl.k8s.io`, or (for tests) another `https://` host.
+@derive(Eq)
+pub struct DownloadBase {
+    /// `https://host[:port]`, no trailing slash.
+    origin: str = "https://dl.k8s.io"
+    /// The host requests may go to. Redirects to any other host are refused.
+    host: str = "dl.k8s.io"
+}
+
+/// An `https://host[:port]` origin, nothing else: no path, user or query.
+pub fn DownloadBase.parse(text: str) -> DownloadBase fails { kube.Error } {
+    let text = text.trim()
+    while text.ends_with("/") { text = text[..text.len() - 1].clone() }
+    let rest = text.strip_prefix("https://") ?? fail kube.said("A kubectl download address must be https://, not ${kube.debug_text(text)}.")
+    let host = rest.clone()
+    let at = rest.rfind(":") ?? rest.len()
+    if at < rest.len() && !rest.ends_with("]") {
+        let _ = std.num.parse_u16(rest[at + 1..]) ?? fail kube.said("Not a valid download address: ${kube.debug_text(text)}.")
+        host = rest[..at].clone()
+    }
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") || rest.is_empty() {
+        fail kube.said("A download address is only https:// and a host and port: ${kube.debug_text(text)}.")
+    }
+    for c in host.chars() { if !is_unreserved(c) && c != '[' && c != ']' && c != ':' { fail kube.said("Not a valid download address: ${kube.debug_text(text)}.") } }
+    if host.is_empty() { fail kube.said("Not a valid download address: ${kube.debug_text(text)}.") }
+    DownloadBase { origin: text, host }
+}
+
+pub fn DownloadBase.is_official(b: DownloadBase) -> bool { b.host == KUBECTL_HOST }
+
+/// The URL of the kubectl binary of `v` for `p`.
+pub fn DownloadBase.binary_url(b: DownloadBase, v: KubeVersion, p: Platform) -> str { "${b.origin}/release/${v.tag()}/bin/${p.os}/${p.arch}/${p.binary_name()}" }
+
+/// The URL of the binary's published SHA-256.
+pub fn DownloadBase.checksum_url(b: DownloadBase, v: KubeVersion, p: Platform) -> str { "${b.binary_url(v, p)}.sha256" }
+
+/// The SHA-256 in a `.sha256` file: 64 hex digits, optionally followed by a file name. Lowercased.
+pub fn parse_sha256(text: str) -> str fails { kube.Error } {
+    let hex = std.text.ascii_lower_str(std.text.split_whitespace(text).get(0) ?? "")
+    if hex.len() != 64 || !std.enc.is_lower_hex(hex) { fail kube.said("dl.k8s.io did not send a valid SHA-256 for kubectl.") }
+    hex
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+/// Fails unless `bytes` hash to `expected` (lowercase hex).
+pub fn verify_sha256(bytes: [u8], expected: str) fails { kube.Error } {
+    let actual = sha256_hex(bytes)
+    if actual != expected { fail kube.said("The downloaded kubectl's SHA-256 ($actual) does not match the one dl.k8s.io publishes ($expected). It was not saved.") }
+}
+
+/// The folder of the downloaded kubectl `v` under the app's data dir: `DATA/kubectl/v1.31.2`.
+pub fn kubectl_dir(data_dir: str, v: KubeVersion) -> str { under(data_dir, "kubectl/${v.tag()}") }
+
+fn is_plain_file(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(s) => s.kind == .File, .Err(_) => false } }
+
+/// The downloaded kubectl `v`, if it is there (a regular file, not a link) and still matches the
+/// SHA-256 saved with it. One that does not match, or has no saved checksum, is deleted, so it is
+/// offered again. Hashes the whole binary.
+pub fn installed_kubectl(data_dir: str, v: KubeVersion, p: Platform) -> Option<str> needs { std.sys.Fs } {
+    if (try check_downloadable(v)) is .Err(_) { return .None }
+    let path = under(kubectl_dir(data_dir, v), p.binary_name())
+    if !is_plain_file(path) { return .None }
+    let sum = "$path.sha256"
+    let saved = if is_plain_file(sum) { parse_sha256(read_text_file(sum) ?? "") ?? "" } else { "" }
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) { if !saved.is_empty() && sha256_hex(bytes.view_of()) == saved { return .Some(path) } }
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove(sum)
+    .None
+}
+
+/// Downloads kubectl `v` for `p` from `base`, checks it against its published SHA-256 and saves it
+/// under `data_dir`. Returns the binary's path. `fetch` GETs a URL over https, refusing a body over
+/// the given size. Nothing is saved unless the checksum matches.
+pub fn download_kubectl(fetch: (str, u64) -> Result<Vec<u8>, kube.Error>, base: DownloadBase, v: KubeVersion, p: Platform, data_dir: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { kube.Error } {
+    check_downloadable(v)?
+    let sum = match fetch(base.checksum_url(v, p), MAX_CHECKSUM_BYTES) { .Ok(b) => b, .Err(e) => fail e }
+    let expected = parse_sha256(std.text.from_utf8_lossy(sum.view_of()))?
+    let binary = match fetch(base.binary_url(v, p), MAX_BINARY_BYTES) { .Ok(b) => b, .Err(e) => fail e }
+    verify_sha256(binary.view_of(), expected)?
+    let dir = kubectl_dir(data_dir, v)
+    try {
+        // The checksum first: a binary without it is never used.
+        let _ = install_file(dir, "${p.binary_name()}.sha256", std.bytes.of_str("$expected\n").view_of(), 0o400)?
+        install_file(dir, p.binary_name(), binary.view_of(), 0o500)?
+    } catch { e => fail kube.said("Could not save kubectl ${v.tag()} in $dir: ${kube.io_text(e)}") }
+}
+
+/// Writes `bytes` to `dir/name` atomically with `mode`: a new temporary file in `dir`, synced, then
+/// renamed over `name`. `dir` and its parent are made private (0700).
+fn install_file(dir: str, name: str, bytes: [u8], mode: u32) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    make_private_dirs(dir)?
+    for d in [parent_dir(dir), dir.clone()] {
+        // ponytail: the standard library cannot change a mode, so chmod does; only for folders made by someone else.
+        if !std.os.windows() && follow_stat(d)?.mode & 0o777 != 0o700 { let _ = edit_tool("chmod", ["700", d.clone()]) }
+    }
+    let target = under(dir, name)
+    let temp = under(dir, ".$name.${std.sys.Process.pid()}.part")
+    let _ = try std.sys.Fs.remove(temp)
+    let done = try {
+        write_new_file(temp, bytes, mode)?
+        std.sys.Fs.rename(temp, target)?
+    }
+    if done is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail e.clone()
+    }
+    target
+}
+
+/// `PATH` with `dir` first, for one terminal's environment.
+pub fn path_with_first(dir: str, current: str) -> str {
+    if current.is_empty() { dir.clone() } else { "$dir${if std.os.windows() { ";" } else { ":" }}$current" }
+}

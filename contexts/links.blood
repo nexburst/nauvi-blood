@@ -1,0 +1,180 @@
+/// `nauvi://` links to one object (#299): `nauvi://CONTEXT/GROUP/VERSION/KIND/NAMESPACE/NAME`.
+///
+/// `core` stands for the core group and `_` for "no namespace" (a cluster-scoped object). Links come
+/// from anywhere (a chat, a web page, an AI's output), so every part is checked here before anything
+/// looks at it: Kubernetes' own name rules with their length caps, a printable-ASCII context name, no
+/// query, fragment or extra segment, and a cap on the whole link. A link only ever navigates.
+namespace contexts
+
+pub const LINK_SCHEME: str = "nauvi"
+/// No link longer than this is read (the longest valid one is about 1.9 kB).
+priv const MAX_LINK: u64 = 2048
+priv const MAX_CONTEXT: u64 = 253
+/// The name part of a kind's table in a `nauvi show` request: never an object name.
+priv const TABLE: str = "_"
+
+/// What an Ask AI terminal sets for `nauvi link` and `nauvi show` (#548): the context's id in the
+/// app's catalog, and its name in the terminal's kubeconfig.
+pub const LINK_CONTEXT_ENV: str = "NAUVI_LINK_CONTEXT"
+pub const LINK_KUBE_CONTEXT_ENV: str = "NAUVI_LINK_KUBE_CONTEXT"
+/// `nauvi show` (#548): the Ask AI session's token (set only while "Let Ask AI open views" was on
+/// when the session started), the app's own program, and the argument that starts that program as a
+/// hand-over: `PROGRAM --ask-ai-show FILE REQUEST`, the file holding the token.
+pub const SHOW_SESSION_ENV: str = "NAUVI_ASK_AI_SESSION"
+pub const SHOW_APP_ENV: str = "NAUVI_APP"
+pub const SHOW_FLAG: str = "--ask-ai-show"
+
+/// What a link points at.
+@derive(Eq, std.Json)
+pub struct ObjectLink {
+    /// The context's id in the catalog (its name, for the default kubeconfig).
+    context: str
+    /// `""` for the core group.
+    group: str
+    version: str
+    kind: str
+    /// `""` for a cluster-scoped object.
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+}
+
+/// The link, after the same checks as [[parse_link]].
+pub fn ObjectLink.to_url(l: ObjectLink) -> str fails { kube.Error } {
+    l.validate(false)?
+    l.url()
+}
+
+/// A `nauvi show` request (#548): the link, or with an empty `name` the kind's table (an empty
+/// namespace is then every namespace).
+pub fn ObjectLink.to_show_url(l: ObjectLink) -> str fails { kube.Error } {
+    l.validate(true)?
+    l.url()
+}
+
+/// Whether this is a kind's table ([[parse_show_link]] only), not one object.
+pub fn ObjectLink.is_table(l: ObjectLink) -> bool { l.name.is_empty() }
+
+fn or_else_text(s: str, other: str) -> str { if s.is_empty() { other.clone() } else { s.clone() } }
+
+fn ObjectLink.url(l: ObjectLink) -> str {
+    let out: str = "$LINK_SCHEME:/"
+    for part in [l.context.clone(), or_else_text(l.group, "core"), l.version.clone(), l.kind.clone(), or_else_text(l.ns, "_"), or_else_text(l.name, TABLE)] {
+        out.push("/")
+        std.enc.push_percent(mut out, part, .Component)
+    }
+    out
+}
+
+/// `table`: an empty name stands for the kind's table.
+fn ObjectLink.validate(l: ObjectLink, table: bool) fails { kube.Error } {
+    check_link_context(l.context)?
+    if !l.group.is_empty() && !is_subdomain(l.group) { fail kube.said("`${l.group}` is not an API group") }
+    if !is_dns_label(l.version) { fail kube.said("`${l.version}` is not an API version") }
+    if !is_kind_name(l.kind) { fail kube.said("`${l.kind}` is not a kind") }
+    if !l.ns.is_empty() && !is_dns_label(l.ns) { fail kube.said("`${l.ns}` is not a namespace name") }
+    if !(table && l.name.is_empty()) && !is_object_name(l.name) { fail kube.said("`${l.name}` is not an object name") }
+}
+
+/// Reads a link. The error says what is wrong with it, in words that can be shown as they are.
+pub fn parse_link(link: str) -> ObjectLink fails { kube.Error } { parse_link_with(link, false)? }
+
+/// Reads a `nauvi show` request ([[ObjectLink.to_show_url]]): a link, or a kind's table.
+pub fn parse_show_link(link: str) -> ObjectLink fails { kube.Error } { parse_link_with(link, true)? }
+
+fn parse_link_with(link: str, table: bool) -> ObjectLink fails { kube.Error } {
+    if link.len() > MAX_LINK { fail kube.said("the link is longer than $MAX_LINK characters") }
+    let rest = without_scheme(link) ?? fail kube.said("it does not start with nauvi://")
+    // Only unreserved characters, `%` escapes and the separators: nothing a URL parser might read its own way.
+    for c in rest.chars() {
+        if is_unreserved(c) || c == '%' || c == '/' { continue }
+        if c == '?' || c == '#' { fail kube.said("it has a query or a fragment") }
+        if c > 0x20 && c < 0x7f { fail kube.said("it has a `${std.text.from_scalar(c)}` that is not percent-encoded") }
+        fail kube.said("it has a space or a character that is not plain ASCII")
+    }
+    let parts = std.text.split(rest, "/")
+    if parts.len() != 6 { fail kube.said("it has ${parts.len()} parts instead of 6 (context/group/version/kind/namespace/name)") }
+    let p: Vec<str> = []
+    for x in parts { p.push(percent_decoded(x)?) }
+    // `core` and `_` are the only spellings of "none": an empty part is a typo or a trick.
+    let what = ["context", "group (core for the core group)", "version", "kind", "namespace (_ for a cluster-scoped object)", "name"]
+    for i in 0..6u64 { if p[i].is_empty() { fail kube.said("its ${what[i]} is empty") } }
+    let out = ObjectLink {
+        context: p[0].clone(), group: if p[1] == "core" { "" } else { p[1].clone() }, version: p[2].clone(), kind: p[3].clone(),
+        ns: if p[4] == "_" { "" } else { p[4].clone() }, name: if table && p[5] == TABLE { "" } else { p[5].clone() },
+    }
+    out.validate(table)?
+    out
+}
+
+/// The link to `name` of `resource` in `ns` (`""`: cluster-scoped) on the catalog context `context`:
+/// the app's "Copy link" and `nauvi link`.
+pub fn object_link(context: str, resource: res.ResourceRef, ns: str, name: str) -> str fails { kube.Error } {
+    try { object_ref(context, resource, ns, name).to_url()? } catch { e => fail kube.said("This object can't be linked to: ${e.message()}.") }
+}
+
+/// What a link to `name` (`""`: the kind's table) of `resource` points at.
+pub fn object_ref(context: str, resource: res.ResourceRef, ns: str, name: str) -> ObjectLink {
+    ObjectLink { context: context.clone(), group: resource.group.clone(), version: resource.version.clone(), kind: resource.kind.clone(), ns: ns.clone(), name: name.clone() }
+}
+
+/// The context a link from the CLI names: `kube_context` (`--context`, or the kubeconfig's current
+/// one), or in an Ask AI terminal the catalog id the app set for it, while the terminal's kubeconfig
+/// still selects it.
+pub fn link_context(kube_context: str) -> str needs { std.sys.Env } {
+    let id = std.sys.Env.var(LINK_CONTEXT_ENV) ?? ""
+    if !id.is_empty() && std.sys.Env.var(LINK_KUBE_CONTEXT_ENV) == .Some(kube_context.clone()) { id } else { kube_context.clone() }
+}
+
+/// Whether `arg` looks like a link at all (a launch argument to try).
+pub fn is_link(arg: str) -> bool { without_scheme(arg).is_some() }
+
+fn without_scheme(link: str) -> Option<str> {
+    let at = link.find("://") ?? return .None
+    if std.text.ascii_lower_str(link[..at].clone()) == LINK_SCHEME { .Some(link[at + 3..].clone()) } else { .None }
+}
+
+fn is_unreserved(c: u32) -> bool { c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '.' || c == '_' || c == '~') }
+
+/// One part decoded. Every `%` must start an escape; the part's own rules are checked afterwards.
+fn percent_decoded(part: str) -> str fails { kube.Error } {
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(part).view_of()) ?? fail kube.said("it has a `%` that does not start an escape like %2F")
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail kube.said("it has an escape that is not text")
+}
+
+/// A context name: printable ASCII (spaces inside only), at most 253 characters, so that no control,
+/// bidi or look-alike character gets into a notice through a link.
+fn check_link_context(context: str) fails { kube.Error } {
+    let ok = !context.is_empty() && context.len() <= MAX_CONTEXT && !context.starts_with(" ") && !context.ends_with(" ")
+    for i in 0..context.len() { if context.byte(i) < 0x20 || context.byte(i) >= 0x7f { ok = false } }
+    if !ok { fail kube.said("its context is not a name nauvi can link to (printable ASCII, at most $MAX_CONTEXT characters)") }
+}
+
+fn lower_or_digit(b: u8) -> bool { (b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) }
+
+/// RFC 1123 label: lowercase letters, digits and inner `-`, at most 63 characters.
+fn is_dns_label(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    for i in 0..s.len() { if !lower_or_digit(s.byte(i)) && s.byte(i) != '-' { return false } }
+    true
+}
+
+/// RFC 1123 subdomain: dot-separated labels, at most 253 characters.
+fn is_subdomain(s: str) -> bool { s.len() <= 253 && std.text.split(s, ".").all({ l => is_dns_label(l) }) }
+
+/// A kind: a letter, then letters and digits, at most 63 characters.
+fn is_kind_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 || std.text.is_ascii_digit(s.byte(0)) { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) { return false } }
+    true
+}
+
+/// An object name: a subdomain, plus `:` inside (RBAC names like `system:kube-scheduler`).
+fn is_object_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 || !lower_or_digit(s.byte(0)) || !lower_or_digit(s.byte(s.len() - 1)) || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !lower_or_digit(b) && b != '-' && b != '.' && b != ':' { return false }
+    }
+    true
+}
