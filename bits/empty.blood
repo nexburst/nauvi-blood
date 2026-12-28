@@ -62,8 +62,9 @@ pub fn empty_state(i: EmptyInput) -> Empty {
     Empty { why: .Nothing, title: if i.namespaced { "No ${i.label} in any namespace" } else { "No ${i.label} in this cluster" }, actions }
 }
 
-/// An empty state: a calm horizon beside a title, a line of detail and the buttons. One per list, never two.
-pub fn empty<Msg>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, title: str, detail: str, actions: (mut ui.View<Msg>) -> ()) {
+/// An empty state: a calm horizon beside a title, a line of detail and buttons, each with what it says; the first one leads. One per
+/// list, never two.
+pub fn empty<Msg: std.Clone>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, title: str, detail: str, actions: Vec<(str, Msg)>) {
     v.row(key, ui.Box { h: .Hug, max_w: 560.0, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
         water(mut v, t, mark)
         v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -72,18 +73,11 @@ pub fn empty<Msg>(mut v: ui.View<Msg>, t: look.Theme, key: str, mark: Mark, titl
                 v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 2.0 })
                 code_text(mut v, "detail", detail, 390.0, look.BASE, t.muted, 19.0, false)
             }
-            actions(mut v)
-        }
-    }
-}
-
-/// The empty state of a list, with its actions as buttons.
-pub fn empty_list<Msg>(mut v: ui.View<Msg>, t: look.Theme, key: str, e: Empty, act: EmptyAction -> Msg) {
-    empty(mut v, t, key, .Buoy, e.title, e.detail) { mut v =>
-        if e.actions.is_empty() { return }
-        v.spacer("gap2", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
-        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-            for i in 0..e.actions.len() { look.button(mut v, t, "a$i", e.actions[i].1, "", look.ButtonSpec {}, act(e.actions[i].0)) }
+            if actions.is_empty() { return }
+            v.spacer("gap2", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..actions.len() { look.button(mut v, t, "a$i", actions[i].0, "", look.ButtonSpec { kind: if i == 0 { .Primary } else { .Plain } }, actions[i].1.clone()) }
+            }
         }
     }
 }

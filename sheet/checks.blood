@@ -1,0 +1,161 @@
+/// "Check for updates": asks the registries which newer tags the images on screen have, after the user allowed their hosts, and shows a
+/// badge per row. With the setting on it also asks by itself when the user opens a list.
+namespace sheet
+
+pub struct Checks {
+    /// By [[bits.tag_key]], and when each was answered: a registry is not asked again by itself for ten minutes.
+    results: Map<str, tags.TagCheckResult> = Map.new()
+    answered: Map<str, i64> = Map.new()
+    busy: bool = false
+    /// The kind it is about.
+    kind: str = ""
+    auto: bool = false
+    images: Vec<str> = []
+    skipped: u64 = 0
+    done: u64 = 0
+    total: u64 = 0
+    /// What the last check of a kind said.
+    notes: Map<str, str> = Map.new()
+    /// The hosts to allow first.
+    asking: Option<tags.TagCheckPlan> = .None
+    /// A list the user opened is checked by itself until then, 0: no. See [[arm]].
+    until: i64 = 0
+    /// When the wait before it ends.
+    due: i64 = 0
+    first: bool = false
+    tried: std.Set<str> = std.Set.new()
+    sent: u64 = 0
+}
+
+pub enum CheckMsg {
+    Go
+    Planned { plan: tags.TagCheckPlan, auto: bool }
+    Progress { done: u64, total: u64, result: tags.TagCheckResult }
+    End
+    /// Allow the hosts: until the app quits, or `always` any registry; `None` no.
+    Allow { always: Option<bool> }
+}
+
+const CACHE_MS: i64 = 600_000
+const AUTO_TAIL_MS: i64 = 3_000
+const AUTO_SYNC_MS: i64 = 30_000
+const AUTO_MAX: u64 = 50
+
+fn can_check(r: res.ResourceRef) -> bool { r.is("", "Pod") || r.group == "apps" && (r.kind == "Deployment" || r.kind == "StatefulSet" || r.kind == "DaemonSet") }
+
+/// The distinct images of the rows shown.
+fn images_shown(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = std.Set.new<str>()
+    let .Some(col) = s.cols.find({ x => x.kind == .Image }) else { return out }
+    for i in 0..s.rows.len() { for r in image_refs(col.cell(s.rows.row(i))) {
+        let key = bits.tag_key(r)
+        if seen.insert(key.clone()) { out.push(key) }
+    } }
+    out
+}
+
+fn on_check(mut s: State, move m: CheckMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Go => {
+            if s.checks.busy { return }
+            shut_bar(mut s)
+            let images = images_shown(s)
+            if images.is_empty() { s.checks.notes.insert(s.kind.clone(), "No images to check in this view."); return }
+            begin(mut s, images, false, mut out)
+        }
+        .Planned { plan, auto } => {
+            if s.checks.kind != s.kind { s.checks.busy = false; return }
+            let p = plan
+            if auto {
+                let room = AUTO_MAX - std.num.min(s.checks.sent, AUTO_MAX)
+                let over = if p.images.len() > room { p.images.len() - room } else { 0 }
+                if over > 0 { p.images.truncate(room); p.skipped += over.to_u32() }
+                // It never asks the user: a host that is not allowed ends it without a word.
+                if !p.needs_consent.is_empty() || p.images.is_empty() { s.checks.busy = false; s.checks.until = 0; return }
+                if p.skipped > 0 { s.checks.until = 0 }
+                s.checks.sent += p.images.len()
+            } else if !p.needs_consent.is_empty() {
+                s.checks.asking = .Some(p)
+                return
+            }
+            ask_registries(mut s, p, [], c, mut out)
+        }
+        .Allow { always } => {
+            let .Some(p) = std.mem.replace(mut s.checks.asking, .None) else { return }
+            let .Some(any) = always else { s.checks.busy = false; return }
+            if any { out.want(.Settings { patch: desk.SettingsPatch { registry_tags: .Some(true) } }) }
+            let hosts = p.needs_consent.clone()
+            ask_registries(mut s, p, hosts, c, mut out)
+        }
+        .Progress { done, total, result } => {
+            s.checks.done = done
+            s.checks.total = total
+            let key = bits.tag_key(result.image)
+            s.checks.images = s.checks.images.filter({ i => bits.tag_key(i) != key })
+            s.checks.answered.insert(key.clone(), c.now_ms)
+            s.data.tags.insert(key.clone(), result.clone())
+            s.checks.results.insert(key, result)
+            s.wide_old = true
+        }
+        .End => {
+            s.checks.busy = false
+            if s.kind != s.checks.kind { return }
+            let (asked, bad) = (0u64, 0u64)
+            for k in images_shown(s) { if s.checks.results.get_view(k) is .Some(r) { asked += 1; if !r.error.is_empty() { bad += 1 } } }
+            s.checks.notes.insert(s.kind.clone(), bits.check_note(asked, bad, s.checks.skipped))
+            if s.checks.first { s.checks.first = false; tail(mut s, c) }
+            if s.checks.sent >= AUTO_MAX { s.checks.until = 0 }
+        }
+    }
+}
+
+fn begin(mut s: State, images: Vec<str>, auto: bool, mut out: front.Out<Msg, Job>) {
+    s.checks.busy = true
+    s.checks.kind = s.kind.clone()
+    s.checks.auto = auto
+    s.checks.done = 0
+    s.checks.total = 0
+    out.run(.Plan { images: images.clone(), auto })
+}
+
+fn ask_registries(mut s: State, p: tags.TagCheckPlan, allow: Vec<str>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.checks.auto {
+        // The Image column comes on, so the badges are seen.
+        if s.cols.find({ x => x.kind == .Image }) is .Some(col) { if !column_on(c.settings.kind(s.kind), col) { save_kind(s, toggle_column(c.settings.kind(s.kind), col), mut out) } }
+    }
+    s.checks.images = p.images.clone()
+    s.checks.skipped = p.skipped.to_u64()
+    s.checks.total = p.images.len()
+    out.run(.Check { images: p.images.clone(), again: !s.checks.auto && s.checks.notes.contains(s.kind), allow: allow.clone() })
+}
+
+/// The user opened a list, or changed what it shows: its images are looked up once its rows are there and nothing changed for a moment,
+/// and those of rows that still arrive for a while after.
+fn arm(mut s: State, c: front.Ctx) {
+    if !s.by_user || !can_check(s.how.kind.resource) || !c.settings.registry_tags || !c.settings.tag_check_on_open { s.checks.until = 0; return }
+    s.checks.until = c.now_ms + AUTO_SYNC_MS
+    // The clock goes by the second: this is the first tick after 600 ms.
+    s.checks.due = c.now_ms + 600
+    s.checks.first = true
+    s.checks.tried = std.Set.new()
+    s.checks.sent = 0
+}
+
+fn tail(mut s: State, c: front.Ctx) { if s.checks.until > 0 { s.checks.until = std.num.min(s.checks.until, c.now_ms + AUTO_TAIL_MS) } }
+
+fn auto_check(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.checks.until == 0 || s.checks.busy || c.now_ms < s.checks.due { return }
+    if c.now_ms > s.checks.until { s.checks.until = 0; return }
+    if !s.synced { return }
+    let all = images_shown(s)
+    if all.is_empty() { if s.checks.first { s.checks.first = false; tail(mut s, c) }; return }
+    let new = all.filter({ k => !s.checks.tried.contains(k) && c.now_ms - (s.checks.answered.lookup(k) ?? 0) >= CACHE_MS })
+    for k in new { let _ = s.checks.tried.insert(k.clone()) }
+    if new.is_empty() {
+        // All known already: the button says so.
+        if s.checks.first { s.checks.first = false; tail(mut s, c); s.checks.notes.insert(s.kind.clone(), bits.check_note(all.len(), 0, 0)) }
+        return
+    }
+    begin(mut s, new, true, mut out)
+}

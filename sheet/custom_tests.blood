@@ -1,0 +1,48 @@
+namespace sheet
+
+fn custom(id: str, context: str = "") -> res.CustomColumn { res.CustomColumn { id: id.clone(), label: "Col $id", source: .Label, value: "app", context: context.clone() } }
+
+fn ref_of(group: str, kind: str) -> res.ResourceRef { res.ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: "${std.text.lower(kind)}s", namespaced: true } }
+
+test "what is wrong with a custom column, as it is typed" {
+    let pod = ref_of("", "Pod")
+    for (source, value, want) in [
+        (res.CustomSource.Field, ".spec.containers[0].image", ""),
+        (.Field, " .status.podIP ", ""),
+        (.Field, "", "Type a field path, for example .spec.priorityClassName."),
+        (.Field, ".spec..x", "A field name is missing after \".spec.\"."),
+        (.Label, "app.kubernetes.io/version", ""),
+        (.Label, "a b", "A label key has no spaces."),
+        (.Annotation, "", "Type the annotation key, for example app.kubernetes.io/version."),
+    ] { std.test.assert_eq(value, source_error(source, value, pod), want) }
+    let secret = ref_of("", "Secret")
+    for path in [".data", ".data.password", ".Data.x", ".stringData"] { assert source_error(.Field, path, secret).starts_with("A column on Secrets cannot show their data") }
+    for path in [".type", ".dataset", ".data-x"] { std.test.assert_eq(path, source_error(.Field, path, secret), "") }
+    std.test.assert_eq("another Secret", source_error(.Field, ".data.x", ref_of("example.com", "Secret")), "")
+}
+
+test "custom columns need a name of their own" {
+    let pod = ref_of("", "Pod")
+    let c = res.CustomColumn { id: "c1", label: "Version", source: .Label, value: "app" }
+    std.test.assert_eq("fine", custom_error(c, ["Name", "Status"], pod), "")
+    c.label = "  "
+    std.test.assert_eq("none", custom_error(c, [], pod), "Give the column a name.")
+    c.label = "status"
+    std.test.assert_eq("taken", custom_error(c, ["Name", "Status"], pod), "The table already has a column named \"status\".")
+    c.label = "x".repeat(65)
+    assert custom_error(c, [], pod).contains("too long")
+}
+
+test "ids, clusters and names of custom columns" {
+    std.test.assert_eq("first", new_custom_id([]), "c1")
+    std.test.assert_eq("next", new_custom_id([custom("c2")]), "c3")
+    std.test.assert_eq("free", new_custom_id([custom("c1"), custom("c3")]), "c4")
+    let all: Vec<res.CustomColumn> = [custom("a"), custom("b", "prod"), custom("c", "dev")]
+    assert custom_for(all, false, "dev").len() == 3
+    assert custom_for(all, true, "dev").map({ c => c.id.clone() }) == ["a", "c"]
+    let renamed = custom("a")
+    renamed.label = "Other"
+    assert custom_mark([custom("a")]) == custom_mark([renamed.clone()])
+    renamed.value = "tier"
+    assert custom_mark([custom("a")]) != custom_mark([renamed.clone()])
+}

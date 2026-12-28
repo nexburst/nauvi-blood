@@ -184,6 +184,12 @@ pub fn Rows.show(mut r: Rows, h: How, d: Data) {
 
 pub fn Rows.len(r: Rows) -> u64 { r.order.len() }
 
+/// With those the filters hide.
+pub fn Rows.all(r: Rows) -> u64 { r.slots.len() }
+
+/// What a regular expression reads: every row's key and text.
+fn Rows.hays(r: Rows) -> Vec<(str, str)> { r.slots.map({ s => (s.row.key.clone(), s.hay.clone()) }) }
+
 pub fn Rows.row(r: Rows, i: u64) -> view res.ResourceRow from { r } { r.slots[r.order[i].to_u64()].row }
 
 pub fn Rows.key(r: Rows, i: u64) -> view str from { r } { r.slots[r.order[i].to_u64()].row.key }

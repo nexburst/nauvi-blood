@@ -1,0 +1,180 @@
+/// What the table does off the window's thread: its watches, and what it asks beside them.
+namespace sheet
+
+/// What the user wanted when the question was whether they may.
+@derive(Eq)
+pub enum Ask {
+    /// The menu that is open greys out what is refused.
+    Menu
+    /// The bar over the marked rows, in these namespaces.
+    Bulk { of: str }
+    Act { action: res.ActionId, targets: Vec<front.Target> }
+    Pane { pane: front.Pane }
+}
+
+pub enum Job {
+    /// `kind` with its custom columns.
+    Watch { kind: res.ResourceKind, ns: str }
+    /// Pods of these namespaces (`""`: all), or the nodes.
+    Metrics { pods: bool, scopes: Vec<str> }
+    Disks
+    /// Whether `ids` are allowed in each of `namespaces`.
+    Access { r: res.ResourceRef, namespaces: Vec<str>, ids: Vec<str>, ask: Ask, turn: u64 }
+    /// Which rows (key and text) a regular expression matches.
+    Match { text: str, case: bool, rows: Vec<(str, str)> }
+    Findings { kinds: Vec<res.ResourceKind>, namespaces: Vec<str> }
+    /// What checking these images would ask.
+    Plan { images: Vec<str>, auto: bool }
+    Check { images: Vec<str>, again: bool, allow: Vec<str> }
+    /// Where a table is saved unless the user says otherwise.
+    SavePlace { name: str }
+    Save { path: str, text: str, rows: u64, replace: bool }
+}
+
+pub struct Metrics {
+    pods: Map<str, insight.PodUsage> = Map.new()
+    nodes: Map<str, insight.NodeUsage> = Map.new()
+    sparks: Map<str, insight.Spark> = Map.new()
+    /// When the oldest of the samples was taken, 0 for none.
+    since: i64 = 0
+    /// The cluster serves no metrics API.
+    missing: bool = false
+}
+
+/// Does a job on a thread of its own.
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Watch { kind, ns } => {
+            let e = match move (try watch(d, at, kind, ns, say)) { .Ok(_) => return, .Err(e) => e.message() }
+            say(.Failed { ns, error: e })
+        }
+        .Metrics { pods, scopes } => say(.Metrics { m: (try metrics(d, at, pods, scopes)).ok() })
+        .Disks => say(.Disks { list: (try disks(d, at)).ok() ?? [] })
+        .Access { r, namespaces, ids, ask, turn } => {
+            let refused: Vec<(str, str)> = []
+            for ns in namespaces {
+                // What cannot be asked counts as allowed: the API server has the last word.
+                for a in (try d.check_actions(at.place, r, ns, ids)).ok() ?? [] {
+                    if !a.allowed && !refused.any({ (x: (str, str)) -> bool => x.0 == a.id }) { refused.push((a.id.clone(), a.reason.clone())) }
+                }
+            }
+            say(.Access { refused, ask: move ask, turn })
+        }
+        .Match { text, case, rows } => {
+            let (keys, slow) = matches(text, case, rows)
+            say(.Matched { text, case, keys, slow })
+        }
+        .Findings { kinds, namespaces } => {
+            let list: Option<Vec<images.ImageVulns>> = .None
+            if move (try findings(d, at, kinds, namespaces)) is .Ok(l) { list = l }
+            say(.Findings { list: move list })
+        }
+        .Plan { images, auto } => say(.Check { m: .Planned { plan: tags.plan_check(images, { h => d.may_ask(h) }), auto } })
+        .Check { images, again, allow } => {
+            d.allow_hosts(allow)
+            // ponytail: two checks at once keep the answers of the one that ends last; the other is asked again.
+            let cache = d.tag_cache()
+            let _ = tags.check_images(mut cache, images, again, { h => d.may_ask(h) }, { done, total, r => say(.Check { m: .Progress { done, total, result: r.clone() } }) })
+            d.keep_tags(move cache)
+            say(.Check { m: .End })
+        }
+        .SavePlace { name } => say(.Bar { m: .SaveTo { path: std.path.join(downloads(), name) } })
+        .Save { path, text, rows, replace } => say(match try save_csv(path, text, replace) {
+            .Ok(.Some(p)) => .Bar { m: .Saved { note: saved_note(rows, p), error: "" } }
+            .Ok(.None) => .Bar { m: .Saved { note: "", error: "" } }
+            .Err(e) => .Bar { m: .Saved { note: "", error: e.message() } }
+        })
+    }
+}
+
+fn watch(d: desk.Desk, at: front.At, kind: res.ResourceKind, ns: str, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let prober = d.prober(at.place)?
+    defer prober.release()
+    let c = d.watching(at.place)?
+    defer c.close()
+    match try res.watch_resource(c, prober, kind, ns, { o => say(.Got { ns: ns.clone(), out: o.clone() }) }) {
+        .Ok(_) => ()
+        .Err(e) => fail kube.Error.Net { error: e.clone() }
+    }
+}
+
+/// Metrics cannot be watched. A namespace whose metrics may not be read counts for nothing.
+fn metrics(d: desk.Desk, at: front.At, pods: bool, scopes: Vec<str>) -> Metrics needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let out = Metrics {}
+    let (answers, none) = (0u64, 0u64)
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    if pods {
+        let all: Vec<insight.PodUsage> = []
+        for ns in scopes {
+            let got = (try insight.get_pod_metrics(mut c, if ns.is_empty() { Option<str>.None } else { .Some(ns.clone()) })).ok() ?? continue
+            answers += 1
+            if got is .Some(list) { for p in list { all.push(p.clone()) } } else { none += 1 }
+        }
+        d.learned(at.place, { mut l =>
+            l.usage.record_pods(now, all)
+            out.sparks = l.usage.pod_sparks(all)
+            out.since = l.usage.since(true, all.map({ p => insight.pod_key(p.ns, p.name) })).to_i64()
+        })
+        for p in move all { out.pods.insert(insight.pod_key(p.ns, p.name), p) }
+    } else if (try insight.get_node_metrics(mut c)).ok() is .Some(got) {
+        answers += 1
+        if got.is_none() { none += 1 }
+        let all: Vec<insight.NodeUsage> = match move got { .Some(l) => l, .None => [] }
+        d.learned(at.place, { mut l =>
+            l.usage.record_nodes(now, all)
+            out.sparks = l.usage.node_sparks(all)
+            out.since = l.usage.since(false, all.map({ n => n.name.clone() })).to_i64()
+        })
+        for n in move all { out.nodes.insert(n.name.clone(), n) }
+    }
+    out.missing = answers > 0 && none == answers
+    out
+}
+
+/// How full the nodes are, from Prometheus: on its own, so a slow one never holds up CPU and memory.
+fn disks(d: desk.Desk, at: front.At) -> Vec<insight.NodeDisk> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let .Some(target) = d.prometheus(at.place, mut c, false).target else { return [] }
+    insight.prometheus_node_disks(mut c, target, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())?
+}
+
+fn findings(d: desk.Desk, at: front.At, kinds: Vec<res.ResourceKind>, namespaces: Vec<str>) -> Option<Vec<images.ImageVulns>> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let l = d.image_reports(at.place, mut c, kinds, namespaces, false)?
+    if l.state == .Ok { .Some(l.images.clone()) } else { .None }
+}
+
+/// The rows a regular expression matches, or that it takes too long.
+fn matches(text: str, case: bool, rows: Vec<(str, str)>) -> (std.Set<str>, bool) needs { std.sys.Clock } {
+    let f = bits.Filter.read(text, true, case)
+    let t = std.time.Timer.start()
+    let out = std.Set.new<str>()
+    for (key, hay) in rows {
+        if f.hit(hay) { let _ = out.insert(key.clone()) }
+        if t.elapsed_ms() > bits.SLOW_MS.to_u64() { return (out, true) }
+    }
+    (out, false)
+}
+
+/// The Downloads folder, or home without one.
+fn downloads() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = std.path.join(home, "Downloads")
+    if (try std.sys.Fs.exists(dir)).ok() ?? false { dir } else { home }
+}
+
+/// Writes the file and returns its path, with `.csv` added to a name without an ending. `None`: there is one already and `replace` was
+/// not said.
+fn save_csv(path: str, text: str, replace: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let p = path.trim().clone()
+    if p.is_empty() { fail kube.said("Type where to save the file.") }
+    if p.starts_with("~/") { p = std.path.join(std.sys.Env.var("HOME") ?? ".", p[2..].clone()) }
+    if !((try std.path.file_name(p)).ok() ?? "").contains(".") { p = "$p.csv" }
+    if !replace && ((try std.sys.Fs.exists(p)).ok() ?? false) { return .None }
+    if (try std.sys.Fs.write_atomic(p, std.bytes.of_str(text).view_of())) is .Err(e) { fail kube.said("Could not write $p: ${e.kind.message()}") }
+    .Some(p)
+}

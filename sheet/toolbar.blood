@@ -1,0 +1,615 @@
+/// The row over every list: where you are, the namespaces, the filter and what else the kind offers. It wraps when it is short of room,
+/// and what floats under its controls is placed by the same measures.
+namespace sheet
+
+@derive(Eq, Copy)
+enum Piece { Name, Spaces, Filter, Faults, Only, Columns, Note, Csv, Check, Create }
+
+/// A piece of the toolbar, in points from its top left.
+@derive(Copy)
+struct At { piece: Piece, x: f32, y: f32, w: f32, line: u64 }
+
+const BAR_PAD: f32 = 16.0
+const LINE_H: f32 = 30.0
+const LINE_GAP: f32 = 12.0
+
+fn narrow(c: front.Ctx) -> bool { c.room.w - 2.0 * BAR_PAD <= 720.0 }
+
+fn small() -> ui.Font { ui.Font.sized(look.SM, look.REGULAR) }
+
+/// The width of a button with this label.
+fn btn_w(mut v: ui.View<Msg>, label: str, icon: bool) -> f32 { (v.measure_text(label, small()) + 22.0 + if icon { 19.0 } else { 0.0 }).ceil() }
+
+fn namespaced(c: front.Ctx) -> bool { c.view == front.HELM || c.view == front.WORKLOADS || c.view == front.APPLICATIONS || c.view == front.SECURITY || c.kind() is .Some(k) && k.resource.namespaced }
+
+fn columns_label(s: State, c: front.Ctx) -> str {
+    let n = hidden_count(s, c)
+    if n == 0 { "Columns" } else { "Columns ($n hidden)" }
+}
+
+fn check_label(s: State) -> str {
+    if s.checks.busy && s.checks.kind == s.kind { return bits.check_label(s.checks.done, s.checks.total) }
+    if s.checks.notes.contains(s.kind) { "Check again" } else { "Check for updates" }
+}
+
+fn picker_w(c: front.Ctx, mut v: ui.View<Msg>) -> f32 {
+    let w = v.measure_text(namespaces_label(c.selected), body_font()) + 22.0
+    std.num.min(std.num.max(w.ceil(), if narrow(c) { 112.0 } else { 160.0f32 }), 240.0)
+}
+
+fn chip_w(ns: str, mut v: ui.View<Msg>) -> f32 { (v.measure_text(ns, small()) + 34.0).ceil() }
+
+/// Where everything is.
+fn pieces(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Vec<At> {
+    let tight = narrow(c)
+    let room = c.room.w - 2.0 * BAR_PAD
+    let gap_x: f32 = if tight { 8.0 } else { 12.0 }
+    let list: Vec<(Piece, f32)> = []
+    if !c.column { list.push((.Name, std.num.min(v.measure_text(c.view_name(c.view), ui.Font.sized(look.LG, look.SEMIBOLD)).ceil(), 220.0) + 4.0)) }
+    if namespaced(c) || c.column {
+        let w = picker_w(c, mut v)
+        if c.selected.len() > 1 && namespaced(c) {
+            // The chips stay beside the button while they fit in half the row, else they wrap under it.
+            let chips: f32 = 4.0
+            for ns in c.selected { chips = chips + chip_w(ns, mut v) + 4.0 }
+            w = std.num.min(w + chips, std.num.max(w, room * 0.5))
+        }
+        list.push((.Spaces, w))
+    }
+    if c.view != front.WORKLOADS { list.push((.Filter, if !s.box.error.is_empty() { 440.0 } else if tight { 196.0 } else { 360.0 })) }
+    let kind = !s.kind.is_empty()
+    if kind {
+        let n = match c.badges.get_view(s.kind) { .Some(b) => b.count, .None => 0u64 }
+        if !tight { list.push((.Faults, 28.0 + if n > 0 { 5.0 + v.measure_text("$n", ui.Font.sized(look.XS, look.MONO)).ceil() } else { 0.0 })) }
+        if !c.only.is_empty() { list.push((.Only, (v.measure_text("Status: ${c.only}", small()) + 38.0).ceil())) }
+        list.push((.Columns, if tight { 32.0 + if hidden_count(s, c) > 0 { 14.0 } else { 0.0 } } else { btn_w(mut v, columns_label(s, c), false) }))
+        list.push((.Csv, if tight { 32.0 } else { btn_w(mut v, "Export CSV", false) }))
+        if can_check(s.how.kind.resource) { list.push((.Check, if tight { 32.0 } else { btn_w(mut v, check_label(s), true) - 2.0 })) }
+    }
+    if c.view != front.WORKLOADS && c.view != front.CHARTS && c.view != front.SECURITY { list.push((.Create, btn_w(mut v, "+ Create", false))) }
+
+    let out: Vec<At> = []
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    let line: u64 = 0
+    for (p, w) in list {
+        let wide = std.num.min(w, room)
+        if x > 0.0 && x + wide > room { x = 0.0; line += 1; y = y + LINE_H + LINE_GAP }
+        out.push(At { piece: p, x, y, w: wide, line })
+        x = x + wide + gap_x
+    }
+    // The filter takes the width left in its line; "+ Create" goes to the right end.
+    let most: f32 = if s.box.error.is_empty() { 520.0 } else { 680.0 }
+    for l in 0..=line {
+        let end: f32 = 0.0
+        for a in out { if a.line == l { end = a.x + a.w } }
+        let spare = room - end
+        if spare <= 0.0 { continue }
+        let push: f32 = 0.0
+        for i in 0..out.len() {
+            if out[i].line != l { continue }
+            out[i].x = out[i].x + push
+            if out[i].piece == .Filter {
+                let more = std.num.max(0.0f32, std.num.min(spare, most - out[i].w))
+                out[i].w = out[i].w + more
+                push = more
+            }
+            if out[i].piece == .Create { out[i].x = room - out[i].w }
+        }
+    }
+    // The note of a saved table takes what is left before "+ Create", if that is something.
+    if !s.bar.note.is_empty() && !tight {
+        if out.find_index({ a => a.piece == .Csv }) is .Some(i) {
+            let last = i
+            for k in i..out.len() { if out[k].line == out[i].line && out[k].piece != .Create { last = k } }
+            let from = out[last].x + out[last].w
+            let stop = room
+            for a in out { if a.piece == .Create && a.line == out[i].line { stop = a.x - gap_x } }
+            let w = std.num.min(std.num.min(stop - from - gap_x, 300.0f32), v.measure_text(s.bar.note, small()).ceil() + 2.0)
+            if w > 40.0 {
+                let at = out[i].x
+                for k in i..=last { out[k].x = out[k].x + w + gap_x }
+                let _ = try out.insert(i, At { piece: .Note, x: at, y: out[i].y, w, line: out[i].line })
+            }
+        }
+    }
+    out
+}
+
+pub fn toolbar(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let list = pieces(s, c, mut v)
+    let lines = if list.is_empty() { 1u64 } else { list[list.len() - 1].line + 1 }
+    let h = lines.to_f32() * (LINE_H + LINE_GAP) - LINE_GAP + 24.0
+    v.stack("bar", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        for a in list {
+            let key = match a.piece { .Name => "name", .Spaces => "spaces", .Filter => "filter", .Faults => "faults", .Only => "only", .Columns => "columns", .Note => "note", .Csv => "csv", .Check => "check", .Create => "create" }
+            v.row("at/$key", ui.Box { h: .Fill, pad: ui.Insets { left: BAR_PAD + a.x, top: 12.0 + a.y } }) { mut v =>
+                v.row(key, ui.Box { w: .Fixed { pt: a.w }, h: .Fixed { pt: LINE_H }, align: .Center }) { mut v => piece(s, c, a, t, mut v) }
+            }
+        }
+    }
+    look.rule(mut v, "bar-line", t.border, true)
+}
+
+fn piece(s: State, c: front.Ctx, a: At, t: look.Theme, mut v: ui.View<Msg>) {
+    let tight = narrow(c)
+    match a.piece {
+        .Name => {
+            let f = ui.Font.sized(look.LG, look.SEMIBOLD)
+            let name = c.view_name(c.view)
+            v.text("t", look.cut(mut v, name, a.w, f), v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+        }
+        .Spaces => if namespaced(c) { spaces(c, a, t, mut v) }
+        .Filter => filter(s, c, a, t, mut v)
+        .Faults => {
+            let on = c.only == NEEDS_ATTENTION
+            let n = match c.badges.get_view(s.kind) { .Some(b) => b.count, .None => 0u64 }
+            toggle(mut v, "faults", on, false, 7.0, t, .Bar { m: .Faults }) { mut v =>
+                v.describe_click_label("Only rows that need attention")
+                triangle(mut v, if on { t.accent } else { t.muted })
+                if n > 0 { gap(mut v, "g", 5.0); v.text("n", "$n", v.style(look.ink(look.XS, look.MONO, t.red))) }
+            }
+            look.tip(mut v, "Show only the rows that need attention (Z)")
+        }
+        .Only => v.row("chip", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.accent), radius: 12.0, pad: ui.Insets { left: 10.0, right: 4.0 }, ..ui.Style.plain() }) }) { mut v =>
+            v.text("t", "Status: ${c.only}", v.style(look.ink(look.SM, look.REGULAR, t.text)))
+            v.row("x", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(.Bar { m: .AnyStatus })
+                v.describe_click_label("Show every status")
+                v.text("t", "✕", v.style(ui.Style { hover_color: .Some(t.text), ..look.ink(look.SM, look.REGULAR, t.muted) }))
+            }
+            look.tip(mut v, "Show every status")
+        }
+        .Columns => {
+            let n = hidden_count(s, c)
+            bar_button(mut v, "columns", if tight { if n > 0 { "$n" } else { "" } } else { columns_label(s, c) }, columns_label(s, c), if tight { .Some(.Columns) } else { .None }, s.bar.chooser, t, .Bar { m: .Chooser { on: !s.bar.chooser } })
+            look.tip(mut v, "Show, hide and order columns")
+        }
+        .Note => {
+            v.text("t", look.cut(mut v, s.bar.note, a.w, small()), v.style(look.ink(look.SM, look.REGULAR, if s.bar.note_bad { t.error_text } else { t.muted })))
+            look.tip(mut v, s.bar.note_tip)
+        }
+        .Csv => {
+            bar_button(mut v, "csv", if tight { "" } else { "Export CSV" }, "Export CSV", if tight { .Some(.Save) } else { .None }, false, t, .Bar { m: .Export })
+            look.tip(mut v, "Save the rows and columns shown to a CSV file")
+        }
+        .Check => check_button(s, tight, a.w, t, mut v)
+        .Create => {
+            look.button(mut v, t, "create", "+ Create", "Create resources from YAML", look.ButtonSpec { kind: .Accent, h: 28.0 }, .Bar { m: .Create })
+            look.tip(mut v, "Create resources from YAML")
+        }
+    }
+}
+
+/// The small pictures the icon set has not.
+@derive(Eq, Copy)
+enum Mark { Columns, Save, Up }
+
+fn paint_mark(mut v: ui.View<Msg>, m: Mark, size: f32, color: ui.Color) {
+    v.canvas_static("mark", ui.Size { w: size, h: size }) { mut g =>
+        let k = size / 16.0
+        let ink = ui.canvas.StrokeStyle { width: 1.5 * k, ink: color, caps: ui.CAP_ROUND }
+        let lines: Vec<(f32, f32, f32, f32)> = match m {
+            .Columns => [(3.0, 2.5, 13.0, 2.5), (13.8, 3.5, 13.8, 12.5), (13.0, 13.5, 3.0, 13.5), (2.2, 12.5, 2.2, 3.5), (6.0, 2.5, 6.0, 13.5), (10.0, 2.5, 10.0, 13.5)]
+            .Save => [(8.0, 2.0, 8.0, 10.0), (4.5, 6.5, 8.0, 10.0), (8.0, 10.0, 11.5, 6.5), (3.0, 13.0, 13.0, 13.0)]
+            .Up => [(8.0, 13.0, 8.0, 3.0), (4.0, 7.0, 8.0, 3.0), (8.0, 3.0, 12.0, 7.0)]
+        }
+        for (a, b, x, y) in lines { g.line(ui.canvas.Pt.new(a * k, b * k), ui.canvas.Pt.new(x * k, y * k), ink) }
+    }
+}
+
+fn triangle(mut v: ui.View<Msg>, color: ui.Color) {
+    v.canvas_static("mark", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
+        let ink = ui.canvas.StrokeStyle { width: 1.05, ink: color, caps: ui.CAP_ROUND }
+        let lines: Vec<(f32, f32, f32, f32)> = [(8.0, 2.2, 14.2, 13.0), (14.2, 13.0, 1.8, 13.0), (1.8, 13.0, 8.0, 2.2), (8.0, 6.4, 8.0, 9.6), (8.0, 11.4, 8.0, 11.6)]
+        for (a, b, x, y) in lines { g.line(ui.canvas.Pt.new(a * 0.75, b * 0.75), ui.canvas.Pt.new(x * 0.75, y * 0.75), ink) }
+    }
+}
+
+fn bar_button(mut v: ui.View<Msg>, key: str, label: str, name: str, mark: Option<Mark>, on: bool, t: look.Theme, move msg: Msg) {
+    toggle(mut v, key, on, false, if label.is_empty() { 8.0 } else { 10.0 }, t, move msg) { mut v =>
+        v.describe_click_label(name)
+        if mark is .Some(m) { paint_mark(mut v, m, if m == .Up { 12.0 } else { 14.0 }, if on { t.accent } else { t.muted }) }
+        if !label.is_empty() {
+            if mark.is_some() { gap(mut v, "g", 5.0) }
+            v.text("t", label, v.style(ui.Style { inherit_hover: true, hover_color: .Some(if on { t.accent } else { t.text }), ..look.ink(look.SM, look.REGULAR, if on { t.accent } else { t.muted }) }))
+        }
+    }
+}
+
+/// `.btn`, lit while it is on.
+fn toggle(mut v: ui.View<Msg>, key: str, on: bool, off: bool, pad: f32, t: look.Theme, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
+    let st = ui.Style {
+        bg: if on { .Some(t.accent_soft) } else { .None }, hover_bg: if off { .None } else { .Some(if on { look.mix(t.accent, 0.2, t.bg) } else { t.bg_hover }) }
+        border_w: 1.0, border: .Some(if on { look.mix(t.accent, 0.55, t.bg) } else { t.border }), hover_border: if off { .None } else { .Some(if on { t.accent } else { t.border_strong }) }
+        radius: 7.0, opacity: if off { 0.45 } else { 1.0 }, pad: ui.Insets.xy(pad, 0.0), ..ui.Style.plain()
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(st) }) { mut v =>
+        if off { let _ = move msg } else { v.on_click(move msg) }
+        body(mut v)
+    }
+}
+
+fn check_button(s: State, tight: bool, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let mine = s.checks.busy && s.checks.kind == s.kind
+    let label = check_label(s)
+    v.stack("check", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        toggle(mut v, "btn", false, s.checks.busy, if tight { 9.0 } else { 10.0 }, t, .Check { m: .Go }) { mut v =>
+            v.describe_click_label(label)
+            paint_mark(mut v, .Up, 12.0, t.muted)
+            if !tight {
+                gap(mut v, "g", 5.0)
+                v.text("t", label, v.style(ui.Style { inherit_hover: true, hover_color: .Some(t.text), ..look.ink(look.SM, look.REGULAR, t.muted) }))
+            }
+        }
+        if mine && s.checks.total > 0 {
+            v.col("progress", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(1.0) }) { mut v =>
+                v.stack("track", ui.Box { h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { radius: 1.5, ..ui.Style.plain().with_bg(look.mix(t.accent, 0.2, t.bg)) }) }) { mut v =>
+                    v.rect("fill", ui.Box { w: .Fixed { pt: (w - 2.0) * s.checks.done.to_f32() / s.checks.total.to_f32() }, h: .Fill, style: v.style(ui.Style { radius: 1.5, ..ui.Style.plain().with_bg(t.accent) }) })
+                    v.describe_range(s.checks.done.to_f32(), 0.0, s.checks.total.to_f32())
+                }
+            }
+        }
+    }
+    look.tip(mut v, if mine { bits.check_tip(s.checks.done, s.checks.total, bits.waiting_on(s.checks.images)) }
+        else if s.checks.notes.lookup(s.kind) is .Some(n) { "$n. Ask the registries again, past the ten-minute cache" } else { "Ask the registries which newer tags the images shown have" })
+}
+
+fn spaces(c: front.Ctx, a: At, t: look.Theme, mut v: ui.View<Msg>) {
+    let label = namespaces_label(c.selected)
+    let w = std.num.min(picker_w(c, mut v), a.w)
+    let st = ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+    v.row("pick", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LINE_H }, align: .Center, style: v.style(st) }) { mut v =>
+        v.on_click(.Bar { m: .Picker { on: true } })
+        v.describe_click_label("Namespace")
+        v.text("t", look.cut(mut v, label, w - 20.0, body_font()), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+    }
+    look.tip(mut v, if c.namespaces_forbidden { "You may not list namespaces: type the ones you have access to" } else { label })
+    if c.selected.len() < 2 { return }
+    v.row("chips", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0 }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        for ns in c.selected {
+            v.row(ns, ui.Box { w: .Hug, h: .Fixed { pt: 23.0 }, align: .Center, gap: 4.0, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 11.5, pad: ui.Insets { left: 8.0, right: 4.0 }, ..ui.Style.plain() }) }) { mut v =>
+                v.text("t", base.single_line(ns), v.style(look.ink(look.SM, look.REGULAR, t.text)))
+                v.row("x", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                    v.on_click(.Bar { m: .Ns { ns: ns.clone() } })
+                    v.describe_click_label("Remove $ns")
+                    v.text("t", "×", v.style(ui.Style { hover_color: .Some(t.text), ..look.ink(look.BASE, look.REGULAR, t.muted) }))
+                }
+                look.tip(mut v, "Stop showing $ns")
+            }
+        }
+    }
+}
+
+fn filter(s: State, c: front.Ctx, a: At, t: look.Theme, mut v: ui.View<Msg>) {
+    let bad = !s.box.error.is_empty()
+    let words = !narrow(c) && !bad
+    let now = now_search(c)
+    let starred = bits.is_starred(c.settings.searches, now)
+    let can = bits.kept_search(now).is_some() && !bad
+    let toggles: f32 = 0.0
+    for x in [("Aa", "Match case"), (".*", "Regex"), ("☆", "Star")] { toggles = toggles + 4.0 + toggle_w(x.0, x.1, words, mut v) }
+    let why = if bad { std.num.min(v.measure_text(s.box.error, small()).ceil() + 2.0, 320.0) } else { 0.0 }
+    let field_w = std.num.max(a.w - toggles - if bad { why + 4.0 } else { 0.0 }, 96.0f32)
+    let st = v.style(ui.Style {
+        bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else if s.bar.typing { look.mix(t.accent, 0.6, t.border) } else { t.border }), hover_border: .Some(if bad { t.red } else if s.bar.typing { look.mix(t.accent, 0.6, t.border) } else { t.border_strong })
+        radius: 7.0, color: .Some(if s.bar.field.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 0.0), font: body_font(), ..ui.Style.plain()
+    })
+    v.text_field("field", if c.regex { "Filter (regex)…" } else { "Filter…" }, s.bar.field, ui.FieldSpec { w: .Fixed { pt: field_w }, h: .Fixed { pt: LINE_H }, font: .Some(body_font()), style: st }, { move change => .Bar { m: .Type { change: move change } } })
+    v.on_key(.Down, ui.Mods {}, .Bar { m: .Arrow { down: true, alt: false } })
+    v.on_key(.Down, ui.Mods { opt: true }, .Bar { m: .Arrow { down: true, alt: true } })
+    v.on_key(.Up, ui.Mods {}, .Bar { m: .Arrow { down: false, alt: false } })
+    v.on_key(.Enter, ui.Mods {}, .Bar { m: .Enter })
+    v.on_key(.Escape, ui.Mods {}, .Bar { m: .Escape })
+    v.on_input({ move e => match e.kind { .Focus => .Send(.Bar { m: .Typing { on: true } }), .Blur => .Send(.Bar { m: .Typing { on: false } }), _ => .Pass } })
+    flag(mut v, "Aa", "Match case", "Match case", if c.match_case { "Match case: on (Aa ≠ aa)" } else { "Match case: off" }, words, c.match_case, false, t, .Bar { m: .Case })
+    flag(mut v, ".*", "Regex", "Regex (regular expression)", if c.regex { "Regular expression: on, the filter is a regex" } else { "Regular expression: off" }, words, c.regex, false, t, .Bar { m: .Regex })
+    let tip = if !can { "Star a search to keep it in the suggestions (type one first)" } else if starred { "Starred: kept in the suggestions. Click to unstar." } else { "Star this search: it stays in the suggestions" }
+    flag(mut v, if starred { "★" } else { "☆" }, "Star", "Star this search", tip, words, starred, !can, t, .Bar { m: .Star })
+    if bad {
+        gap(mut v, "eg", 4.0)
+        v.text("error", look.cut(mut v, s.box.error, why, small()), v.style(look.ink(look.SM, look.REGULAR, t.red)))
+        look.tip(mut v, s.box.error)
+    }
+}
+
+fn toggle_w(glyph: str, word: str, words: bool, mut v: ui.View<Msg>) -> f32 {
+    (v.measure_text(glyph, glyph_font(glyph)) + 18.0 + if words { v.measure_text(word, small()) + 5.0 } else { 0.0 }).ceil()
+}
+
+fn glyph_font(glyph: str) -> ui.Font { ui.Font.sized(look.SM, if glyph == ".*" { look.MONO_SEMIBOLD } else { look.SEMIBOLD }) }
+
+fn flag(mut v: ui.View<Msg>, glyph: str, word: str, name: str, tip: str, words: bool, on: bool, off: bool, t: look.Theme, move msg: Msg) {
+    gap(mut v, "$word-gap", 4.0)
+    toggle(mut v, word, on, off, 8.0, t, move msg) { mut v =>
+        v.describe_click_label(name)
+        v.describe_switch(on)
+        v.text("g", glyph, v.style(ui.Style { font: glyph_font(glyph), color: .Some(if on { t.accent } else { t.muted }), ..ui.Style.plain() }))
+        if words {
+            gap(mut v, "wg", 5.0)
+            v.text("w", word, v.style(ui.Style { inherit_hover: true, hover_color: .Some(if on { t.accent } else { t.text }), ..look.ink(look.SM, look.REGULAR, if on { t.accent } else { t.muted }) }))
+        }
+    }
+    look.tip(mut v, tip)
+}
+
+// ---- What floats under it ----
+
+/// Under a piece of the toolbar: its left and right edge, and its lower one, in the window.
+fn under(s: State, c: front.Ctx, p: Piece, mut v: ui.View<Msg>) -> Option<(f32, f32, f32)> {
+    let a = pieces(s, c, mut v).find({ x => x.piece == p })?
+    let top = match c.rect(bar_id()) { .Some(r) => r.y, .None => c.room.y - 55.0 }
+    let x = c.room.x + BAR_PAD + a.x
+    .Some((x, x + a.w, top + 12.0 + a.y + LINE_H + 4.0))
+}
+
+/// A frame at `x`, `y`, and all around it a place to press to shut it.
+fn float(mut v: ui.View<Msg>, t: look.Theme, key: str, x: f32, y: f32, w: f32, h: Option<f32>, move shut: Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, shut.clone())
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(move shut)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let st = v.style(ui.Style { fade_enter: true, pad: ui.Insets.all(8.0), ..popover(t) })
+            if h is .Some(most) { v.scroll("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: most }, gap: 2.0, style: st }) { mut v => body(mut v) } }
+            else { v.col("box", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, style: st }) { mut v => body(mut v) } }
+        }
+    }
+}
+
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    if s.bar.offers { offers(s, c, t, mut v) }
+    if s.bar.picker { picker(s, c, t, mut v) }
+    if s.bar.chooser { chooser(s, c, t, mut v) }
+    if s.checks.asking is .Some(p) { consent(s, c, p, t, mut v) }
+    if s.bar.save is .Some(b) { save_box(b, t, mut v) }
+    if !s.bar.note.is_empty() && narrow(c) && !s.kind.is_empty() { narrow_note(s, c, t, mut v) }
+    if s.menu is .Some(m) { draw_menu(m, c, mut v) }
+}
+
+fn offers(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
+    let list = bits.suggestions(c.settings.searches, now_search(c))
+    if list.is_empty() { return }
+    let .Some((x, right, y)) = under(s, c, .Filter, mut v) else { return }
+    let w: f32 = std.num.min(220.0f32, right - x)
+    for o in list { w = std.num.max(w, v.measure_text(bits.search_label(o.0), body_font()) + 110.0) }
+    w = std.num.min(w.ceil(), 420.0)
+    let h = std.num.min(list.len().to_f32() * 24.0 + 10.0, c.h / 2.0)
+    v.col("offers", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
+        v.scroll("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { fade_enter: true, pad: ui.Insets.all(4.0), ..popover(t) }) }) { mut v =>
+            for i in 0..list.len() { offer(i, list[i].0, list[i].1, s.bar.lit is .Some(n) && n == i, w - 10.0, t, mut v) }
+        }
+    }
+}
+
+fn offer(i: u64, x: desk.SavedSearch, star: bool, lit: bool, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
+    let f = if x.regex { ui.Font.sized(look.BASE, look.MONO) } else { body_font() }
+    v.row_ix(i, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { bg: if lit { .Some(t.bg_hover) } else { .None }, hover_bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets { left: 8.0, right: 4.0 }, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(.Bar { m: .PickSearch { i } })
+        v.row("mark", ui.Box { w: .Fixed { pt: 12.0 }, h: .Hug, justify: .Center }) { mut v => v.text("t", if star { "★" } else { "↺" }, v.style(look.ink(look.BASE, look.REGULAR, t.muted))) }
+        v.text("text", look.cut(mut v, bits.search_label(x), w - 96.0, f), v.style(ui.Style { font: f, color: .Some(t.text), ..ui.Style.plain() }))
+        v.space()
+        if x.match_case {
+            v.row("case", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.border), radius: 3.0, pad: ui.Insets.xy(3.0, 0.0), ..ui.Style.plain() }) }) { mut v => v.text("t", "Aa", v.style(look.ink(look.XS, look.REGULAR, t.muted))) }
+            look.tip(mut v, "Match case")
+        }
+        sign(mut v, "star", if star { "★" } else { "☆" }, if star { "Unstar" } else { "Star" }, t, .Bar { m: .StarSearch { i } })
+        if !star { sign(mut v, "forget", "✕", "Remove from recent searches", t, .Bar { m: .ForgetSearch { i } }) }
+    }
+}
+
+/// A sign to press inside a row.
+fn sign(mut v: ui.View<Msg>, key: str, text: str, tip: str, t: look.Theme, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(tip)
+        v.text("t", text, v.style(ui.Style { hover_color: .Some(t.text), ..look.ink(look.SM, look.REGULAR, t.muted) }))
+    }
+    look.tip(mut v, tip)
+}
+
+/// A checkbox and its label, both to press.
+fn option(mut v: ui.View<Msg>, key: str, label: str, on: bool, off: bool, lit: bool, t: look.Theme, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: if lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets.xy(6.0, 0.0), opacity: if off { 0.6 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+        if !off { v.on_click(msg.clone()) }
+        look.check(mut v, t, "box", label, on, false, move msg)
+        v.text("t", look.cut(mut v, label, 200.0, body_font()), v.style(look.ink(look.BASE, look.REGULAR, if off { t.muted } else { t.text })))
+    }
+}
+
+fn picker(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
+    let .Some((x, _, y)) = under(s, c, .Spaces, mut v) else { return }
+    let list = options(s, c)
+    let full = c.selected.len() >= MAX_NAMESPACES
+    float(mut v, t, "picker", x, y, 260.0, .None, .Bar { m: .Picker { on: false } }) { mut v =>
+        look.input(mut v, t, "query", if c.namespaces_forbidden { "Type a namespace…" } else { "Search…" }, s.bar.query, .Fill, 30.0, { move change => .Bar { m: .PickType { change: move change } } })
+        v.on_key(.Enter, ui.Mods {}, .Bar { m: .PickEnter })
+        v.on_key(.Down, ui.Mods {}, .Bar { m: .PickArrow { down: true } })
+        v.on_key(.Up, ui.Mods {}, .Bar { m: .PickArrow { down: false } })
+        v.on_key(.Escape, ui.Mods {}, .Bar { m: .Picker { on: false } })
+        option(mut v, "all", "All namespaces", c.selected.is_empty(), false, false, t, .Bar { m: .AllNs })
+        look.rule(mut v, "line", t.border, true)
+        if list.is_empty() && !addable(s, c) { v.row("none", ui.Box { h: .Hug, pad: ui.Insets.xy(6.0, 4.0) }) { mut v => v.text("t", "No matching namespace.", v.style(look.ink(look.SM, look.REGULAR, t.muted))) } }
+        // ponytail: all of them are built; a cluster with thousands of namespaces wants look.rows here.
+        if !list.is_empty() {
+            v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(list.len().to_f32() * 26.0, 260.0) } }) { mut v =>
+                for i in 0..list.len() {
+                    let on = c.selected.contains(list[i])
+                    option(mut v, "ns/${list[i]}", base.single_line(list[i]), on, !on && full, s.bar.at is .Some(n) && n == i, t, .Bar { m: .Ns { ns: list[i].clone() } })
+                }
+            }
+        }
+        if addable(s, c) { look.button(mut v, t, "add", "Add “${s.bar.query.value.trim()}”", "", look.ButtonSpec { disabled: full, h: 28.0 }, .Bar { m: .AddNs }) }
+        if full { v.text_box("full", "At most $MAX_NAMESPACES namespaces. Choose All namespaces to see more.", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+    }
+}
+
+const COL_ROW: f32 = 29.0
+
+fn chooser(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
+    let .Some((_, right, y)) = under(s, c, .Columns, mut v) else { return }
+    let x = std.num.max(8.0f32, right - 260.0)
+    let shut: Msg = .Bar { m: .Chooser { on: false } }
+    if s.bar.draft is .Some(d) {
+        float(mut v, t, "chooser", x, y, 260.0, .None, move shut) { mut v => draft(s, d, c, t, mut v) }
+        return
+    }
+    let (listed, more) = chooser_lists(s, c)
+    let find = choices(s).len() >= FIND_FROM
+    let k = c.settings.kind(s.kind)
+    let changed = columns_changed(k, choices(s))
+    let rows = listed.len() + more.len()
+    let need: f32 = 18.0 + rows.to_f32() * COL_ROW + if more.is_empty() { 0.0 } else { 31.0 } + if find { 34.0 } else { 0.0 } + if rows == 0 { 28.0 } else { 0.0 } + 50.0
+    float(mut v, t, "chooser", x, y, 260.0, .Some(std.num.min(need, c.h * 0.7)), move shut) { mut v =>
+        if find {
+            look.input(mut v, t, "find", "Find a column", s.bar.find, .Fill, 28.0, { move change => .Bar { m: .FindType { change: move change } } })
+            v.on_key(.Escape, ui.Mods {}, .Bar { m: .Chooser { on: false } })
+            gap(mut v, "fg", 2.0)
+        }
+        v.col("list", ui.Box { h: .Hug }) { mut v => for i in 0..listed.len() { choice(s, listed, i, true, k, t, mut v) } }
+        if !more.is_empty() {
+            gap(mut v, "mg", 4.0)
+            look.rule(mut v, "ml", t.border, true)
+            v.row("more", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v => v.text("t", "More columns", v.style(look.ink(look.SM, look.MEDIUM, t.muted))) }
+            v.col("others", ui.Box { h: .Hug }) { mut v => for i in 0..more.len() { choice(s, more, i, false, k, t, mut v) } }
+        }
+        if rows == 0 { v.row("none", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.text("t", "No column matches “${s.bar.find.value.trim()}”.", v.style(look.ink(look.SM, look.REGULAR, t.muted))) } }
+        gap(mut v, "eg", 2.0)
+        look.rule(mut v, "el", t.border, true)
+        gap(mut v, "eg2", 2.0)
+        v.row("end", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            let full = k.custom.len() >= res.MAX_CUSTOM_COLUMNS
+            look.button(mut v, t, "add", "+ Add column…", "", look.ButtonSpec { disabled: full, h: 28.0 }, .Bar { m: .DraftNew })
+            look.tip(mut v, if full { "A table can have at most ${res.MAX_CUSTOM_COLUMNS} custom columns" } else { "A column from a label, an annotation or a field" })
+            if changed { look.button(mut v, t, "reset", "Reset to default", "", look.ButtonSpec { h: 28.0 }, .Bar { m: .Reset }) }
+        }
+    }
+}
+
+fn choice(s: State, list: Vec<Column>, i: u64, movable: bool, k: desk.KindSettings, t: look.Theme, mut v: ui.View<Msg>) {
+    let col = list[i].clone()
+    let key = col.key.clone()
+    let mine = k.custom.find({ x => "custom:${x.id}" == key })
+    let held = s.bar.held is .Some(h) && h.0 == key
+    let mark = movable && s.bar.held is .Some(h) && h.1 == i
+    if movable { v.rect("drop$i", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(if mark { ui.Style.plain().with_bg(t.accent) } else { ui.Style.plain() }) }) }
+    v.row("col/$key", ui.Box { h: .Fixed { pt: if movable { 27.0 } else { 29.0 } }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, opacity: if held { 0.5 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+        if movable {
+            v.row("handle", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.canvas_static("d", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
+                    for x in [4.5f32, 7.5] { for y in [3.0f32, 6.0, 9.0] { g.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.02, y), ui.canvas.StrokeStyle { width: 1.65, ink: t.muted, caps: ui.CAP_ROUND }) } }
+                }
+            }
+            let (own, n) = (key.clone(), list.len())
+            v.on_input({ move e =>
+                let over = (i.to_f32() + (e.y - e.rect.y) / COL_ROW + 0.5).floor()
+                let to = if over < 0.0 { 0 } else { std.num.min(over.to_u64(), n) }
+                match e.kind { .Down { button: .Left, .. } | .Move => .Send(.Bar { m: .ColHold { key: own.clone(), over: to } }), .Up { .. } => .Send(.Bar { m: .ColDrop }), _ => .Pass }
+            })
+            look.tip(mut v, "Drag to move (or Alt+↑/↓)")
+        } else { gap(mut v, "lead", 16.0) }
+        let fixed = key == "name"
+        let act: Msg = .Bar { m: .Col { key: key.clone() } }
+        v.row("label", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: if movable { 2.0 } else { 6.0 }, right: 6.0 }, style: v.style(ui.Style { opacity: if fixed { 0.6 } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+            if !fixed { v.on_click(act.clone()) }
+            look.check(mut v, t, "box", col.label, column_on(k, col), false, if fixed { .Bar { m: .ColMove { key: key.clone(), by: 0 } } } else { act })
+            if movable {
+                v.on_key(.Up, ui.Mods { opt: true }, .Bar { m: .ColMove { key: key.clone(), by: -1 } })
+                v.on_key(.Down, ui.Mods { opt: true }, .Bar { m: .ColMove { key: key.clone(), by: 1 } })
+            }
+            v.text("t", look.cut(mut v, col.label, if mine.is_some() { 140.0 } else { 190.0 }, body_font()), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        }
+        if mine is .Some(m) {
+            look.tip(mut v, custom_text(m))
+            tiny(mut v, "edit", .Edit, "Edit column ${col.label}", t, .Bar { m: .DraftEdit { id: m.id.clone() } })
+            tiny(mut v, "remove", .Close, "Remove column ${col.label}", t, .Bar { m: .ColRemove { id: m.id.clone() } })
+        }
+    }
+}
+
+fn tiny(mut v: ui.View<Msg>, key: str, i: look.Icon, name: str, t: look.Theme, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_raised), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(name)
+        look.icon(mut v, "i", i, 13.0, t.muted)
+    }
+    look.tip(mut v, if i == .Edit { "Edit" } else { "Remove" })
+}
+
+fn draft(s: State, d: Draft, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
+    let error = if d.tried || !d.value.value.trim().is_empty() { draft_error(s, d, c) } else { "" }
+    let new = d.id.is_empty()
+    v.text("title", if new { "Add a column" } else { "Edit column" }, v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
+    named(mut v, "l1", "Name", t)
+    look.input(mut v, t, "label", "Version", d.label, .Fill, 28.0, { move change => .Bar { m: .DraftLabel { change: move change } } })
+    draft_keys(mut v)
+    named(mut v, "l2", "From", t)
+    v.row("from", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(.Bar { m: .DraftFrom { on: !d.from } })
+        v.describe_click_label("From")
+        v.text("t", source_label(d.source), v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        v.space()
+        look.icon(mut v, "i", .ChevronDown, 14.0, t.muted)
+    }
+    if d.from { for x in SOURCES { option(mut v, "src/${source_label(x)}", source_label(x), x == d.source, false, false, t, .Bar { m: .DraftSource { source: x } }) } }
+    named(mut v, "l3", if d.source == .Field { "Path" } else { "Key" }, t)
+    look.input(mut v, t, "value", source_hint(d.source), d.value, .Fill, 28.0, { move change => .Bar { m: .DraftValue { change: move change } } })
+    draft_keys(mut v)
+    v.text_box("error", if error.is_empty() { " " } else { error }, .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.error_text)))
+    v.row("buttons", ui.Box { h: .Hug, gap: 6.0, justify: .End }) { mut v =>
+        look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 28.0 }, .Bar { m: .DraftShut })
+        look.button(mut v, t, "save", if new { "Add" } else { "Save" }, "", look.ButtonSpec { kind: .Primary, h: 28.0 }, .Bar { m: .DraftSave })
+    }
+}
+
+fn draft_keys(mut v: ui.View<Msg>) {
+    v.on_key(.Enter, ui.Mods {}, .Bar { m: .DraftSave })
+    v.on_key(.Escape, ui.Mods {}, .Bar { m: .DraftShut })
+}
+
+fn named(mut v: ui.View<Msg>, key: str, text: str, t: look.Theme) { v.text(key, text, v.style(look.ink(look.SM, look.REGULAR, t.muted))) }
+
+/// Before a registry is asked for the first time: which ones, and who asks.
+fn consent(s: State, c: front.Ctx, p: tags.TagCheckPlan, t: look.Theme, mut v: ui.View<Msg>) {
+    let .Some((_, right, y)) = under(s, c, .Check, mut v) else { return }
+    let names = p.hosts.map({ h => tags.shown_registry(h) })
+    float(mut v, t, "consent", std.num.max(8.0f32, right - 320.0), y + 2.0, 320.0, .None, .Check { m: .Allow { always: .None } }) { mut v =>
+        let ink = v.style(look.ink(look.SM, look.REGULAR, t.text))
+        if names.len() <= 2 { v.text_box("ask", "This asks ${front.join_names(names)} for ${if names.len() == 1 { "its" } else { "their" }} tags, from your computer.", .Fill, .Hug, ink) } else {
+            v.text_box("ask", "This asks these ${names.len()} registries for their tags, from your computer:", .Fill, .Hug, ink)
+            for n in names { v.text("h/$n", "•  $n", v.style(look.ink(look.SM, look.MONO, t.text))) }
+        }
+        v.text_box("how", "Private registries use your docker login, never the cluster's pull secrets.", .Fill, .Hug, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+        v.row("buttons", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            look.button(mut v, t, "allow", "Allow", "", look.ButtonSpec { kind: .Primary, h: 22.0 }, .Check { m: .Allow { always: .Some(false) } })
+            look.button(mut v, t, "always", "Always allow any registry", "", look.ButtonSpec { h: 22.0 }, .Check { m: .Allow { always: .Some(true) } })
+            look.tip(mut v, "Turns on Settings → Clusters → Always allow registry look-ups: any registry is asked without this prompt")
+            look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 22.0 }, .Check { m: .Allow { always: .None } })
+        }
+    }
+}
+
+/// Where to save the table: the window system has no save panel here, so it asks before it replaces a file.
+fn save_box(b: SaveBox, t: look.Theme, mut v: ui.View<Msg>) {
+    look.dialog(mut v, t, "save", "Export to CSV", 460.0, .Bar { m: .SaveShut }) { mut v =>
+        look.input(mut v, t, "path", "Path of the file", b.path, .Fill, 30.0, { move change => .Bar { m: .SaveType { change: move change } } })
+        v.on_key(.Enter, ui.Mods {}, .Bar { m: .SaveGo })
+        v.on_key(.Escape, ui.Mods {}, .Bar { m: .SaveShut })
+        if b.exists { v.text_box("exists", "${b.path.value.trim()} already exists.", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.amber))) }
+        v.row("buttons", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            look.button(mut v, t, "cancel", "Cancel", "", look.ButtonSpec { h: 28.0 }, .Bar { m: .SaveShut })
+            look.button(mut v, t, "save", if b.exists { "Replace" } else { "Save" }, "", look.ButtonSpec { kind: if b.exists { .DangerFill } else { .Primary }, disabled: b.busy, h: 28.0 }, .Bar { m: .SaveGo })
+        }
+    }
+}
+
+/// Without room in the row the note lies under it, whole.
+fn narrow_note(s: State, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
+    let .Some((_, _, y)) = under(s, c, .Csv, mut v) else { return }
+    let w = std.num.min(v.measure_text(s.bar.note, small()).ceil() + 20.0, c.room.w - 32.0)
+    v.col("note", ui.Box { h: .Fill, pad: ui.Insets { left: c.room.x + c.room.w - 16.0 - w, top: y + 8.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false, ..ui.Style.plain() }) }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed { pt: w }, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), ..popover(t) }) }) { mut v => v.text_box("t", s.bar.note, .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, if s.bar.note_bad { t.error_text } else { t.muted }))) }
+    }
+}

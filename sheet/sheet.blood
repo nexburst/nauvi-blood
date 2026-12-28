@@ -1,121 +1,762 @@
-/// The live table of one kind.
+/// The live table of one kind: what it knows and what changes it. The rows are in `rows`, the watches in `live`, what is drawn in
+/// `table`, `toolbar` and `menus`.
 namespace sheet
 
-const ROW_H: f32 = 28.0
-
 pub struct State {
+    /// The view and cluster the table is of; `""` without one.
     kind: str = ""
-    rows: Map<str, res.ResourceRow> = Map.new()
-    /// The keys of the rows, as shown.
-    shown: Vec<str> = []
+    cluster: str = ""
+    how: How = How { kind: no_kind() }
+    /// The columns of the kind and its custom ones, and those the user has on, in order.
+    cols: Vec<Column> = []
+    shown: Vec<Column> = []
+    custom: str = ""
+    watches: Vec<Watch> = []
+    rows: Rows = Rows {}
+    data: Data = Data {}
+    /// The first rows have arrived, or that takes long enough to say so.
+    synced: bool = false
+    slow: bool = false
+    box: bits.FilterBox = bits.FilterBox {}
+    /// A regular expression runs over the rows, and has to run again.
+    matching: bool = false
+    unmatched: bool = false
+    /// The widest texts of each shown column, to fit it: measured when it is drawn.
+    wide: Vec<Wide> = []
+    wide_of: u64 = 0
+    wide_old: bool = false
+    drag: Option<Drag> = .None
+    polled: i64 = 0
+    polling: bool = false
+    no_metrics: bool = false
+    since: i64 = 0
     roll: look.Roll = look.Roll {}
-    picked: str = ""
+    side: f32 = 0.0
+    /// The row the keyboard is on, its place, and whether the keyboard put it there.
+    focus: str = ""
+    focus_at: u64 = 0
+    by_key: bool = false
+    /// The object the panel shows was scrolled to.
+    seen: str = ""
+    marks: std.Set<str> = std.Set.new()
+    anchor: str = ""
+    /// Why the marked rows may not be deleted, and the namespaces that was asked for.
+    bulk_no: str = ""
+    bulk_of: str = ""
+    flash: std.Set<str> = std.Set.new()
+    flashed: Map<str, i64> = Map.new()
+    /// Answers about access to an older question count for nothing.
+    turn: u64 = 0
+    menu: Option<Menu> = .None
+    /// A prompt that waits for the image findings.
+    prompt: str = ""
+    verdict: str = ""
+    bar: Bar = Bar {}
+    checks: Checks = Checks {}
+    /// The view was chosen by the user, not restored.
+    by_user: bool = false
+}
+
+struct Wide { texts: Vec<str> = [], badge: bool = false }
+
+struct Drag { key: str, x: f32, w: i64, now: i64 }
+
+fn no_kind() -> res.ResourceKind {
+    res.ResourceKind { resource: res.ResourceRef { group: "", version: "", kind: "", plural: "", namespaced: false }, id: "", label: "", category: .Other, crd: false, verbs: [], short_names: [], columns: [], actions: [] }
 }
 
 pub enum Msg {
-    Got { out: res.Output<res.ResourceRow> }
-    Failed { error: str }
-    Rolled { by: look.Rolled }
+    Got { ns: str, out: res.Output<res.ResourceRow> }
+    Failed { ns: str, error: str }
+    Retry { ns: str, tries: u64 }
+    Slow { kind: str }
+    Metrics { m: Option<Metrics> }
+    Disks { list: Vec<insight.NodeDisk> }
+    Access { refused: Vec<(str, str)>, ask: Ask, turn: u64 }
+    Matched { text: str, case: bool, keys: std.Set<str>, slow: bool }
+    Findings { list: Option<Vec<images.ImageVulns>> }
+    FlashEnd { keys: Vec<str> }
+    Wheel { dx: f32, dy: f32, view: f32 }
     Pick { key: str }
+    AddAi { key: str }
+    Mark { key: str, shift: bool }
+    MarkAll
+    Unmark
+    BulkAi
+    BulkDelete
+    RowMenu { key: str, x: f32, y: f32, at_end: bool }
+    HeadMenu { key: str, x: f32, y: f32 }
+    MenuStep { by: Option<i64>, last: bool }
+    MenuPick { i: u64 }
+    CloseMenu
+    Quick { key: str, verb: Verb }
+    Follow { link: Link }
+    Sort { key: str }
+    Grab { key: str, x: f32, w: i64 }
+    Pull { x: f32 }
+    Drop
+    FitTo { key: str, w: i64 }
+    Do { act: bits.EmptyAction }
+    RetryNow
+    ClusterSettings
+    InstallMetrics
+    Bar { m: BarMsg }
+    Check { m: CheckMsg }
 }
 
-pub enum Job { Watch { kind: res.ResourceKind, ns: str } }
+/// Metrics cannot be watched: they are read this often.
+const POLL_MS: i64 = 20_000
+/// Loading is said only when it takes longer.
+const SLOW_LOAD_MS: u64 = 400
+/// A changed row lights up this long, then fades.
+const FLASH_MS: u64 = 120
+const FIT_ROWS: u64 = 1000
+const FIT_TEXTS: u64 = 12
 
-/// Does a job on a thread of its own.
-pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
-    match move job {
-        .Watch { kind, ns } => if move (try watch(d, at, kind, ns, say)) is .Err(e) { say(.Failed { error: e.message() }) }
-    }
-}
-
-fn watch(d: desk.Desk, at: front.At, kind: res.ResourceKind, ns: str, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
-    let prober = d.prober(at.place)?
-    defer prober.release()
-    let c = d.client(at.place)?
-    defer c.close()
-    match try res.watch_resource(c, prober, kind, ns, { o => say(.Got { out: o.clone() }) }) {
-        .Ok(_) => ()
-        .Err(e) => fail kube.Error.Net { error: e.clone() }
-    }
-}
-
-pub fn on(mut s: State, move m: Msg, _c: front.Ctx, mut out: front.Out<Msg, Job>) {
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match move m {
-        .Got { out: .Batch { batch } } => {
-            let res.Batch { snapshot, applied, deleted } = batch
-            if snapshot { s.rows.clear() }
-            for r in move applied { s.rows.insert(r.key.clone(), r) }
-            for k in deleted { let _ = s.rows.remove(k) }
-            s.shown = s.rows.keys()
-            s.shown.sort()
-            out.want(.Changed)
+        .Got { ns, out: o } => got(mut s, ns, move o, c, mut out)
+        .Failed { ns, error } => failed(mut s, ns, error, c, mut out)
+        .Retry { ns, tries } => {
+            let .Some(i) = s.watches.find_index({ w => w.ns == ns && w.tries == tries }) else { return }
+            if s.watches[i].state is .Failed { .. } { out.stream("watch/$ns", .Watch { kind: s.how.kind.clone(), ns }) }
         }
-        .Got { out: .State { state } } => out.want(.Status { ok: .Some(state is .Live), text: if state is .Live { "Live" } else { "Reconnecting…" } })
-        .Failed { error } => {
-            let said = front.cluster_error(error)
-            out.want(.Status { ok: .Some(false), text: said.status })
-            out.want(.Error { text: said.text })
+        .Slow { kind } => if kind == s.kind && !s.synced { s.slow = true }
+        .Metrics { m: got } => {
+            s.polling = false
+            let .Some(m) = move got else { return }
+            let Metrics { pods, nodes, sparks, since, missing } = m
+            s.data.pods = move pods
+            s.data.nodes = move nodes
+            s.data.sparks = move sparks
+            s.since = since
+            s.no_metrics = missing
+            valued(mut s, { k => k == .PodCpu || k == .PodMemory || k == .NodeCpu || k == .NodeMemory })
         }
-        .Rolled { by } => { let _ = s.roll.on(by, s.shown.len(), ROW_H) }
-        .Pick { key } => s.picked = move key
-    }
-}
-
-/// The table of the view, from the start.
-fn open(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
-    s = State {}
-    out.stop("table")
-    if !c.ready { return }
-    if c.kind() is .Some(k) {
-        s.kind = k.id.clone()
-        out.stream("table", .Watch { kind: k.clone(), ns: c.ns() })
+        .Disks { list } => {
+            let had = !s.data.disks.is_empty()
+            s.data.disks = Map.new()
+            for d in move list { s.data.disks.insert(d.name.clone(), d.clone()) }
+            if had == s.data.disks.is_empty() { columns(mut s, c, mut out) } else { valued(mut s, { k => k == .NodeDisk }) }
+        }
+        .Access { refused, ask, turn } => answered(mut s, refused, move ask, turn, c, mut out)
+        .Matched { text, case, keys, slow } => {
+            s.matching = false
+            if c.regex && c.search == text && c.match_case == case {
+                if slow { s.box.error = bits.SLOW } else {
+                    s.how.filter = bits.Filter.read(text, true, case)
+                    s.how.matched = move keys
+                    s.rows.sort(s.how)
+                    moved(mut s, c, mut out)
+                }
+            }
+            if s.unmatched { match_again(mut s, c, mut out) }
+        }
+        .Findings { list } => {
+            s.data.found = match move list { .Some(l) => .Some(bits.Findings.of(l, c.settings.image_security)), .None => .None }
+            valued(mut s, { k => k == .Vulns })
+            let key = std.mem.replace(mut s.prompt, "")
+            if s.rows.get(key) is .Some(r) { copy_prompt(s, r, c, mut out) }
+        }
+        .FlashEnd { keys } => for k in keys { let _ = s.flash.remove(k) }
+        .Wheel { dx, dy, view } => {
+            s.roll.view = view
+            let _ = s.roll.to(s.roll.y - dy, s.rows.len(), row_h(c))
+            // How far it can go is known when it is drawn: it stops there.
+            if dx != 0.0 && dx * dx > dy * dy { s.side = std.num.max(0.0f32, std.num.min(s.side - dx, 4000.0)) }
+        }
+        .Pick { key } => {
+            focus(mut s, key, false, c)
+            if s.rows.get(key) is .Some(r) { out.want(.Open { target: target(s.how.kind, r), tab: "" }) }
+        }
+        .AddAi { key } => add_ai(s, key, c, mut out)
+        .Mark { key, shift } => mark(mut s, key, shift, c, mut out)
+        .MarkAll => {
+            let all = s.marks.len() == s.rows.len()
+            s.marks = std.Set.new()
+            s.anchor = ""
+            if !all { for i in 0..s.rows.len() { let _ = s.marks.insert(s.rows.key(i).to_owned()) } }
+            ask_bulk(mut s, mut out)
+        }
+        .Unmark => unmark(mut s)
+        .BulkAi => ask_ai_marked(s, c, mut out)
+        .BulkDelete => if s.bulk_no.is_empty() { out.want(.Act { action: .Delete, targets: marked(s) }) }
+        .RowMenu { key, x, y, at_end } => {
+            focus(mut s, key, false, c)
+            row_menu(mut s, key, x, y, at_end, c, mut out)
+        }
+        .HeadMenu { key, x, y } => head_menu(mut s, key, x, y)
+        .MenuStep { by, last } => if s.menu is .Some(m) {
+            let next = m.clone()
+            next.step(by, last)
+            s.menu = .Some(next)
+        }
+        .MenuPick { i } => {
+            let .Some(m) = std.mem.replace(mut s.menu, .None) else { return }
+            if i < m.items.len() && !m.items[i].off() { chosen(mut s, m.key, m.items[i].act, c, mut out) } else { s.menu = .Some(m) }
+        }
+        .CloseMenu => s.menu = .None
+        .Quick { key, verb } => {
+            focus(mut s, key, false, c)
+            verb_on(mut s, key, verb, c, mut out)
+        }
+        .Follow { link } => follow(link, mut out)
+        .Sort { key } => {
+            let k = c.settings.kind(s.kind)
+            if k.sort_key != key { k.sort_key = key; k.sort_desc = false } else if !k.sort_desc { k.sort_desc = true } else { k.sort_key = ""; k.sort_desc = false }
+            save_kind(s, k, mut out)
+        }
+        .Grab { key, x, w } => s.drag = .Some(Drag { key, x, w, now: w })
+        .Pull { x } => if s.drag is .Some(d) { s.drag = .Some(Drag { now: held(d.w + (x - d.x).to_i64()), ..d.clone() }) }
+        .Drop => if std.mem.replace(mut s.drag, .None) is .Some(d) {
+            if d.now != d.w { set_width(s, d.key, d.now, c, mut out) }
+        }
+        // Twice on the edge: as wide as its values, or by itself again.
+        .FitTo { key, w } => {
+            s.drag = .None
+            set_width(s, key, if c.settings.kind(s.kind).widths.contains(key) { 0 } else { w }, c, mut out)
+        }
+        .Do { act } => match act {
+            .ClearFilter => out.want(.Search { text: "" })
+            .ClearStatus => out.want(.Only { status: "" })
+            .AllNamespaces => out.want(.Namespaces { list: [] })
+            .Create => out.want(.Create { yaml: "" })
+        }
+        .RetryNow => {
+            out.want(.RetryNow)
+            restart(mut s, c, mut out)
+        }
+        .ClusterSettings => out.want(.ClusterSettings { id: c.cluster.clone() })
+        .InstallMetrics => out.want(.Go { view: front.CHARTS })
+        .Bar { m: b } => on_bar(mut s, move b, c, mut out)
+        .Check { m: k } => on_check(mut s, move k, c, mut out)
     }
 }
 
 pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match e {
-        .View | .Kinds => if s.kind != c.view { open(mut s, c, mut out) }
-        .Cluster | .Namespaces | .Refresh => open(mut s, c, mut out)
-        _ => ()
-    }
-}
-
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
-
-pub fn toolbar(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
-
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
-
-pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
-    let at = c.kinds.find_index({ k => k.id == s.kind })
-    v.col("sheet", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
-        if at is .Some(i) { table(s, c, c.kinds[i], mut v) }
-    }
-}
-
-fn table(s: State, c: front.Ctx, kind: res.ResourceKind, mut v: ui.View<Msg>) {
-    let t = c.theme
-    let n = kind.columns.len()
-    let w = 1000.0 / n.to_f32()
-    let head = v.style(look.ink(look.SM, look.MEDIUM, t.muted))
-    let body = look.ink(look.BASE, look.REGULAR, t.text)
-    let line = v.style(ui.Style.plain().with_bg(t.border))
-    v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
-        for i in 0..n { v.text_box("h$i", kind.columns[i].label, .Fixed { pt: w }, .Hug, head) }
-    }
-    v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
-    look.rows(mut v, "rows", s.roll, s.shown.len(), ROW_H, c.h, { by => .Rolled { by } }) { mut v, i =>
-        let key = s.shown[i]
-        if s.rows.get_view(key) is .Some(row) {
-            let on = key == s.picked
-            v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, style: v.style(ui.Style { bg: if on { .Some(t.accent_soft) } else { .None }, hover_bg: .Some(t.bg_hover), ..ui.Style.plain() }) }) { mut v =>
-                v.on_click(.Pick { key: key.clone() })
-                for k in 0..n {
-                    if k < row.cells.len() {
-                        v.text_box("c$k", look.cut(mut v, row.cells[k], w - 16.0, body.font), .Fixed { pt: w }, .Hug, v.style(body))
-                    }
+        .View | .Kinds | .Cluster => {
+            if e is .Cluster || s.kind != kind_now(c) || s.cluster != c.cluster { open(mut s, c, mut out) }
+            else if s.how.kind.columns.len() == 0 { () }
+        }
+        .Refresh => {
+            restart(mut s, c, mut out)
+            s.polled = 0
+            if s.data.security { find(s, c, mut out) }
+        }
+        .Namespaces => if !s.kind.is_empty() { scopes(mut s, c, mut out) }
+        .Settings => if !s.kind.is_empty() { settle(mut s, c, mut out) }
+        .Search => {
+            sync_bar(mut s, c)
+            if s.kind.is_empty() { return }
+            if s.how.only != c.only {
+                s.how.only = c.only.clone()
+                s.rows.sort(s.how)
+                moved(mut s, c, mut out)
+            }
+            search(mut s, c, mut out)
+            arm(mut s, c)
+        }
+        .Target => {
+            s.seen = ""
+            reveal(mut s, c)
+            say_verdict(mut s, c, mut out)
+        }
+        .Tick => tick(mut s, c, mut out)
+        .Wake => {
+            s.polled = 0
+            for i in 0..s.watches.len() { if s.watches[i].state is .Failed { .. } | .Reconnecting { .. } { start(mut s, i, c, mut out) } }
+        }
+        .Room => {
+            let was = s.roll.view
+            s.roll.view = list_h(s, c)
+            let n = s.rows.len()
+            let _ = s.roll.to(s.roll.y, n, row_h(c))
+            // The dock opened over the row of the panel: it stays in sight.
+            if s.roll.view < was && c.target is .Some(t) {
+                if s.rows.find(s.how, t.key()) is .Some(i) {
+                    let top = i.to_f32() * row_h(c) - s.roll.y
+                    if top >= 0.0 && top + row_h(c) <= was { let _ = s.roll.show(i, n, row_h(c)) }
                 }
             }
         }
+        .AskRows => if !s.kind.is_empty() {
+            let shown: Vec<front.Target> = []
+            for i in 0..s.rows.len() { shown.push(target(s.how.kind, s.rows.row(i))) }
+            let targets = marked(s)
+            if targets.is_empty() { if row_at_hand(s, c) is .Some(r) { targets.push(target(s.how.kind, r)) } }
+            out.want(.Rows { rows: front.Rows { targets, shown } })
+        }
+        .Pasted { .. } | .Contexts | .Gone { .. } | .Discard | .Closing | .AskAiSaid { .. } | .Rows | .Laid => ()
     }
+}
+
+pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    if s.menu.is_some() { if k == .Escape { s.menu = .None; return true } }
+    if k == .Escape { return shut_bar(mut s) }
+    if k == .FocusFilter && has_filter(c) {
+        out.focus = .Some(filter_id())
+        return true
+    }
+    if s.kind.is_empty() { return false }
+    let n = s.rows.len()
+    match k {
+        .RowDown | .RowUp | .RowFirst | .RowLast => {
+            if n == 0 { return true }
+            // It starts from the row of the panel when none has the focus.
+            let from = s.rows.find(s.how, s.focus)
+            if from.is_none() && c.target is .Some(t) { from = s.rows.find(s.how, t.key()) }
+            let to = match k {
+                .RowDown => match from { .Some(i) => std.num.min(i + 1, n - 1), .None => 0 }
+                .RowUp => match from { .Some(i) => if i > 0 { i - 1 } else { 0 }, .None => 0 }
+                .RowFirst => 0
+                _ => n - 1
+            }
+            let key = s.rows.key(to).to_owned()
+            focus(mut s, key, true, c)
+        }
+        .OpenRow => {
+            let .Some(r) = s.rows.get(s.focus) else { return false }
+            out.want(.Open { target: target(s.how.kind, r), tab: "" })
+        }
+        .ToggleRow => if s.rows.get(s.focus).is_some() { let key = s.focus.clone(); mark(mut s, key, false, c, mut out) }
+        .MarkRange => if s.rows.get(s.focus).is_some() { let key = s.focus.clone(); mark(mut s, key, true, c, mut out) }
+        .ClearMarks => unmark(mut s)
+        .RowMenu => {
+            let .Some(i) = s.rows.find(s.how, s.focus) else { return true }
+            let _ = s.roll.show(i, n, row_h(c))
+            let key = s.focus.clone()
+            // Under its ⋮ button, as a click on that would open it.
+            row_menu(mut s, key, c.room.x + c.room.w - PAD, c.room.y + above(s, c) + HEAD_H + (i + 1).to_f32() * row_h(c) - s.roll.y, true, c, mut out)
+        }
+        .DeleteRows => {
+            let targets = marked(s)
+            if targets.is_empty() { if s.rows.get(s.focus) is .Some(r) { targets.push(target(s.how.kind, r)) } }
+            if !targets.is_empty() { act_on(mut s, .Delete, targets, mut out) }
+        }
+        .RowPrompt => verb_at_hand(mut s, .Prompt, c, mut out)
+        .RowLogs => verb_at_hand(mut s, .Logs, c, mut out)
+        .RowShell => verb_at_hand(mut s, .Shell, c, mut out)
+        .RowEdit => verb_at_hand(mut s, .Edit, c, mut out)
+        .RowRestart => verb_at_hand(mut s, .Restart, c, mut out)
+        .RowPreviousLogs => verb_at_hand(mut s, .PreviousLogs, c, mut out)
+        .RowForward => verb_at_hand(mut s, .Forward, c, mut out)
+        .RowOwner => verb_at_hand(mut s, .Owner, c, mut out)
+        .RowNode => verb_at_hand(mut s, .Node, c, mut out)
+        .RowKill => if s.marks.len() > 1 { note(mut out, .Warning, "Kill force deletes one pod at a time: clear the selection first.") } else { verb_at_hand(mut s, .Kill, c, mut out) }
+        .ProblemsOnly => out.want(.Only { status: if c.only == NEEDS_ATTENTION { "" } else { NEEDS_ATTENTION } })
+        .SortBy => {
+            let key = front.SORT_KEYS[std.num.min(ix, 4)].clone()
+            if !s.shown.any({ x => x.key == key }) {
+                note(mut out, .Info, "This table has no ${if key == "cpu" { "CPU" } else { key }} column.")
+                return true
+            }
+            let k = c.settings.kind(s.kind)
+            k.sort_desc = k.sort_key == key && !k.sort_desc
+            k.sort_key = key
+            save_kind(s, k, mut out)
+        }
+        _ => return false
+    }
+    true
+}
+
+fn note(mut out: front.Out<Msg, Job>, level: front.Level, text: str) { out.want(.Notice { level, text: text.clone(), actions: [] }) }
+
+fn target(k: res.ResourceKind, r: res.ResourceRow) -> front.Target { front.Target { kind: k.resource.clone(), ns: r.ns.clone(), name: r.name.clone() } }
+
+fn kind_now(c: front.Ctx) -> str { if !c.ready { return "" }; match c.kind() { .Some(k) => k.id.clone(), .None => "" } }
+
+fn row_h(c: front.Ctx) -> f32 { if c.settings.row_height == .Compact { 22.0 } else { 28.0 } }
+
+/// The scopes of the watches: the namespaces shown, one for all of them, or none for a kind of the cluster.
+fn scopes_of(k: res.ResourceKind, selected: Vec<str>) -> Vec<str> { if !k.resource.namespaced || selected.is_empty() { [""] } else { selected.clone() } }
+
+// ---- A table begins and ends ----
+
+/// The table of the view, from the start.
+fn open(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.kind.is_empty() {
+        for w in s.watches { out.stop("watch/${w.ns}") }
+        // The count stays beside the kind, but no one keeps it any more.
+        if s.cluster == c.cluster && c.badges.get_view(s.kind) is .Some(b) { out.want(.Badge { view: s.kind.clone(), badge: .Some(front.Badge { live: false, at: c.now_ms, ..b.to_owned() }) }) }
+        if !s.verdict.is_empty() { out.want(.Verdict { text: "" }) }
+    }
+    let old = std.mem.replace(mut s, State {})
+    let State { bar, checks, by_user, cluster, .. } = old
+    s.bar = move bar
+    s.checks = move checks
+    s.checks.busy = false
+    s.cluster = c.cluster.clone()
+    s.by_user = by_user || !cluster.is_empty()
+    shut_bar(mut s)
+    sync_bar(mut s, c)
+    s.kind = kind_now(c)
+    let .Some(k) = c.kind() else { s.kind = ""; return }
+    if s.kind.is_empty() { return }
+    s.data.now_ms = c.now_ms
+    s.how = How { kind: k, only: c.only.clone() }
+    s.data.tags = s.checks.results.clone()
+    s.roll.view = list_h(s, c)
+    columns(mut s, c, mut out)
+    out.after(SLOW_LOAD_MS, .Slow { kind: s.kind.clone() })
+    scopes(mut s, c, mut out)
+    search(mut s, c, mut out)
+    if s.by_user { arm(mut s, c) }
+}
+
+/// Starts a watch for each namespace shown that has none, and ends those of the others.
+fn scopes(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let want = scopes_of(s.how.kind, c.selected)
+    for w in s.watches.filter({ w => !want.contains(w.ns) }) {
+        out.stop("watch/${w.ns}")
+        s.rows.forget(w.ns, s.how)
+    }
+    let had = std.mem.replace(mut s.watches, [])
+    for ns in want {
+        if had.find({ w => w.ns == ns }) is .Some(w) { s.watches.push(w) } else {
+            s.watches.push(Watch { ns: ns.clone() })
+            start(mut s, s.watches.len() - 1, c, mut out)
+        }
+    }
+    s.polled = 0
+    say(s, c, mut out)
+    moved(mut s, c, mut out)
+    if s.data.security { find(s, c, mut out) }
+    arm(mut s, c)
+}
+
+fn start(mut s: State, i: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.watches[i].state = .Connecting
+    s.watches[i].since = 0
+    out.stream("watch/${s.watches[i].ns}", .Watch { kind: s.how.kind.clone(), ns: s.watches[i].ns.clone() })
+    say(s, c, mut out)
+}
+
+/// Asks for everything again; the rows stay until the answer.
+fn restart(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    for i in 0..s.watches.len() {
+        s.watches[i].tries = 0
+        start(mut s, i, c, mut out)
+    }
+}
+
+/// The top bar and the banner say what the watches do.
+fn say(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let x = combine(s.watches, s.how.kind.label, s.how.kind.resource.namespaced)
+    if c.status.ok != x.ok || c.status.text != x.text { out.want(.Status { ok: x.ok, text: x.text }) }
+    if x.error is .Some(e) { if c.error != e { out.want(.Error { text: e }) } }
+}
+
+fn got(mut s: State, ns: str, move o: res.Output<res.ResourceRow>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(i) = s.watches.find_index({ w => w.ns == ns }) else { return }
+    match move o {
+        .State { state } => {
+            s.watches[i].state = match state {
+                .Connecting => .Connecting
+                .Live => .Live
+                .Reconnecting { error } => .Reconnecting { error: error.clone() }
+                .Forbidden { error } => .Forbidden { error: error.clone() }
+                .Polling { interval_secs } => .Polling { secs: interval_secs.to_u64() }
+            }
+            if !(state is .Connecting) { s.watches[i].tries = 0 }
+            s.watches[i].since = if state is .Reconnecting { .. } { if s.watches[i].since > 0 { s.watches[i].since } else { c.now_ms } } else { 0 }
+            if state is .Forbidden { .. } { s.synced = true }
+            say(s, c, mut out)
+        }
+        .Batch { batch } => {
+            s.watches[i].tries = 0
+            let marks = s.cols.filter({ x => x.leads() })
+            let first = !s.synced || batch.snapshot
+            let changed = s.rows.take(move batch, ns, s.how, s.data, marks)
+            s.synced = true
+            if !first {
+                let due = flash_due(mut s.flashed, changed, c.now_ms)
+                if !due.is_empty() {
+                    for k in due { let _ = s.flash.insert(k.clone()) }
+                    out.after(FLASH_MS, .FlashEnd { keys: due })
+                }
+            }
+            if s.how.filter is .Regex { .. } { match_again(mut s, c, mut out) }
+            moved(mut s, c, mut out)
+            badge(s, c, mut out)
+            say_verdict(mut s, c, mut out)
+            out.want(.Changed)
+        }
+    }
+}
+
+fn failed(mut s: State, ns: str, error: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(i) = s.watches.find_index({ w => w.ns == ns }) else { return }
+    let said = front.cluster_error(error)
+    s.watches[i].tries += 1
+    s.watches[i].since = 0
+    if front.retry_delay(s.watches[i].tries) is .Some(ms) {
+        s.watches[i].state = .Failed { error: said.text, status: said.status }
+        out.after(ms, .Retry { ns: ns.clone(), tries: s.watches[i].tries })
+    } else { s.watches[i].state = .Failed { error: front.stopped_message(said.text), status: said.status } }
+    say(s, c, mut out)
+}
+
+fn badge(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let b: Option<front.Badge> = if s.rows.problems == 0 { .None } else { .Some(front.Badge { count: s.rows.problems, scope: scope_text(s.how.kind.resource.namespaced, c.selected), live: true, at: c.now_ms }) }
+    let same = match (b, c.badges.get_view(s.kind)) { (.Some(x), .Some(y)) => x.count == y.count && x.scope == y.scope && y.live, (.None, .None) => true, _ => false }
+    if !same { out.want(.Badge { view: s.kind.clone(), badge: b }) }
+}
+
+/// What the panel leads with: what the row of its object says is wrong, and how often it restarted.
+fn say_verdict(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let text = ""
+    if c.target is .Some(t) { if s.rows.get(t.key()) is .Some(r) { if !r.problem.is_empty() {
+        let n = restarts(s, r)
+        text = "${r.problem}${if n > 0 { " · $n restart${if n == 1 { "" } else { "s" }}" } else { "" }}"
+    } } }
+    if text != s.verdict {
+        s.verdict = text.clone()
+        out.want(.Verdict { text })
+    }
+}
+
+fn restarts(s: State, r: res.ResourceRow) -> i64 { match s.shown.find({ x => x.key == "restarts" }) { .Some(x) => std.num.max(0i64, leading_number(x.cell(r)).to_i64()), .None => 0 } }
+
+// ---- The columns ----
+
+/// The columns of the kind and of the user's settings, the sort, and what the filter sees.
+fn columns(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let own = c.settings.kind(s.kind)
+    let .Some(k) = c.kind() else { return }
+    let list = custom_for(own.custom, k.crd, c.context_name(c.cluster))
+    s.custom = custom_mark(list)
+    s.how.kind = with_custom(k, list)
+    s.cols = columns_of(s.how.kind)
+    s.data.hidden = c.settings.metrics_hidden(c.cluster)
+    let had = s.data.security
+    s.data.security = c.settings.image_security_enabled(c.cluster)
+    s.shown = shown_columns(s.cols, own, s.data)
+    // What is off on this table and on no other still filters by its own words.
+    s.how.cells = s.shown.map({ x => x.ix })
+    s.how.by = s.shown.find({ x => x.key == own.sort_key })
+    s.how.desc = own.sort_desc
+    s.rows.show(s.how, s.data)
+    s.wide = []
+    fit(mut s)
+    if s.data.security && (!had || s.data.found.is_none()) && s.shown.any({ x => x.kind == .Vulns }) { find(s, c, mut out) }
+}
+
+/// The settings changed: the columns, and the watches when they read other cells.
+fn settle(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let was = s.custom.clone()
+    let hidden = s.data.hidden
+    columns(mut s, c, mut out)
+    if s.custom != was { restart(mut s, c, mut out) }
+    if s.data.hidden != hidden {
+        s.data.pods = Map.new()
+        s.data.nodes = Map.new()
+        s.data.sparks = Map.new()
+        s.no_metrics = false
+        s.polled = 0
+    }
+    if s.how.filter is .Regex { .. } { match_again(mut s, c, mut out) }
+    moved(mut s, c, mut out)
+}
+
+fn save_kind(s: State, k: desk.KindSettings, mut out: front.Out<Msg, Job>) { out.want(.Settings { patch: desk.SettingsPatch { kinds: [(s.kind.clone(), k.clone())] } }) }
+
+/// The width a dragged column keeps.
+fn held(w: i64) -> i64 { std.num.max(40i64, std.num.min(w, 1200)) }
+
+/// 0: it fits by itself.
+fn set_width(s: State, key: str, w: i64, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let k = c.settings.kind(s.kind)
+    if w > 0 { k.widths.insert(key.clone(), held(w).to_u32()) } else { let _ = k.widths.remove(key) }
+    save_kind(s, k, mut out)
+}
+
+/// Other values without other rows: they are ordered again only when they are what sorts them.
+fn valued(mut s: State, of: res.ColumnKind -> bool) {
+    if s.how.by is .Some(x) { if of(x.kind) { s.rows.show(s.how, s.data) } }
+    if s.wide_of == 0 { fit(mut s) } else { s.wide_old = true }
+}
+
+/// The longest texts of the columns. Of the same rows a column keeps its width when it would only lose a sign or two, so nothing jumps
+/// as values change.
+fn fit(mut s: State) {
+    s.wide_old = false
+    let n = s.rows.len()
+    if n == 0 { return }
+    let step = std.num.max(1u64, (n + FIT_ROWS - 1) / FIT_ROWS)
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < n { keys.push(s.rows.key(i).to_owned()); i += step }
+    let mark = rows_mark(keys)
+    let same = mark == s.wide_of && s.wide.len() == s.shown.len()
+    let list: Vec<Wide> = []
+    for x in 0..s.shown.len() {
+        let w = longest(s, s.shown[x], step)
+        if same && !s.wide[x].texts.is_empty() && !w.texts.is_empty() {
+            let (a, b) = (base.chars_len(s.wide[x].texts[0]), base.chars_len(w.texts[0]))
+            if b < a && a - b <= 2 { w = s.wide[x].clone() }
+        }
+        list.push(move w)
+    }
+    s.wide = move list
+    s.wide_of = mark
+}
+
+fn longest(s: State, c: Column, step: u64) -> Wide {
+    let top: Vec<(u64, str)> = []
+    let badge = false
+    let i: u64 = 0
+    while i < s.rows.len() {
+        let r = s.rows.row(i)
+        i += step
+        if !badge && c.badge(r, s.data).is_some() { badge = true }
+        let text = if c.kind == .Containers { c.cell(r) } else { c.text(r, s.data, s.how.kind) }
+        let n = if c.kind == .Containers { bits.squares(text).len() } else { base.chars_len(text) }
+        if top.len() == FIT_TEXTS && top[FIT_TEXTS - 1].0 >= n || top.any({ (x: (u64, str)) -> bool => x.1 == text }) { continue }
+        let at = top.find_index({ (x: (u64, str)) -> bool => x.0 < n }) ?? top.len()
+        let _ = try top.insert(at, (n, text))
+        if top.len() > FIT_TEXTS { let _ = try top.pop() }
+    }
+    Wide { texts: top.map({ (x: (u64, str)) -> str => x.1.clone() }), badge }
+}
+
+// ---- The filter ----
+
+fn search(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.box.set(c) { return }
+    if s.box.now is .Regex { .. } { match_again(mut s, c, mut out); return }
+    s.how.filter = s.box.now.clone()
+    s.how.matched = std.Set.new()
+    s.unmatched = false
+    s.rows.sort(s.how)
+    moved(mut s, c, mut out)
+}
+
+/// A regular expression may take long: it runs beside the window, one at a time.
+fn match_again(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.unmatched = s.matching
+    if s.matching || !c.regex || s.box.error == bits.SLOW { return }
+    s.matching = true
+    out.run(.Match { text: c.search.clone(), case: c.match_case, rows: s.rows.hays() })
+}
+
+/// The rows shown changed: what depends on them follows.
+fn moved(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let n = s.rows.len()
+    let count = "$n of ${s.rows.all()} items"
+    if c.count != count { out.want(.Count { text: count }) }
+    if s.wide.is_empty() || s.wide_of == 0 { fit(mut s) } else { s.wide_old = true }
+    let _ = s.roll.to(s.roll.y, n, row_h(c))
+    if !s.focus.is_empty() {
+        if s.rows.find(s.how, s.focus) is .Some(i) { s.focus_at = i } else {
+            // It went away: its neighbour has the keyboard now.
+            s.focus = if n == 0 { "" } else { s.rows.key(std.num.min(s.focus_at, n - 1)).to_owned() }
+        }
+    }
+    if !s.marks.is_empty() {
+        // What an action on the marked rows names is always on screen.
+        let rows = s.rows
+        s.marks.retain({ k => rows.find(s.how, k).is_some() })
+        ask_bulk(mut s, mut out)
+    }
+    let on = n == 0 && s.rows.all() == 0
+    if on != c.out_of_reach { out.want(.OutOfReach { on }) }
+    reveal(mut s, c)
+}
+
+/// The row of the panel's object comes into sight once.
+fn reveal(mut s: State, c: front.Ctx) {
+    let .Some(t) = c.target else { return }
+    let key = t.key()
+    if s.seen == key { return }
+    let .Some(i) = s.rows.find(s.how, key) else { return }
+    s.seen = key
+    let h = row_h(c)
+    let top = i.to_f32() * h
+    if top < s.roll.y || top + h > s.roll.y + s.roll.view { let _ = s.roll.to(top - (s.roll.view - h) / 2.0, s.rows.len(), h) }
+}
+
+// ---- The clock ----
+
+fn tick(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.kind.is_empty() { return }
+    if c.now_ms - s.data.now_ms >= bits.age_every_ms(s.rows.newest, c.now_ms) { s.data.now_ms = c.now_ms }
+    if s.wide_old { fit(mut s) }
+    for i in 0..s.watches.len() {
+        let since = s.watches[i].since
+        if since > 0 && c.now_ms - since >= front.GIVE_UP_MS.to_i64() {
+            if s.watches[i].state is .Reconnecting { error } {
+                s.watches[i].state = .Failed { error: front.reconnect_stopped_message(error), status: "Not connected" }
+                s.watches[i].since = 0
+                out.stop("watch/${s.watches[i].ns}")
+                say(s, c, mut out)
+            }
+        }
+    }
+    let pods = s.how.kind.resource.is("", "Pod")
+    let nodes = s.how.kind.resource.is("", "Node")
+    if (pods || nodes) && !s.data.hidden && !s.polling && s.synced && c.now_ms - s.polled >= POLL_MS {
+        s.polled = c.now_ms
+        s.polling = true
+        out.run(.Metrics { pods, scopes: scopes_of(s.how.kind, c.selected) })
+        if nodes { out.run(.Disks) }
+    }
+    auto_check(mut s, c, mut out)
+}
+
+/// Reads the image security listing.
+fn find(s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) { if s.shown.any({ x => x.kind == .Vulns }) || !s.prompt.is_empty() { out.run(.Findings { kinds: c.kinds.clone(), namespaces: c.selected.clone() }) } }
+
+// ---- Focus and marks ----
+
+fn focus(mut s: State, key: str, by_key: bool, c: front.Ctx) {
+    let .Some(i) = s.rows.find(s.how, key) else { return }
+    s.focus = key.clone()
+    s.focus_at = i
+    s.by_key = by_key
+    if by_key { let _ = s.roll.show(i, s.rows.len(), row_h(c)) }
+}
+
+/// The row a key acts on: the focused one, else that of the panel.
+fn row_at_hand(s: State, c: front.Ctx) -> Option<res.ResourceRow> {
+    if s.rows.find(s.how, s.focus).is_some() { return s.rows.get(s.focus) }
+    let t = c.target?
+    s.rows.get(t.key())
+}
+
+fn mark(mut s: State, key: str, shift: bool, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let on = !s.marks.contains(key)
+    let keys: Vec<str> = if shift && !s.anchor.is_empty() { s.rows.range(s.how, s.anchor, key) } else { [key.clone()] }
+    for k in keys { if on { let _ = s.marks.insert(k.clone()) } else { let _ = s.marks.remove(k) } }
+    s.anchor = key.clone()
+    focus(mut s, key, s.by_key, c)
+    ask_bulk(mut s, mut out)
+}
+
+fn unmark(mut s: State) {
+    s.marks = std.Set.new()
+    s.anchor = ""
+    s.bulk_of = ""
+    s.bulk_no = ""
+}
+
+/// The marked rows, as shown.
+fn marked(s: State) -> Vec<front.Target> {
+    let out: Vec<front.Target> = []
+    if s.marks.is_empty() { return out }
+    for i in 0..s.rows.len() { if s.marks.contains(s.rows.key(i).to_owned()) { out.push(target(s.how.kind, s.rows.row(i))) } }
+    out
+}
+
+/// Whether the marked rows may be deleted: asked when their namespaces change.
+fn ask_bulk(mut s: State, mut out: front.Out<Msg, Job>) {
+    let list = marked(s)
+    if list.is_empty() { s.bulk_of = ""; s.bulk_no = ""; return }
+    let namespaces = namespaces_of(list)
+    let of = "/${base.join(namespaces, ",")}"
+    if of == s.bulk_of { return }
+    s.bulk_of = of
+    s.bulk_no = ""
+    if s.how.kind.actions.any({ a => a.id == .Delete }) { out.run(.Access { r: s.how.kind.resource.clone(), namespaces, ids: ["delete"], ask: .Bulk { of: s.bulk_of.clone() }, turn: 0 }) }
 }
