@@ -77,7 +77,9 @@ pub fn reach_cause(message: str, address: str) -> (str, str) {
 /// the sidebar shows it.
 pub fn describe_outage(status: str, error: str, cluster: str, server: str) -> Outage {
     let name = if cluster.is_empty() { "the cluster" } else { cluster.clone() }
-    let message = error.trim().clone()
+    // Which request heard of it first is by chance: only the reason counts.
+    let first = "Could not discover the cluster's resource types: "
+    let message = if error.starts_with(first) { error[first.len()..].trim().clone() } else { error.trim().clone() }
     // A table of several namespaces adds which ones: "Reconnecting… (a, b)".
     let word = if status.ends_with(")") { match (try status.find("(")) { .Ok(i) => status[..i].trim().clone(), .Err(_) => status.clone() } } else { status.clone() }
     match word {

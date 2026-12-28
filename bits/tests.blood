@@ -166,6 +166,7 @@ test "a cluster that does not answer, in plain words" {
     let login = "Login to `prod` failed: `aws` exited with 255"
     let o = describe_outage("Login failed", login, "prod", "https://k")
     assert o.title == "Can't log in to prod" && o.cause == login && o.detail == ""
+    assert describe_outage("Login failed", "Could not discover the cluster's resource types: $login", "prod", "https://k").cause == login
     assert describe_outage("Certificate problem", "x", "prod", "").title == "Certificate problem with prod"
     assert describe_outage("Cluster unreachable", "", "", "").title == "Can't reach the cluster"
     for (message, address, want) in [("dns error: failed to lookup address information", "api.corp:6443", "The name api.corp does not resolve."), ("No route to host (os error 113)", "10.1.1.1:6443", "No route to 10.1.1.1:6443."), ("operation timed out", "", "The cluster did not answer in time."), ("something else", "h:1", "h:1 did not answer.")] {

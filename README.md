@@ -48,14 +48,14 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 |---|---|---|
 | Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 677 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
 | MCP server | `scripts/mcp.sh`: raw protocol lines, every tool, 30 calls at once, write tools under each mode | 609 comparisons and a burst of 30 calls, no difference |
-| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,073 pass |
+| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,075 pass |
 | Desktop app | every one of the original's 145 backend commands has its place here ([PARITY.md](PARITY.md)); its views next to the original's | [docs/compare](docs/compare/README.md) |
 
 [PARITY.md](PARITY.md) says where every module went and **lists what still differs**. The most visible: the app is a native window instead of a
 web view, it does not install updates by itself, clicked `nauvi://` links do not reach it, and only macOS has the app. The command line also builds for Linux on ARM
 (`scripts/linux.sh`), where a dozen commands gave the same output as on the Mac.
 
-[BUGS.md](BUGS.md) lists the 30 bugs of the original that turned up on the way. They are fixed here. Two of them show Kubernetes Secrets in
+[BUGS.md](BUGS.md) lists the 31 bugs of the original that turned up on the way. They are fixed here. Two of them show Kubernetes Secrets in
 clear (1 and 27), so they are worth a look if you use the original.
 
 ## Which one is faster?

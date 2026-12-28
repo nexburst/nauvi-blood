@@ -43,3 +43,10 @@ ts	id	event	commit	hash	note	result
 2026-12-28T14:46:58Z	waived-scripts-parity-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
 2026-12-28T14:46:58Z	waived-scripts-parity-table-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
 2026-12-28T14:46:58Z	waived-scripts-wire-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T15:50:20Z	target-login	run	ff452ab	4245a6d260e08d6f	exit 0, 62 s	holds
+2026-12-28T15:51:22Z	target-context	run	ff452ab	4245a6d260e08d6f	exit 0, 2.8 s	holds
+2026-12-28T15:51:25Z	target-no-fallback	run	ff452ab	4245a6d260e08d6f	exit 0, 2.6 s	holds
+2026-12-28T15:51:28Z	server-checked	run	ff452ab	4be415a7b32e53dd	exit 0, 3.6 s	holds
+2026-12-28T15:51:31Z	request-names-object	run	ff452ab	3aff7a74ab9599e3	exit 0, 1.4 s	holds
+2026-12-28T15:51:33Z	words-to-request	run	ff452ab	1ce17612c1a08f41	exit 0, 3.4 s	holds
+2026-12-28T15:51:36Z	server-lost	run	ff452ab	61f3ea1a89839535	exit 0, 5.1 s	holds
