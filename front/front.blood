@@ -166,6 +166,10 @@ pub enum Pane {
     AskAi { ns: str, cli: str, prompt: str, title: str }
 }
 
+/// The node everything in a window lies in: ids to focus start here (`front.root().child("part").child("rail")...`), not at
+/// `ui.key("root")`.
+pub fn root() -> ui.Id { ui.key("w").child("root") }
+
 /// What a part asks of the window around it.
 pub enum Want {
     /// Show another view: a kind's id, or a view of its own.

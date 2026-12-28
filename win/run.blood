@@ -278,7 +278,7 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
 }
 
 /// The edge of the detail panel, whose own value is its width.
-fn panel_edge() -> ui.Id { ui.key("root").child("page").child("main").child("edge") }
+fn panel_edge() -> ui.Id { front.root().child("page").child("main").child("edge") }
 
 /// What a node is described with: its tip ([[look.tip]]).
 fn described(s: ui.Scene<Root>, id: ui.Id) -> str {

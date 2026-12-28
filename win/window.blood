@@ -153,7 +153,7 @@ fn Win.job(mut w: Win, move s: front.Started<Msg, Job>) {
 
 fn Win.ask_name(mut w: Win) {
     w.typed = ui.TextField {}
-    w.out.focus = .Some(ui.key("root").child("protected").child("place").child("dialog").child("name"))
+    w.out.focus = .Some(front.root().child("protected").child("place").child("dialog").child("name"))
 }
 
 fn Win.own(mut w: Win, move job: Job) { w.out.jobs.push(front.Started { job: move job }) }
