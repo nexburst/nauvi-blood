@@ -256,6 +256,10 @@ def run(case, who):
             data = None
         else:
             out, data = b"", fill(o.get("stdin", "")).encode().decode("unicode_escape").encode("latin-1")
+        if "hold" in o:  # what is typed, and then nothing: stdin stays open until the program ends
+            p.stdin.write(data)
+            p.stdin.flush()
+            keep, p.stdin, data = p.stdin, None, None
         try:
             more, err = p.communicate(data, limit)
         except subprocess.TimeoutExpired:
@@ -344,6 +348,7 @@ def on_terminal(argv, env, keys, limit):
 
 HASH = "[bcdfghjklmnpqrstvwxz2456789]"
 MASKS = [(re.compile(p), r) for p, r in [
+    (r"(\n|\x1b\[\?2004h)([^\r\n]*# )\r\x1b\[K\r\2", r"\1\2"),  # bash draws its prompt again when the window size arrives late
     (r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?( ?(Z|UTC|[+-]\d\d:?\d\d))?", "TIME"),
     (r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "UID"),
     (r"((?:resourceVersion|resource_version)\"?: ?['\"]?)\d+", r"\1N"),

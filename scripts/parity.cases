@@ -3,6 +3,7 @@
 #   @kc=NAME        another kubeconfig of parity.py (limited, dead, badtoken, trivy, ...) or a path
 #   @env=K=V        an environment variable; may be repeated
 #   @stdin=TEXT     standard input (default: empty), with \n and the like
+#   @hold           standard input stays open until the program ends
 #   @tty            stdin, stdout and stderr on a terminal
 #   @type=KEYS      the same, typing KEYS once the output is quiet; `~` waits for quiet again, and
 #                   `%` for a shell's prompt
@@ -570,16 +571,16 @@ show nope
 @kc=trivy @mcp='image_vulnerabilities {"image":"nginx:1.27","fixable":true}' mcp
 @kc=trivy @mcp='image_vulnerabilities {"severity":"high","limit":1}' mcp
 @mcp='list {"kind":"ns"}' --context nope mcp
-@seq=mcp @mcp='scale {"kind":"deploy","name":"web","namespace":"$NS","replicas":1}' mcp --allow-writes
-@seq=mcp @mcp='scale {"kind":"deploy/web","namespace":"$NS","replicas":-1}' mcp --allow-writes
-@seq=mcp @mcp='restart {"kind":"deploy/web","namespace":"$NS"}' mcp --allow-writes
-@seq=mcp @mcp='restart {"kind":"job/once","namespace":"$NS"}' mcp --allow-writes
-@seq=mcp @mcp='apply {"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: by-mcp}\n","namespace":"$NS","dry_run":true}' mcp --allow-writes
-@seq=mcp @mcp='apply {"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: by-mcp}\n","namespace":"$NS"}' mcp --allow-writes
-@seq=mcp @mcp='apply {"manifest":"a: [b","namespace":"$NS"}' mcp --allow-writes
-@seq=mcp @mcp='delete {"kind":"cm/by-mcp","namespace":"$NS"}' mcp --allow-writes
-@seq=mcp @mcp='delete {"kind":"cm/by-mcp","namespace":"$NS"}' mcp --allow-writes
-@seq=mcp @mcp='delete {"kind":"cm"}' mcp --allow-writes
+@seq=scale @mcp='scale {"kind":"deploy","name":"web","namespace":"$NS","replicas":1}' mcp --allow-writes
+@seq=scale @mcp='scale {"kind":"deploy/web","namespace":"$NS","replicas":-1}' mcp --allow-writes
+@seq=scale @mcp='restart {"kind":"deploy/web","namespace":"$NS"}' mcp --allow-writes
+@seq=scale @mcp='restart {"kind":"job/once","namespace":"$NS"}' mcp --allow-writes
+@seq=apply @mcp='apply {"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: by-mcp}\n","namespace":"$NS","dry_run":true}' mcp --allow-writes
+@seq=apply @mcp='apply {"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: by-mcp}\n","namespace":"$NS"}' mcp --allow-writes
+@seq=apply @mcp='apply {"manifest":"a: [b","namespace":"$NS"}' mcp --allow-writes
+@seq=apply @mcp='delete {"kind":"cm/by-mcp","namespace":"$NS"}' mcp --allow-writes
+@seq=apply @mcp='delete {"kind":"cm/by-mcp","namespace":"$NS"}' mcp --allow-writes
+@seq=apply @mcp='delete {"kind":"cm"}' mcp --allow-writes
 @stdin='not json\n' mcp
 @stdin='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' mcp
 
@@ -601,13 +602,13 @@ exec stuck -n $NS -- ls
 exec nothere -- ls
 @kc=limited exec multi -n demo -- ls
 @kc=limited exec duo -n $NS -c side -- echo allowed
-@seq=attach @stdin='one\ntwo\nbye\n' attach echo -n $NS
+@seq=attach @after='wait pod echo -n $NS --for=jsonpath={.status.phase}=Failed --timeout=20s' @hold @stdin='one\ntwo\nbye\n' attach echo -n $NS
 @seq=attach attach echo -n $NS
 attach nothere -n $NS
 attach duo -n $NS -c nope
 attach stuck -n $NS
 @kc=limited attach multi -n demo
-@seq=attach @type='echo $((40+2))\r~exit 5\r' attach shell -n $NS
+@seq=attach @after='wait pod shell -n $NS --for=jsonpath={.status.phase}=Failed --timeout=20s' @type='echo $((40+2))\r~exit 5\r' attach shell -n $NS
 @seq=attach attach shell -n $NS
 @seq=debug @stdin='echo from debug\nexit 3\n' debug duo -n $NS
 @seq=debug @stdin='exit 0\n' debug duo -n $NS -c side --image busybox:1.36
