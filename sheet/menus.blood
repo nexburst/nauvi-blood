@@ -147,6 +147,7 @@ fn draw_menu(m: Menu, c: front.Ctx, mut v: ui.View<Msg>) {
     let font = ui.Font.sized(look.BASE, look.REGULAR)
     let w: f32 = v.measure_text(m.title, ui.Font.sized(look.XS, look.REGULAR)) + 30.0
     for e in m.items { w = std.num.max(w, v.measure_text(e.label, font) + if e.key.is_empty() { 30.0 } else { 68.0 } + if e.icon.is_some() { 21.0 } else { 0.0 }) }
+    for e in m.items { if e.off() { w = std.num.max(w, v.measure_text(e.reason, ui.Font.sized(look.XS, look.REGULAR)) + 31.0) } }
     w = std.num.min(std.num.max(w.ceil(), 170.0f32), MENU_MAX)
     let inner = w - 30.0
     let h: f32 = 38.0
