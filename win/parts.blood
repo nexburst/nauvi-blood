@@ -368,6 +368,12 @@ fn fleet_settings(mut s: Parts, id: str, c: front.Ctx, mut out: front.Out<PartMs
     out.adopt("fleet", move o, { move m => .Fleet { m: move m } }, { move j => .Fleet { j: move j } })
 }
 
+fn packs_install_metrics(mut s: Parts, addon: str, c: front.Ctx, mut out: front.Out<PartMsg, PartJob>) {
+    let o = front.Out.new<packs.Msg, packs.Job>()
+    packs.install_metrics(mut s.packs, addon, c, mut o)
+    out.adopt("packs", move o, { move m => .Packs { m: move m } }, { move j => .Packs { j: move j } })
+}
+
 fn banner_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.banner(s.act, c, mut v) } }
 fn draw_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.draw(s.act, c, mut v) } }
 fn side_act(s: Parts, c: front.Ctx, mut v: ui.View<PartMsg>) { v.scope("act", { move m => .Act { m: move m } }) { mut v => act.side(s.act, c, mut v) } }

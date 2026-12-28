@@ -13,6 +13,9 @@ pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, J
 
 pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
 
+/// Open the dialog that installs `metrics-server` or `prometheus` with helm.
+pub fn install_metrics(mut _s: State, _addon: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+
 pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
 
 

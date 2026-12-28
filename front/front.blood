@@ -102,6 +102,8 @@ pub struct Ctx {
     can_forward: bool = false
     /// Connected clusters nobody used for a while: they are connected again with their next use.
     idle: std.Set<str> = std.Set.new()
+    /// The clusters in the background, as they last said their state changed, and what keeps them connected.
+    behind: std.Map<str, (desk.ClusterState, Vec<desk.Pin>)> = std.Map.new()
     /// The dock's tabs of each cluster, without the terminals of this computer.
     tabs: std.Map<str, u64> = std.Map.new()
     /// The problem pods as the overview last saw them, maybe those of another cluster.
@@ -268,6 +270,8 @@ pub enum Want {
     /// The settings dialog, at a section (`""`: the first).
     Preferences { section: str }
     ClusterSettings { id: str }
+    /// The dialog that installs `metrics-server` or `prometheus` with helm.
+    InstallMetrics { addon: str }
     /// Ask AI about an object, or about the view.
     AskAi { target: Option<Target> }
     /// Ask AI about these together.

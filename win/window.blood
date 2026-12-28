@@ -291,6 +291,7 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .Palette { query } => w.ask(d, { mut p, c, mut o => prefs_palette(mut p, query, c, mut o) })
         .Preferences { section } => w.ask(d, { mut p, c, mut o => prefs_preferences(mut p, section, c, mut o) })
         .ClusterSettings { id } => w.ask(d, { mut p, c, mut o => fleet_settings(mut p, id, c, mut o) })
+        .InstallMetrics { addon } => w.ask(d, { mut p, c, mut o => packs_install_metrics(mut p, addon, c, mut o) })
         .AskAi { target } => w.ask(d, { mut p, c, mut o => prefs_ask_ai(mut p, target, c, mut o) })
         .AskAiAbout { list } => {
             w.c.ai_about = move list
@@ -671,7 +672,10 @@ fn Win.news(mut w: Win, d: desk.Desk) {
         any = true
         match n {
             .Connect { cluster, failed, error } => if failed == 0 { let _ = w.c.trouble.shift_remove(cluster) } else { w.c.trouble.insert(cluster.clone(), "$failed $error") }
-            .State { cluster, state, .. } => if state == .Idle { let _ = w.c.idle.insert(cluster.clone()) } else { let _ = w.c.idle.remove(cluster) }
+            .State { cluster, state, pinned_by } => {
+                if state == .Disconnected { let _ = w.c.behind.remove(cluster) } else { w.c.behind.insert(cluster.clone(), (state, pinned_by.clone())) }
+                if state == .Idle { let _ = w.c.idle.insert(cluster.clone()) } else { let _ = w.c.idle.remove(cluster) }
+            }
         }
     }
     let now = d.connected(w.id)
