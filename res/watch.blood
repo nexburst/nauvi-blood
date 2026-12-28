@@ -198,21 +198,25 @@ pub fn watch_batched<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Pro
                 let failed = e is .Failed { .. }
                 if failed || (due != 0 && std.sys.Clock.now() >= due) {
                     due = 0
-                    if b.flush() is .Some(batch) { sink(.Batch { batch }) }
+                    match move b.flush() {
+                        .Some(batch) => sink(.Batch { batch: move batch })
+                        .None => ()
+                    }
                 }
                 for u in t.step(e, convert) {
                     match u {
                         .Snapshot { items } => {
                             due = 0
-                            sink(.Batch { batch: b.snapshot(items) })
+                            let batch = b.snapshot(items.clone())
+                            sink(.Batch { batch: move batch })
                         }
                         .State { state } => sink(.State { state: state.clone() })
                         .Applied { item } => {
-                            b.apply(item)
+                            b.apply(item.clone())
                             if due == 0 { due = kube.deadline_in(flush_ms) }
                         }
                         .Deleted { item } => {
-                            b.delete(item)
+                            b.delete(item.clone())
                             if due == 0 { due = kube.deadline_in(flush_ms) }
                         }
                     }
