@@ -14,7 +14,7 @@ fn value_box(b: code.State, c: front.Ctx, mut v: ui.View<Msg>, name: str, w: f32
     v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(1.0), style: v.style(ui.Style { bg: .Some(t.code_bg), border_w: 1.0, border: .Some(if b.focused { t.accent } else { t.border }), radius: 4.0, clip_children: true, ..ui.Style.plain() }) }) { mut v =>
         v.scope("code", { move m => .Data { m: match key { .Some(k) => .Code { key: k.clone(), m: move m }, .None => .Value { m: move m } } } }) { mut v => code.draw(b, c, mut v, "ed", name, w - 2.0, h - 2.0) }
         if key.is_none() && b.is("") {
-            v.col("hint", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 7.0, top: 6.0 } }) { mut v => v.text("t", "value", v.style(look.ink(look.SM, look.MONO, t.muted))) }
+            v.col("hint", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 7.0, top: 6.0 } }) { mut v => v.text("t", "value", v.style(look.ink(look.SM, ui.FACE_MONO, t.muted))) }
         }
     }
 }
@@ -73,8 +73,8 @@ fn data_rows(s: State, off: bool, why: str, c: front.Ctx, mut v: ui.View<Msg>, w
         let gone = if pending is .Some(p) { p.delete } else { false }
         let shown = d.shown(e)
         let box = d.boxes.lookup(k)
-        look.rule(mut v, "line $k", t.border, true)
-        v.col("key $k", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        look.rule(mut v, "line-$k", t.border, true)
+        v.col("key-$k", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
             v.describe_pane_title(k)
             // The buttons go under a key too long to stand beside them.
             let meta = "${data_size(e.bytes)}${if e.binary { " · binary" } else { "" }}"
@@ -87,7 +87,7 @@ fn data_rows(s: State, off: bool, why: str, c: front.Ctx, mut v: ui.View<Msg>, w
                 words.push("Remove")
             }
             let tools: f32 = -4.0
-            for x in words { tools = tools + v.measure_text(x, tiny) + 23.0 }
+            for x in words { tools = tools + v.measure_text(x, tiny) + 20.0 }
             let left = v.measure_text(k, bold) + 6.0 + v.measure_text(meta, tiny) + if pending.is_some() { 14.0 } else { 0.0 }
             let beside = left + 6.0 + tools <= w
             v.row("row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -110,14 +110,14 @@ fn data_rows(s: State, off: bool, why: str, c: front.Ctx, mut v: ui.View<Msg>, w
             } else {
                 v.row("masked", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
                     v.describe_pane_title("Hidden value")
-                    for i in 0..8u64 { v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", "•", v.style(look.ink(look.SM, look.MONO, t.muted))) } }
+                    for i in 0..8u64 { v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", "•", v.style(look.ink(look.SM, ui.FACE_MONO, t.muted))) } }
                 }
             }
         }
     }
     for k in new {
-        look.rule(mut v, "line $k", t.border, true)
-        v.col("new $k", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        look.rule(mut v, "line-$k", t.border, true)
+        v.col("new-$k", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
             v.row("row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 key_name(mut v, t, k, "new", "Added", false, w - 60.0)
                 v.space()
@@ -130,7 +130,7 @@ fn data_rows(s: State, off: bool, why: str, c: front.Ctx, mut v: ui.View<Msg>, w
         let bad = if d.key.value.is_empty() { "" } else { key_error(d.key.value, d.taken()) }
         look.rule(mut v, "add-line", t.border, true)
         v.col("add", ui.Box { h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
-            field(mut v, t, "key", "key", d.key, .Fill, look.MONO) { move x => .Data { m: .Key { change: move x } } }
+            field(mut v, t, "key", "key", d.key, .Fill, ui.FACE_MONO) { move x => .Data { m: .Key { change: move x } } }
             v.on_key(.Enter, ui.Mods {}, .Data { m: .Add })
             value_box(d.value, c, mut v, "New value", w, .None)
             if !bad.is_empty() { gap(mut v, "g", 4.0); wrong(mut v, t, "bad", bad, w) }

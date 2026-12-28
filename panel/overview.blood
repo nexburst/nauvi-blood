@@ -88,7 +88,7 @@ fn meta(s: State, d: res.ResourceDetail, c: front.Ctx, mut v: ui.View<Msg>, w: f
             if !p.priority_class.is_empty() { meta_token(mut v, t, "Priority", p.priority_class, w) }
             meta_token(mut v, t, "Service acct", p.service_account, w)
         }
-        pair(mut v, t, "uid", "UID", look.BASE, 90.0, 12.0, w) { mut v, w => token(mut v, "t", d.uid, d.uid, look.SM, look.MONO, t.text, w) }
+        pair(mut v, t, "uid", "UID", look.BASE, 90.0, 12.0, w) { mut v, w => token(mut v, "t", d.uid, d.uid, look.SM, ui.FACE_MONO, t.text, w) }
     }
     if !d.owners.is_empty() {
         h3(mut v, t, "owned", "Owned by", "")
@@ -141,7 +141,7 @@ fn meta_text(mut v: ui.View<Msg>, t: look.Theme, label: str, value: str, w: f32)
 
 /// The value of an annotation: six lines, more of it scrolls.
 fn annotation(mut v: ui.View<Msg>, t: look.Theme, s: str, w: f32) {
-    let list: Vec<Bit> = [Bit { s: s.clone(), ink: t.text, face: look.MONO }]
+    let list: Vec<Bit> = [Bit { s: s.clone(), ink: t.text, face: ui.FACE_MONO }]
     let lines = wrapped(mut v, list, w)
     if lines.len() <= 5 { flow_lines(mut v, "v", list, lines, w, 0); return }
     v.scroll("v", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 72.0 } }) { mut v => flow_lines(mut v, "t", list, lines, w, 0) }
@@ -161,13 +161,13 @@ fn last_applied(s: State, value: str, t: look.Theme, mut v: ui.View<Msg>, w: f32
     gap(mut v, "g2", 4.0)
     let lines: Vec<str> = []
     let wide: f32 = 0.0
-    let font = ui.Font.sized(look.SM, look.MONO)
+    let font = ui.Font.sized(look.SM, ui.FACE_MONO)
     for l in text.lines() { lines.push(l.clone()); wide = std.num.max(wide, v.measure_text(l, font)) }
     let line = line_of(look.SM)
     let tall = lines.len().to_f32() * line + 14.0
     v.scroll("json", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: std.num.min(tall, 240.0) }, pad: ui.Insets.xy(9.0, 7.0), style: v.style(code_frame(t, t.bg_hover, 4.0)) }) { mut v =>
         v.col("all", ui.Box { w: .Fixed { pt: std.num.max(wide, w - 18.0) }, h: .Hug }) { mut v =>
-            for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: line }, align: .Center }) { mut v => v.text("t", lines[i], v.style(look.ink(look.SM, look.MONO, t.text))) } }
+            for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: line }, align: .Center }) { mut v => v.text("t", lines[i], v.style(look.ink(look.SM, ui.FACE_MONO, t.text))) } }
         }
     }
 }
@@ -384,7 +384,7 @@ fn service_ports(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w
     for i in 0..list.len() {
         let p = list[i].clone()
         v.row("port$i", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
-            v.text("t", "${p.port}${if p.name.is_empty() { "" } else { "/${p.name}" }} → ${p.target_port}", v.style(look.ink(look.SM, look.MONO, th.text)))
+            v.text("t", "${p.port}${if p.name.is_empty() { "" } else { "/${p.name}" }} → ${p.target_port}", v.style(look.ink(look.SM, ui.FACE_MONO, th.text)))
             v.text("proto", p.protocol, v.style(look.ink(look.BASE, look.REGULAR, th.muted)))
             v.space()
             if forward_of(t, c, "${p.port}") is .Some(f) {

@@ -167,8 +167,8 @@ fn fold(mut v: ui.View<Msg>, t: look.Theme, key: str, title: str, open: bool, si
         v.describe_pane_title(title)
         v.canvas_static(if open { "down" } else { "right" }, ui.Size { w: 8.0, h: 8.0 }) { mut c =>
             // A triangle, line by line: the canvas has no filled paths.
-            for i in 0..8u64 {
-                let (at, half) = (i.to_f32() * 0.9 + 0.5, (8 - i).to_f32() * 0.5)
+            for i in 0..16u64 {
+                let (at, half) = (i.to_f32() * 0.45 + 0.5, (16 - i).to_f32() * 0.25)
                 let st = ui.canvas.StrokeStyle { width: 1.0, ink: t.text }
                 if open { c.line(ui.canvas.Pt.new(4.0 - half, at), ui.canvas.Pt.new(4.0 + half, at), st) } else { c.line(ui.canvas.Pt.new(at, 4.0 - half), ui.canvas.Pt.new(at, 4.0 + half), st) }
             }
@@ -182,7 +182,7 @@ fn code_frame(t: look.Theme, bg: ui.Color, radius: f32) -> ui.Style { ui.Style {
 
 /// A value in code letters that wraps, at most `max` high; more of it scrolls.
 fn code_value(mut v: ui.View<Msg>, t: look.Theme, key: str, s: str, bg: ui.Color, ink: ui.Color, size: f32, max: f32, w: f32) {
-    let bits: Vec<Bit> = [Bit { s: s.clone(), ink, face: look.MONO, size }]
+    let bits: Vec<Bit> = [Bit { s: s.clone(), ink, face: ui.FACE_MONO, size }]
     let lines = wrapped(mut v, bits, w - 18.0)
     let tall = lines.len().to_f32() * line_of(size) + 14.0
     let b = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: std.num.min(tall, max) }, pad: ui.Insets.xy(9.0, 7.0), style: v.style(code_frame(t, bg, 4.0)) }

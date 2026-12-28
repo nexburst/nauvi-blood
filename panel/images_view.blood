@@ -7,7 +7,7 @@ struct TagOf { key: str, label: str, container: str, init: bool, image: str, ima
 /// Where the first answer of the question lies, for the keyboard.
 fn consent_id(key: str) -> ui.Id {
     let at = all_id().child("overview")
-    let box = if key.starts_with("container ") { at.child(key).child("summary").child("tags").child("v") } else { at.child("images").child(key).child("v") }
+    let box = if key.starts_with("container-") { at.child(key).child("summary").child("tags").child("v") } else { at.child("images").child(key).child("v") }
     box.child("tags").child("consent").child("actions").child("allow")
 }
 
@@ -44,7 +44,7 @@ fn found_tags(b: TagBox, r: tags.TagReport, x: TagOf, t: look.Theme, mut v: ui.V
     for g in tag_sections(r) {
         v.col(g.id, ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
             flow(mut v, "title", [Bit { s: g.title.clone(), ink: t.text, face: look.SEMIBOLD }, Bit { s: if g.hint.is_empty() { "" } else { " · ${g.hint}" }, ink: t.muted }], w, 0)
-            let (mono, tiny) = (ui.Font.sized(look.SM, look.MONO), ui.Font.sized(look.XS, look.REGULAR))
+            let (mono, tiny) = (ui.Font.sized(look.SM, ui.FACE_MONO), ui.Font.sized(look.XS, look.REGULAR))
             let widths: Vec<f32> = []
             for y in g.group.tags { let day = tag_day(y.updated); widths.push(std.num.min(v.measure_text(y.tag, mono) + 1.0 + if day.is_empty() { 0.0 } else { v.measure_text(day, tiny) + 8.0 }, w)) }
             let more = "+${g.group.more} more"
@@ -57,8 +57,8 @@ fn found_tags(b: TagBox, r: tags.TagReport, x: TagOf, t: look.Theme, mut v: ui.V
                         let day = tag_day(y.updated)
                         v.row_ix(i, ui.Box { w: .Fixed { pt: widths[i] }, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                             if !y.updated.is_empty() { look.tip(mut v, "Pushed ${y.updated}") }
-                            if day.is_empty() { para(mut v, "t", y.tag, look.SM, look.MONO, t.text, w) } else {
-                                v.text("t", look.cut(mut v, y.tag, w - 70.0, mono), v.style(look.ink(look.SM, look.MONO, t.text)))
+                            if day.is_empty() { para(mut v, "t", y.tag, look.SM, ui.FACE_MONO, t.text, w) } else {
+                                v.text("t", look.cut(mut v, y.tag, w - 70.0, mono), v.style(look.ink(look.SM, ui.FACE_MONO, t.text)))
                                 v.text("day", day, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
                             }
                         }
@@ -87,7 +87,7 @@ fn consent(b: TagBox, x: TagOf, t: look.Theme, mut v: ui.View<Msg>, wide: f32) {
             flow(mut v, "ask", [Bit { s: "This asks ", ink: t.text }, Bit { s: all, ink: t.text, face: look.BOLD }, Bit { s: " for ${if names.len() == 1 { "its" } else { "their" }} tags, from your computer.", ink: t.text }], w, 0)
         } else {
             para(mut v, "ask", "This asks these ${names.len()} registries for their tags, from your computer:", look.SM, look.REGULAR, t.text, w)
-            for i in 0..names.len() { flow(mut v, "host$i", [Bit { s: "  •  ", ink: t.text }, Bit { s: names[i].clone(), ink: t.text, face: look.MONO }], w, 0) }
+            for i in 0..names.len() { flow(mut v, "host$i", [Bit { s: "  •  ", ink: t.text }, Bit { s: names[i].clone(), ink: t.text, face: ui.FACE_MONO }], w, 0) }
         }
         para(mut v, "note", "Private registries use your docker login, never the cluster's pull secrets.", look.XS, look.REGULAR, t.muted, w)
         v.row("actions", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
@@ -112,7 +112,7 @@ fn workload_images(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
         for x in s.images {
             let key = "${if x.kind == "init" { "init" } else { "main" }}/${x.container}@${x.image}"
             pair(mut v, t, key, image_name(x), look.SM, names, 10.0, w) { mut v, w =>
-                token(mut v, "image", x.image, x.image, look.SM, look.MONO, t.text, w)
+                token(mut v, "image", x.image, x.image, look.SM, ui.FACE_MONO, t.text, w)
                 gap(mut v, "g", 2.0)
                 tag_box(s, TagOf { key: key.clone(), label: x.container.clone(), container: x.container.clone(), init: x.kind == "init", image: x.image.clone(), use: true }, t, mut v, w)
             }
