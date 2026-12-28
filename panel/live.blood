@@ -65,7 +65,7 @@ pub struct Moved { base: str, text: str, rv: str, changed: Vec<str> }
 
 /// "Use this tag": a container's image, changed in the YAML of `target`.
 @derive(Eq)
-pub struct ImageEdit { target: front.Target, container: str, init: bool, image: str }
+pub struct ImageEdit { target: front.Target, container: str, init: bool, image: str, kept: u64 }
 
 pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
     let Job { turn, t, ask } = job

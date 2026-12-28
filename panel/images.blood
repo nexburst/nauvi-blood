@@ -20,7 +20,7 @@ pub enum TagMsg {
     Use { container: str, init: bool, image: str }
 }
 
-fn on_tag(mut s: State, key: str, move m: TagMsg, mut out: front.Out<Msg, Job>) {
+fn on_tag(mut s: State, key: str, move m: TagMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match move m {
         .Hide => { let _ = s.tags.remove(key) }
         .Start { image, image_id } => {
@@ -44,7 +44,7 @@ fn on_tag(mut s: State, key: str, move m: TagMsg, mut out: front.Out<Msg, Job>) 
             let Some(t) = s.of.clone() else { return }
             if t.kind.is("batch", "Job") { s.use_error(key, "A Job's pod template cannot be changed."); return }
             s.use_error(key, "")
-            let edit = ImageEdit { target: t.clone(), container, init, image }
+            let edit = ImageEdit { target: t.clone(), container, init, image, kept: c.kept }
             if t.is_pod() { out.run(s.ask(.Owner { edit: move edit, key: key.clone() })) } else { use_image(mut s, move edit, mut out) }
         }
     }
