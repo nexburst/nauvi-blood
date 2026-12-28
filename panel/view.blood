@@ -125,14 +125,20 @@ fn bar(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
     let (on, more) = split_bar(list, drop)
     v.row("bar", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 7.0 } }) { mut v =>
         v.describe_pane_title("Actions")
+        let row = v.scope_id()
+        // Left and Right go from button to button, around the ends.
+        let ids: Vec<ui.Id> = []
+        if !s.deleted { for i in 0..on.len() { ids.push(row.child("b$i")) }; if !more.is_empty() { ids.push(row.child("more")) } }
         for i in 0..on.len() {
             let a = on[i].clone()
             let no = s.denied(a, c)
             let off = s.deleted || !no.is_empty()
             let ai = a.act == .AskAi
             let ink = if ai { t.ai_label } else { t.text }
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 5.0, pad: ui.Insets { left: 8.0, right: 8.0 }, style: v.style(bar_style(t, ai, off, false)) }) { mut v =>
-                if !off { v.on_click(.Do { a: a.act }) }
+            v.row("b$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 5.0, pad: ui.Insets { left: 8.0, right: 8.0 }, style: v.style(bar_style(t, ai, off, false)) }) { mut v =>
+                // One that is not allowed still takes the keyboard, to say why.
+                if !s.deleted { v.on_click(if off { .Focus { id: row.child("b$i") } } else { .Do { a: a.act } }) }
+                along(mut v, ids, i)
                 v.describe_pane_title(a.label)
                 look.tip(mut v, if no.is_empty() { a.tip() } else { "${a.tip()}\n$no" })
                 action_icon(mut v, a.act, if ai { t.accent } else { t.muted })
@@ -143,6 +149,7 @@ fn bar(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
             v.space()
             v.row("more", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 3.0, pad: ui.Insets { left: 9.0, right: 6.0 }, style: v.style(bar_style(t, false, s.deleted, s.more)) }) { mut v =>
                 if !s.deleted { v.on_click(.More { drop }) }
+                along(mut v, ids, on.len())
                 v.describe_pane_title("More actions")
                 look.tip(mut v, "More actions")
                 v.text("t", "More", v.style(look.ink(look.SM, look.MEDIUM, t.text)))
@@ -150,6 +157,13 @@ fn bar(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
             }
         }
     }
+}
+
+fn along(mut v: ui.View<Msg>, ids: Vec<ui.Id>, i: u64) {
+    let n = ids.len()
+    if i >= n { return }
+    v.on_key(.Left, ui.Mods {}, .Focus { id: ids[(i + n - 1) % n] })
+    v.on_key(.Right, ui.Mods {}, .Focus { id: ids[(i + 1) % n] })
 }
 
 fn bar_style(t: look.Theme, ai: bool, off: bool, on: bool) -> ui.Style {

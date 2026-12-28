@@ -76,6 +76,8 @@ pub enum Msg {
     Slide { dy: f32 }
     ToEvents
     Do { a: Do }
+    /// The keyboard goes to this button.
+    Focus { id: ui.Id }
     /// `drop`: how many buttons the bar had no room for.
     More { drop: u64 }
     /// The menu: to the next entry or the one before, to an end, choose one, close it.
@@ -267,6 +269,7 @@ fn happened(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job
         .Back => out.want(.Back { back: true })
         .Slide { dy } => roll(mut s, dy, c)
         .ToEvents => if c.rect(events_id()) is .Some(e) { if c.rect(all_id()) is .Some(a) { roll(mut s, s.slide.y - (e.y - a.y), c) } }
+        .Focus { id } => out.focus = .Some(id)
         .Do { a } => act(mut s, a, c, mut out)
         .More { drop } => if s.more { s.more = false } else {
             s.more = true

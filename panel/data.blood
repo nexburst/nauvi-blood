@@ -242,6 +242,8 @@ fn got_data(mut s: State, move r: Result<res.DataEntries, str>, then: AfterData)
 }
 
 fn got_value(mut s: State, key: str, to: For, move r: Result<res.RevealedValue, str>, mut out: front.Out<Msg, Job>) {
+    // The tab was left meanwhile: nothing is shown any more.
+    if s.tab != .Overview && to != .Copy { return }
     match move r {
         .Err(e) => {
             s.data.problem = "Could not read \"$key\": $e"

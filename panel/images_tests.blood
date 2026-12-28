@@ -1,0 +1,65 @@
+namespace panel
+
+fn tag_group(names: Vec<str>, more: u32) -> tags.TagGroup { tags.TagGroup { tags: names.map({ n => tags.TagInfo { tag: n.clone(), updated: "" } }), more } }
+
+fn mongo() -> tags.TagReport {
+    tags.TagReport {
+        image: "mongo:7.0.1-jammy", registry: "docker.io", repository: "library/mongo", tag: "7.0.1-jammy", version: "7.0.1", variant: "-jammy"
+        patch: tag_group(["7.0.2-jammy"], 0), major: tag_group(["8.0.0-jammy"], 2), other: tag_group(["latest"], 0), tag_count: 1234
+    }
+}
+
+test "tags: what the box says" {
+    let r = mongo()
+    assert base.join(tag_sections(r).map({ x => x.id.clone() }), " ") == "patch major other"
+    assert tag_sections(r)[1].hint == "may break things"
+    assert empty_text(r) == "" && count_text(r) == "1,234 tags on Docker Hub"
+    r.patch = tag_group([], 0)
+    r.major = tag_group([], 0)
+    assert empty_text(r) == "No newer versions with the variant -jammy."
+    r.variant = ""
+    assert empty_text(r) == "No newer versions."
+    r.version = ""
+    r.tag = "latest"
+    assert empty_text(r).contains("The tag latest is not a version")
+    r.tag_count = 1
+    r.truncated = true
+    r.registry = "ghcr.io"
+    assert count_text(r) == "1 tag read (the list is longer) on ghcr.io"
+    r.tag_count = 1_234_567
+    assert count_text(r).starts_with("1,234,567 tags")
+    assert tag_day("2026-10-01T10:00:00Z") == "2026-10-01" && tag_day("") == ""
+}
+
+test "security: where a scan comes from and how old it is" {
+    let at: i64 = 1_800_000_000
+    let day: i64 = 86_400
+    let r = images.ImageVulns { image: "nginx:1.27", scanned: true, scanner: "Trivy 0.69.3", scanned_at: at }
+    assert scan_source(r, at + 2 * day) == ("Trivy 0.69.3 through Trivy Operator, 2 days ago", false)
+    assert scan_source(r, at + 10 * day).1
+    let k = images.ImageVulns { source: .Kubescape, scanner: "Kubescape", ..r.clone() }
+    assert scan_source(k, at + 3600).0 == "Kubescape scan, 1 hour ago"
+    k.scanned = false
+    assert scan_source(k, 0).0 == "No Kubescape scan for it yet"
+    assert ago_text(30) == "just now" && ago_text(3600) == "1 hour ago" && ago_text(400 * day) == "1 year ago"
+    let home = images.ImageVulns { source: .LocalScanner, ..r.clone() }
+    let reports = "the Trivy Operator's VulnerabilityReports"
+    assert sources_text([r.clone()]) == reports && sources_text([home.clone()]) == "local scans"
+    assert sources_text([home.clone(), r.clone()]) == "$reports and local scans"
+    // One that is not scanned says nothing about the source.
+    assert sources_text([home.clone(), images.ImageVulns { scanned: false, ..r.clone() }]) == "local scans"
+}
+
+test "ports: what cannot be forwarded" {
+    for ok in ["80", "http", "http-alt", " 8080 "] { assert port_problem(ok, "") == "" }
+    for bad in ["", "0", "70000", "HTTP", "-a", "a--b", "averyveryverylongname"] { assert port_problem(bad, "") != "" }
+    for ok in ["", " 8080 ", "0", "65535"] { assert port_problem("80", ok) == "" }
+    for bad in ["65536", "abc", "-1"] { assert port_problem("80", bad) != "" }
+}
+
+test "fields: a long list is cut" {
+    assert field_list([".a", ".b"]) == ".a, .b"
+    let many: Vec<str> = []
+    for i in 0..FIELDS_SHOWN + 2 { many.push(".f$i") }
+    assert field_list(many).ends_with(" and 2 more")
+}
