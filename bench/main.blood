@@ -1,0 +1,51 @@
+/// The core benchmark of the port: the same tasks as `bench/rust/core_bench.rs`.
+/// `bench TASK FILE TIMES [OUT]` prints the nanoseconds of every run, one per line.
+namespace bench
+
+fn objects(src: [u8]) -> base.Json { base.Json.parse(src.to_vec()) ?? base.Json.empty() }
+
+fn items(j: base.Json) -> Vec<u32> { j.items(j.get(j.root(), "items")) }
+
+fn render(src: [u8], format: res.OutputFormat) -> str needs { std.sys.Clock } {
+    let j = objects(src)
+    res.render_objects(res.known_kind("", "Pod", "pods"), j, items(j), format, false, true)
+}
+
+fn run(task: str, src: [u8]) -> str needs { std.sys.Clock } {
+    match task {
+        "parse" => {
+            let j = objects(src)
+            "${items(j).len()}"
+        }
+        "table" => render(src, .Table)
+        "wide" => render(src, .Wide)
+        "yaml" => render(src, .Yaml)
+        "json" => render(src, .Json)
+        "problems" => {
+            let j = objects(src)
+            insight.problems_of(res.known_kind("", "Pod", "pods").resource, j, items(j), std.time.wall_ns() / 1_000_000_000, 200)
+        }
+        "redact" => helm.redact_manifest(std.text.from_utf8_slice(src) ?? "").0
+        "kubeconfig" => {
+            let kc = try kube.Kubeconfig.parse(std.text.from_utf8_slice(src) ?? "", "")
+            let names: Vec<str> = []
+            if kc is .Ok(k) { for c in k.contexts { names.push("${c.name}=${kube.text_at(c.body, "cluster")}") } }
+            base.join(names, "\n")
+        }
+        _ => "no task $task"
+    }
+}
+
+fn measure(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let src = std.sys.Fs.read(a[1])?
+    let times = std.num.parse_u64(a[2]) ?? 1
+    for i in 0..times {
+        let start = std.sys.Clock.now()
+        let out = run(a[0], src.view_of())
+        let took = std.sys.Clock.now() - start
+        std.sys.Stdio.write_out(std.bytes.of_str("$took\n").view_of())?
+        if i == 0 && a.len() > 3 { std.sys.Fs.write(a[3], std.bytes.of_str(out))? }
+    }
+}
+
+pub fn main() -> u8 { provide { std.sys.Host } { if (try measure(std.os.args())).is_ok() { 0 } else { 1 } } }

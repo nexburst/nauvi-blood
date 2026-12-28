@@ -1,0 +1,12 @@
+/// The core benchmark: `bench TASK FILE TIMES [OUT]`, the same tasks as `bench/rust/core_bench.rs`.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [
+        Dep { name: "base", caps: [.Clock] }
+        Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "res", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "helm", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+        Dep { name: "insight", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
+    ]
+}

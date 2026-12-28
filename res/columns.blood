@@ -463,6 +463,13 @@ priv fn columns_for(r: ResourceRef, printer: [PrinterColumn]) -> Vec<ColumnDef> 
     out
 }
 
+/// A built-in kind without asking the cluster: what the benchmarks use.
+pub fn known_kind(group: str, kind: str, plural: str) -> ResourceKind {
+    let resource = ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: plural.clone(), namespaced: true }
+    let columns = columns_for(resource, [])
+    ResourceKind { id: resource.id(), resource, label: "", category: .Other, crd: false, verbs: [], short_names: [], columns, actions: [] }
+}
+
 /// An RFC 3339 time as an age, other text as it is.
 priv fn age_text(t: str) -> str needs { std.sys.Clock } {
     match try std.time.parse_rfc3339(t) {

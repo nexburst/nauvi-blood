@@ -1,7 +1,7 @@
 Workspace {
     members: [
         "vendor/tls", "vendor/tls/io",
-        "base", "kube", "res", "logs", "shell", "helm", "images", "tags", "insight", "contexts", "mcpd", "cli",
+        "base", "kube", "res", "logs", "shell", "helm", "images", "tags", "insight", "contexts", "mcpd", "cli", "bench",
         "look", "gallery", "front", "desk",
         "act", "dock", "fleet", "fwd", "home", "packs", "panel", "prefs", "rail", "sheet", "vulns", "win",
     ]
