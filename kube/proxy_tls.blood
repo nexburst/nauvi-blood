@@ -106,5 +106,5 @@ test "a CA file and a plugin are found through a link" { provide { std.sys.Host 
         .Ok(_) => assert false
     }
     std.sys.Fs.symlink("/bin/sh", "$dir/plug")?
-    assert plugin_program(ExecConfig { env: [ExecEnv { name: "PATH", value: dir.clone() }] }, "plug") == "$dir/plug"
+    assert plugin_program(ExecConfig { env: [EnvVar { name: "PATH", value: dir.clone() }] }, "plug") == "$dir/plug"
 } }

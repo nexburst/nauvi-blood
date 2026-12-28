@@ -135,7 +135,8 @@ pub fn kubeconfig_read_message(e: ConfigError, env: Option<str>, home: Option<st
         if home is .Some(h) { if !h.is_empty() { looked.push(std.path.join(h, ".kube/config")) } }
     }
     for p in looked {
-        if (try std.sys.Fs.resolve(p)) is .Ok(_) { return "${kubeconfig_error_text(e, .None)}." }
+        let there = try { std.sys.Fs.exists(std.sys.Fs.resolve(p)?)? } catch { _ => false }
+        if there { return "${kubeconfig_error_text(e, .None)}." }
     }
     "$NO_KUBECONFIG (looked at ${if looked.is_empty() { "no home directory" } else { std.text.join(looked, ", ") }}; $how)."
 }

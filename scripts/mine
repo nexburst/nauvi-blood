@@ -1,0 +1,17 @@
+#!/bin/bash
+# Build one area while others write theirs in the same folder: the last commit plus your own folders as they are now.
+#
+#   scripts/mine rail -- check rail            blood's arguments after the --
+#   scripts/mine rail,front -- test rail
+#   scripts/mine rail -- build win --release -o "$PWD/target/bin/rail"
+set -e
+cd "$(dirname "$0")/.."
+mine=$1; shift; [ "$1" = "--" ] && shift
+name=${mine//,/-}
+snap=$PWD/target/snap/$name
+new=$(mktemp -d "${TMPDIR:-/tmp}/snap.XXXXXX"); trap 'rm -rf "$new"' EXIT
+git archive HEAD | tar -x -C "$new"
+for d in ${mine//,/ }; do rm -rf "${new:?}/$d"; cp -R "$d" "$new/$d"; done
+mkdir -p "$snap"
+rsync -a --delete --checksum --exclude /target "$new/" "$snap/"
+exec "$snap/scripts/blood" "$@"
