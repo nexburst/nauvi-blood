@@ -70,10 +70,8 @@ fn Term.ink(t: Term, mut v: ui.View<TermMsg>) {
             let ink = if back { color(t.vt, st.bg(), false, .Background) } else { color(t.vt, st.fg(), bold, .Foreground) }
             if st.has_attr(vt.ATTR_DIM) { ink = look.mix(ink, 0.5, paper) }
             let left = PAD_X + x.start_col.to_f32() * g.cw
-            let face = if st.has_attr(vt.ATTR_ITALIC) { look.CODE_ITALIC } else { ui.FACE_MONO }
+            let face = if st.has_attr(vt.ATTR_ITALIC) { if bold { look.TERM_BOLD_ITALIC } else { look.TERM_ITALIC } } else if bold { look.TERM_BOLD } else { look.TERM }
             write(mut v, geo, x.text, 0, x.text.len(), 0, y, left, ink, face)
-            // ponytail: there is no bold face of this font to load; the second stroke makes one.
-            if bold { write(mut v, geo, x.text, 0, x.text.len(), 0, y, left + 0.4, ink, face) }
             let wide = (x.end_col - x.start_col).to_f32() * g.cw
             if !(st.underline() is .None) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y + g.lh - 1.5, wide, 1.0), fill: ink }) }
             if st.has_attr(vt.ATTR_STRIKE) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y + g.lh / 2.0, wide, 1.0), fill: ink }) }
@@ -104,7 +102,7 @@ fn Term.cursor(t: Term, mut v: ui.View<TermMsg>, geo: Geo, r: vt.RowSnapshot, co
         let wide = code.columns(t.marked, 0, t.marked.len(), 0, 1).to_f32() * g.cw
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, wide, g.lh), fill: rgb(0x2b3138) })
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + g.lh - 1.0, wide, 1.0), fill: ink })
-        write(mut v, geo, t.marked, 0, t.marked.len(), 0, y, x, ink, ui.FACE_MONO)
+        write(mut v, geo, t.marked, 0, t.marked.len(), 0, y, x, ink, look.TERM)
         return
     }
     if !t.focused { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, g.cw, g.lh), fill: ui.Color.clear(), border_w: 1.0, border_color: ink }); return }
@@ -119,7 +117,7 @@ fn Term.cursor(t: Term, mut v: ui.View<TermMsg>, geo: Geo, r: vt.RowSnapshot, co
         while i < q.text.len() {
             let end = q.text.cluster_in(i, q.text.len()).end
             let next = code.columns(q.text, i, end, c, 1)
-            if col < std.num.max(next, c + 1) { write(mut v, geo, q.text, i, end, 0, y, x, rgb(PAPER), ui.FACE_MONO); return }
+            if col < std.num.max(next, c + 1) { write(mut v, geo, q.text, i, end, 0, y, x, rgb(PAPER), look.TERM); return }
             c = next
             i = end
         }
@@ -187,11 +185,11 @@ fn Term.bar(t: Term, c: front.Ctx, mut v: ui.View<TermMsg>) {
             v.on_key(.Enter, ui.Mods {}, .Step { ahead: true })
             v.on_key(.Enter, ui.Mods { shift: true }, .Step { ahead: false })
             v.on_key(.Escape, ui.Mods {}, .Shut)
-            btn(mut v, th, "case", "Aa", "Match case", Btn { on: f.case, h: 20.4 }, .Case)
-            v.describe_switch(f.case)
             let n = std.num.min(f.hits.len(), MARKED)
             v.row("count", ui.Box { w: .Hug, h: .Hug, min_w: 72.0, justify: .Center }) { mut v => v.text("n", match_label(f.query.value, if f.hits.len() > MARKED { .None } else { f.at }, n), v.style(look.ink(look.SM, look.REGULAR, th.muted))) }
             v.describe_live_polite()
+            btn(mut v, th, "case", "Aa", "Match case", Btn { on: f.case, h: 20.4 }, .Case)
+            v.describe_switch(f.case)
             btn(mut v, th, "up", "↑", "Previous match (Shift+Enter)", Btn { h: 20.4, off: n == 0 }, .Step { ahead: false })
             btn(mut v, th, "down", "↓", "Next match (Enter)", Btn { h: 20.4, off: n == 0 }, .Step { ahead: true })
             btn(mut v, th, "close", "×", "Close (Esc)", Btn { h: 20.4 }, .Shut)
