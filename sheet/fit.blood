@@ -5,10 +5,9 @@ namespace sheet
 
 /// The padding of a cell, both sides.
 pub const CELL_PAD: i64 = 16
-/// A column narrowing by less than this keeps its width, so a table does not jitter as its values change.
-const SETTLE: i64 = 16
-/// A column hidden for lack of room comes back once there is this much more than it needs.
-const UNHIDE: i64 = 48
+/// Of the same rows a column that would lose no more than these characters keeps its width: a table does not jitter as its values
+/// change, and a column hidden for lack of room does not blink.
+const SETTLE: u64 = 6
 /// The ranks that go before a whole Name is cut: Node, IP, QoS. Metrics and Namespace only when even cut columns do not fit.
 const HIDE_EARLY: u8 = 4
 /// The longest last part of a name (`-x7k2p`) kept whole.
@@ -134,22 +133,6 @@ fn hide_until(cols: Vec<Want>, mut out: Vec<bool>, need: i64, avail: i64, last: 
             out[i] = true
         }
     }
-}
-
-/// [[hidden_for_room]] without blinking: one hidden before comes back only when it would with [[UNHIDE]] less room too.
-fn keep_hidden(cols: Vec<Want>, avail: i64, before: Vec<bool>) -> Vec<bool> {
-    let out = hidden_for_room(cols, avail)
-    if before.len() != cols.len() || avail <= 0 { return out }
-    let tight = hidden_for_room(cols, avail - UNHIDE)
-    for i in 0..cols.len() { if before[i] && cols[i].hideable() && tight[i] { out[i] = true } }
-    out
-}
-
-fn settled(before: Vec<i64>, now: Vec<i64>) -> Vec<i64> {
-    if before.len() != now.len() { return now.clone() }
-    let out = now.clone()
-    for i in 0..now.len() { if now[i] < before[i] && before[i] - now[i] < SETTLE { out[i] = before[i] } }
-    out
 }
 
 /// `text` cut to `width` points with the ellipsis in the middle: the end stays, whole after its last `-`, `.` or `/` when that is

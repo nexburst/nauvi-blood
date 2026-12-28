@@ -33,11 +33,11 @@ fn metrics_note(s: State) -> bool {
 }
 
 /// What lies above the header.
-fn above(s: State, _c: front.Ctx) -> f32 { (if metrics_note(s) { NOTE_H } else { 0.0 }) + if s.marks.is_empty() { 0.0 } else { BULK_H } }
+fn above(s: State) -> f32 { (if metrics_note(s) { NOTE_H } else { 0.0 }) + if s.marks.is_empty() { 0.0 } else { BULK_H } }
 
 fn keys_shown(s: State) -> bool { !s.focus.is_empty() && s.rows.len() > 0 }
 
-fn list_h(s: State, c: front.Ctx) -> f32 { std.num.max(0.0f32, c.room.h - above(s, c) - HEAD_H - PAD - if keys_shown(s) { KEYS_H } else { 0.0 }) }
+fn list_h(s: State, c: front.Ctx) -> f32 { std.num.max(0.0f32, c.room.h - above(s) - HEAD_H - PAD - if keys_shown(s) { KEYS_H } else { 0.0 }) }
 
 fn lay(s: State, c: front.Ctx, mut v: ui.View<Msg>) -> Laid {
     let own = c.settings.kind(s.kind)
@@ -228,7 +228,11 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
     let st = ui.Style { bg: .Some(base_bg), hover_bg: if marked || open == key { .None } else { .Some(t.bg_hover) }, ..ui.Style.plain() }
     v.stack_ix(i, ui.Box { h: .Fixed { pt: h }, style: v.style(st) }) { mut v =>
         v.on_click(.Pick { key: key.clone() })
-        if s.flash.contains(key) { v.rect("flash", ui.Box { h: .Fill, style: v.style(ui.Style { fade_exit: true, ..ui.Style.plain().with_bg(look.mix(t.accent, 0.14, base_bg)) }) }) }
+        if s.flash.contains(key) {
+            v.rect("flash", ui.Box { h: .Fill, style: v.style(ui.Style.plain().with_bg(look.mix(t.accent, 0.14, base_bg))) })
+            // The row's own colour comes back over it: a flash that faded out would be drawn over the text.
+            v.rect("over", ui.Box { h: .Fill, style: v.style(ui.Style { fade_enter: true, transition: .Curve(motion.Spring { duration: 0.6, bounce: 0.0 }), ..ui.Style.plain().with_bg(base_bg) }) })
+        }
         v.col("line", ui.Box { h: .Fill, justify: .End }) { mut v => look.rule(mut v, "l", look.mix(t.border, 0.7, t.bg), true) }
         if stripe is .Some(color) { v.rect("stripe", ui.Box { w: .Fixed { pt: if !focused && open == key && r.problem.is_empty() { 2.0 } else { 3.0 } }, h: .Fill, style: v.style(ui.Style.plain().with_bg(color)) }) }
         if focused && s.by_key { v.rect("ring", ui.Box { h: .Fill, style: v.style(ui.Style { border_w: 2.0, border: .Some(t.accent), ..ui.Style.plain() }) }) }
@@ -371,12 +375,15 @@ fn key_strip(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     if c.ai_offered() { keys.push((if front.on_mac() { "⌥+click" } else { "Alt+click" }, "add to Ask AI")) }
     keys.push(("?", "all keys"))
     look.rule(mut v, "strip", t.border, true)
-    v.row("keys", ui.Box { h: .Fixed { pt: KEYS_H - 1.0 }, gap: 14.0, align: .End, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+    v.row("keys", ui.Box { h: .Fixed { pt: KEYS_H - 1.0 }, align: .End, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
         v.decorative()
-        for x in keys {
-            v.row(x.1, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                look.kbd(mut v, t, "k", x.0)
-                v.text("w", x.1, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+        // Wider than any window: what does not fit is cut, not squeezed.
+        v.row("in", ui.Box { w: .Fixed { pt: 1000.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+            for x in keys {
+                v.row(x.1, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    look.kbd(mut v, t, "k", x.0)
+                    v.text("w", x.1, v.style(look.ink(look.XS, look.REGULAR, t.muted)))
+                }
             }
         }
     }
@@ -386,7 +393,7 @@ fn key_strip(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
 fn nothing(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let k = s.how.kind
-    v.col("nothing", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: 56.0 + above(s, c) } }) { mut v =>
+    v.col("nothing", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: 56.0 + above(s) } }) { mut v =>
         if c.trouble_title().is_some() { bits.out_of_reach(c, mut v, .RetryNow, .ClusterSettings); return }
         let e = bits.empty_state(bits.EmptyInput {
             label: k.label.clone(), plural: k.resource.plural.clone(), group: k.resource.group.clone(), namespaced: k.resource.namespaced, can_create: k.verbs.contains("create")

@@ -285,7 +285,7 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
         .DraftShut => s.bar.draft = .None
         .DraftSave => {
             let .Some(d) = s.bar.draft.clone() else { return }
-            if !draft_error(s, d, c).is_empty() { s.bar.draft = .Some(Draft { tried: true, ..d }); return }
+            if !draft_error(s, d).is_empty() { s.bar.draft = .Some(Draft { tried: true, ..d }); return }
             let k = c.settings.kind(s.kind)
             let x = res.CustomColumn { id: d.id.clone(), label: d.label.value.trim().clone(), source: d.source, value: d.value.value.trim().clone() }
             if k.custom.find_index({ y => y.id == d.id }) is .Some(i) {
@@ -430,7 +430,7 @@ fn open_chooser(mut s: State, mut out: front.Out<Msg, Job>) {
 /// From this many columns on there is a box to find one.
 const FIND_FROM: u64 = 9
 
-fn draft_error(s: State, d: Draft, _c: front.Ctx) -> str {
+fn draft_error(s: State, d: Draft) -> str {
     let mine = "custom:${d.id}"
     custom_error(res.CustomColumn { id: d.id.clone(), label: d.label.value.clone(), source: d.source, value: d.value.value.clone() }, s.cols.filter({ x => x.key != mine }).map({ x => x.label.clone() }), s.how.kind.resource)
 }

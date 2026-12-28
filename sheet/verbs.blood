@@ -76,7 +76,7 @@ fn pane_on(mut s: State, right: str, t: front.Target, move pane: front.Pane, mut
     out.run(.Access { r: s.how.kind.resource.clone(), namespaces: [t.ns.clone()], ids: [right.clone()], ask: .Pane { pane: move pane }, turn: s.turn })
 }
 
-fn answered(mut s: State, refused: Vec<(str, str)>, move ask: Ask, turn: u64, _c: front.Ctx, mut out: front.Out<Msg, Job>) {
+fn answered(mut s: State, refused: Vec<(str, str)>, move ask: Ask, turn: u64, mut out: front.Out<Msg, Job>) {
     match move ask {
         .Bulk { of } => if of == s.bulk_of && !refused.is_empty() { s.bulk_no = refused[0].1.clone() }
         .Menu => if turn == s.turn && s.menu is .Some(m) {

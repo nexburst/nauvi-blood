@@ -42,9 +42,7 @@ test "a cut name keeps its generated end" {
     assert middle_cut("abcdef", 0.0, mono) == "…"
 }
 
-test "a width that narrows a little is kept, and rows are told apart whatever their order" {
-    assert settled([100, 100, 100], [92, 120, 60]) == [100, 120, 60]
-    assert settled([], [1, 2]) == [1, 2]
+test "rows are told apart whatever their order" {
     assert rows_mark(["a/x", "a/y"]) == rows_mark(["a/y", "a/x"])
     assert rows_mark(["a/x", "a/y"]) != rows_mark(["a/x"])
     assert rows_mark(["a/x", "a/y"]) != rows_mark(["a/x", "a/z"])
@@ -63,17 +61,6 @@ test "columns go for lack of room, the lowest rank first, Node before a whole Na
     for (avail, want) in [(500i64, ""), (0, ""), (440, "1"), (300, "12"), (250, "124"), (10, "124")] { assert hid(hidden_for_room(five(NAME, qos), avail)) == want }
     for (avail, want) in [(600i64, ""), (510, "1"), (420, "12"), (380, "12"), (250, "124")] { assert hid(hidden_for_room(five(Fit { whole: true, ..NAME }, qos), avail)) == want }
     assert hid(hidden_for_room(five(NAME, sized(Fit { hide: 1, ..TEXT }, 90, 90)), 440)) == "2"
-}
-
-fn four(status: i64) -> Vec<Want> { [col(Fit { whole: true, floor: 120, ..NAME }, 300), col(Fit { min: 48, max: 200 }, status), col(Fit { hide: 4, ..NS }, 200), col(SHORT, 48)] }
-
-test "a hidden column comes back only with room to spare" {
-    let avail: i64 = 526
-    let h = keep_hidden(four(72), avail, [])
-    assert hid(h) == ""
-    for w in [110i64, 72, 110, 72] { h = keep_hidden(four(w), avail, h); assert hid(h) == "2" }
-    assert hid(hidden_for_room(four(72), avail)) == ""
-    assert hid(keep_hidden(four(72), avail + UNHIDE, h)) == ""
 }
 
 fn ordered(own: Vec<str>, order: Vec<str>, want: str) { assert base.join(in_order(own, order).map({ i => own[i].clone() }), "") == want }

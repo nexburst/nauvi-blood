@@ -553,7 +553,7 @@ fn tiny(mut v: ui.View<Msg>, key: str, i: look.Icon, name: str, t: look.Theme, m
 }
 
 fn draft(s: State, d: Draft, c: front.Ctx, t: look.Theme, mut v: ui.View<Msg>) {
-    let error = if d.tried || !d.value.value.trim().is_empty() { draft_error(s, d, c) } else { "" }
+    let error = if d.tried || !d.value.value.trim().is_empty() { draft_error(s, d) } else { "" }
     let new = d.id.is_empty()
     v.text("title", if new { "Add a column" } else { "Edit column" }, v.style(look.ink(look.BASE, look.SEMIBOLD, t.text)))
     named(mut v, "l1", "Name", t)

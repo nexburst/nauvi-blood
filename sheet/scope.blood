@@ -42,8 +42,6 @@ pub struct Watch {
     tries: u64 = 0
     /// Since when it keeps reconnecting, 0 if it does not.
     since: i64 = 0
-    /// Bumped with every start and stop: what an older run says is dropped.
-    run: u64 = 0
 }
 
 @derive(Eq)

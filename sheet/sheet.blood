@@ -108,8 +108,8 @@ pub enum Msg {
 const POLL_MS: i64 = 20_000
 /// Loading is said only when it takes longer.
 const SLOW_LOAD_MS: u64 = 400
-/// A changed row lights up this long, then fades.
-const FLASH_MS: u64 = 120
+/// A changed row lights up and fades in this long.
+const FLASH_MS: u64 = 600
 const FIT_ROWS: u64 = 10_000
 const FIT_TEXTS: u64 = 12
 
@@ -139,7 +139,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
             for d in move list { s.data.disks.insert(d.name.clone(), d.clone()) }
             if had == s.data.disks.is_empty() { columns(mut s, c, mut out) } else { valued(mut s, { k => k == .NodeDisk }) }
         }
-        .Access { refused, ask, turn } => answered(mut s, refused, move ask, turn, c, mut out)
+        .Access { refused, ask, turn } => answered(mut s, refused, move ask, turn, mut out)
         .Matched { text, case, keys, slow } => {
             s.matching = false
             if c.regex && c.search == text && c.match_case == case {
@@ -227,7 +227,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
             restart(mut s, c, mut out)
         }
         .ClusterSettings => out.want(.ClusterSettings { id: c.cluster.clone() })
-        .InstallMetrics => out.want(.Go { view: front.CHARTS })
+        .InstallMetrics => out.want(.InstallMetrics { addon: "metrics-server" })
         .Bar { m: b } => on_bar(mut s, move b, c, mut out)
         .Check { m: k } => on_check(mut s, move k, c, mut out)
     }
@@ -235,10 +235,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
 
 pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match e {
-        .View | .Kinds | .Cluster => {
-            if e is .Cluster || s.kind != kind_now(c) || s.cluster != c.cluster { open(mut s, c, mut out) }
-            else if s.how.kind.columns.len() == 0 { () }
-        }
+        .View | .Kinds | .Cluster => if e is .Cluster || s.kind != kind_now(c) || s.cluster != c.cluster { open(mut s, c, mut out) }
         .Refresh => {
             restart(mut s, c, mut out)
             s.polled = 0
@@ -327,7 +324,7 @@ pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: front
             let _ = s.roll.show(i, n, row_h(c))
             let key = s.focus.clone()
             // Under its ⋮ button, as a click on that would open it.
-            row_menu(mut s, key, c.room.x + c.room.w - PAD, c.room.y + above(s, c) + HEAD_H + (i + 1).to_f32() * row_h(c) - s.roll.y, true, c, mut out)
+            row_menu(mut s, key, c.room.x + c.room.w - PAD, c.room.y + above(s) + HEAD_H + (i + 1).to_f32() * row_h(c) - s.roll.y, true, c, mut out)
             if s.menu is .Some(m) { s.menu = .Some(Menu { by_key: true, ..m.clone() }) }
         }
         .DeleteRows => {
@@ -579,8 +576,7 @@ fn valued(mut s: State, of: res.ColumnKind -> bool) {
     if s.wide_of == 0 { fit(mut s) } else { s.wide_old = true }
 }
 
-/// The longest texts of the columns. Of the same rows a column keeps its width when it would only lose a sign or two, so nothing jumps
-/// as values change.
+/// The longest texts of the columns.
 fn fit(mut s: State) {
     s.wide_old = false
     let n = s.rows.len()
@@ -596,7 +592,7 @@ fn fit(mut s: State) {
         let w = longest(s, s.shown[x], step)
         if same && !s.wide[x].texts.is_empty() && !w.texts.is_empty() {
             let (a, b) = (base.chars_len(s.wide[x].texts[0]), base.chars_len(w.texts[0]))
-            if b < a && a - b <= 2 { w = s.wide[x].clone() }
+            if b < a && a - b <= SETTLE { w = s.wide[x].clone() }
         }
         list.push(move w)
     }
