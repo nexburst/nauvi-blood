@@ -1,0 +1,28 @@
+# Image security turned on from its own view, its filter, and the Configuration tab. Needs "image_security": {"enabled": false} and
+# the view of the cluster set to "image-security".
+size 1280 800
+quiet
+wait 1500
+quiet
+shot target/play/off-01.png
+click 613 267
+quiet
+wait 2500
+quiet
+shot target/play/off-02-on.png
+text /
+text nginx
+quiet
+shot target/play/off-03-filter.png
+text zz
+quiet
+shot target/play/off-04-none.png
+click 660 311
+quiet
+shot target/play/off-05-cleared.png
+key escape
+click 500 450
+quiet
+key escape
+quiet
+shot target/play/off-06-closed.png
