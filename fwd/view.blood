@@ -145,12 +145,23 @@ fn table(lines: Vec<Line>, c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
 
 fn cell(mut v: ui.View<Msg>, key: str, w: f32, body: (mut ui.View<Msg>) -> ()) { v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.xy(8.0, 6.0) }, body) }
 
+/// Text as long as it is, on as many lines as it takes: each is drawn by itself, so none is lost.
+fn folded(mut v: ui.View<Msg>, s: str, w: f32, st: ui.Style) {
+    v.col("t", ui.Box { h: .Hug }) { mut v =>
+        let n: u64 = 0
+        for l in look.fold(mut v, s, w, st.font).split("\n") {
+            v.row_ix(n, ui.Box { h: .Hug }) { mut v => v.text("t", l, v.style(st)) }
+            n += 1
+        }
+    }
+}
+
 fn cells(l: Line, cols: Vec<f32>, named: bool, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let code = mono(t.text, look.SM)
     if named { cell(mut v, "cluster", cols[0]) { mut v => bits.cluster_label(c, mut v, "c", l.cluster, "", look.ink(look.BASE, look.REGULAR, t.text)) } }
     cell(mut v, "target", cols[1]) { mut v =>
-        v.text_box("t", look.fold(mut v, l.target, cols[1] - CELL, code.font), .Fill, .Hug, v.style(code))
+        folded(mut v, l.target, cols[1] - CELL, code)
         if !l.tags.is_empty() {
             gap(mut v, "g", 3.0)
             v.row("tags", ui.Box { h: .Hug, gap: 6.0 }) { mut v => for x in l.tags {
@@ -160,7 +171,7 @@ fn cells(l: Line, cols: Vec<f32>, named: bool, c: front.Ctx, mut v: ui.View<Msg>
     }
     cell(mut v, "ports", cols[2]) { mut v => v.text("t", l.ports, v.style(code)) }
     cell(mut v, "url", cols[3]) { mut v => v.text("t", if l.url.is_empty() { "—" } else { l.url }, v.style(code)) }
-    cell(mut v, "pod", cols[4]) { mut v => v.text_box("t", if l.pod.is_empty() { "—" } else { look.fold(mut v, l.pod, cols[4] - CELL, code.font) }, .Fill, .Hug, v.style(code)) }
+    cell(mut v, "pod", cols[4]) { mut v => folded(mut v, if l.pod.is_empty() { "—" } else { l.pod }, cols[4] - CELL, code) }
     cell(mut v, "status", cols[5]) { mut v =>
         let ink = match l.tone { .Ok => t.green, .Bad => t.error_text, .Muted => t.muted }
         v.text_box("t", look.fold(mut v, l.status, cols[5] - CELL, PLAIN), .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, ink)))
