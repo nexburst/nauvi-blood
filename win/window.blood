@@ -167,7 +167,7 @@ fn Win.job(mut w: Win, move s: front.Started<Msg, Job>) {
 
 fn Win.ask_name(mut w: Win) {
     w.typed = ui.TextField {}
-    w.out.focus = .Some(front.root().child("protected").child("place").child("dialog").child("name"))
+    w.out.focus = .Some(front.root().child("protected").child("place").child("dialog").child("name-field"))
 }
 
 fn Win.own(mut w: Win, move job: Job) { w.out.jobs.push(front.Started { job: move job }) }
@@ -748,7 +748,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             w.news(d)
             w.tell(d, .Tick)
         }
-        .Hover { id, at, text } => {
+        .Hover { id, at, text } => if id == w.tip.id { w.tip.text = move text } else {
             let warm = w.tip.shown || w.c.now_ms - w.tip.since < 600
             w.tip = Tip { id, at, text: move text, shown: false, since: if w.tip.shown { w.c.now_ms } else { w.tip.since } }
             if !id.is_none() { w.out.after(if warm { 60 } else { 300 }, .TipDue { id }) }

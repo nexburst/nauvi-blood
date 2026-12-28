@@ -170,13 +170,17 @@ fn protected(w: Win, p: Pending, mut v: ui.View<Msg>) {
     let ok = w.name_matches()
     look.dialog(mut v, t, "protected", "", 440.0, .Confirm { yes: false }) { mut v =>
         v.row("title", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-            look.pill(mut v, t, "badge", "PROTECTED", t.amber)
+            let _ = rail.mode_badge(w.c, p.cluster, mut v)
             v.text_box("name", shown, .Fill, .Hug, v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
         }
         v.text_box("what", p.what, .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
         v.text_box("why", "This cluster is protected. Type its context name to go ahead.", .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
-        v.text_box("ask", "Type $shown to confirm", .Fill, .Hug, v.style(look.ink(look.BASE, look.REGULAR, t.text)))
-        look.input(mut v, t, "name-field", "Context name", w.typed, .Fill, 30.0, { move change => .Typed { change: move change } })
+        v.row("ask", ui.Box { h: .Hug, align: .Baseline }) { mut v =>
+            v.text("a", "Type ", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+            v.text("b", look.cut(mut v, shown, 300.0, ui.Font.sized(look.BASE, look.MONO)), v.style(look.ink(look.BASE, look.MONO, t.text)))
+            v.text("c", " to confirm", v.style(look.ink(look.BASE, look.REGULAR, t.text)))
+        }
+        look.input(mut v, t, "name-field", "", w.typed, .Fill, 30.0, { move change => .Typed { change: move change } })
         v.on_key(.Enter, ui.Mods {}, .Confirm { yes: true })
         v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
             look.button(mut v, t, "no", "Cancel", "Cancel", look.ButtonSpec {}, .Confirm { yes: false })

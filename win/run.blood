@@ -274,7 +274,7 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
     let slot = r.find_slot(id) ?? return
     let s = r.take_slot(slot) ?? return
     let on_it = s.session.scene.hovered()
-    let (text, at) = if on_it == app.wins[w].tip.id { ("", Option<ui.Rect>.None) } else { (described(s.session.scene, on_it), s.session.scene.rect_of(on_it)) }
+    let (text, at) = (described(s.session.scene, on_it), s.session.scene.rect_of(on_it))
     let room = s.session.scene.rect_of(view_node())
     let laid: Vec<(ui.Id, ui.Rect)> = []
     for p in app.wins[w].watched { for x in p.1 { if s.session.scene.rect_of(x) is .Some(at) { laid.push((x, at)) } } }
@@ -297,9 +297,10 @@ fn hover(mut r: ui.app.Runner<u64, Root>, mut app: App, w: u64, d: desk.Desk) ne
         app.wins[w].cursor = cursor
         let _ = r.with_window(id, { mut win => { let _ = win.set_cursor(cursor) } })
     }
-    if on_it == app.wins[w].tip.id { return }
+    // The words of a tip can change under the pointer: a button that says what the next click does.
+    if on_it == app.wins[w].tip.id && (on_it.is_none() || text == app.wins[w].tip.text) { return }
     let next = if text.is_empty() || cursor != .Default { ui.Id.none() } else { on_it }
-    if next == app.wins[w].tip.id { return }
+    if next == app.wins[w].tip.id && text == app.wins[w].tip.text { return }
     let _ = r.send(mut app, id, .At { win: id, m: .Hover { id: next, at: at ?? NOWHERE, text } }, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
 }
 
