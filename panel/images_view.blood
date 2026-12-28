@@ -110,7 +110,7 @@ fn workload_images(s: State, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
     names = std.num.min(names.ceil(), w * 0.5)
     v.col("images", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
         for x in s.images {
-            let key = "${if x.kind == "init" { "init" } else { "main" }}/${x.container}@${x.image}"
+            let key = "${if x.kind == "init" { "init" } else { "main" }}-${x.container}@${x.image}"
             pair(mut v, t, key, image_name(x), look.SM, names, 10.0, w) { mut v, w =>
                 token(mut v, "image", x.image, x.image, look.SM, ui.FACE_MONO, t.text, w)
                 gap(mut v, "g", 2.0)

@@ -52,9 +52,20 @@ fn wrapped(mut v: ui.View<Msg>, bits: Vec<Bit>, w: f32) -> Vec<Vec<(u64, str)>> 
             let wide = v.measure_text(s[j..end], font)
             if x + blank + wide > w + 0.5 && x > 0.0 && end > j {
                 if !piece.is_empty() { line.push((b, piece)) }
-                lines.push(move std.mem.replace<Vec<(u64, str)>>(mut line, []))
-                piece = ""
+                // A word that began in another colour goes along: "(" is not left behind.
+                let tail: Vec<(u64, str)> = []
                 x = 0.0
+                if j == 0 && !line.is_empty() {
+                    let (pb, ps) = line[line.len() - 1].clone()
+                    let cut = try { ps.rfind(" ")? + 1 } catch { _ => 0u64 }
+                    if cut > 0 && cut < ps.len() {
+                        line[line.len() - 1] = (pb, ps[0..cut].clone())
+                        x = v.measure_text(ps[cut..ps.len()], bits[pb].font())
+                        tail.push((pb, ps[cut..ps.len()].clone()))
+                    }
+                }
+                lines.push(move std.mem.replace<Vec<(u64, str)>>(mut line, move tail))
+                piece = ""
                 i = j
                 blank = 0.0
             }

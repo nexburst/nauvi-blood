@@ -260,12 +260,15 @@ fn env_row(b: EnvBox, x: EnvRow, container: str, last: bool, c: front.Ctx, mut v
         if r.error.is_empty() {
             for (on, label) in [(long, if open { "less" } else { "more" }), (r.hidden, if shown.is_some() { "Hide" } else { "Reveal" }), (copy, "Copy")] { if on { tools = tools + v.measure_text(label, ui.Font.sized(look.XS, look.REGULAR)).ceil() + 8.0 } }
         }
-        let room = w - names - 10.0 - if tools > 0.0 { tools + 3.0 } else { 0.0 }
+        let room = w - names - 10.0 - if tools > 0.0 { tools + 12.0 } else { 0.0 }
         v.col("cell", ui.Box { w: .Fixed { pt: room }, h: .Hug }) { mut v =>
             if !r.error.is_empty() { para(mut v, "error", visible_text(r.error), look.SM, look.REGULAR, t.error_text, room) } else {
                 let quiet = r.hidden && shown.is_none() || !r.hidden && (r.kind == .Resource || r.kind == .Field && r.value.is_empty())
                 let ink = if quiet { t.muted } else { t.text }
-                if long && !open { token(mut v, "value", text, if shown.is_none() { text } else { "" }, look.SM, ui.FACE_MONO, ink, room) } else { para(mut v, "value", text, look.SM, ui.FACE_MONO, ink, room) }
+                v.stack("line", ui.Box { h: .Hug, style: v.style(ui.Style { opacity: fade, ..ui.Style.plain() }) }) { mut v =>
+                    if long && !open { token(mut v, "value", text, if shown.is_none() { text } else { "" }, look.SM, ui.FACE_MONO, ink, room) } else { para(mut v, "value", text, look.SM, ui.FACE_MONO, ink, room) }
+                    if r.overridden { strike(mut v, text, ui.Font.sized(look.SM, ui.FACE_MONO), room, ink) }
+                }
             }
             if !source.is_empty() { para(mut v, "source", source, look.XS, look.REGULAR, t.muted, room) }
             if r.overridden { para(mut v, "gone", "(overridden)", look.XS, look.REGULAR, t.muted, room) }
