@@ -1,0 +1,29 @@
+# Image security with a scanner on this computer: "source": "local", an approved scanner (NAUVI_TRIVY or NAUVI_GRYPE, a fake one
+# that takes a second for an image, fails for one and hangs for another).
+size 1280 800
+quiet
+wait 2500
+quiet
+shot target/play/scan-01-list.png
+click 500 468
+quiet
+wait 300
+quiet
+shot target/play/scan-02-one.png
+tap root/page/main/part/vulns/panel/in/body/all/scan/go
+wait 500
+shot target/play/scan-03-scanning.png
+wait 2500
+quiet
+shot target/play/scan-04-scanned.png
+key escape
+quiet
+tap root/page/main/sheet/view/part/vulns/security/scan/ready/all
+wait 600
+shot target/play/scan-05-all.png
+wait 7500
+shot target/play/scan-06-hangs.png
+tap root/page/main/sheet/view/part/vulns/security/scan/now/cancel
+wait 1000
+quiet
+shot target/play/scan-07-cancelled.png
