@@ -179,8 +179,8 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, r: RowLook, h: f32, w: f32) {
                 v.row("name", ui.Box { w: .Hug, h: .Hug }) { mut v => line(mut v, "t", r.name, look.BASE, look.MONO_MEDIUM, t.text, a); look.tip(mut v, r.name_tip) }
                 v.row("place", ui.Box { w: .Hug, h: .Hug }) { mut v => line(mut v, "t", r.place, look.SM, look.REGULAR, t.muted, b); look.tip(mut v, r.place) }
             }
-            let from = if r.old.is_empty() { r.from.clone() } else { "${r.from} · " }
-            let old = wide(mut v, r.old, look.SM, look.REGULAR)
+            let from = if r.old.is_empty() { r.from.clone() } else { "${r.from} ·" }
+            let old = if r.old.is_empty() { 0.0 } else { wide(mut v, " ${r.old}", look.SM, look.REGULAR) }
             let (a, b) = share(14.0 + wide(mut v, r.says, look.BASE, look.REGULAR), wide(mut v, from, look.SM, look.REGULAR) + old, room)
             v.row("low", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.row("says", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -190,7 +190,7 @@ fn draw_row(mut v: ui.View<Msg>, t: look.Theme, r: RowLook, h: f32, w: f32) {
                 v.row("from", ui.Box { w: .Hug, h: .Hug }) { mut v =>
                     line(mut v, "t", from, look.SM, look.REGULAR, t.muted, b)
                     let left = b - wide(mut v, from, look.SM, look.REGULAR)
-                    if !r.old.is_empty() && left > 12.0 { v.row("old", ui.Box { w: .Hug, h: .Hug }) { mut v => line(mut v, "t", r.old, look.SM, look.REGULAR, t.amber, left + 1.0); look.tip(mut v, r.old_tip) } }
+                    if !r.old.is_empty() && left > 12.0 { v.row("old", ui.Box { w: .Hug, h: .Hug }) { mut v => gap(mut v, "g", 3.4); line(mut v, "t", r.old, look.SM, look.REGULAR, t.amber, left - 2.4); look.tip(mut v, r.old_tip) } }
                 }
             }
         }

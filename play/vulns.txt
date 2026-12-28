@@ -1,0 +1,59 @@
+# Image security from the reports of the cluster. Needs settings.json with "image_security": {"enabled": true} and the view of the
+# cluster set to "image-security", and VulnerabilityReports and ConfigAuditReports in a namespace of yours.
+size 1280 800
+quiet
+wait 2500
+quiet
+shot target/play/vulns-01-list.png
+click 500 203
+quiet
+wait 500
+quiet
+shot target/play/vulns-02-side.png
+tap root/page/main/part/vulns/panel/in/body/all/nofix-title
+tap root/page/main/part/vulns/panel/in/body/all/form-title
+quiet
+shot target/play/vulns-03-open.png
+tap root/page/main/part/vulns/panel/in/body/all/form/one/where/pick
+quiet
+shot target/play/vulns-04-where.png
+key down
+key enter
+quiet
+tap root/page/main/part/vulns/panel/in/body/all/form/until/pick
+quiet
+key down
+key enter
+quiet
+tap root/page/main/part/vulns/panel/in/body/all/form/reason
+text Not reachable
+quiet
+shot target/play/vulns-05-filled.png
+key enter
+quiet
+wait 1500
+quiet
+tap root/page/main/part/vulns/panel/in/body/all/ignored-title
+quiet
+shot target/play/vulns-06-ignored.png
+click 914 402
+quiet
+wait 1500
+quiet
+shot target/play/vulns-07-counted.png
+key escape
+quiet
+tap root/page/main/sheet/view/part/vulns/security/tabs/list/config
+quiet
+wait 1200
+quiet
+shot target/play/vulns-08-config.png
+click 500 203
+quiet
+wait 500
+tap root/page/main/part/vulns/panel/in/body/all/lower-title
+quiet
+shot target/play/vulns-09-check.png
+size 900 700
+quiet
+shot target/play/vulns-10-narrow.png
