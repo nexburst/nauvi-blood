@@ -395,7 +395,7 @@ fn Win.watched(mut w: Win, d: desk.Desk, move s: front.Seen, fresh: bool) {
     let (cleared, earned) = w.c.watch.observe(keys, s.total, now, "${day.year}-${day.month.to_u64()}-${day.day.to_u64()}", fresh)
     if !earned.is_empty() { w.c.earned = move earned }
     s.at = now
-    s.cleared = move cleared
+    if w.c.seen is .Some(old) { s.cleared = old.problems.filter({ p => cleared.contains("${p.ns}/${p.name}") }) }
     w.c.seen = .Some(move s)
     d.remember("watch.${w.c.cluster}", std.json.encode(w.c.watch))
 }

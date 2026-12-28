@@ -59,12 +59,18 @@ fn footer(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
     }
 }
 
+/// When the last problem cleared: moves with every one that does.
+fn last_cleared(l: front.WatchLog) -> u64 { if l.knots.is_empty() { 0 } else { l.knots[l.knots.len() - 1].at.to_u64() } }
+
 /// Calm hours run level in teal, rough ones dip in amber, and every problem that cleared is a knot of brass where it happened.
 fn wake(s: State, c: front.Ctx, room: f32, mut v: ui.View<Msg>) {
     let t = c.theme
     let now = wake_now(c)
     let hours = c.watch.recent_hours(now, WAKE_HOURS)
     let knots = c.watch.recent_knots(now, WAKE_HOURS)
+    // The newest knot comes down onto the line and grows to its size.
+    let tie = look.stir(mut v, "tie", last_cleared(c.watch), 0.6)
+    let newest = knots.len()
     let rough = hours.filter({ h => h.1 is .Some(true) }).len()
     let caption = "Problem pods, last ${WAKE_HOURS}h"
     let w = room - 8.0 - v.measure_text(caption, ui.Font.sized(look.XS, look.REGULAR))
@@ -84,9 +90,12 @@ fn wake(s: State, c: front.Ctx, room: f32, mut v: ui.View<Msg>) {
                         let (y, high, ink): (f32, f32, ui.Color) = match hours[i].1 { .Some(true) => (11.0, 2.0, t.amber), .Some(false) => (6.5, 1.0, t.accent), .None => (6.5, 1.0, t.border) }
                         g.line(ui.canvas.Pt.new(x + 1.0, y), ui.canvas.Pt.new(x + cell, y), ui.canvas.StrokeStyle { width: high, ink })
                     }
-                    for (_, x) in knots {
-                        diamond(mut g, x * w, 6.5, 7.8, t.bg_sunken)
-                        diamond(mut g, x * w, 6.5, 4.95, t.brass)
+                    for i in 0..newest {
+                        let x = knots[i].1 * w
+                        let up = if i + 1 == newest { tie } else { 0.0 }
+                        let size = 1.0 - 0.7 * up
+                        diamond(mut g, x, 6.5 - 14.0 * up, 7.8 * size, t.bg_sunken.with_alpha(1.0 - up))
+                        diamond(mut g, x, 6.5 - 14.0 * up, 4.95 * size, t.brass.with_alpha(1.0 - up))
                     }
                     let x = std.num.min(1.0f32, at) * w
                     g.line(ui.canvas.Pt.new(x + 0.5, 1.0), ui.canvas.Pt.new(x + 0.5, 13.0), ui.canvas.StrokeStyle { width: 1.0, ink: t.text })
@@ -204,7 +213,8 @@ fn watch_log(c: front.Ctx, seen: Option<front.Seen>, turn: f32, w: f32, mut v: u
     let now = c.now_ms
     let calm = l.calm_since != 0
     v.row("log", ui.Box { h: .Hug, align: .Center, gap: 18.0, pad: ui.Insets.xy(2.0, 4.0) }) { mut v =>
-        sonar(seen, t, t.bg_raised, 150.0, turn, mut v)
+        let risen = look.stir(mut v, "rise", last_cleared(l), 0.6)
+        sonar(seen, t, t.bg_raised, 150.0, turn, risen, mut v)
         v.col("words", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
             v.row("top", ui.Box { h: .Hug, justify: .SpaceBetween }) { mut v =>
                 v.text("title", "Watch log", v.style(look.ink(look.SM, look.SEMIBOLD, t.muted)))

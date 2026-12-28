@@ -336,7 +336,7 @@ The desktop app, everywhere:
 - "Update" opens the release page; it does not install by itself.
 - News from the cluster shows up to 1 second late, and a job that another window started is told after 2 seconds.
 - Scrollbars lie over the content; selects are drawn, not the system's; number fields have no arrows; text areas have no resize handle; the Menu key does nothing (Shift+F10 does).
-- Nothing blurs behind a dialog, buttons do not shrink when pressed, and four small animations are missing (calm water drawing in, the knot of the wake line, a cluster mooring in the hotbar, the ring of a recovered cluster).
+- Nothing blurs behind a dialog, buttons do not shrink when pressed, and the calm water of an empty list is there at once instead of drawing in the first time.
 - "Reduce motion" is read from macOS only.
 
 The desktop app, by part:

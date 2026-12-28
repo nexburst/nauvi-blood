@@ -1,12 +1,12 @@
-1000 pods: connect and discover    rust       6.1  blood       5.9 ms  blood/rust 0.96 [0.89, 1.02]  rust/rust 1.030
-1000 pods: first rows              rust      98.4  blood      30.1 ms  blood/rust 0.31 [0.30, 0.31]  rust/rust 1.006
-1000 pods: 20000 changes           rust    1403.6  blood     457.1 ms  blood/rust 0.33 [0.33, 0.34]  rust/rust 0.967
-1000 pods: CPU of all of it        rust    1422.7  blood     361.3 ms  blood/rust 0.25 [0.25, 0.26]  rust/rust 0.997
-1000 pods: memory after it         rust      11.6  blood      26.2 MB  blood/rust 2.26 [2.18, 2.32]  rust/rust 1.012
-10000 pods: connect and discover   rust       6.4  blood       6.4 ms  blood/rust 1.01 [0.86, 1.33]  rust/rust 0.940
-10000 pods: first rows             rust     751.1  blood     183.9 ms  blood/rust 0.24 [0.24, 0.25]  rust/rust 1.031
-10000 pods: 20000 changes          rust    1355.5  blood     486.5 ms  blood/rust 0.36 [0.34, 0.37]  rust/rust 0.984
-10000 pods: CPU of all of it       rust    2107.2  blood     533.6 ms  blood/rust 0.25 [0.25, 0.26]  rust/rust 1.004
-10000 pods: memory after it        rust      41.9  blood      32.4 MB  blood/rust 0.77 [0.75, 0.83]  rust/rust 1.023
-idle: one cluster                  rust       5.1  blood       2.4 MB  blood/rust 0.46 [0.46, 0.47]  rust/rust 0.998
-idle: each further cluster         rust       1.1  blood       0.3 MB  blood/rust 0.26 [0.25, 0.28]  rust/rust 0.921
+1000 pods: connect and discover    rust       6.0  blood       6.0 ms  blood/rust 0.99 [0.91, 1.10]  rust/rust 1.010
+1000 pods: first rows              rust      98.9  blood      29.3 ms  blood/rust 0.30 [0.28, 0.31]  rust/rust 0.998
+1000 pods: 20000 changes           rust    1258.6  blood     457.0 ms  blood/rust 0.36 [0.35, 0.36]  rust/rust 0.999
+1000 pods: CPU of all of it        rust    1394.1  blood     357.7 ms  blood/rust 0.26 [0.25, 0.26]  rust/rust 1.003
+1000 pods: memory after it         rust      11.8  blood      26.2 MB  blood/rust 2.23 [2.18, 2.32]  rust/rust 1.009
+10000 pods: connect and discover   rust       6.2  blood       6.4 ms  blood/rust 1.03 [0.84, 1.14]  rust/rust 1.024
+10000 pods: first rows             rust     751.6  blood     184.3 ms  blood/rust 0.25 [0.24, 0.25]  rust/rust 1.005
+10000 pods: 20000 changes          rust    1335.0  blood     485.3 ms  blood/rust 0.36 [0.35, 0.37]  rust/rust 1.000
+10000 pods: CPU of all of it       rust    2097.0  blood     535.7 ms  blood/rust 0.26 [0.25, 0.26]  rust/rust 1.007
+10000 pods: memory after it        rust      42.1  blood      32.2 MB  blood/rust 0.77 [0.76, 0.77]  rust/rust 1.023
+idle: one cluster                  rust       5.1  blood       2.3 MB  blood/rust 0.46 [0.45, 0.46]  rust/rust 1.008
+idle: each further cluster         rust       1.0  blood       0.3 MB  blood/rust 0.26 [0.25, 0.27]  rust/rust 0.969

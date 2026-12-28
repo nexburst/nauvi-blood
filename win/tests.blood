@@ -66,7 +66,7 @@ test "the overview's problems go into the watch log of the cluster shown" { prov
     let pod = insight.ProblemPod { ns: "a", name: "x", status: "Error", reason: "", restarts: 0, created: 0, owner_kind: "", owner_name: "" }
     w.want(d, .Seen { seen: front.Seen { cluster: "one", problems: [pod], total: 1 }, fresh: true })
     w.want(d, .Seen { seen: front.Seen { cluster: "one" }, fresh: false })
-    assert w.c.watch.cleared == 1 && (w.c.seen.clone().map({ move s => s.cleared == ["a/x"] }) ?? false) && !w.c.earned.is_empty()
+    assert w.c.watch.cleared == 1 && (w.c.seen.clone().map({ move s => s.cleared.len() == 1 && s.cleared[0].name == "x" }) ?? false) && !w.c.earned.is_empty()
     w.want(d, .Seen { seen: front.Seen { cluster: "two" }, fresh: false })
     w.want(d, .Unseen)
     assert w.c.seen.clone().map({ move s => s.cluster == "one" && !s.live }) ?? false

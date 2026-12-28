@@ -437,6 +437,8 @@ def main():
         chains.setdefault(c.opts.get("seq") or f"#{c.n}", []).append(c)
     node = chains.pop("node", [])
     with ThreadPoolExecutor(int(os.environ.get("JOBS", 16))) as pool:
+        # What lists every namespace goes before anything changes: the two would see different moments.
+        list(pool.map(check, [c for (c, *_) in [chains.pop(k) for k in [k for k, v in chains.items() if k[0] == "#" and " -A" in v[0].line]]]))
         # The chains first: they take longest.
         list(pool.map(lambda chain: [check(c) for c in chain], sorted(chains.values(), key=len, reverse=True)))
     if node:

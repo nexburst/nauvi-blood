@@ -22,7 +22,7 @@ def line(label, r, unit):
 
 HEAD = "| | Rust | Blood | Blood ÷ Rust | Better | Rust ÷ Rust |\n|---|--:|--:|--:|---|--:|"
 WATCH = (("discover", "connect and discover", "ms"), ("rows", "then the first rows", "ms"), ("burst", "20,000 changes", "ms"), ("cpu", "CPU of all of it", "ms"), ("footprint", "memory after it", "MB"))
-APP = (("window", "start until the window is on the screen", "ms"), ("table", "start until the table stands", "ms"), ("table cpu", "CPU until then", "ms"), ("memory", "memory with the table", "MB"),
+APP = (("window", "start until the window is on the screen", "ms"), ("table", "start until all is still", "ms"), ("table cpu", "CPU until then", "ms"), ("memory", "memory then", "MB"),
        ("idle cpu", "CPU per second at rest", "ms"), ("changes", "20,000 changes", "ms"), ("changes cpu", "CPU for them", "ms"), ("memory after", "memory after them", "MB"))
 
 

@@ -13,8 +13,8 @@ pub struct Seen {
     at: i64 = 0
     /// The overview is on screen and keeps the list up to date.
     live: bool = true
-    /// The pods (`namespace/name`) that left the list with this update: the window fills it in.
-    cleared: Vec<str> = []
+    /// The pods that left the list with this update, as they were in it: the window fills it in.
+    cleared: Vec<insight.ProblemPod> = []
 }
 
 @derive(Eq, Copy, std.Json)

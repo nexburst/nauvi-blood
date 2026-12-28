@@ -142,7 +142,9 @@ fn berth(c: front.Ctx, view: str, n: u64, mut v: ui.View<Msg>) {
         if known { v.on_click(.Go { view: view.clone() }) }
         v.describe_click_label("Berth $n: $label")
         look.tip(mut v, "$label${if badge is .Some(b) { ": ${b.count} need attention" } else { "" }} ($n)")
-        if here { v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(t.accent)) }) }
+        // The bar of the berth just come to grows from its middle. Asked for in every berth, or it would have nothing to grow from.
+        let moor = v.spring("moor", if here { 1.0 } else { 0.2 }, motion.Token { enter: motion.Spring { duration: 0.15, bounce: 0.0 }, exit: motion.Spring { duration: 0.01, bounce: 0.0 } })
+        if here { v.col("side", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, justify: .Center }) { mut v => v.rect("bar", ui.Box { h: .Fixed { pt: 50.0 * moor }, style: v.style(ui.Style.plain().with_bg(t.accent)) }) } }
         v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
             look.icon(mut v, "icon", front.view_icon(view, c.kinds), 18.0, ink)
             v.text("code", front.berth_code(view, c.kinds), v.style(look.ink(10.5, look.MONO_MEDIUM, ink)))

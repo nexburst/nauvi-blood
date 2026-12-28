@@ -61,8 +61,8 @@ fn disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: ui.Color) {
 fn circle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, w: f32, color: ui.Color) { c.arc(ui.canvas.Pt.new(x, y), r, 0.0, TURN, ui.canvas.StrokeStyle { width: w, ink: color }) }
 
 /// The whole sonar, `size` points wide. The beam goes round once while `left` falls from 1 to 0 ([[look.stir]]).
-/// ponytail: no ring rises where a problem cleared; the brass knot of the wake line says it.
-fn sonar(s: Option<front.Seen>, t: look.Theme, on: ui.Color, size: f32, left: f32, mut v: ui.View<Msg>) {
+/// `risen` falls the same way after problems cleared: a ring rises where each was.
+fn sonar(s: Option<front.Seen>, t: look.Theme, on: ui.Color, size: f32, left: f32, risen: f32, mut v: ui.View<Msg>) {
     let k = size / 200.0
     let (list, healthy): (Vec<Blip>, u64) = match s { .Some(x) => (blips(x.problems, 92.0), x.healthy), .None => ([], 0) }
     v.canvas_static("sonar", ui.Size { w: size, h: size }) { mut c =>
@@ -91,6 +91,10 @@ fn sonar(s: Option<front.Seen>, t: look.Theme, on: ui.Color, size: f32, left: f3
                 let a = from + i.to_f32() * TURN / 96.0
                 c.arc(pt(0.0, 0.0, k, o), 46.0 * k, a, a + TURN / 96.0, ui.canvas.StrokeStyle { width: 92.0 * k, ink: t.accent.with_alpha(0.22 * shown * (i.to_f32() + 1.0) / 12.0) })
             }
+        }
+        if risen > 0.01 && s is .Some(x) {
+            let gone = blips(x.cleared, 92.0)
+            for i in 0..std.num.min(gone.len(), 8u64) { circle(mut c, (gone[i].x + 100.0) * k, (gone[i].y + 100.0) * k, 6.0 * (3.2 - 2.6 * risen) * k, 1.6 * k, t.accent.with_alpha(risen)) }
         }
         for i in 0..std.num.min(list.len(), 40u64) {
             let ink = if list[i].error { t.red } else { t.amber }
