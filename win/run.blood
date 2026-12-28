@@ -214,7 +214,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, door: Option<de
             let more: Vec<str> = []
             for w in 0..app.wins.len() { for id in std.mem.replace<Vec<str>>(mut app.wins[w].windows, []) { more.push(id.clone()) } }
             for id in more {
-                app.open(d, id)
+                if contexts.is_link(id) { let _ = app.open_link(d, id) } else { app.open(d, id) }
                 changed = true
             }
             let w: u64 = 0

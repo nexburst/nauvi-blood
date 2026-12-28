@@ -115,6 +115,7 @@ pub struct Win {
     /// Who wants the clipboard's text; `clip` is the clipboard of a played test.
     paste: Option<ui.Id> = .None
     clip: str = ""
+    /// To open: contexts in new windows, and `nauvi://` links.
     windows: Vec<str> = []
     serial: u64 = 0
     dark: bool = true
@@ -293,7 +294,8 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
             .None => { let _ = w.c.badges.shift_remove(view) }
         }
         .Forwards { list } => w.c.forwards = move list
-        .Browse { url } => w.elsewhere("", .Browse { url: move url })
+        // A link of the app opens in the window of its context.
+        .Browse { url } => if contexts.is_link(url) { w.windows.push(move url) } else { w.elsewhere("", .Browse { url: move url }) }
         .Settings { patch } => {
             w.patch(d, patch)
             w.tell(d, .Settings)
