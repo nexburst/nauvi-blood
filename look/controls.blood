@@ -191,7 +191,15 @@ pub struct Spot { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0 }
 
 /// A menu at a spot (see [[at_press]]), kept inside a window of `win` points. Draw it from `over`. `lit` is the line the
 /// keyboard is on.
-pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: Option<u64>, move close: Msg, pick: u64 -> Msg) {
+pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: Option<u64>, move close: Msg, pick: u64 -> Msg) { menu_over(mut v, t, key, at, win, items, lit, [], move close, pick) }
+
+/// The same with the keyboard: the arrows send `step(1)` or `step(-1)`, Enter and Space take the line `lit`. While a menu is open no key
+/// reaches what is under it, also not the control it belongs to.
+pub fn menu_keyed<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: u64, move close: Msg, pick: u64 -> Msg, step: i64 -> Msg) {
+    menu_over(mut v, t, key, at, win, items, .Some(lit), [(ui.KeyIn.Down, step(1)), (.Up, step(-1)), (.Enter, pick(lit)), (.Space, pick(lit))], move close, pick)
+}
+
+fn menu_over<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, win: ui.Size, items: Vec<Item>, lit: Option<u64>, keys: Vec<(ui.KeyIn, Msg)>, move close: Msg, pick: u64 -> Msg) {
     let w: f32 = if at.w > 220.0 { at.w } else { 220.0 }
     let h: f32 = 10.0
     for i in items { h = h + if i.apart { 37.0 } else { 28.0 } }
@@ -202,6 +210,7 @@ pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, t: Theme, key: str, at: Spot, w
     // Only the whole is an overlay: one that fills the window keeps clicks and keys from what is under it, also from "beside".
     v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, ..ui.Style.plain() }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, close.clone())
+        for (k, msg) in keys { v.key(k, ui.Mods {}, msg.clone()) }
         v.rect("beside", ui.Box { h: .Fill })
         v.on_click(move close)
         v.decorative()
