@@ -29,7 +29,7 @@ fn overlay_id(key: str) -> ui.Id { front.root().child("part").child("prefs").chi
 /// The head of a dialog: its title and the close mark.
 fn head(mut v: ui.View<Msg>, t: look.Theme, title: str, pad: ui.Insets, close: Msg) {
     v.row("head", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, pad }) { mut v =>
-        v.text("title", title, v.style(look.ink(look.LG, look.SEMIBOLD, t.text)))
+        v.text("title", title, v.style(look.ink(look.MD, look.SEMIBOLD, t.text)))
         v.describe_heading()
         close_mark(mut v, t, close)
     }
@@ -82,6 +82,8 @@ fn link(mut v: ui.View<Msg>, t: look.Theme, key: str, label: str, size: f32, off
 }
 
 /// A key in a hint, in the frame its place uses.
+/// `pad` is inside the border, as in the original.
 fn key_cap(mut v: ui.View<Msg>, key: str, s: str, size: f32, pad: ui.Insets, border: ui.Color, bg: Option<ui.Color>, ink: ui.Color) {
-    v.row(key, ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg, border_w: 1.0, border: .Some(border), radius: 4.0, pad, ..ui.Style.plain() }) }) { mut v => v.text("k", s, v.style(look.ink(size, look.MONO, ink))) }
+    let inside = ui.Insets.xy(pad.left + 1.0, 0.0)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: (size * 1.2).round() + (pad.top + 1.0) * 2.0 }, align: .Center, style: v.style(ui.Style { bg, border_w: 1.0, border: .Some(border), radius: 4.0, pad: inside, ..ui.Style.plain() }) }) { mut v => v.text("k", s, v.style(look.ink(size, look.MONO, ink))) }
 }

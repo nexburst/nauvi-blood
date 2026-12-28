@@ -1,0 +1,56 @@
+# Settings, the command palette, the shortcuts, notifications, tips, the update banner and Ask AI, on the kind cluster.
+#   mkdir -p target/play; NAUVI_UPDATE_ENDPOINT=$PWD/play/latest.json HOME=/some/scratch target/bin/nauvi --kubeconfig KIND --config-dir /some/scratch/cfg --play play/prefs.txt
+size 1280 800
+quiet
+wait 1500
+quiet
+# The banner of a newer version, and the tips of the first starts.
+shot target/play/prefs-01-start.png
+key shift+?
+quiet
+shot target/play/prefs-02-shortcuts.png
+wheel 640 500 -900
+quiet
+shot target/play/prefs-03-shortcuts-end.png
+key escape
+quiet
+# The palette: empty, a kind by its short name, Tab completes it, a prefix each, nothing found.
+key cmd+k
+quiet
+shot target/play/prefs-04-palette.png
+text dep
+quiet
+shot target/play/prefs-05-palette-dep.png
+key tab
+quiet
+shot target/play/prefs-06-palette-tab.png
+key escape
+key cmd+k
+text > settings
+quiet
+shot target/play/prefs-07-palette-actions.png
+key escape
+key cmd+k
+text ns de
+quiet
+shot target/play/prefs-08-palette-ns.png
+key escape
+key cmd+k
+text ctx kind
+quiet
+shot target/play/prefs-09-palette-ctx.png
+key escape
+key cmd+k
+text zzqq
+quiet
+shot target/play/prefs-10-palette-none.png
+key escape
+quiet
+# `:` opens the palette on the kinds, and Enter goes there.
+key :
+quiet
+text pods
+quiet
+shot target/play/prefs-11-palette-kinds.png
+key enter
+quiet

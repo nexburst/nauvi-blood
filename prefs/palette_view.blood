@@ -18,9 +18,9 @@ pub struct Palette {
     last: str = ""
 }
 
-const ROW_H: f32 = 30.0
-const GROUP_H: f32 = 25.0
-const REASON_H: f32 = 23.0
+const ROW_H: f32 = 28.0
+const GROUP_H: f32 = 23.0
+const REASON_H: f32 = 21.0
 
 fn Palette.apart(p: Palette, i: u64) -> bool { i == 0 || p.hits[i - 1].kin != p.hits[i].kin }
 
@@ -190,13 +190,13 @@ fn draw_palette(p: Palette, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let w = std.num.min(560.0f32, c.w - 32.0)
     overlay(mut v, t, "palette", w, .Hug, .Some(c.h * 0.12), "Command palette", .Palette { m: .Close }) { mut v =>
-        v.col("find", ui.Box { h: .Hug, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.col("find", ui.Box { h: .Hug, pad: ui.Insets { left: 11.0, top: 11.0, right: 11.0, bottom: 10.0 } }) { mut v =>
             let font = ui.Font.sized(look.MD, look.REGULAR)
             let st = v.style(ui.Style {
                 bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.accent), radius: 7.0, color: .Some(if p.field.value.is_empty() { t.muted } else { t.text })
                 caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 0.0), font, ..ui.Style.plain()
             })
-            v.text_field("query", "Go to…   > actions   ns namespaces   ctx contexts", p.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, font: .Some(font), style: st }, { move change => .Palette { m: .Typed { change: move change } } })
+            v.text_field("query", "Go to…   > actions   ns namespaces   ctx contexts", p.field, ui.FieldSpec { h: .Fixed { pt: 30.0 }, font: .Some(font), style: st }, { move change => .Palette { m: .Typed { change: move change } } })
             v.on_key(.Down, ui.Mods {}, .Palette { m: .Step { by: 1, stop: false } })
             v.on_key(.Up, ui.Mods {}, .Palette { m: .Step { by: -1, stop: false } })
             v.on_key(.PageDown, ui.Mods {}, .Palette { m: .Step { by: 8, stop: true } })
@@ -206,12 +206,12 @@ fn draw_palette(p: Palette, c: front.Ctx, mut v: ui.View<Msg>) {
             v.on_key(.Enter, ui.Mods {}, .Palette { m: .Enter })
             v.on_key(.Escape, ui.Mods {}, .Palette { m: .Close })
         }
-        slide(mut v, "list", ui.Box { h: .Fixed { pt: p.box_h(c) }, style: v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(6.0, 0.0), ..ui.Style.plain() }) }, p.y, { dy => .Palette { m: .Roll { dy } } }) { mut v =>
+        slide(mut v, "list", ui.Box { h: .Fixed { pt: p.box_h(c) }, style: v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(7.0, 0.0), ..ui.Style.plain() }) }, p.y, { dy => .Palette { m: .Roll { dy } } }) { mut v =>
             if p.hits.is_empty() { v.row("none", ui.Box { h: .Hug, pad: ui.Insets.all(10.0) }) { mut v => v.text("t", "No matches", v.style(look.ink(look.BASE, look.REGULAR, t.muted))) } }
             for i in 0..p.hits.len() { palette_row(p, i, w - 34.0, t, mut v) }
         }
         look.rule(mut v, "line", t.border, true)
-        v.row("legend", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 14.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.row("legend", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 14.0, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
             for (k, what) in [("↵", "open"), ("↑↓", "move"), ("Tab", "complete"), ("Esc", "close")] {
                 v.row(what, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                     key_cap(mut v, "k", k, 10.5, ui.Insets.xy(5.0, 0.0), t.border, .None, t.muted)
@@ -240,7 +240,7 @@ fn palette_row(p: Palette, i: u64, w: f32, t: look.Theme, mut v: ui.View<Msg>) {
         v.row("line", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, gap: 8.0 }) { mut v =>
             let small = ui.Font.sized(look.SM, look.REGULAR)
             let tag = if kin == .Recent { recent_tag(e.kin) } else { "" }
-            let end = (if tag.is_empty() { 0.0f32 } else { v.measure_text(tag, small) + 8.0 }) + if e.keys.is_empty() { 0.0 } else { v.measure_text(e.keys, ui.Font.sized(10.5, look.MONO)) + 20.0 }
+            let end = (if tag.is_empty() { 0.0f32 } else { v.measure_text(tag, small) + 8.0 }) + if e.keys.is_empty() { 0.0 } else { v.measure_text(e.keys, ui.Font.sized(10.5, look.MONO)) + 22.0 }
             let more = if e.detail.is_empty() { 0.0f32 } else { v.measure_text(e.detail, small) + 8.0 }
             let font = ui.Font.sized(look.BASE, look.REGULAR)
             let label = look.cut(mut v, base.single_line(e.label), std.num.max(80.0f32, w - end - more), font)

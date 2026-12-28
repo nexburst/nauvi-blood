@@ -94,7 +94,7 @@ fn update_banner(u: Updates, t: look.Theme, mut v: ui.View<Msg>) {
     let bad = version.is_empty() && !u.error.is_empty()
     let ink = if bad { t.error_text } else { t.text }
     v.col("update", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0 } }) { mut v =>
-        v.row("card", ui.Box { h: .Hug, align: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else { t.border }), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), ..ui.Style.plain() }) }) { mut v =>
+        v.row("card", ui.Box { h: .Hug, align: .Center, gap: 5.0, style: v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(if bad { t.red } else { t.border }), radius: 6.0, pad: ui.Insets.xy(13.0, 7.0), ..ui.Style.plain() }) }) { mut v =>
             if version.is_empty() { say(mut v, "text", base.multi_line(said), look.BASE, ink) } else {
                 v.text("text", "nauvi $version is available —", v.style(look.ink(look.BASE, look.REGULAR, ink)))
                 v.describe_live_polite()
@@ -104,10 +104,10 @@ fn update_banner(u: Updates, t: look.Theme, mut v: ui.View<Msg>) {
                 room(mut v, "g", 7.0)
                 say(mut v, "how", "nauvi does not update itself yet: install the new version over this one.", look.SM, t.muted)
             }
-            v.row("x", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
+            v.row("x", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 5.0, ..ui.Style.plain() }) }) { mut v =>
                 v.on_click(.DismissUpdate)
                 v.describe_click_label(if version.is_empty() { "Dismiss" } else { "Dismiss update" })
-                look.icon(mut v, "icon", .Close, 12.0, ink)
+                look.icon(mut v, "icon", .Close, 14.0, ink)
             }
         }
     }
