@@ -45,6 +45,8 @@ fn paint(t: Theme, k: Kind) -> Paint {
 /// A button with a label (`""`: the icon alone, then say what it does in `name`).
 pub fn button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: str, spec: ButtonSpec, move msg: Msg) {
     let p = paint(t, spec.kind)
+    // Faded as one thing, not its text over its fill.
+    if spec.disabled { p = Paint { bg: if p.bg is .Some(b) { .Some(mix(b, 0.45, t.bg_raised)) } else { .None }, border: if p.bg is .Some(_) { mix(p.border, 0.45, t.bg_raised) } else { ui.Color { a: p.border.a * 0.45, ..p.border } }, ink: if p.bg is .Some(_) { mix(p.ink, 0.45, t.bg_raised) } else { ui.Color { a: 0.45, ..p.ink } }, ..p } }
     let filled = spec.kind is .Primary | .DangerFill
     let st = ui.Style {
         bg: p.bg
@@ -55,14 +57,15 @@ pub fn button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: st
         color: .Some(p.ink)
         hover_color: .Some(p.hover_ink)
         radius: if spec.kind is .Ghost { 6.0 } else { 7.0 }
-        opacity: if spec.disabled { 0.45 } else { 1.0 }
+        // The engine draws what has the keyboard as pressed: the ring alone marks it.
+        pressed_bg: .Some(p.bg ?? ui.Color.clear())
         pad: ui.Insets.xy(if label.is_empty() { (spec.h - 16.0) / 2.0 } else { 10.0 }, 0.0)
         ..ui.Style.plain()
     }
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: spec.h }, align: .Center, justify: .Center, gap: 5.0, style: v.style(st) }) { mut v =>
         if spec.disabled { let _ = move msg } else { v.on_click(move msg) }
         if !name.is_empty() { v.describe_click_label(name) }
-        if spec.icon is .Some(i) { icon(mut v, "icon", i, 14.0, if spec.kind is .Ai { t.accent } else { p.ink }) }
+        if spec.icon is .Some(i) { icon(mut v, "icon", i, 14.0, if spec.kind is .Ai && !spec.disabled { t.accent } else { p.ink }) }
         if !label.is_empty() {
             v.text("label", label, v.style(ui.Style { font: ui.Font.sized(SM, if filled { SEMIBOLD } else { REGULAR }), color: .Some(p.ink), ..ui.Style.plain() }))
         }
