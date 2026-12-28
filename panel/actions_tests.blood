@@ -1,0 +1,48 @@
+namespace panel
+
+fn act_def(id: res.ActionId, label: str, destructive: bool) -> res.ActionDef { res.ActionDef { id, label: label.clone(), destructive } }
+
+fn at_ref(group: str, kind: str) -> res.ResourceRef { rk(group, kind, "x").resource }
+
+/// "logs", "scale"...: how the original names them.
+fn at_ids(list: Vec<Action>) -> str {
+    base.join(list.map({ a => match a.act { .Link => "link", .AskAi => "askAi", .AddAi => "addToAskAi", _ => a.right.clone() } }), " ")
+}
+
+fn at_pod(ai: bool) -> Vec<Action> {
+    panel_actions(at_ref("", "Pod"), [
+        act_def(.PortForward, "Port forward…", false), act_def(.Attach, "Attach", false)
+        act_def(.Evict, "Evict", true), act_def(.Delete, "Delete", true), act_def(.ForceDelete, "Force delete…", true)
+    ], ai)
+}
+
+test "the panel's actions, in the menu's groups" {
+    let pod: Vec<res.ActionDef> = [act_def(.PortForward, "Port forward…", false), act_def(.Attach, "Attach", false), act_def(.Debug, "Debug…", false), act_def(.Evict, "Evict", true), act_def(.Delete, "Delete", true), act_def(.ForceDelete, "Force delete…", true)]
+    let list = panel_actions(at_ref("", "Pod"), pod, true)
+    assert at_ids(list) == "logs shell attach debug edit portForward askAi addToAskAi link evict delete forceDelete"
+    let parts: Vec<Part> = [.Open, .Open, .Open, .Open, .Change, .Change, .Ai, .Ai, .Ai, .Danger, .Danger, .Danger]
+    for i in 0..parts.len() { assert list[i].part == parts[i] }
+    assert list[5].tip() == "Port forward"
+    assert at_ids(panel_actions(at_ref("", "Pod"), pod, false)) == "logs shell attach debug edit portForward link evict delete forceDelete"
+    let node = panel_actions(at_ref("", "Node"), [act_def(.NodeShell, "Shell", false), act_def(.Drain, "Drain…", true)], false)
+    assert base.join(node.map({ a => a.label.clone() }), ", ") == "Shell, Edit YAML, Copy link, Drain…"
+}
+
+test "a few buttons, the rest in More" {
+    let (bar, more) = split_bar(at_pod(true), 0)
+    assert at_ids(bar) == "logs shell edit askAi"
+    assert at_ids(more) == "attach portForward addToAskAi link evict delete forceDelete"
+    let deployment = panel_actions(at_ref("apps", "Deployment"), [act_def(.Scale, "Scale…", false), act_def(.Restart, "Rollout restart", false), act_def(.PortForward, "Port forward…", false), act_def(.Delete, "Delete", true)], true)
+    assert at_ids(split_bar(deployment, 0).0) == "logs edit scale askAi"
+    let node = panel_actions(at_ref("", "Node"), [act_def(.NodeShell, "Shell", false), act_def(.Cordon, "Cordon", false), act_def(.Uncordon, "Uncordon", false), act_def(.Drain, "Drain…", true), act_def(.Delete, "Delete", true)], true)
+    assert at_ids(split_bar(node, 0).0) == "nodeShell edit cordon askAi"
+    for l in [at_pod(true), at_pod(false), deployment.clone(), node.clone()] {
+        let (b, m) = split_bar(l, 0)
+        assert !b.any({ a => a.part == .Danger }) && b.len() + m.len() == l.len()
+    }
+    assert at_ids(split_bar(at_pod(false), 0).0) == "logs shell edit portForward"
+    let (b, m) = split_bar(panel_actions(at_ref("", "ConfigMap"), [], false), 0)
+    assert at_ids(b) == "edit" && at_ids(m) == "link"
+    assert at_ids(split_bar(deployment, 1).0) == "logs edit askAi" && at_ids(split_bar(deployment, 9).0) == "askAi"
+    assert split_bar(deployment, 1).1.any({ a => a.right == "scale" })
+}

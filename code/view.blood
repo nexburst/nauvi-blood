@@ -2,7 +2,7 @@
 namespace code
 
 /// What an editor is drawn with.
-struct Pen { t: look.Theme, font: ui.Font, cw: f32, lh: f32, x: f32, gutter: f32, bg: ui.Color, wide: f32, tab: u64 }
+struct Pen { t: look.Theme, font: ui.Font, cw: f32, lh: f32, x: f32, gutter: f32, bg: ui.Color, wide: f32, tab: u64, plain: bool }
 
 /// The editor, `w` by `h`; `name` is what a screen reader calls it.
 pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, name: str, w: f32, h: f32) {
@@ -18,7 +18,7 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, name: str, w:
         let geo = Geo { w, h: tall, cw, lh, id, find: v.scope_id().child("below").child("foot").child("one").child("find"), line: v.scope_id().child("below").child("foot").child("line") }
         v.stack("text", ui.Box { h: .Fixed { pt: tall }, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
             v.describe_pane_title(name)
-            s.sheet(Pen { t, font, cw, lh, x: 0.0, gutter: s.numbers(cw) + FOLD_W + 1.0, bg: t.code_bg, wide: w, tab: s.unit }, mut v, tall)
+            s.sheet(Pen { t, font, cw, lh, x: 0.0, gutter: s.gutter_for(cw), bg: t.code_bg, wide: w, tab: s.unit, plain: s.plain }, mut v, tall)
         }
         let top = s.y <= 0.0
         let end = s.y + tall >= s.row_count().to_f32() * lh + 8.0
@@ -27,7 +27,7 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, name: str, w:
             .Leave | .KeyUp { .. } | .Mods => .Pass
             // At its end the wheel scrolls what is around.
             .Wheel { dx, dy, .. } => if dx == 0.0 && (dy < 0.0 && top || dy > 0.0 && end) { .Pass } else { .Send(.In { e: move e, geo }) }
-            .Key { key, .. } => if key is .Space || command_of(key, e.mods, front.on_mac()) is .Some(_) { .Send(.In { e: move e, geo }) } else { .Pass }
+            .Key { key, .. } => if key is .Space || s.command(key, e.mods, front.on_mac()) is .Some(_) { .Send(.In { e: move e, geo }) } else { .Pass }
             .Down { button, .. } => if button is .Left { .Send(.In { e: move e, geo }) } else { .Pass }
             _ => .Send(.In { e: move e, geo })
         } })
@@ -57,7 +57,7 @@ fn State.sheet<M>(s: State, p: Pen, mut v: ui.View<M>, tall: f32) {
             let at = r.to_f32() * p.lh + 4.0 - y
             let line = s.row_line(r)
             let bg = t.code_bg
-            if active.contains(r) { bg = t.code_active_line; let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.gutter, at, p.wide, p.lh), fill: bg }) }
+            if active.contains(r) && !s.plain { bg = t.code_active_line; let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.gutter, at, p.wide, p.lh), fill: bg }) }
             if s.error == .Some(s.text.from(line)) {
                 bg = look.mix(ui.Color.srgb(229u8, 72u8, 77u8, 1.0), 0.18, bg)
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.gutter, at, p.wide, p.lh), fill: bg })
@@ -82,6 +82,7 @@ fn State.sheet<M>(s: State, p: Pen, mut v: ui.View<M>, tall: f32) {
             }
         }
     }
+    if s.plain { return }
     v.stack("gutter", ui.Box { w: .Fixed { pt: p.gutter }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.code_bg), ..ui.Style.plain() }) }) { mut v =>
         let right = p.gutter - FOLD_W - 1.0
         for r in first..last {
@@ -138,10 +139,11 @@ fn State.paint_marks<M>(s: State, p: Pen, mut v: ui.View<M>, row: u64, y: f32, l
             let amber = ui.Color.srgb(245u8, 165u8, 36u8, 1.0)
             s.mark(p, mut v, a, e, y, left, look.mix(amber, if on { 0.5 } else { AMBER_MARK }, bg), .Some(p.t.amber))
         }
-    } else if s.sels.list.len() == 1 && !main.empty() && main.to() - main.from() <= 200 {
+    } else if !s.plain && s.sels.list.len() == 1 && !main.empty() && main.to() - main.from() <= 200 {
         let q = Query { text: s.text.s[main.from()..main.to()].clone(), case: true, word: false, re: .None }
         for (a, b) in q.all(s.text, from, to, 100) { if a != main.from() { s.mark(p, mut v, a, b, y, left, look.mix(blue, 0.15, bg), .None) } }
     }
+    if s.plain { return }
     for x in s.sels.list {
         if !x.empty() { continue }
         let .Some((a, b)) = s.brackets(x.head) else { continue }
@@ -202,8 +204,8 @@ fn write_part<M>(p: Pen, mut v: ui.View<M>, t: Text, lex: Vec<Lex>, a: u64, b: u
         let (from, to) = (if base + r.from < a { a } else { base + r.from }, if base + r.to > b { b } else { base + r.to })
         if to <= from { continue }
         if at < from { c = columns(t.s, at, from, c, p.tab) }
-        let color = match r.ink { .Plain => p.t.code_text, .Key => p.t.syn_key, .Quoted => p.t.syn_string, .Comment => p.t.syn_comment, .Word => p.t.syn_keyword, .Sign => p.t.syn_punct }
-        let font = if r.ink is .Comment { ui.Font.sized(p.font.size_pt, look.CODE_ITALIC) } else { p.font }
+        let color = if p.plain { p.t.code_text } else { match r.ink { .Plain => p.t.code_text, .Key => p.t.syn_key, .Quoted => p.t.syn_string, .Comment => p.t.syn_comment, .Word => p.t.syn_keyword, .Sign => p.t.syn_punct } }
+        let font = if !p.plain && r.ink is .Comment { ui.Font.sized(p.font.size_pt, look.CODE_ITALIC) } else { p.font }
         c = write_run(p, mut v, t.s, from, to, c, y, left, color, font, lo, hi)
         at = to
         if c > hi { break }

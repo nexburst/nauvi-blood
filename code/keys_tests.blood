@@ -53,3 +53,16 @@ test "keys: random editing goes as in CodeMirror" {
     }
     assert wrong == 0
 }
+
+test "a plain box types what is typed" {
+    let s = State.of("a: 1")
+    s.plain = true
+    s.geo = Geo { w: 300.0, h: 100.0 }
+    let _ = s.run(.Go { by: .Doc, ahead: true, extend: false }, 0)
+    for x in ["\n", "  x", "{", "\"", "]"] { s.typed(x, 0) }
+    s.enter(false, 0)
+    assert s.text() == "a: 1\n  x{\"]\n"
+    assert s.command(.Tab, ui.Mods {}, true).is_none() && s.command(.Escape, ui.Mods {}, true).is_none()
+    assert s.command(.Char { ch: 102 }, ui.Mods { cmd: true }, true).is_none()
+    assert s.command(.Enter, ui.Mods {}, true) == .Some(.Enter)
+}

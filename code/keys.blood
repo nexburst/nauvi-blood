@@ -122,6 +122,13 @@ pub fn command_of(k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<Cmd> {
     }
 }
 
+/// The command of a key in this editor: a plain one leaves alone what a textarea does, as Tab and Escape.
+fn State.command(s: State, k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<Cmd> {
+    let cmd = command_of(k, m, mac)
+    if s.plain && !(cmd is .Some(.Go { .. }) || cmd is .Some(.Erase { .. }) || cmd is .Some(.Enter) || cmd is .Some(.SelectAll) || cmd is .Some(.Undo { .. }) || cmd is .Some(.Copy) || cmd is .Some(.Cut) || cmd is .Some(.Paste)) { return .None }
+    cmd
+}
+
 /// Do a command. `false`: nothing to do, the key goes on to the window.
 fn State.run(mut s: State, c: Cmd, ns: u64) -> bool {
     match c {
@@ -446,9 +453,9 @@ fn keys_closing(b: u8) -> u8 { match b { 40 => 41, 91 => 93, 123 => 125, 34 => 3
 /// Typed text: brackets and quotes come in pairs, and a closing one goes over the one put in before.
 fn State.typed(mut s: State, text: str, ns: u64) {
     if s.read_only || text.is_empty() { return }
-    else if text.len() == 1 && s.typed_pair(text.byte(0), ns) { return }
+    else if !s.plain && text.len() == 1 && s.typed_pair(text.byte(0), ns) { return }
     s.each(.Type, ns) { x => (Change { from: x.from(), to: x.to(), text: text.clone() }, Sel.at(x.from() + text.len())) }
-    if text == "]" || text == "}" { s.settle_closing(ns) }
+    if !s.plain && (text == "]" || text == "}") { s.settle_closing(ns) }
 }
 
 fn State.typed_pair(mut s: State, b: u8, ns: u64) -> bool {
@@ -542,6 +549,7 @@ fn State.between_brackets(s: State, p: u64) -> bool {
 
 fn State.enter(mut s: State, blank: bool, ns: u64) {
     if s.read_only { return }
+    if s.plain { s.typed("\n", ns); return }
     let list: Vec<Change> = []
     let carets: Vec<Sel> = []
     let put: u64 = 0

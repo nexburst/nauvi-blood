@@ -94,7 +94,7 @@ fn State.took(mut s: State, e: ui.InputEvent, ns: u64, mut out: front.Out<Msg, J
             if e.mods.shift && dx == 0.0 { s.x += dy } else { s.x += dx; s.y += dy }
             s.hold()
         }
-        .Key { key, .. } => if command_of(key, e.mods, mac) is .Some(cmd) { s.told(cmd, ns, mut out); s.wake(mut out) }
+        .Key { key, .. } => if s.command(key, e.mods, mac) is .Some(cmd) { s.told(cmd, ns, mut out); s.wake(mut out) }
             else if key is .Space { s.typed(" ", ns); s.wake(mut out) }
         .Text { text } => { s.marked = ""; s.typed(text, ns); s.wake(mut out) }
         .Composing { text, .. } => { if !s.read_only { s.marked = text.clone() }; s.wake(mut out) }

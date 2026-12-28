@@ -57,6 +57,9 @@ pub struct State {
     /// The tab size and what a step in is, in columns.
     unit: u64 = 2
     read_only: bool = false
+    /// A box for any text: no line numbers, colours, folds, pairs or search.
+    /// ponytail: a long line scrolls sideways where a textarea wraps it; wrapping needs rows that are parts of a line.
+    plain: bool = false
     /// Where the line marked as wrong starts.
     error: Option<u64> = .None
     /// Text an input method has not finished yet: shown at the caret, not in the text.
@@ -380,7 +383,9 @@ fn State.widest(s: State) -> u64 {
     columns(s.text.s, s.text.from(line), s.text.to(line), 0, s.unit)
 }
 
-fn State.gutter(s: State) -> f32 { s.numbers(s.geo.cw) + FOLD_W + 1.0 }
+fn State.gutter(s: State) -> f32 { s.gutter_for(s.geo.cw) }
+
+fn State.gutter_for(s: State, cw: f32) -> f32 { if s.plain { 2.0 } else { s.numbers(cw) + FOLD_W + 1.0 } }
 
 /// The column of the line numbers, for characters `cw` wide.
 fn State.numbers(s: State, cw: f32) -> f32 {
