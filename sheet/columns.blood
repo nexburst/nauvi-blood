@@ -240,7 +240,8 @@ pub fn Column.worth(c: Column, r: res.ResourceRow, d: Data, kind: res.ResourceKi
         .Rollout => Worth.Num { n: bits.rollout_rank(c.cell(r)).to_f64() }
         .Vulns => Worth.Num { n: c.vulns(r, d, kind).rank }
         .Image => Worth.Text { s: first_line(c.cell(r)) }
-        _ => Worth.Text { s: c.cell(r) }
+        // The original compares restarts as text: 12 before 3.
+        _ => if c.key == "restarts" { Worth.Num { n: leading_number(c.cell(r)) } } else { Worth.Text { s: c.cell(r) } }
     }
 }
 

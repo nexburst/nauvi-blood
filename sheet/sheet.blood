@@ -328,6 +328,7 @@ pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: front
             let key = s.focus.clone()
             // Under its ⋮ button, as a click on that would open it.
             row_menu(mut s, key, c.room.x + c.room.w - PAD, c.room.y + above(s, c) + HEAD_H + (i + 1).to_f32() * row_h(c) - s.roll.y, true, c, mut out)
+            if s.menu is .Some(m) { s.menu = .Some(Menu { by_key: true, ..m.clone() }) }
         }
         .DeleteRows => {
             let targets = marked(s)

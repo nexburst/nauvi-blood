@@ -30,6 +30,8 @@ pub struct Menu {
     items: Vec<Entry>
     /// The entry the keyboard is on.
     lit: u64 = 0
+    /// Shown once a key was pressed, or when a key opened it.
+    by_key: bool = false
 }
 
 const MENU_ROW: f32 = 28.0
@@ -45,6 +47,7 @@ fn Menu.ready(move m: Menu) -> Menu {
 
 /// The keyboard moves on by `by`, over the entries not offered, around the ends; `None`: to the first or the last.
 fn Menu.step(mut m: Menu, by: Option<i64>, last: bool) {
+    m.by_key = true
     let n = m.items.len()
     if !m.items.any({ e => !e.off() }) { return }
     let forth = if by is .Some(b) { b > 0 } else { !last }
@@ -184,7 +187,7 @@ fn menu_entry(m: Menu, i: u64, inner: f32, t: look.Theme, mut v: ui.View<Msg>) {
     if menu_apart(m, i) { v.col("apart$i", ui.Box { h: .Fixed { pt: 9.0 }, justify: .Center }) { mut v => look.rule(mut v, "line", t.border, true) } }
     let off = e.off()
     let ink = if off { look.mix(t.muted, 0.6, t.bg_raised) } else if e.danger { t.error_text } else { t.text }
-    let st = ui.Style { bg: if !off && i == m.lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
+    let st = ui.Style { bg: if !off && m.by_key && i == m.lit { .Some(t.bg_hover) } else { .None }, hover_bg: if off { .None } else { .Some(t.bg_hover) }, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0), ..ui.Style.plain() }
     v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW }, align: .Center, style: v.style(st) }) { mut v =>
         if !off { v.on_click(.MenuPick { i }) }
         if e.icon is .Some(ic) {

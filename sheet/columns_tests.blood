@@ -115,3 +115,9 @@ test "the Image column shows the first image and lists the rest in its tip" {
     assert c[1].tip(r, Data {}, k, front.Ctx {}) == cell
     assert c[1].fit.give > 0 && IMAGE_BADGE_FIT.give == 0
 }
+
+test "restarts sort as numbers" {
+    let k = kind_of("Pod", "", [("name", "text"), ("restarts", "text")])
+    let c = columns_of(k)
+    assert num(c[1].worth(row_of("demo", "a", ["a", "12 (5m ago)"]), Data {}, k)) == 12.0 && num(c[1].worth(row_of("demo", "b", ["b", "3"]), Data {}, k)) == 3.0
+}
