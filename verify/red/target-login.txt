@@ -1,0 +1,8 @@
+FAIL target-login: seeded defect in kube/kubeconfig.blood: a token file goes before a token
+$ scripts/blood test kube -k 'aim: a user entry'   exit 1
+kube.aim: a user entry is one login, in the order of the original (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in std.test.assert_eq (std/asserts.blood:127)
+24
+
+  rerun: blood test 'kube.aim: a user entry is one login, in the order of the original' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

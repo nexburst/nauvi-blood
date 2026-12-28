@@ -1,0 +1,18 @@
+FAIL target-no-fallback: seeded defect in kube/kubeconfig.blood: an unknown context falls back to the first one
+$ scripts/blood test kube -k 'aim: a context'   exit 1
+kube.aim: a context is the one named, from the first file that has it, or an error (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in std.test.assert_eq (std/asserts.blood:127)
+'b' of
+apiVersion: v1
+users: [{name: u, user: {token: one}}]
+contexts: []
+clusters: []
+---
+apiVersion: v1
+users: [{name: u, user: {token: two}}]
+contexts: [{name: a, context: {cluster: x, user: u, namespace: a-two}}, ]
+clusters: [{name: x, cluster: {server: 'https://x-two'}}, ]
+
+
+  rerun: blood test 'kube.aim: a context is the one named, from the first file that has it, or an error' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

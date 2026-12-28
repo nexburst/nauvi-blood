@@ -1,0 +1,45 @@
+ts	id	event	commit	hash	note	result
+2026-12-28T14:44:49Z	target-login	add	a5b3dbd	4245a6d260e08d6f	A user entry of a kubeconfig is exactly one login: none, basic, token, token file, exec plugin or provider, the first in the order of the original. Half a client certificate is an error.	unchecked
+2026-12-28T14:44:49Z	target-context	add	a5b3dbd	4245a6d260e08d6f	Merging two kubeconfig files and asking for a context gives the context of that name from the first file that has it, with that name's first cluster, server, namespace and login.	unchecked
+2026-12-28T14:44:49Z	target-no-fallback	add	a5b3dbd	4245a6d260e08d6f	A context, cluster or current context that is not there is an error, never another context.	unchecked
+2026-12-28T14:44:52Z	server-checked	add	a5b3dbd	4be415a7b32e53dd	A request is sent only to a server whose certificate is signed by the CA of the context for the name of this server, unless the cluster entry says insecure-skip-tls-verify.	unchecked
+2026-12-28T14:44:53Z	request-names-object	add	a5b3dbd	3aff7a74ab9599e3	The API server reads from the path exactly the namespace and name that were given; a name that is empty, . or .., or holds a slash or a space, is refused before anything is sent.	unchecked
+2026-12-28T14:44:53Z	words-to-request	add	a5b3dbd	1ce17612c1a08f41	From the words of a command to the path: kind and name as written, the namespace of -n, else of the context, else default. Both forms at once, or half of one, is an error.	unchecked
+2026-12-28T14:44:53Z	server-lost	add	a5b3dbd	61f3ea1a89839535	Assuming the timer fires, a connection to a server that stopped answering is given up within 23 s, and found again when it answers.	unchecked
+2026-12-28T14:46:01Z	target-login	run	a5b3dbd	4245a6d260e08d6f	exit 0, 3.1 s	holds
+2026-12-28T14:46:04Z	target-context	run	a5b3dbd	4245a6d260e08d6f	exit 0, 2.8 s	holds
+2026-12-28T14:46:06Z	target-no-fallback	run	a5b3dbd	4245a6d260e08d6f	exit 0, 2.8 s	holds
+2026-12-28T14:46:09Z	server-checked	run	a5b3dbd	4be415a7b32e53dd	exit 0, 4.1 s	holds
+2026-12-28T14:46:13Z	request-names-object	run	a5b3dbd	3aff7a74ab9599e3	exit 0, 2 s	holds
+2026-12-28T14:46:15Z	words-to-request	run	a5b3dbd	1ce17612c1a08f41	exit 0, 2.9 s	holds
+2026-12-28T14:46:18Z	server-lost	run	a5b3dbd	61f3ea1a89839535	exit 0, 5.6 s	holds
+2026-12-28T14:46:28Z	target-login	run	a5b3dbd	4245a6d260e08d6f	exit 0, 2.1 s	holds
+2026-12-28T14:46:30Z	target-context	run	a5b3dbd	4245a6d260e08d6f	exit 0, 2.7 s	holds
+2026-12-28T14:46:33Z	target-no-fallback	run	a5b3dbd	4245a6d260e08d6f	exit 0, 2.8 s	holds
+2026-12-28T14:46:35Z	server-checked	run	a5b3dbd	4be415a7b32e53dd	exit 0, 3.2 s	holds
+2026-12-28T14:46:39Z	request-names-object	run	a5b3dbd	3aff7a74ab9599e3	exit 0, 1.5 s	holds
+2026-12-28T14:46:40Z	words-to-request	run	a5b3dbd	1ce17612c1a08f41	exit 0, 2.9 s	holds
+2026-12-28T14:46:43Z	server-lost	run	a5b3dbd	61f3ea1a89839535	exit 0, 4.6 s	holds
+2026-12-28T14:46:57Z	waived-bench-app-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-backend-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-cli-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-core-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-data-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-measure-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-report-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-server-py	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-rust-backend-bench-rs	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:57Z	waived-bench-rust-core-bench-rs	waive	a5b3dbd		Benchmark drivers: they check that both sides print the same bytes before they time them, and Rust against Rust is the control. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-compare-ref-mjs	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-compare-reports-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-icons-mjs	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-ref-mjs	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-mcp-both-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-mcp-burst-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-mcp-lines-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-mcp-probe-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-mcp-read-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-mcp-write-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-parity-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-parity-table-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived
+2026-12-28T14:46:58Z	waived-scripts-wire-py	waive	a5b3dbd		Comparison and generator scripts: they are the check itself, shown to fail on a planted difference and to pass with the original against itself. Nothing here ships.	waived

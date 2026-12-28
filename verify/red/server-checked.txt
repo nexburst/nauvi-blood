@@ -1,0 +1,13 @@
+FAIL server-checked: seeded defect in kube/conn.blood: every certificate is taken
+$ scripts/blood test kube -k 'tls: '   exit 1
+kube.tls: insecure-skip-tls-verify takes any certificate, and nothing else does (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in kube:kube.tls: insecure-skip-tls-verify takes any certificate, and nothing else does (kube/tls_tests.blood:100)
+"200 ok" == "200 ok"
+
+  rerun: blood test 'kube.tls: insecure-skip-tls-verify takes any certificate, and nothing else does' --engine native
+kube.tls: only a certificate of the cluster's CA for this server is taken (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in std.test.assert_eq (std/asserts.blood:127)
+other CA
+
+  rerun: blood test 'kube.tls: only a certificate of the cluster'\''s CA for this server is taken' --engine native
+listed=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0

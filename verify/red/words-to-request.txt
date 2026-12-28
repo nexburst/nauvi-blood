@@ -1,0 +1,8 @@
+FAIL words-to-request: seeded defect in res/api.blood: an object without a name is the whole list
+$ scripts/blood test res -k 'aim'   exit 1
+res.aim: the words of a command are the object of its request (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in res:res.aim: the words of a command are the object of its request (res/aim_tests.blood:41)
+"/api/v1/namespaces/default/pods" != "/api/v1/namespaces/default/pods/"
+
+  rerun: blood test 'res.aim: the words of a command are the object of its request' --engine native
+listed=0 picked=4 executed=4 passed=3 failed=1 skipped=0 refused=0

@@ -1,0 +1,7 @@
+FAIL request-names-object: seeded defect in kube/client.blood: a name with a slash is sent
+$ scripts/blood test kube -k 'aim: a request'   exit 1
+kube.aim: a request is for the object named, or is not sent (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in kube:kube.aim: a request is for the object named, or is not sent (kube/aim_tests.blood:88)
+
+  rerun: blood test 'kube.aim: a request is for the object named, or is not sent' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

@@ -1,0 +1,42 @@
+FAIL server-lost: seeded defect in kube/liveness.blood: a dead server is never given up
+$ scripts/blood test kube -k 'liveness: a dead'   exit 1
+2026-12-28T14:45:37.804639Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:38.209246Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:38.612493Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:39.017073Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:39.421386Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:39.824464Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:40.228705Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:40.632582Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:41.036318Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:41.438155Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:41.842654Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:42.245493Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:42.647698Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:43.049230Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:43.451173Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:43.853992Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:44.257203Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:44.659559Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:45.061873Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:45.465457Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:45.866524Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:46.271140Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:46.673191Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:47.075915Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:47.476722Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:47.879605Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:48.283186Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:48.685840Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:49.089236Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:49.492286Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:49.896237Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:50.300827Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:50.704430Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:51.109028Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:51.512890Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:51.915806Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:52.318595Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+2026-12-28T14:45:52.722722Z  WARN nauvi::liveness: liveness probe failed server="https://k.example" error=ServiceError: client error (SendRequest): connection error: timed out
+  rerun: blood test 'kube.liveness: a dead server is lost, then found again' --engine native --timeout='kube.liveness: a dead server is lost, then found again=60'
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
