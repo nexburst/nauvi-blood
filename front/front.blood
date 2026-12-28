@@ -129,7 +129,11 @@ pub struct Ctx {
     rows: Option<Rows> = .None
     /// The dock shows its tabs, not only their names.
     dock_open: bool = false
+    /// Where the nodes of [[Want.Watch]] are in the window, as they were drawn last.
+    laid: Vec<(ui.Id, ui.Rect)> = []
 }
+
+pub fn Ctx.rect(c: Ctx, id: ui.Id) -> Option<ui.Rect> { for x in c.laid { if x.0 == id { return .Some(x.1) } }; .None }
 
 /// The table on screen, for the command palette.
 @derive(Eq)
@@ -178,6 +182,8 @@ pub enum Event {
     AskRows
     /// `Ctx.rows` is there.
     Rows
+    /// The nodes of [[Want.Watch]] lie elsewhere now ([[Ctx.laid]]).
+    Laid
 }
 
 /// What a dock tab shows.
@@ -302,6 +308,8 @@ pub enum Want {
     Press { command: Command }
     /// Ask the cluster for its namespaces again.
     NamespacesAgain
+    /// Say where these nodes lie, now and whenever it changes ([[Event.Laid]]); none ends it. For a view that scrolls to its own parts.
+    Watch { part: str, ids: Vec<ui.Id> }
 }
 
 @derive(Eq, Copy)

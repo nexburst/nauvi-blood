@@ -44,6 +44,7 @@ pub enum Msg {
     Pasted { to: ui.Id, text: str }
     /// Where the view was drawn.
     Room { at: ui.Rect }
+    Laid { at: Vec<(ui.Id, ui.Rect)> }
 }
 
 /// The window's own work.
@@ -116,6 +117,8 @@ pub struct Win {
     asked: Option<Asked> = .None
     /// The settings this window has seen.
     seen: u64 = 0
+    /// The nodes each part wants to know the place of.
+    watched: Vec<(str, Vec<ui.Id>)> = []
 }
 
 const NOTICE_MS: u64 = 6_000
@@ -347,6 +350,10 @@ fn Win.want(mut w: Win, d: desk.Desk, move x: front.Want) {
         .DockOpen { on } => w.c.dock_open = on
         .Press { command } => w.key(d, command, 0)
         .NamespacesAgain => w.only("namespaces", .Namespaces)
+        .Watch { part, ids } => {
+            w.watched.retain({ (x: (str, Vec<ui.Id>)) -> bool => x.0 != part })
+            if !ids.is_empty() { w.watched.push((part, ids)) }
+        }
     }
 }
 
@@ -774,6 +781,10 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
         .Room { at } => {
             w.c.room = at
             w.tell(d, .Room)
+        }
+        .Laid { at } => {
+            w.c.laid = at
+            w.tell(d, .Laid)
         }
     }
     if w.seen != d.revision() {
