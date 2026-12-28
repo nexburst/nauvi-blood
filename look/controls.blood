@@ -62,7 +62,7 @@ pub fn button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: st
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: spec.h }, align: .Center, justify: .Center, gap: 5.0, style: v.style(st) }) { mut v =>
         if spec.disabled { let _ = move msg } else { v.on_click(move msg) }
         if !name.is_empty() { v.describe_click_label(name) }
-        if spec.icon is .Some(i) { icon(mut v, "icon", i, 14.0, p.ink) }
+        if spec.icon is .Some(i) { icon(mut v, "icon", i, 14.0, if spec.kind is .Ai { t.accent } else { p.ink }) }
         if !label.is_empty() {
             v.text("label", label, v.style(ui.Style { font: ui.Font.sized(SM, if filled { SEMIBOLD } else { REGULAR }), color: .Some(p.ink), ..ui.Style.plain() }))
         }
