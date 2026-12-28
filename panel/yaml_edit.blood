@@ -1,0 +1,193 @@
+/// What the YAML editor knows about the text: the line of a field, the version of the object, the line an error of the server names, and
+/// the image of a container.
+namespace panel
+
+@derive(Eq)
+enum Step { Key { name: str }, Item { n: u64 } }
+
+/// A line with something on it: its number from 1, its indent and its text.
+struct YamlLine { line: u64, indent: u64, text: str }
+
+fn yaml_lines(yaml: str) -> Vec<YamlLine> {
+    let out: Vec<YamlLine> = []
+    let n: u64 = 0
+    for raw in yaml.split("\n") {
+        n += 1
+        let text = raw.trim()
+        if text.is_empty() || text.starts_with("#") || text == "---" { continue }
+        out.push(YamlLine { line: n, indent: raw.len() - raw.trim_start().len(), text })
+    }
+    out
+}
+
+/// The key of a `key: value` line.
+fn yaml_key(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let q = text.byte(0)
+    if q == 34 || q == 39 {
+        let end = text.find_byte_from(1, { b => b == q })?
+        let rest = text[end + 1..].trim_start()
+        return if rest == ":" || rest.starts_with(": ") { .Some(text[1..end].clone()) } else { .None }
+    }
+    if q == 35 || q == 58 { return .None }
+    let at = text.find_byte_from(0, { b => b == 58 })?
+    if at + 1 < text.len() && text.byte(at + 1) != 32 { return .None }
+    .Some(text[..at].trim())
+}
+
+fn yaml_item(text: str) -> bool { text == "-" || text.starts_with("- ") }
+
+/// The line of `path`, or of the deepest part of it that is there, so an unknown field points at its parent.
+fn line_of_path(yaml: str, path: Vec<Step>) -> Option<u64> {
+    let es = yaml_lines(yaml)
+    let (lo, hi) = (0u64, es.len())
+    // The indent of the keys of the mapping that is searched.
+    let block = if es.is_empty() { 0u64 } else { es[0].indent }
+    let line: Option<u64> = .None
+    for s in path {
+        if lo >= hi { return line }
+        match s {
+            .Item { n } => {
+                if !yaml_item(es[lo].text) { return line }
+                let ind = es[lo].indent
+                let (seen, start) = (0u64, hi)
+                for j in lo..hi {
+                    if es[j].indent < ind { break }
+                    if es[j].indent == ind && yaml_item(es[j].text) {
+                        if seen == n { start = j; break }
+                        seen += 1
+                    }
+                }
+                if start == hi { return line }
+                let end = start + 1
+                while end < hi && es[end].indent > ind { end += 1 }
+                line = .Some(es[start].line)
+                lo = start
+                hi = end
+                block = ind + 2
+            }
+            .Key { name } => {
+                let found = hi
+                for j in lo..hi {
+                    let e = es[j]
+                    // The first key of a list item is on the line of its dash.
+                    let own: Option<str> = if e.indent == block { yaml_key(e.text) } else if e.indent + 2 == block && e.text.starts_with("- ") { yaml_key(e.text[2..]) } else { .None }
+                    if own is .Some(k) && k == name { found = j; break }
+                }
+                if found == hi { return line }
+                let end = found + 1
+                // Its children: deeper lines, and list items at its own indent.
+                while end < hi && (es[end].indent > block || es[end].indent == block && yaml_item(es[end].text)) { end += 1 }
+                line = .Some(es[found].line)
+                lo = found + 1
+                hi = end
+                block = if lo < hi { es[lo].indent } else { block + 2 }
+            }
+        }
+    }
+    line
+}
+
+fn keys(path: [str]) -> Vec<Step> { let out: Vec<Step> = []; for k in path { out.push(.Key { name: k.clone() }) }; out }
+
+/// Without its quotes.
+fn unquoted(v: str) -> str {
+    let n = v.len()
+    if n >= 2 && v.byte(0) == v.byte(n - 1) && (v.byte(0) == 34 || v.byte(0) == 39) { v[1..n - 1].clone() } else { v.clone() }
+}
+
+/// `metadata.resourceVersion`, or nothing.
+fn resource_version_of(yaml: str) -> str {
+    let line = line_of_path(yaml, keys(["metadata", "resourceVersion"])) ?? return ""
+    let text = yaml.split("\n")[line - 1].trim()
+    if yaml_key(text) != .Some("resourceVersion") { return "" }
+    unquoted(text[(text.find(":") ?? 0) + 1..].trim())
+}
+
+/// `spec.containers[0].image`, with or without a dot in front.
+fn parse_path(s: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let word = ""
+    for c in "$s.".chars() {
+        if c == 46 || c == 91 || c == 93 {
+            if !word.is_empty() { out.push(if c == 93 { .Item { n: word.parse_u64() ?? 0 } } else { .Key { name: word.clone() } }) }
+            word = ""
+        } else { word.push_scalar(c) }
+    }
+    out
+}
+
+/// The field paths an error of the API server names, in order: `spec.replicas: Invalid value: -1: ...`, `.spec.foo: field not declared in
+/// schema`, `unknown field "spec.foo"`.
+fn paths_in(message: str) -> Vec<Vec<Step>> {
+    // A dot in front marks a path even with one part; without it there are at least two, so plain words do not count.
+    let seg = "[A-Za-z_$$][\\w$$-]*"
+    let more = "(?:\\.$seg|\\[\\d+\\])"
+    let out: Vec<Vec<Step>> = []
+    let .Some(p) = code.Pattern.read("(?:^|[\\s,(\"])(?:\\.($seg$more*)|($seg$more+))(?=:\\s|:$$|\")", true) else { return out }
+    let at: u64 = 0
+    while p.find(message, at) is .Some(f) {
+        let span = if f.spans[1].is_some() { f.spans[1] } else { f.spans[2] }
+        if span is .Some(x) { out.push(parse_path(message[x.0..x.1])) }
+        at = (f.spans[0] ?? (0u64, message.len())).1
+    }
+    out
+}
+
+/// The line an error points at: a position of the parser, or the first field that can be found.
+fn error_line(message: str, yaml: str) -> Option<u64> {
+    if rx("\\bat line (\\d+)", message, true) is .Some(m) { return (try m[1].parse_u64()).ok() }
+    for p in paths_in(message) { if line_of_path(yaml, p) is .Some(l) { return .Some(l) } }
+    .None
+}
+
+// ---- The image of a container ----
+
+/// Where a kind keeps the spec of its pods.
+fn pod_spec_path(kind: str) -> Vec<Step> {
+    match kind { "Pod" => keys(["spec"]), "CronJob" => keys(["spec", "jobTemplate", "spec", "template", "spec"]), _ => keys(["spec", "template", "spec"]) }
+}
+
+/// The key and value of a line, without the dash of an item.
+fn yaml_field(line: str) -> Option<(str, str)> {
+    let m = rx("^(?:-\\s+)?(\"?)([A-Za-z]+)\\1:\\s*(.*)$$", line.trim(), true)?
+    .Some((m[2].clone(), m[3].clone()))
+}
+
+fn step_in(list: Vec<Step>, i: u64, key: str) -> Vec<Step> {
+    let p = list.clone()
+    p.push(.Item { n: i })
+    p.push(.Key { name: key.clone() })
+    p
+}
+
+/// The YAML with the image of `container` changed, as text, so that a diff shows that line only. Nothing when it has no such container.
+fn set_container_image(yaml: str, kind: str, container: str, image: str, init: bool) -> Option<str> {
+    let lines = yaml.split("\n")
+    let list = pod_spec_path(kind)
+    list.push(.Key { name: if init { "initContainers" } else { "containers" } })
+    for i in 0..100u64 {
+        // Past the last item the line is that of the list itself.
+        let name = yaml_field(lines[line_of_path(yaml, step_in(list, i, "name"))? - 1])?
+        if name.0 != "name" { return .None }
+        let plain = if rx("^(.*?)\\s+#.*$$", name.1, true) is .Some(m) { m[1].clone() } else { name.1.clone() }
+        if unquoted(plain) != container { continue }
+        let n = line_of_path(yaml, step_in(list, i, "image"))?
+        let raw = lines[n - 1].clone()
+        if yaml_field(raw)?.0 != "image" { return .None }
+        let key = (try raw.find("image")).ok()?
+        let colon = raw.find_byte_from(key, { b => b == 58 })?
+        // Quoted: `[fd00::1]:5000/app` would start a list. A JSON string is a YAML one too.
+        lines[n - 1] = "${raw[..colon + 1]} ${std.json.Value.Str { value: image.clone() }.encode()}"
+        return .Some(base.join(lines, "\n"))
+    }
+    .None
+}
+
+/// `registry/repo:new`: the tag replaced, and a pinned digest dropped, which would win over it.
+fn with_tag(image: str, tag: str) -> str {
+    let s = image.trim().split("@")[0].clone()
+    let slash = s.rfind("/") ?? 0
+    let colon = s.rfind(":") ?? 0
+    "${if colon > slash { s[..colon].clone() } else { s }}:$tag"
+}

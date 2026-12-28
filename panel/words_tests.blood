@@ -1,0 +1,104 @@
+namespace panel
+
+fn st(state: str, reason: str, exit: i32, since: str) -> res.StateInfo { res.StateInfo { state: state.clone(), reason: reason.clone(), exit_code: exit, since: since.clone() } }
+
+test "containers: states" {
+    let cases: [(str, str, i32, bits.Tone, str); 8] = [
+        ("waiting", "CrashLoopBackOff", 0, .Bad, "Waiting: CrashLoopBackOff"), ("waiting", "ImagePullBackOff", 0, .Bad, "Waiting: ImagePullBackOff")
+        ("terminated", "Error", 1, .Bad, "Terminated: Error (exit 1)"), ("terminated", "OOMKilled", 137, .Bad, "Terminated: OOMKilled (exit 137)")
+        ("waiting", "ContainerCreating", 0, .Warn, "Waiting: ContainerCreating"), ("running", "", 0, .Ok, "Running")
+        ("terminated", "Completed", 0, .Muted, "Terminated: Completed (exit 0)"), ("", "", 0, .Muted, "No status yet")
+    ]
+    for (s, r, e, tone, text) in cases {
+        assert state_tone(st(s, r, e, "")) == tone
+        assert state_text(st(s, r, e, "")) == text
+    }
+    assert state_since(st("running", "", 0, "5m")) == "started 5m ago"
+    assert state_since(st("terminated", "", 0, "2h")) == "2h ago"
+    assert state_since(st("waiting", "", 0, "")) == ""
+}
+
+test "containers: resources, mounts and commands" {
+    assert quantities_text(res.Pairs { items: [("memory", "64Mi"), ("cpu", "100m")] }) == "cpu 100m · memory 64Mi"
+    assert quantities_text(res.Pairs { items: [] }) == "—"
+    let m = res.MountInfo { name: "kube-api-access-x7k2p", path: "/var/run/secrets/kubernetes.io/serviceaccount", sub_path: "", read_only: true, source: "projected (service account token)" }
+    assert mount_text(m) == "/var/run/secrets/kubernetes.io/serviceaccount ← projected (service account token) (ro)"
+    assert mount_text(res.MountInfo { name: "x", path: "/data", source: "pvc data", sub_path: "x", read_only: false }) == "/data ← pvc data (subPath x)"
+    // A volume the pod does not declare: its name.
+    assert mount_text(res.MountInfo { name: "kube-api-access-x7k2p", path: "/x", source: "", sub_path: "", read_only: false }) == "/x ← kube-api-access-x7k2p"
+    assert shell_join(["sh", "-c", "echo \"hi\"; sleep 1"]) == "sh -c 'echo \"hi\"; sleep 1'"
+    assert shell_join(["--token=••••", "--port=8080", ""]) == "--token=•••• --port=8080 ''"
+    assert shell_join(["it's"]) == "'it'\\''s'"
+}
+
+fn ei(name: str, source: str) -> res.EnvInfo { res.EnvInfo { name: name.clone(), source: source.clone() } }
+
+test "environment: the names a pod declares" {
+    assert env_source_text("secret:db/password") == "from Secret db/password"
+    assert env_source_text("configmap:cfg/mode") == "from ConfigMap cfg/mode"
+    assert env_source_text("field:metadata.name") == "from field metadata.name"
+    assert env_source_text("") == "value set"
+    assert env_summary([ei("A", ""), ei("B", "secret:db/password")]) == "2 variables (1 from a Secret)"
+    assert env_summary([ei("A", "secret:x/a"), ei("B", "secret:x/b"), ei("*", "configmap:cfg")]) == "2 variables (2 from Secrets) · all of ConfigMap cfg"
+    assert env_summary([ei("CFG_*", "secret:all")]) == "all of Secret all"
+    assert env_summary([ei("ONE", "")]) == "1 variable"
+    assert env_title([ei("A", ""), ei("B", "secret:db/password")], .None) == "Environment (2)"
+    assert env_title([ei("A", ""), ei("B", ""), ei("*", "configmap:app-config")], .None) == "Environment (2 + 1 source)"
+    assert env_title([ei("*", "configmap:a"), ei("DB_*", "secret:b")], .None) == "Environment (2 sources)"
+    assert env_title([ei("A", ""), ei("*", "configmap:app-config")], .Some(26)) == "Environment (26)"
+}
+
+fn ev(name: str, kind: res.EnvSourceKind, object: str, key: str, value: str) -> res.EnvValue { res.EnvValue { name: name.clone(), kind, object: object.clone(), key: key.clone(), value: value.clone() } }
+
+test "environment: values" {
+    let from: [(res.EnvSourceKind, str, str, str); 5] = [(.Literal, "", "", ""), (.ConfigMap, "cfg", "level", "ConfigMap cfg/level"), (.Secret, "db", "password", "Secret db/password"), (.Field, "", "metadata.name", "field metadata.name"), (.Resource, "", "limits.cpu", "resource limits.cpu")]
+    for (k, o, key, want) in from { assert env_value_source(ev("X", k, o, key, "")) == want }
+    assert env_row_source(ev("ANTENNA_MODE", .ConfigMap, "app-config", "ANTENNA_MODE", ""), true) == ""
+    assert env_row_source(ev("CFG_mode", .ConfigMap, "cfg", "mode", ""), true) == "key mode"
+    assert env_row_source(ev("S_password", .Secret, "db", "password", ""), true) == "key password"
+    assert env_row_source(ev("X", .Literal, "", "", "x"), false) == ""
+    assert env_row_source(ev("P", .Secret, "db", "password", ""), false) == "from Secret db/password"
+    assert env_row_source(ev("L", .ConfigMap, "cfg", "level", ""), false) == "from ConfigMap cfg/level"
+    assert env_row_source(ev("X", .Field, "", "metadata.name", ""), false) == "field metadata.name"
+    let g = res.EnvFromGroup { kind: .ConfigMap, object: "cfg", prefix: "", optional: false, error: "", rows: [ev("A", .ConfigMap, "cfg", "A", ""), res.EnvValue { name: "B", kind: .ConfigMap, overridden: true }] }
+    assert env_group_title(g) == "all of ConfigMap cfg"
+    assert env_group_title(res.EnvFromGroup { kind: .Secret, object: "db", prefix: "DB_", optional: true, error: "", rows: [] }) == "all of Secret db (prefix DB_, optional)"
+    assert env_shown_value(res.EnvValue { name: "X", kind: .Literal, value: "never", hidden: true }) == "••••"
+    assert env_shown_value(ev("X", .Literal, "", "", "hello")) == "hello"
+    assert env_shown_value(ev("X", .Resource, "", "limits.cpu", "")) == "resourceFieldRef(limits.cpu)"
+    assert env_shown_value(ev("X", .Field, "", "status.podIP", "")) == "fieldRef(status.podIP)"
+    assert env_shown_value(ev("X", .Field, "", "metadata.name", "web-1")) == "web-1"
+    assert env_count(res.ContainerEnv { container: "app", from: [g], env: [ev("B", .Literal, "", "", "")] }) == 2
+}
+
+test "environment: invisible characters are written out" {
+    assert visible_text("abc\u{202E}fdp.exe") == "abc\\u{202E}fdp.exe"
+    let hidden: [u32; 10] = [0x202a, 0x202b, 0x202c, 0x202d, 0x2066, 0x2067, 0x2068, 0x2069, 0x200b, 0xfeff]
+    for c in hidden { assert visible_text(std.text.from_scalar(c)) == "\\u{${std.text.fmt_hex_u64(c.to_u64(), 4).upper()}}" }
+    assert visible_text("a\u{0}b\u{1b}c\u{7f}d\u{85}e") == "a\\u{0000}b\\u{001B}c\\u{007F}d\\u{0085}e"
+    assert visible_text("a=1\n\tb=2 ünï 日本") == "a=1\n\tb=2 ünï 日本"
+}
+
+test "last applied, related objects, managers and definitions" {
+    assert applied_size("abc") == "3 B"
+    assert applied_size("x".repeat(3500)) == "3.4 KB"
+    assert applied_size("••") == "6 B"
+    let t = look.Theme.night()
+    assert related_color("Status", "Running", t) == .Some(t.green)
+    assert related_color("Ready", "1/3", t) == .Some(t.amber)
+    assert related_color("Ready", "3/3", t).is_none() && related_color("Name", "Running", t).is_none()
+    assert tool_list([]) == ""
+    assert tool_list(["kubectl-client-side-apply", "helm"]) == "kubectl apply and Helm"
+    assert tool_list(["kubectl-edit", "helm", "kubectl-edit", "x"]) == "kubectl edit, Helm and x"
+    let all: Vec<res.ResourceKind> = [rk("apiextensions.k8s.io", "CustomResourceDefinition", "customresourcedefinitions"), rk("example.com", "Widget", "widgets"), rk("example.org", "Widget", "widgets")]
+    assert is_crd(all[0].resource) && !is_crd(all[1].resource)
+    assert (instances_kind(all, "widgets.example.com") ?? all[0].clone()).resource.group == "example.com"
+    assert (instances_kind(all, "widgets.example.org") ?? all[0].clone()).resource.group == "example.org"
+    assert instances_kind(all, "widgets.example.net").is_none() && instances_kind(all, "widgets").is_none()
+}
+
+/// A kind with the actions the tests of the bar need.
+fn rk(group: str, kind: str, plural: str) -> res.ResourceKind {
+    let r = res.ResourceRef { group: group.clone(), version: "v1", kind: kind.clone(), plural: plural.clone(), namespaced: kind != "Node" }
+    res.ResourceKind { id: "$group/v1/$plural", label: kind.clone(), category: .Custom, crd: true, verbs: ["delete"], short_names: [], columns: [], actions: res.actions_for(r, ["delete"]), resource: r }
+}

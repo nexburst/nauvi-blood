@@ -1,0 +1,138 @@
+/// Events in words: the reason as a phrase and one line for the long messages people see most.
+namespace panel
+
+/// The groups of the first match of `pattern`, the whole match first; a group that took no part is empty.
+fn rx(pattern: str, s: str, case: bool) -> Option<Vec<str>> {
+    let f = code.Pattern.read(pattern, case)?.find(s, 0)?
+    let out: Vec<str> = []
+    for g in f.spans { out.push(if g is .Some(x) { s[x.0..x.1].clone() } else { "" }) }
+    .Some(out)
+}
+
+fn rx_has(pattern: str, s: str) -> bool { rx(pattern, s, false).is_some() }
+
+/// Reasons whose words are not just the split name.
+const REASONS: [(str, str); 14] = [
+    ("BackOff", "Back-off restarting"), ("FailedAttachVolume", "Failed to attach volume"), ("FailedCreate", "Failed to create")
+    ("FailedCreatePodSandBox", "Failed to create pod sandbox"), ("FailedKillPod", "Failed to stop pod"), ("FailedMount", "Failed to mount volume")
+    ("FailedPostStartHook", "Post-start hook failed"), ("FailedPreStopHook", "Pre-stop hook failed"), ("Killing", "Stopping container")
+    ("OOMKilling", "Killed: out of memory"), ("ProbeWarning", "Probe warning"), ("SuccessfulCreate", "Created"), ("SuccessfulDelete", "Deleted")
+    ("Unhealthy", "Probe failed")
+]
+
+/// "Failed scheduling" for `FailedScheduling`. What is not a CamelCase name comes back as it is.
+pub fn reason_words(reason: str, message: str) -> str {
+    if reason == "BackOff" && rx_has("^Back-off pulling image", message) { return "Back-off pulling image" }
+    for (k, w) in REASONS { if k == reason { return w.clone() } }
+    if rx("^[A-Za-z0-9]+$$", reason, true).is_none() { return reason.clone() }
+    let .Some(words) = code.Pattern.read("[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\\d+", true) else { return reason.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < reason.len() {
+        let .Some(f) = words.find(reason, at) else { return reason.clone() }
+        let (a, b) = f.spans[0] ?? (0u64, 0u64)
+        if a != at { return reason.clone() }
+        let w = reason[a..b].clone()
+        if at == 0 { out.push(capital(w)) } else {
+            out.push(" ")
+            // OOM, PVC and DNS keep their capitals.
+            out.push(if w.len() > 1 && w == w.upper() { w } else { w.lower() })
+        }
+        at = b
+    }
+    out
+}
+
+fn capital(s: str) -> str { if s.is_empty() || s.byte(0) >= 128 { s.clone() } else { "${s[0..1].upper()}${s[1..]}" } }
+
+/// What rules out a node, as it reads after a count, and when it rules out every node.
+struct Predicate { seen: str, one: str, many: str, all: str }
+
+fn pred(seen: str, one: str, many: str, all: str) -> Predicate { Predicate { seen: seen.clone(), one: one.clone(), many: many.clone(), all: all.clone() } }
+
+fn predicates() -> Vec<Predicate> {
+    [
+        pred("untolerated taint|had taints? that the pod didn't tolerate", "has a taint the pod does not tolerate", "have taints the pod does not tolerate", "Every node has a taint the pod does not tolerate")
+        pred("didn't match pod's node affinity|didn't match node selector", "does not match the pod's node selector or affinity", "do not match the pod's node selector or affinity", "No node matches the pod's node selector or affinity")
+        pred("were unschedulable|was unschedulable", "is cordoned", "are cordoned", "Every node is cordoned")
+        pred("didn't have free ports", "has the pod's host ports in use", "have the pod's host ports in use", "Every node has the pod's host ports in use")
+        pred("volume node affinity conflict", "cannot reach the pod's volumes (another zone)", "cannot reach the pod's volumes (another zone)", "No node can reach the pod's volumes (another zone)")
+        pred("^\\d+ too many pods$$", "runs as many pods as it can", "run as many pods as they can", "Every node runs as many pods as it can")
+        pred("didn't match pod (anti-)?affinity rules|didn't satisfy existing pods anti-affinity rules", "does not meet the pod's (anti-)affinity rules", "do not meet the pod's (anti-)affinity rules", "No node meets the pod's (anti-)affinity rules")
+    ]
+}
+
+fn resource_words(name: str) -> str { match name { "cpu" => "CPU", "ephemeral-storage" => "ephemeral storage", "pods" => "pod slots", _ => name.clone() } }
+
+/// "1 node", "2 nodes".
+fn count_of(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+/// "No node has enough CPU and memory". Empty when any part of the message is unknown: a line that leaves a reason out would say
+/// something false.
+fn scheduler_summary(message: str) -> str {
+    if rx_has("^no nodes available to schedule pods", message) { return "The cluster has no nodes to run the pod on" }
+    let .Some(m) = rx("^0/(\\d+) nodes are available:\\s*([\\s\\S]*)$$", message, false) else { return "" }
+    let total = m[1].parse_u64() ?? 0
+    // What follows "preemption:" is about evicting other pods.
+    let body = m[2].clone()
+    if rx("^([\\s\\S]*?)\\.?\\s*preemption:", body, false) is .Some(b) { body = b[1].clone() }
+    body = body.trim()
+    if body.ends_with(".") { body = body[..body.len() - 1].trim() }
+    if rx_has("^pod has unbound immediate PersistentVolumeClaims$$", body) { return "A volume claim of the pod is not bound yet" }
+    let all = predicates()
+    let lacking: Vec<(str, u64)> = []
+    let known: Vec<(u64, u64)> = []
+    for item in listed(body) {
+        let .Some(count) = rx("^(\\d+)\\s+", item, false) else { return "" }
+        let n = count[1].parse_u64() ?? 0
+        if rx("^\\d+ Insufficient (\\S+)$$", item, false) is .Some(l) {
+            let r = resource_words(l[1])
+            let had = false
+            for i in 0..lacking.len() { if lacking[i].0 == r { lacking[i].1 = std.num.max(lacking[i].1, n); had = true } }
+            if !had { lacking.push((r, n)) }
+            continue
+        }
+        let .Some(p) = all.find_index({ p => rx_has(p.seen, item) }) else { return "" }
+        known.push((n, p))
+    }
+    if known.is_empty() && !lacking.is_empty() && lacking.all({ l => l.1 == total }) { return "No node has enough ${front.join_names(lacking.map({ l => l.0.clone() }))}" }
+    if lacking.is_empty() && known.len() == 1 && known[0].0 == total { return all[known[0].1].all.clone() }
+    let parts: Vec<str> = []
+    // Resources that as many nodes are short of go together.
+    let counts: Vec<u64> = []
+    for l in lacking { if !counts.contains(l.1) { counts.push(l.1) } }
+    for n in counts { parts.push("${count_of(n, "node")} short of ${front.join_names(lacking.filter({ l => l.1 == n }).map({ l => l.0.clone() }))}") }
+    for (n, p) in known { parts.push("${count_of(n, "node")} ${if n == 1 { all[p].one } else { all[p].many }}") }
+    if parts.is_empty() { "" } else { "No node fits: ${base.join(parts, ", ")}" }
+}
+
+/// The parts of a list where each starts with a count: a comma inside a reason does not split it.
+fn listed(body: str) -> Vec<str> {
+    let .Some(cut) = code.Pattern.read(",\\s*(?=\\d+ )", true) else { return [body.clone()] }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while cut.find(body, at) is .Some(f) {
+        let (a, b) = f.spans[0] ?? (0u64, 0u64)
+        out.push(body[at..a].trim())
+        at = b
+    }
+    out.push(body[at..].trim())
+    out
+}
+
+/// A short line for a message that is long and always alike; empty when it says it well enough itself.
+pub fn event_summary(reason: str, message: str) -> str {
+    if reason == "FailedScheduling" { return scheduler_summary(message) }
+    if rx("^Back-off restarting failed container (\\S+)", message, false) is .Some(m) { return "Container ${m[1]} keeps failing; restarting it after a delay" }
+    if rx("^Back-off pulling image \"([^\"]+)\"", message, false) is .Some(m) { return "Cannot pull image ${m[1]}; retrying after a delay" }
+    if rx("^Failed to pull image \"([^\"]+)\"", message, false) is .Some(m) { return "Cannot pull image ${m[1]}" }
+    if rx("^(Readiness|Liveness|Startup) probe failed:", message, false) is .Some(m) { return "${m[1]} probe failed" }
+    if rx("^MountVolume\\.\\S+ failed for volume \"([^\"]+)\"\\s*:\\s*(.*)", message, false) is .Some(m) { return "Cannot mount volume ${m[1]}: ${m[2]}" }
+    ""
+}
+
+/// The line to show where there is room for one.
+pub fn event_headline(reason: str, message: str) -> str {
+    let s = event_summary(reason, message)
+    if s.is_empty() { message.clone() } else { s }
+}

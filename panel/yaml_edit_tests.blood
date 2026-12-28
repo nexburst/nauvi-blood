@@ -1,0 +1,84 @@
+namespace panel
+
+const DEPLOY: str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: demo\n  resourceVersion: '4711'\n  labels:\n    app: web\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n      - name: web\n        image: nginx\n        env:\n        - name: A\n          value: \"1\"\n      - name: sidecar\n        image: busybox\nstatus:\n  replicas: 2\n"
+
+fn line_at(yaml: str, path: str) -> u64 { line_of_path(yaml, parse_path(path)) ?? 0 }
+
+test "yaml: the line of a field" {
+    let cases: [(str, u64); 14] = [
+        ("metadata.name", 4), ("spec.replicas", 10), ("status.replicas", 22)
+        ("spec.template.spec.containers[0]", 14), ("spec.template.spec.containers[0].name", 14), ("spec.template.spec.containers[0].image", 15)
+        ("spec.template.spec.containers[1].image", 20), ("spec.template.spec.containers[0].env[0].value", 18)
+        // The deepest part that is there; never the key of a sibling or of a deeper level.
+        ("spec.template.spec.nope", 12), ("spec.template.spec.containers[7]", 13), ("nope", 0), ("metadata.replicas", 3), ("image", 0), ("", 0)
+    ]
+    for (p, want) in cases { assert line_at(DEPLOY, p) == want }
+    assert line_at("spec:\n  ports:\n    - port: 80\n    - port: 443\n      name: https\n", "spec.ports[1].name") == 5
+}
+
+test "yaml: the version of the object" {
+    assert resource_version_of(DEPLOY) == "4711"
+    assert resource_version_of("metadata:\n  resourceVersion: \"12\"\n") == "12"
+    assert resource_version_of("metadata:\n  resourceVersion: 12\n") == "12"
+    assert resource_version_of("metadata:\n  name: x\n") == "" && resource_version_of("") == ""
+}
+
+fn k(name: str) -> Step { .Key { name: name.clone() } }
+
+test "yaml: where an error points" {
+    assert parse_path(".spec.containers[0].image") == [k("spec"), k("containers"), .Item { n: 0 }, k("image")]
+    assert paths_in("Deployment.apps \"web\" is invalid: spec.replicas: Invalid value: -1: must be greater than or equal to 0") == [keys(["spec", "replicas"])]
+    assert paths_in(".spec.template.spec.containers[1].image: field not declared in schema") == [parse_path("spec.template.spec.containers[1].image")]
+    assert paths_in("strict decoding error: unknown field \"spec.foo\"") == [keys(["spec", "foo"])]
+    assert paths_in("failed to create typed patch object (default/kl-probe; /v1, Kind=ConfigMap): .spec: field not declared in schema") == [keys(["spec"])]
+    assert paths_in("Invalid value: something").is_empty() && paths_in("admission webhook denied the request").is_empty()
+    assert error_line("spec.replicas: Invalid value: -1", DEPLOY) == .Some(10)
+    assert error_line("invalid YAML: did not find expected node content at line 3 column 9", DEPLOY) == .Some(3)
+    assert error_line("unknown field \"spec.template.spec.containers[1].imagePullPolicy\"", DEPLOY) == .Some(19)
+    assert error_line("admission webhook denied the request", DEPLOY).is_none()
+}
+
+const IMAGES: str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      initContainers:\n      - image: busybox:1.36\n        name: init\n      containers:\n      - image: nginx:1.27\n        name: web\n        ports:\n        - containerPort: 80\n      - name: sidecar\n        image: \"busybox:1.36\"  # pinned\nstatus:\n  replicas: 2\n"
+
+test "yaml: the image of a container" {
+    assert set_container_image(IMAGES, "Deployment", "web", "nginx:1.29", false) == .Some(IMAGES.replace("- image: nginx:1.27", "- image: \"nginx:1.29\""))
+    assert set_container_image(IMAGES, "Deployment", "sidecar", "busybox:1.37", false) == .Some(IMAGES.replace("        image: \"busybox:1.36\"  # pinned", "        image: \"busybox:1.37\""))
+    assert set_container_image(IMAGES, "Deployment", "init", "busybox:1.37", true) == .Some(IMAGES.replace("- image: busybox:1.36", "- image: \"busybox:1.37\""))
+    assert set_container_image(IMAGES, "Deployment", "nope", "x:1", false).is_none()
+    assert set_container_image(IMAGES, "Deployment", "web", "x:1", true).is_none()
+    let pod = "kind: Pod\nspec:\n  containers:\n  - name: app\n    image: app:1\n"
+    assert set_container_image(pod, "Pod", "app", "app:2", false) == .Some(pod.replace("app:1", "\"app:2\""))
+    assert set_container_image(pod, "Pod", "app", "[fd00::1]:5000/app:2", false) == .Some(pod.replace("app:1", "\"[fd00::1]:5000/app:2\""))
+    let cron = "kind: CronJob\nspec:\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: job\n            image: job:1\n"
+    assert set_container_image(cron, "CronJob", "job", "job:2", false) == .Some(cron.replace("job:1", "\"job:2\""))
+    assert with_tag("docker.io/library/mongo:7.0.1", "7.0.6") == "docker.io/library/mongo:7.0.6"
+    assert with_tag("registry:5000/app:1@sha256:${"a".repeat(64)}", "2") == "registry:5000/app:2"
+    assert with_tag("registry:5000/app", "2") == "registry:5000/app:2"
+}
+
+test "data: edits, keys and sizes" {
+    let e: Map<str, Edit> = Map.new()
+    set_value(mut e, "password", .Data, "hunter3", .Text, .Some("hunter2"))
+    assert e.lookup("password") == .Some(Edit { field: .Data, value: "hunter3", encoding: .Text })
+    set_value(mut e, "password", .Data, "hunter2", .Text, .Some("hunter2"))
+    assert e.len() == 0
+    set_value(mut e, "password", .Data, "x", .Text, .None)
+    assert e.len() == 1
+    let n: Map<str, Edit> = Map.new()
+    n.insert("new", Edit { field: .Data, value: "", encoding: .Text, added: true })
+    set_value(mut n, "new", .Data, "", .Text, .Some(""))
+    assert n.lookup("new") == .Some(Edit { field: .Data, value: "", encoding: .Text, added: true })
+
+    let s: Map<str, Edit> = Map.new()
+    s.insert("b", Edit { field: .Data, value: "old", encoding: .Text, delete: true })
+    s.insert("a", Edit { field: .BinaryData, value: "AAEC", encoding: .Base64 })
+    s.insert("gone", Edit { field: .Data, value: "x", encoding: .Text, delete: true, added: true })
+    assert changes_of(s) == [res.DataChange { key: "a", field: .BinaryData, delete: false, value: "AAEC", encoding: .Base64 }, res.DataChange { key: "b", field: .Data, delete: true, value: "", encoding: .Text }]
+    assert summary_of(s) == "1 changed, 1 added, 1 removed"
+
+    assert is_base64("aHVudGVyMg==") && is_base64("aHVu dGVy\nMg==") && !is_base64("abc") && !is_base64("not base64!")
+    let taken: Vec<str> = ["a"]
+    assert key_error("tls.crt", taken) == "" && key_error("", taken) == "Enter a key." && key_error("a", taken) == "\"a\" already exists."
+    assert key_error("a b", taken).starts_with("\" \" is not allowed") && key_error("..", taken) == "\"..\" is not a valid key." && key_error("x".repeat(254), taken).contains("253")
+    assert data_size(1) == "1 byte" && data_size(7) == "7 bytes" && data_size(2048) == "2.0 KiB"
+}

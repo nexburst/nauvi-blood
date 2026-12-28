@@ -1,0 +1,92 @@
+namespace panel
+
+fn wst(state: str, reason: str, message: str, exit: i32) -> res.StateInfo { res.StateInfo { state: state.clone(), reason: reason.clone(), message: message.clone(), exit_code: exit, since: if state == "terminated" { "2m" } else { "" } } }
+
+fn none_st() -> res.StateInfo { res.StateInfo {} }
+
+fn wc(state: res.StateInfo, last: res.StateInfo) -> res.ContainerDetail {
+    res.ContainerDetail {
+        name: "app", kind: .Regular, image: "registry.invalid/inventory-api:1.2.3", image_id: "", command: [], args: [], secrets_hidden: false, ready: state.state == "running"
+        restarts: if last.state.is_empty() { 0 } else { 3 }, state: state.clone(), last_state: last.clone(), requests: res.Pairs { items: [] }, limits: res.Pairs { items: [] }, ports: [], probes: [], mounts: [], env: []
+    }
+}
+
+fn wp(phase: str, node: str, containers: Vec<res.ContainerDetail>) -> res.PodExtras { res.PodExtras { phase: phase.clone(), node: node.clone(), containers: containers.clone() } }
+
+fn we(kind: str, reason: str, message: str, time: i64) -> res.RelatedEvent { res.RelatedEvent { kind: kind.clone(), reason: reason.clone(), message: message.clone(), count: 1, age: "20s", time } }
+
+const PULL: str = "Back-off pulling image \"registry.invalid/inventory-api:1.2.3\": ErrImagePull: failed to pull and unpack image \"registry.invalid/inventory-api:1.2.3\": failed to resolve reference \"registry.invalid/inventory-api:1.2.3\": failed to do request: Head \"https://registry.invalid/v2/inventory-api/manifests/1.2.3\": dial tcp: lookup registry.invalid on 10.96.0.10:53: no such host"
+
+fn head(w: Option<PodWhy>) -> str { if w is .Some(x) { x.headline.clone() } else { "" } }
+
+test "why: the cause of a failed pull" {
+    assert pull_cause(PULL) == "host registry.invalid not found"
+    assert pull_cause("failed to resolve reference \"docker.io/library/nginx:nope\": docker.io/library/nginx:nope: not found") == "no such image or tag"
+    assert pull_cause("pull access denied, repository does not exist or may require authorization").contains("pull secret")
+    assert pull_cause("429 Too Many Requests - Server message: toomanyrequests").contains("rate limit")
+    assert pull_cause("dial tcp 1.2.3.4:443: i/o timeout") == "the registry did not answer"
+    assert pull_cause("something else") == ""
+}
+
+test "why: containers" {
+    let running = wst("running", "", "", 0)
+    assert pod_why(wp("Running", "n", [wc(running, none_st())]), [we("Warning", "Unhealthy", "Readiness probe failed: x", 0)], "").is_none()
+    assert pod_why(wp("Pending", "n", [wc(wst("waiting", "ContainerCreating", "", 0), none_st())]), [we("Normal", "Scheduled", "", 0)], "").is_none()
+
+    let w = we("Warning", "BackOff", "Back-off pulling image \"registry.invalid/inventory-api:1.2.3\"", 0)
+    let pull = pod_why(wp("Pending", "n", [wc(wst("waiting", "ImagePullBackOff", PULL, 0), none_st())]), [we("Normal", "Scheduled", "", 0), w.clone()], "")
+    assert pull == .Some(PodWhy { headline: "Image registry.invalid/inventory-api:1.2.3 cannot be pulled: host registry.invalid not found", container: "app", reason: "ImagePullBackOff", detail: PULL.clone(), warning: .Some(w.clone()) })
+
+    let crash = pod_why(wp("Running", "n", [wc(wst("waiting", "CrashLoopBackOff", "back-off 5m0s", 0), wst("terminated", "Error", "panic: no DB_URL\n", 1))]), [], "")
+    assert crash == .Some(PodWhy { headline: "Container app keeps crashing", container: "app", reason: "CrashLoopBackOff", last_run: "Last run exited with code 1, 2m ago", termination: "panic: no DB_URL" })
+
+    // Between two runs: ended, not yet waiting.
+    let between = pod_why(wp("Running", "n", [wc(wst("terminated", "Error", "no DB_URL set", 3), wst("terminated", "Error", "", 3))]), [], "") ?? PodWhy { headline: "" }
+    assert between.headline == "Container app keeps crashing" && between.last_run == "Last run exited with code 3, 2m ago" && !between.previous
+
+    // Running again after a crash, not ready: its previous log is worth a look.
+    let again = wc(running, wst("terminated", "Error", "", 1))
+    again.ready = false
+    let a = pod_why(wp("Running", "n", [again]), [], "") ?? PodWhy { headline: "" }
+    assert a.headline == "Container app restarted after it exited with code 1, 2m ago" && a.last_run == "" && a.previous
+
+    assert head(pod_why(wp("Running", "n", [wc(wst("waiting", "CrashLoopBackOff", "", 0), wst("terminated", "OOMKilled", "", 137))]), [], "")) == "Container app keeps running out of memory"
+    assert head(pod_why(wp("Failed", "n", [wc(wst("terminated", "OOMKilled", "", 137), none_st())]), [], "")) == "Container app was killed: out of memory"
+
+    let init = wc(wst("waiting", "CrashLoopBackOff", "", 0), wst("terminated", "Error", "", 2))
+    init.name = "migrate"
+    init.kind = .Init
+    let first = pod_why(wp("Pending", "n", [init, wc(wst("waiting", "PodInitializing", "", 0), none_st())]), [], "") ?? PodWhy { headline: "" }
+    assert first.container == "migrate"
+
+    let config = pod_why(wp("Running", "n", [wc(wst("waiting", "CreateContainerConfigError", "secret \"db\" not found", 0), none_st())]), [], "") ?? PodWhy { headline: "" }
+    assert config.headline == "Container app cannot start: secret \"db\" not found" && config.detail == ""
+}
+
+test "why: the pod itself" {
+    let sched = we("Warning", "FailedScheduling", "0/3 nodes are available: 3 Insufficient cpu. preemption: 0/3 nodes are available", 0)
+    let waiting = wc(wst("waiting", "", "", 0), none_st())
+    let w = pod_why(wp("Pending", "", [waiting]), [sched.clone()], "") ?? PodWhy { headline: "" }
+    assert w.headline == "No node has enough CPU" && w.container == "" && w.detail == sched.message
+    let evicted = wp("Failed", "n", [])
+    evicted.reason = "Evicted"
+    evicted.message = "The node was low on resource: memory."
+    let e = pod_why(evicted, [], "") ?? PodWhy { headline: "" }
+    assert e.headline == "Evicted: The node was low on resource: memory." && e.detail == ""
+
+    let calm = wc(wst("running", "", "", 0), none_st())
+    calm.ready = false
+    let not_ready = wp("Running", "n", [calm])
+    assert head(pod_why(not_ready, [we("Warning", "Unhealthy", "Readiness probe failed: HTTP probe failed with statuscode: 503", 0)], "Not ready")) == "Readiness probe failed"
+    assert head(pod_why(not_ready, [], "Not ready")) == "Not ready"
+
+    // A warning that something normal followed is history.
+    let pulling = wp("Pending", "n", [wc(wst("waiting", "ContainerCreating", "", 0), none_st())])
+    assert pod_why(pulling, [we("Normal", "Pulling", "", 0), we("Normal", "Scheduled", "", 0), sched.clone()], "").is_none()
+    assert pod_why(pulling, [sched], "").is_none()
+    let probe = we("Warning", "Unhealthy", "Readiness probe failed: 503", 0)
+    assert head(pod_why(not_ready, [we("Normal", "Started", "", 0), probe.clone()], "Not ready")) == "Not ready"
+    assert head(pod_why(not_ready, [probe, we("Normal", "Started", "", 0)], "Not ready")) == "Readiness probe failed"
+    let timed = pod_why(not_ready, [we("Warning", "Unhealthy", "Readiness probe failed: 503", 100), we("Normal", "Started", "", 200)], "Not ready") ?? PodWhy { headline: "" }
+    assert timed.warning.is_none()
+}
