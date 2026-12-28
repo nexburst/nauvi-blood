@@ -13,7 +13,7 @@ const PAD: f32 = 16.0
 /// The width of the panel: as it was drawn, else as it will be.
 fn width(c: front.Ctx) -> f32 {
     if c.rect(home()) is .Some(r) { if r.w > 0.0 { return r.w } }
-    if c.wide { c.room.w } else { std.num.max(320.0f32, std.num.min(c.settings.detail_width.to_f32(), c.w * 0.75)) - 3.0 }
+    if c.wide { c.room.w } else { std.num.max(320.0f32, std.num.min(c.settings.detail_width.to_f32(), c.panel_most())) - 3.0 }
 }
 
 pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>) {

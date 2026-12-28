@@ -81,8 +81,8 @@ fn problem_row(s: State, g: insight.ProblemGroup, c: front.Ctx, mut v: ui.View<M
     }
     if narrow {
         v.col("under", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 40.0, right: 8.0, bottom: if open { 4.0 } else { 7.0 } } }) { mut v =>
-            v.row("counts", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { right: 32.0 } }) { mut v => if !counts.is_empty() { v.text("t", counts, v.style(inked(look.SM, look.REGULAR, t.muted))) } }
             v.row("line", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if !counts.is_empty() { v.text("counts", counts, v.style(inked(look.SM, look.REGULAR, t.muted))) }
                 v.row("actions", ui.Box { h: .Hug, gap: 6.0, justify: .End }) { mut v => group_acts(mut v, c, g, show, target, label) }
                 fold(mut v, t, folds, open, label, g.key)
             }

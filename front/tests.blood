@@ -96,3 +96,14 @@ test "why a cluster cannot connect: its own server, never one a name brings" {
     ]
     for (error, server, want) in cases { assert connect_reason(error, server) == want }
 }
+
+test "in a narrow window the panel leaves the table 240 points" {
+    let c = Ctx { w: 1280.0 }
+    assert c.panel_most() == 960.0
+    c.w = 760.0
+    assert c.panel_most() == 320.0
+    c.w = 860.0
+    assert c.panel_most() == 400.0
+    c.column = false
+    assert c.panel_most() == 564.0
+}

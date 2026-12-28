@@ -83,7 +83,7 @@ fn stage(w: Win, mut v: ui.View<Msg>) {
         }
     }
     if panel {
-        let width = panel_width(w.panel_w, w.c.w)
+        let width = panel_width(w.panel_w, w.c.panel_most())
         if !w.c.wide { edge(w, width, mut v) }
         v.stack("panel", ui.Box { h: .Fill, w: if w.c.wide { .Fill } else { .Fixed { pt: width } } }) { mut v =>
             v.col("body", ui.Box { h: .Fill }) { mut v => part(mut v) { mut v => draw_panel(w.parts, w.c, mut v) } }
@@ -120,7 +120,7 @@ fn edge(w: Win, width: f32, mut v: ui.View<Msg>) {
         v.on_key(.Right, ui.Mods {}, .PanelWidth { w: width - 16.0, done: true })
         v.on_key(.Left, ui.Mods { shift: true }, .PanelWidth { w: width + 64.0, done: true })
         v.on_key(.Right, ui.Mods { shift: true }, .PanelWidth { w: width - 64.0, done: true })
-        v.describe_range(width, 320.0, std.num.max(320.0f32, right * 0.75), true, true)
+        v.describe_range(width, 320.0, w.c.panel_most(), true, true)
     }
 }
 

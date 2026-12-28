@@ -810,7 +810,7 @@ fn Win.on(mut w: Win, d: desk.Desk, move m: Msg) {
             w.want(d, move act)
         }
         .PanelWidth { w: to, done } => {
-            w.panel_w = panel_width(to, w.c.w)
+            w.panel_w = panel_width(to, w.c.panel_most())
             if done { w.patch(d, desk.SettingsPatch { detail_width: .Some(w.panel_w.to_u32()) }) }
         }
         .Pasted { to, text } => w.tell(d, .Pasted { to, text })
@@ -863,9 +863,8 @@ fn Win.confirm(mut w: Win, yes: bool) {
     if !w.pending.is_empty() { w.ask_name() } else if w.back is .Some(id) && !id.is_none() { w.out.focus = .Some(id) }
 }
 
-/// The panel's width for a wish of `w` in a window `win` wide.
-fn panel_width(w: f32, win: f32) -> f32 {
-    let most = std.num.max(320.0f32, win * 0.75)
+/// The panel's width for a wish of `w`, at most `most` ([[front.Ctx.panel_most]]).
+fn panel_width(w: f32, most: f32) -> f32 {
     if w <= 0.0 { return std.num.min(420.0f32, most) }
     std.num.min(std.num.max(w, 320.0f32), most)
 }
