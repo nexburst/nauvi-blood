@@ -1,0 +1,199 @@
+/// The lists behind the rail: the hotbar's clusters, the contexts by source, what is hidden, what runs elsewhere.
+namespace rail
+
+/// "3 clusters", "1 cluster".
+fn plural(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+// The hotbar.
+
+/// A label as it is kept: on one line, at most four signs.
+pub fn clean_label(label: str) -> str { first_signs(base.single_line(label), desk.HOTBAR_LABEL_MAX).trim().clone() }
+
+fn first_signs(s: str, n: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    for ch in s.chars() {
+        if k == n { break }
+        out.push_scalar(ch)
+        k = k + 1
+    }
+    out
+}
+
+/// The initials of the first three words (`kind-nauvi-test`: `KNT`), or the start of a name of one word (`minikube`: `MI`).
+pub fn default_label(name: str) -> str {
+    let words: Vec<str> = []
+    let word = ""
+    for ch in base.single_line(name).chars() {
+        // Every sign outside ASCII counts as a letter.
+        if ch > 127 || ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' { word.push_scalar(ch) } else if !word.is_empty() { words.push(std.mem.replace(mut word, "")) }
+    }
+    if !word.is_empty() { words.push(word) }
+    if words.is_empty() { return "?" }
+    if words.len() == 1 { return first_signs(words[0], 2).upper() }
+    let out = ""
+    for i in 0..std.num.min(3u64, words.len()) { out = "$out${first_signs(words[i], 1)}" }
+    out.upper()
+}
+
+/// What each item shows: its own label, else one made from its name (`names`), with a number when another shows the same.
+pub fn item_labels(items: Vec<desk.HotbarItem>, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let taken: Vec<str> = []
+    for i in items {
+        let own = clean_label(i.label)
+        if !own.is_empty() { taken.push(own.clone()) }
+        out.push(own)
+    }
+    for i in 0..items.len() {
+        if !out[i].is_empty() { continue }
+        let made = default_label(names[i])
+        let label = made.clone()
+        let n: u64 = 2
+        while taken.contains(label) {
+            let end = "$n"
+            label = "${first_signs(made, desk.HOTBAR_LABEL_MAX - end.len())}$end"
+            n = n + 1
+        }
+        taken.push(label.clone())
+        out[i] = label
+    }
+    out
+}
+
+/// The items whose context exists and is not hidden.
+pub fn shown_items(items: Vec<desk.HotbarItem>, ids: Vec<str>, hidden: Vec<str>) -> Vec<desk.HotbarItem> { items.filter({ i => ids.contains(i.context) && !hidden.contains(i.context) }) }
+
+pub fn in_hotbar(items: Vec<desk.HotbarItem>, id: str) -> bool { items.any({ i => i.context == id }) }
+
+/// Added at the end, or taken off when it is there.
+pub fn toggle_item(items: Vec<desk.HotbarItem>, id: str) -> Vec<desk.HotbarItem> {
+    if in_hotbar(items, id) { return items.filter({ i => i.context != id }) }
+    let out = items.clone()
+    if out.len() < desk.HOTBAR_MAX { out.push(desk.HotbarItem { context: id.clone() }) }
+    out
+}
+
+pub fn with_label(items: Vec<desk.HotbarItem>, id: str, label: str) -> Vec<desk.HotbarItem> {
+    let out = items.clone()
+    for i in 0..out.len() { if out[i].context == id { out[i].label = clean_label(label) } }
+    out
+}
+
+/// `id` moved to where `before` is; `""`: to the end. What is not shown keeps its place among the others.
+pub fn move_before(items: Vec<desk.HotbarItem>, id: str, before: str) -> Vec<desk.HotbarItem> {
+    let at = items.find_index({ i => i.context == id })
+    if at.is_none() || before == id || !before.is_empty() && !in_hotbar(items, before) { return items.clone() }
+    let out: Vec<desk.HotbarItem> = []
+    let moved = items[at ?? 0].clone()
+    for i in items {
+        if i.context == before { out.push(moved.clone()) }
+        if i.context != id { out.push(i.clone()) }
+    }
+    if before.is_empty() { out.push(moved) }
+    out
+}
+
+/// One place up or down among the `shown` ones.
+pub fn move_by(items: Vec<desk.HotbarItem>, shown: Vec<desk.HotbarItem>, id: str, up: bool) -> Vec<desk.HotbarItem> {
+    let at = shown.find_index({ i => i.context == id }) ?? return items.clone()
+    if up { return if at == 0 { items.clone() } else { move_before(items, id, shown[at - 1].context) } }
+    if at + 1 >= shown.len() { return items.clone() }
+    move_before(items, id, if at + 2 < shown.len() { shown[at + 2].context } else { "" })
+}
+
+// Hidden clusters, and what runs on each.
+
+/// The contexts lists offer: without the hidden ones, but for those in `keep`.
+pub fn shown_contexts(all: Vec<contexts.ContextInfo>, hidden: Vec<str>, keep: Vec<str>) -> Vec<contexts.ContextInfo> { all.filter({ c => !hidden.contains(c.name) || keep.contains(c.name) }) }
+
+pub fn set_hidden(hidden: Vec<str>, id: str, hide: bool) -> Vec<str> {
+    let out = hidden.filter({ h => h != id })
+    if hide { out.push(id.clone()) }
+    out
+}
+
+/// What runs on one cluster in this window.
+@derive(Eq, Copy)
+pub struct Running { forwards: u64 = 0, tabs: u64 = 0 }
+
+pub fn Running.none(r: Running) -> bool { r.forwards + r.tabs == 0 }
+
+/// "2 port-forwards and 1 dock tab", `""` for nothing.
+pub fn Running.text(r: Running) -> str {
+    let f = plural(r.forwards, "port-forward", "port-forwards")
+    let t = plural(r.tabs, "dock tab", "dock tabs")
+    if r.none() { "" } else if r.tabs == 0 { f } else if r.forwards == 0 { t } else { "$f and $t" }
+}
+
+/// "2 forwards · 1 tab".
+pub fn Running.short(r: Running) -> str {
+    let f = plural(r.forwards, "forward", "forwards")
+    let t = plural(r.tabs, "tab", "tabs")
+    if r.none() { "" } else if r.tabs == 0 { f } else if r.forwards == 0 { t } else { "$f · $t" }
+}
+
+pub fn running_on(c: front.Ctx, id: str) -> Running {
+    let n: u64 = 0
+    for f in c.forwards { if f.cluster == id { n = n + 1 } }
+    Running { forwards: n, tabs: c.tabs.lookup(id) ?? 0 }
+}
+
+/// Everything with something running, by id.
+pub fn running_by_cluster(c: front.Ctx) -> Vec<(str, Running)> {
+    let ids: Vec<str> = []
+    for f in c.forwards { if !f.cluster.is_empty() && !ids.contains(f.cluster) { ids.push(f.cluster.clone()) } }
+    for id in c.tabs.keys() { if (c.tabs.lookup(id) ?? 0) > 0 && !id.is_empty() && !ids.contains(id) { ids.push(id.clone()) } }
+    ids.sort()
+    let out: Vec<(str, Running)> = []
+    for id in ids { out.push((id.clone(), running_on(c, id))) }
+    out
+}
+
+// The contexts by the kubeconfig they come from.
+
+pub struct Source { path: str, title: str, contexts: Vec<contexts.ContextInfo> }
+
+/// `/a/b/team.yaml`: `team.yaml`.
+pub fn base_name(path: str) -> str {
+    let out = path.clone()
+    for p in path.replace("\\", "/").split("/") { if !p.is_empty() { out = p.clone() } }
+    out
+}
+
+/// The default kubeconfig first, then the added sources as the catalog lists them.
+pub fn by_source(all: Vec<contexts.ContextInfo>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for own in [true, false] {
+        for c in all {
+            if c.source.is_empty() != own { continue }
+            let i = out.find_index({ g => g.path == c.source }) ?? {
+                out.push(Source { path: c.source.clone(), title: c.source.clone(), contexts: [] })
+                out.len() - 1
+            }
+            if own && !c.file.is_empty() && !has_line(out[i].title, c.file) { out[i].title = if out[i].title.is_empty() { c.file.clone() } else { "${out[i].title}\n${c.file}" } }
+            out[i].contexts.push(c.clone())
+        }
+    }
+    out
+}
+
+fn has_line(s: str, line: str) -> bool {
+    for l in s.lines() { if l == line { return true } }
+    false
+}
+
+/// The file's name, or "Kubeconfig" for the default one (`""`).
+pub fn default_source_name(path: str) -> str { if path.is_empty() { "Kubeconfig" } else { base_name(path) } }
+
+pub fn source_name(s: desk.Settings, path: str) -> str {
+    let own = base.single_line(s.source_names.lookup(path) ?? "")
+    if own.is_empty() { base.single_line(default_source_name(path)) } else { own }
+}
+
+/// The pinned contexts in their order, then the others.
+pub fn pinned_first(all: Vec<contexts.ContextInfo>, favourites: Vec<str>) -> (Vec<contexts.ContextInfo>, Vec<contexts.ContextInfo>) {
+    let pinned: Vec<contexts.ContextInfo> = []
+    for id in favourites { if all.find({ c => c.name == id }) is .Some(c) { pinned.push(c.clone()) } }
+    (pinned, all.filter({ c => !favourites.contains(c.name) }))
+}

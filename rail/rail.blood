@@ -1,25 +1,343 @@
 /// The frame of the window: header, hotbar, berths, sidebar with the clusters and their kinds, footer.
 namespace rail
 
-pub struct State {}
+pub struct State {
+    menu: Option<Menu> = .None
+    dialog: Option<Dialog> = .None
+    nodes: std.Map<str, Node> = std.Map.new()
+    /// Clusters the user opened or closed in the tree; the one shown is open unless closed.
+    unfolded: std.Set<str> = std.Set.new()
+    folded: std.Set<str> = std.Set.new()
+    /// Sources and groups of custom resources that are not as they start.
+    closed_sources: std.Set<str> = std.Set.new()
+    turned: std.Set<str> = std.Set.new()
+    /// The cluster shown before the last `Event.Cluster`.
+    shown: str = ""
+    /// The filter of the kinds.
+    lens: ui.TextField = ui.TextField {}
+    /// The kinds lie over the sheet, called with G, while they are no column.
+    summoned: bool = false
+    /// The panel of the problem pill, on its log or not.
+    panel: Option<bool> = .None
+    /// The hotbar item that is dragged: where the press was, and before which it would go.
+    drag: Option<Drag> = .None
+    /// How often refresh was pressed: its icon turns once each time.
+    spins: u64 = 0
+    /// A knot of the wake line the pointer is on.
+    told: str = ""
+}
 
-pub enum Msg { Nothing }
+pub struct Drag { id: str, over: u64 }
 
-pub enum Job { Nothing }
+pub enum Msg {
+    Want { w: front.Want }
+    /// Go to a view, and put away what lies over the sheet.
+    Go { view: str }
+    Refresh
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+    OpenMenu { m: Menu }
+    CloseMenu
+    MenuStep { by: Option<i64>, last: bool }
+    MenuPick { i: u64 }
+    ClusterMenu { id: str, x: f32, y: f32 }
+    SourceMenu { path: str, x: f32, y: f32 }
+    HotbarMenu { id: str, x: f32, y: f32 }
+    LineMenu { view: str, label: str, x: f32, y: f32 }
+    Colours { id: str, x: f32, y: f32 }
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+    Panel { log: Option<bool> }
+    PanelOpen { ns: str, name: str }
+    PanelLogs { ns: str, name: str }
+    Wake
+    Told { what: str }
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+    Lens { change: ui.FieldChange }
+    LensClear
+    LensEnter
+    LensEscape
+    Summon { on: bool }
+    Column { on: bool }
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+    Fold { id: str }
+    Collapse { ids: Vec<str> }
+    FoldSource { path: str }
+    Turn { key: str }
+    FoldSection { id: str }
+    MoreOf { id: str }
+    Show { id: str, view: str }
+    Connect { id: str }
+    RetryNode { id: str }
+    Leave { id: str }
+    Allow { id: str, yes: bool }
 
+    Linked { id: str, kinds: Vec<res.ResourceKind> }
+    NotLinked { id: str, error: str }
+    Again { id: str, turn: u64 }
+    Ask { id: str, source: str, ask: Vec<desk.ExecCommand> }
+    Answered { id: str, allow: bool, error: str }
 
-pub fn head(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+    ToHotbar { id: str }
+    HotbarMove { id: str, up: bool }
+    HotbarDrag { id: str, over: Option<u64> }
+    HotbarDrop
 
-pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+    Dialog { kind: DialogKind }
+    DialogTyped { change: ui.FieldChange }
+    DialogNo
+    DialogYes
+    Unhide { id: str }
+    Colour { id: str, color: str }
+    Planned { id: str, plan: Option<contexts.ContextRemoval>, error: str }
+    Removed { id: str, file: str, error: str }
+    SourceRemoved { source: str, error: str }
+}
 
-pub fn foot(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn patch(mut out: front.Out<Msg, Job>, move p: desk.SettingsPatch) { out.want(.Settings { patch: p }) }
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn flip(list: Vec<str>, id: str) -> Vec<str> { set_hidden(list, id, !list.contains(id)) }
+
+fn flip_in(mut s: std.Set<str>, id: str) { if !s.remove(id) { let _ = s.insert(id.clone()) } }
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Want { w } => out.want(move w)
+        .Go { view } => {
+            s.panel = .None
+            s.put_away()
+            out.want(.Go { view })
+        }
+        .Refresh => {
+            s.spins = s.spins + 1
+            out.want(.Refresh)
+        }
+
+        .OpenMenu { m: menu } => s.menu = .Some((move menu).ready())
+        .CloseMenu => s.menu = .None
+        .MenuStep { by, last } => if s.menu is .Some(m) {
+            let next = m.clone()
+            next.step(by, last)
+            s.menu = .Some(next)
+        }
+        .MenuPick { i } => if s.menu is .Some(m) && i < m.items.len() && !m.items[i].off() {
+            let act = m.items[i].act.clone()
+            s.menu = .None
+            on(mut s, act, c, mut out)
+        }
+        .ClusterMenu { id, x, y } => s.menu = .Some(cluster_menu(s, c, id, x, y).ready())
+        .SourceMenu { path, x, y } => s.menu = .Some(source_menu(s, c, path, x, y).ready())
+        .HotbarMenu { id, x, y } => s.menu = .Some(hotbar_menu(c, id, x, y).ready())
+        .LineMenu { view, label, x, y } => s.menu = .Some(line_menu(c, view, label, x, y).ready())
+        .Colours { id, x, y } => s.menu = .Some(colour_menu(c, id, x, y).ready())
+
+        .Panel { log } => s.panel = log
+        .PanelOpen { ns, name } => if pod_target(c, ns, name) is .Some(t) {
+            s.panel = .None
+            out.want(.Open { target: t, tab: "" })
+        }
+        .PanelLogs { ns, name } => if pod_target(c, ns, name) is .Some(t) {
+            s.panel = .None
+            out.want(.Dock { pane: .PodLogs { pod: t, container: "", previous: false } })
+        }
+        .Wake => if c.watch.last_seen > 0 && s.panel.is_none() { s.panel = .Some(true) } else { on(mut s, .Go { view: "overview" }, c, mut out) }
+        .Told { what } => s.told = what
+
+        .Lens { change } => { let _ = s.lens.apply_change(change) }
+        .LensClear => {
+            s.lens.set("")
+            out.focus = .Some(lens_id(c))
+        }
+        .LensEnter => {
+            let view = lens_target(c, s.lens.value, s.summoned)
+            if !view.is_empty() { on(mut s, .Go { view }, c, mut out) }
+        }
+        .LensEscape => if c.column && !s.lens.value.is_empty() { s.lens.set("") } else {
+            s.put_away()
+            out.focus = .Some(ui.Id.none())
+        }
+        .Summon { on: open } => {
+            s.lens.set("")
+            s.summoned = open
+            if open { out.focus = .Some(lens_id(c)) }
+        }
+        .Column { on: open } => {
+            s.lens.set("")
+            s.summoned = false
+            out.want(.Column { on: open })
+        }
+
+        .Fold { id } => if s.is_open(c, id) { s.unfold(id, false) } else {
+            s.unfold(id, true)
+            if id != c.cluster { s.connect(c, id, false, mut out) }
+        }
+        .Collapse { ids } => for id in ids { if s.is_open(c, id) { s.unfold(id, false) } }
+        .FoldSource { path } => flip_in(mut s.closed_sources, path)
+        .Turn { key } => flip_in(mut s.turned, key)
+        .FoldSection { id } => patch(mut out, move desk.SettingsPatch { collapsed_sections: .Some(flip(c.settings.collapsed_sections, id)) })
+        .MoreOf { id } => patch(mut out, move desk.SettingsPatch { open_more_sections: .Some(flip(c.settings.open_more_sections, id)) })
+        .Show { id, view } => {
+            if !view.is_empty() { s.put_away() }
+            s.show(c, id, view, mut out)
+        }
+        .Connect { id } => {
+            s.unfold(id, true)
+            s.connect(c, id, false, mut out)
+        }
+        .RetryNode { id } => if id == c.cluster { out.want(.RetryNow) } else { s.connect(c, id, s.node(id).state == .Connecting, mut out) }
+        .Leave { id } => s.leave(c, id, mut out)
+        .Allow { id, yes } => {
+            let n = s.node(id)
+            let commands: Vec<str> = []
+            for x in n.ask { commands.push(x.command.clone()) }
+            if !commands.is_empty() { out.keep(front.Started { cluster: .Some(id.clone()), job: .Answer { source: n.source.clone(), commands, allow: yes } }) }
+        }
+
+        .Linked { id, kinds } => s.linked(c, id, move kinds, mut out)
+        .NotLinked { id, error } => s.not_linked(id, error, mut out)
+        .Again { id, turn } => {
+            let n = s.node(id)
+            if n.turn == turn && n.state == .Connecting { s.connect(c, id, true, mut out) }
+        }
+        .Ask { id, source, ask } => {
+            let n = s.node(id)
+            if n.state == .Connecting { s.set(id, Node { state: .Consent, source, ask, then_show: n.then_show.clone(), turn: n.turn }) }
+        }
+        .Answered { id, allow, error } => {
+            let n = s.node(id)
+            if n.state != .Consent { return }
+            s.set(id, Node { turn: n.turn })
+            if allow && error.is_empty() {
+                s.connect(c, id, false, mut out)
+                let now = s.node(id)
+                now.then_show = n.then_show.clone()
+                s.set(id, now)
+            } else {
+                let why = if error.is_empty() { "Not connected: you chose not to run its login command. Expand it again to be asked again." } else { error }
+                s.set(id, Node { state: .Failed, error: why, turn: n.turn })
+                if !allow { s.unfold(id, false) }
+            }
+        }
+
+        .ToHotbar { id } => patch(mut out, move desk.SettingsPatch { hotbar: .Some(toggle_item(c.settings.hotbar, id)) })
+        .HotbarMove { id, up } => patch(mut out, move desk.SettingsPatch { hotbar: .Some(move_by(c.settings.hotbar, hotbar_items(c), id, up)) })
+        .HotbarDrag { id, over } => s.drag = if over is .Some(i) { .Some(Drag { id, over: i }) } else { .None }
+        .HotbarDrop => if s.drag.clone() is .Some(d) {
+            let items = hotbar_items(c)
+            s.drag = .None
+            patch(mut out, move desk.SettingsPatch { hotbar: .Some(move_before(c.settings.hotbar, d.id, if d.over < items.len() { items[d.over].context } else { "" })) })
+        }
+
+        .Dialog { kind } => s.ask(c, kind, mut out)
+        .DialogTyped { change } => if s.dialog is .Some(d) {
+            let next = d.clone()
+            let _ = next.field.apply_change(change)
+            s.dialog = .Some(next)
+        }
+        .DialogNo => if s.dialog is .Some(d) && !d.busy { s.dialog = .None }
+        .DialogYes => s.agree(c, mut out)
+        .Unhide { id } => patch(mut out, move desk.SettingsPatch { hidden_contexts: .Some(set_hidden(c.settings.hidden_contexts, id, false)) })
+        .Colour { id, color } => {
+            let own = c.settings.context(id)
+            own.color = color
+            patch(mut out, move desk.SettingsPatch { contexts: [(id, own)] })
+        }
+        .Planned { id, plan, error } => if s.dialog is .Some(d) && d.kind is .RemoveContext { id: of } && of == id {
+            let next = d.clone()
+            next.plan = plan
+            next.error = error
+            s.dialog = .Some(next)
+        }
+        .Removed { id, file, error } => {
+            if error.is_empty() {
+                s.dialog = .None
+                out.want(.Contexts)
+                out.want(.Notice { level: .Success, text: "Removed ${c.label(id)} from ${base.single_line(file)}.", actions: [] })
+            } else { s.refused(error) }
+        }
+        .SourceRemoved { source, error } => {
+            if error.is_empty() {
+                s.dialog = .None
+                out.want(.Contexts)
+                out.want(.Notice { level: .Success, text: "Removed ${source_name(c.settings, source)} from nauvi. The file itself is not changed.", actions: [] })
+            } else { s.refused(error) }
+        }
+    }
+}
+
+/// The kinds over the sheet go away. The column keeps its filter until it is cleared.
+fn State.put_away(mut s: State) {
+    if s.summoned { s.lens.set("") }
+    s.summoned = false
+}
+
+fn State.refused(mut s: State, error: str) {
+    if s.dialog is .Some(d) {
+        let next = d.clone()
+        next.busy = false
+        next.error = error.clone()
+        s.dialog = .Some(next)
+    }
+}
+
+fn pod_target(c: front.Ctx, ns: str, name: str) -> Option<front.Target> {
+    let k = c.kinds.find({ k => k.id == "v1/pods" })?
+    .Some(front.Target { kind: k.resource.clone(), ns: ns.clone(), name: name.clone() })
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Cluster => {
+            s.moved(c)
+            s.sync(c, mut out)
+            s.panel = .None
+            s.menu = .None
+            s.put_away()
+        }
+        .View => s.put_away()
+        .Contexts => {
+            if s.shown != c.cluster { s.moved(c) }
+            s.sync(c, mut out)
+        }
+        .Gone { cluster } => if cluster != c.cluster && s.node(cluster).state != .Idle && !c.connected.contains(cluster) { s.drop_node(cluster, mut out) }
+        _ => ()
+    }
+}
+
+pub fn key(mut s: State, k: front.Command, ix: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    match k {
+        .Chart => {
+            if c.column {
+                s.lens.select_all()
+                out.focus = .Some(lens_id(c))
+            } else { on(mut s, .Summon { on: !s.summoned }, c, mut out) }
+            true
+        }
+        .Hotbar => {
+            let items = hotbar_items(c)
+            if ix < items.len() { s.show(c, items[ix].context, "", mut out) }
+            true
+        }
+        .Escape => {
+            if s.panel.is_none() && !s.summoned { return false }
+            s.panel = .None
+            s.put_away()
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn head(s: State, c: front.Ctx, mut v: ui.View<Msg>) { header(s, c, mut v) }
+
+pub fn side(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    hotbar(s, c, mut v)
+    if c.column { v.col("column", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.theme.bg_sunken)) }) { mut v => sidebar(s, c, mut v) } } else { berths(s, c, mut v) }
+}
+
+pub fn foot(s: State, c: front.Ctx, mut v: ui.View<Msg>) { footer(s, c, mut v) }
+
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if s.summoned && !c.column { summoned(s, c, mut v) }
+    if s.panel is .Some(log) { watch_panel(s, c, log, mut v) }
+    if s.dialog is .Some(d) { draw_dialog(s, d, c, mut v) }
+    if s.menu is .Some(m) { draw_menu(m, c, mut v) }
+}

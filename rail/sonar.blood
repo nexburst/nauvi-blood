@@ -1,0 +1,114 @@
+/// The sonar of problem pods: errors on the inner ring, the rest further out, the healthy ones as faint dots outside. Places come
+/// from the names, so a pod keeps its bearing and the picture moves only when the cluster does.
+namespace rail
+
+pub struct Blip { key: str, x: f32, y: f32, error: bool }
+
+const RINGS: [f32; 3] = [0.36, 0.64, 0.9]
+const TURN: f32 = 6.2831853
+
+/// FNV-1a.
+fn sonar_hash(s: str) -> u32 {
+    let h: u64 = 0x811c9dc5
+    for ch in s.chars() {
+        // UTF-16 units, as the original counts: only signs outside the first plane differ, and those no name has.
+        h = (h ^ ch.to_u64()) * 0x01000193 % 0x1_0000_0000
+    }
+    h.to_u32()
+}
+
+fn polar(r: f32, turn: f32) -> (f32, f32) {
+    let a = turn * TURN - TURN / 4.0
+    (r * a.cos(), r * a.sin())
+}
+
+/// A problem is an error when its reason is its status (CrashLoopBackOff, Error, ...).
+pub fn is_error(p: insight.ProblemPod) -> bool { p.reason == p.status && p.status != "Pending" }
+
+/// Problem pods on a scope of radius `r`.
+pub fn blips(problems: Vec<insight.ProblemPod>, r: f32) -> Vec<Blip> {
+    let out: Vec<Blip> = []
+    for p in problems {
+        let key = "${p.ns}/${p.name}"
+        let error = is_error(p)
+        let h = sonar_hash(key)
+        // A little off the ring, so that close bearings do not stack.
+        let ring = RINGS[if error { 0 } else { 1 }] + ((h / 16_777_216u32).to_f32() / 255.0 - 0.5) * 0.12
+        let (x, y) = polar(r * ring, (h % 3600u32).to_f32() / 3600.0)
+        out.push(Blip { key, x, y, error })
+    }
+    out
+}
+
+/// Up to 48 healthy pods on the outer ring, spread by the golden angle.
+pub fn fleet(count: u64, r: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for i in 0..std.num.min(count, 48u64) {
+        let wobble = (i * 7 % 5).to_f32() / 5.0 - 0.4
+        let turn = i.to_f32() * 0.618034
+        out.push(polar(r * (RINGS[2] + wobble * 0.05), turn - turn.floor()))
+    }
+    out
+}
+
+/// A point of a drawing made at another size: `k` times as big, moved by `o`.
+fn pt(x: f32, y: f32, k: f32, o: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k + o, y * k + o) }
+
+fn disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: ui.Color) {
+    c.line(ui.canvas.Pt.new(x - 0.01, y), ui.canvas.Pt.new(x + 0.01, y), ui.canvas.StrokeStyle { width: r * 2.0, ink: color, caps: ui.CAP_ROUND })
+}
+
+fn circle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, w: f32, color: ui.Color) { c.arc(ui.canvas.Pt.new(x, y), r, 0.0, TURN, ui.canvas.StrokeStyle { width: w, ink: color }) }
+
+/// The whole sonar, `size` points wide. ponytail: still, as the original is under reduced motion; the sweep and the rings that rise
+/// need a clock in `draw`.
+fn sonar(s: Option<front.Seen>, t: look.Theme, on: ui.Color, size: f32, mut v: ui.View<Msg>) {
+    let k = size / 200.0
+    let (list, healthy): (Vec<Blip>, u64) = match s { .Some(x) => (blips(x.problems, 92.0), x.healthy), .None => ([], 0) }
+    v.canvas_static("sonar", ui.Size { w: size, h: size }) { mut c =>
+        let o = 100.0 * k
+        // The water is lighter in the middle.
+        for i in 0..8u64 { disc(mut c, 100.0 * k, 100.0 * k, (96.0 - i.to_f32() * 11.0) * k, look.mix(t.accent, 0.02 + i.to_f32() * 0.016, on)) }
+        circle(mut c, 100.0 * k, 100.0 * k, 96.0 * k, 1.0 * k, look.mix(t.accent, 0.3, t.border))
+        for f in RINGS { c.arc(pt(0.0, 0.0, k, o), 92.0 * f * k, 0.0, TURN, ui.canvas.StrokeStyle { width: 0.8 * k, ink: t.border_strong, dash_period: 5.0 * k, dash_duty: 0.4 }) }
+        let faint = ui.canvas.StrokeStyle { width: 0.6 * k, ink: t.border }
+        c.line(pt(-92.0, 0.0, k, o), pt(92.0, 0.0, k, o), faint)
+        c.line(pt(0.0, -92.0, k, o), pt(0.0, 92.0, k, o), faint)
+        let tick = ui.canvas.StrokeStyle { width: 1.2 * k, ink: t.muted }
+        c.line(pt(0.0, -96.0, k, o), pt(0.0, -89.0, k, o), tick)
+        c.line(pt(0.0, 96.0, k, o), pt(0.0, 89.0, k, o), tick)
+        c.line(pt(-96.0, 0.0, k, o), pt(-89.0, 0.0, k, o), tick)
+        c.line(pt(96.0, 0.0, k, o), pt(89.0, 0.0, k, o), tick)
+        for d in fleet(healthy, 92.0) { disc(mut c, (d.0 + 100.0) * k, (d.1 + 100.0) * k, 1.7 * k, look.mix(t.accent, 0.45, on)) }
+        for i in 0..std.num.min(list.len(), 40u64) {
+            let ink = if list[i].error { t.red } else { t.amber }
+            let (x, y) = ((list[i].x + 100.0) * k, (list[i].y + 100.0) * k)
+            disc(mut c, x, y, 7.0 * k, look.mix(ink, 0.18, on))
+            disc(mut c, x, y, 3.2 * k, ink)
+        }
+        disc(mut c, 100.0 * k, 100.0 * k, 3.0 * k, t.accent)
+    }
+    v.describe_image(if s.is_none() { "Waiting for the first update" } else if list.is_empty() { "Sonar: no problem pods" } else { "Sonar: ${list.len()} problem pod${if list.len() == 1 { "" } else { "s" }}" })
+}
+
+/// "No problems", "1 problem pod", "4 problem pods"; `None`: not counted for this cluster yet.
+pub fn pill_text(total: Option<u64>) -> str {
+    match total {
+        .None => "— problem pods"
+        .Some(0) => "No problems"
+        .Some(1) => "1 problem pod"
+        .Some(n) => "$n problem pods"
+    }
+}
+
+pub fn pill_title(total: Option<u64>) -> str {
+    match total {
+        .None => "Not counted yet for this cluster: the Overview counts them once the cluster answers."
+        .Some(0) => "No pod needs a look. Click for the list and the watch log."
+        .Some(1) => "1 pod needs a look. Click to see it."
+        .Some(n) => "$n pods need a look. Click to see them."
+    }
+}
+
+/// Why a problem pod is listed: "CrashLoopBackOff · 6 restarts".
+pub fn problem_line(p: insight.ProblemPod) -> str { if p.restarts == 0 { p.reason.clone() } else { "${p.reason} · ${p.restarts} ${if p.restarts == 1 { "restart" } else { "restarts" }}" } }

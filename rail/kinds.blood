@@ -1,0 +1,206 @@
+/// Which kinds the sidebar shows and in what order: its sections, the kinds most sessions use first in each, the rest under
+/// "N more", the ones every cluster is expected to have, and what the filter keeps.
+namespace rail
+
+/// One line of the sidebar: a kind, or a view of its own.
+pub struct Line {
+    view: str
+    label: str
+    icon: look.Icon
+    kind: Option<res.ResourceKind> = .None
+    /// A count that is not a problem: running forwards.
+    count: u64 = 0
+    /// Why it is greyed out: this cluster does not serve the kind.
+    absent: str = ""
+}
+
+pub struct Section {
+    id: str
+    title: str
+    common: Vec<Line>
+    more: Vec<Line> = []
+    /// Custom resources, by API group.
+    groups: Vec<(str, Vec<Line>)> = []
+}
+
+fn sections_of_kinds() -> Vec<(res.Category, str, str)> {
+    [
+        (.Workloads, "workloads", "Workloads"), (.Network, "network", "Network"), (.Config, "config", "Config"), (.Storage, "storage", "Storage")
+        (.Cluster, "cluster", "Cluster"), (.Access, "access", "Access Control"), (.Devices, "devices", "Device Resources")
+    ]
+}
+
+/// The kinds shown without opening "N more". `None`: a section with few kinds shows them all.
+fn common_kinds(c: res.Category) -> Option<Vec<str>> {
+    match c {
+        .Workloads => .Some(["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"])
+        .Network => .Some(["Service", "Ingress"])
+        .Config => .Some(["ConfigMap", "Secret", "HorizontalPodAutoscaler"])
+        .Devices => .Some([])
+        _ => .None
+    }
+}
+
+/// The common ones in their order, and the rest in theirs.
+pub fn split_common(c: res.Category, list: Vec<res.ResourceKind>) -> (Vec<res.ResourceKind>, Vec<res.ResourceKind>) {
+    let order = common_kinds(c) ?? return (list.clone(), [])
+    let common: Vec<res.ResourceKind> = []
+    for name in order { for k in list { if !k.crd && k.resource.kind == name { common.push(k.clone()) } } }
+    (common, list.filter({ k => k.crd || !order.contains(k.resource.kind) }))
+}
+
+struct Expected { kind: str, label: str }
+
+fn expected_kinds(c: res.Category) -> (str, Vec<Expected>) {
+    match c {
+        .Config => ("admissionregistration.k8s.io", [
+            Expected { kind: "ValidatingAdmissionPolicy", label: "Validating Admission Policies" }
+            Expected { kind: "ValidatingAdmissionPolicyBinding", label: "Validating Admission Policy Bindings" }
+        ])
+        .Devices => ("resource.k8s.io", [
+            Expected { kind: "DeviceClass", label: "Device Classes" }
+            Expected { kind: "ResourceClaim", label: "Resource Claims" }
+            Expected { kind: "ResourceClaimTemplate", label: "Resource Claim Templates" }
+            Expected { kind: "ResourceSlice", label: "Resource Slices" }
+        ])
+        _ => ("", [])
+    }
+}
+
+/// The kinds a section always lists that this cluster does not serve, greyed out.
+pub fn missing_kinds(c: res.Category, served: Vec<res.ResourceKind>) -> Vec<Line> {
+    let (group, all) = expected_kinds(c)
+    let out: Vec<Line> = []
+    for e in all {
+        if served.any({ k => k.resource.group == group && k.resource.kind == e.kind }) { continue }
+        out.push(Line { view: "absent:${e.kind}", label: e.label.clone(), icon: .Shapes, absent: "${e.label}: this cluster does not serve ${e.kind} ($group)" })
+    }
+    out
+}
+
+/// Whether one of `names` has the filter in it; `""` keeps everything.
+pub fn matches(filter: str, names: Vec<str>) -> bool { filter.is_empty() || names.any({ n => n.lower().contains(filter) }) }
+
+/// What a kind is found by: its label, kind, plural and kubectl's short names.
+pub fn kind_names(k: res.ResourceKind) -> Vec<str> {
+    let out: Vec<str> = [k.label.clone(), k.resource.kind.clone(), k.resource.plural.clone()]
+    for s in k.short_names { out.push(s.clone()) }
+    out
+}
+
+fn is_crds(k: res.ResourceKind) -> bool { k.resource.group == "apiextensions.k8s.io" && k.resource.kind == "CustomResourceDefinition" }
+
+fn line_of(k: res.ResourceKind) -> Line { Line { view: k.id.clone(), label: k.label.clone(), icon: front.kind_icon(k), kind: .Some(k.clone()) } }
+
+fn own_line(view: str, label: str) -> Line {
+    let v = front.own_view(view)
+    Line { view: view.clone(), label: if label.is_empty() { v.clone().map({ move x => x.name }) ?? view.clone() } else { label.clone() }, icon: v.map({ move x => x.icon }) ?? .Shapes }
+}
+
+fn Line.names(l: Line) -> Vec<str> { if l.kind is .Some(k) { kind_names(k) } else { [l.label.clone()] } }
+
+fn kept(filter: str, title: str, list: Vec<Line>) -> Vec<Line> { if matches(filter, [title.clone()]) { list.clone() } else { list.filter({ l => matches(filter, l.names()) }) } }
+
+/// The sections of the cluster shown, as the filter leaves them; the empty ones are left out.
+pub fn sections(c: front.Ctx, filter: str) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let forwards: u64 = 0
+    for f in c.forwards { if f.cluster == c.cluster { forwards = forwards + 1 } }
+    let known = c.kinds_loaded && !c.kinds.is_empty()
+    for (category, id, title) in sections_of_kinds() {
+        let list = c.kinds.filter({ k => k.category == category && !is_crds(k) })
+        let (first, rest) = split_common(category, list)
+        let common: Vec<Line> = []
+        if category == .Workloads && !list.is_empty() {
+            common.push(own_line(front.WORKLOADS, "Workloads overview"))
+            common.push(own_line(front.APPLICATIONS, ""))
+            if c.settings.image_security_enabled(c.cluster) { common.push(own_line(front.SECURITY, "")) }
+        }
+        for k in first { common.push(line_of(k)) }
+        if category == .Network && (!list.is_empty() || forwards > 0) {
+            let l = own_line(front.FORWARDS, "")
+            l.count = forwards
+            common.push(l)
+        }
+        let more: Vec<Line> = []
+        for k in rest { more.push(line_of(k)) }
+        if known { for l in missing_kinds(category, c.kinds) { more.push(l.clone()) } }
+        out.push(Section { id: id.clone(), title: title.clone(), common: kept(filter, title, common), more: kept(filter, title, more) })
+        if category == .Cluster && known { out.push(Section { id: "helm", title: "Helm", common: kept(filter, "Helm", [own_line(front.HELM, ""), own_line(front.CHARTS, "")]) }) }
+    }
+    let crds: Vec<Line> = []
+    for k in c.kinds { if is_crds(k) && (matches(filter, ["custom resources"]) || matches(filter, kind_names(k))) { crds.push(line_of(k)) } }
+    out.push(Section { id: "custom", title: "Custom Resources", common: crds, groups: by_group(c.kinds, .Custom, filter) })
+    out.push(Section { id: "other", title: "Other", common: [], groups: by_group(c.kinds, .Other, filter) })
+    out.filter({ s => !s.common.is_empty() || !s.more.is_empty() || !s.groups.is_empty() })
+}
+
+fn by_group(all: Vec<res.ResourceKind>, category: res.Category, filter: str) -> Vec<(str, Vec<Line>)> {
+    let names: Vec<str> = []
+    let list = all.filter({ k => k.category == category && !is_crds(k) && (matches(filter, kind_names(k)) || matches(filter, [k.resource.group.clone()])) })
+    for k in list { if !names.contains(k.resource.group) { names.push(k.resource.group.clone()) } }
+    names.sort()
+    let out: Vec<(str, Vec<Line>)> = []
+    for g in names {
+        let lines: Vec<Line> = []
+        for k in list { if k.resource.group == g { lines.push(line_of(k)) } }
+        out.push((g.clone(), lines))
+    }
+    out
+}
+
+/// The kinds of a cluster in the background: whole sections, nothing under "N more".
+pub fn plain_sections(kinds: Vec<res.ResourceKind>) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let all = sections_of_kinds()
+    all.push((.Custom, "custom", "Custom Resources"))
+    all.push((.Other, "other", "Other"))
+    for (category, id, title) in all {
+        let lines: Vec<Line> = []
+        for k in kinds { if k.category == category { lines.push(line_of(k)) } }
+        if !lines.is_empty() { out.push(Section { id: id.clone(), title: title.clone(), common: lines }) }
+    }
+    out
+}
+
+/// The views the user pinned, once they chose their own: the first ones only repeat the lines right below.
+pub fn pinned_lines(c: front.Ctx, filter: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if c.berths == front.default_berths() { return out }
+    for view in c.berths {
+        if c.kinds.find({ k => k.id == view }) is .Some(k) { out.push(line_of(k)) } else if front.own_view(view).is_some() { out.push(own_line(view, "")) }
+    }
+    kept(filter, "pinned", out)
+}
+
+/// What Enter in the filter opens: a kind by kubectl's exact name, else the first line left that can be opened.
+pub fn lens_target(c: front.Ctx, text: str, summoned: bool) -> str {
+    let q = text.trim().lower()
+    if !q.is_empty() && c.kinds.find({ k => k.short_names.contains(q) || k.resource.plural == q }) is .Some(k) && !c.denied.contains(k.id) { return k.id.clone() }
+    if summoned && q.is_empty() && !c.badges.is_empty() { return c.badges.keys()[0].clone() }
+    if matches(q, ["overview", "cluster overview"]) { return "overview" }
+    for l in pinned_lines(c, q) { if l.can_open(c) { return l.view.clone() } }
+    for s in sections(c, q) {
+        for l in s.common { if l.can_open(c) { return l.view.clone() } }
+        for l in s.more { if l.can_open(c) { return l.view.clone() } }
+        for g in s.groups { for l in g.1 { if l.can_open(c) { return l.view.clone() } } }
+    }
+    ""
+}
+
+fn Line.can_open(l: Line, c: front.Ctx) -> bool { l.absent.is_empty() && if l.kind is .Some(k) { c.can_open(k) } else { true } }
+
+fn problems_in(c: front.Ctx, list: Vec<Line>) -> u64 {
+    let n: u64 = 0
+    for l in list { if c.badges.lookup(l.view) is .Some(b) { n = n + b.count } }
+    n
+}
+
+/// "3 Pods need attention in demo", and how old it is once nobody watches.
+pub fn badge_title(b: front.Badge, label: str, now: i64) -> str {
+    let name = if b.count != 1 { label.clone() } else if label.ends_with("ies") { "${label[..label.len() - 3]}y" } else if label.ends_with("s") { label[..label.len() - 1].clone() } else { label.clone() }
+    let text = "${b.count} $name ${if b.count == 1 { "needs" } else { "need" }} attention${if b.scope.is_empty() { "" } else { " ${b.scope}" }}"
+    if b.live { return text }
+    let mins = std.num.max(0i64, (now - b.at + 30_000) / 60_000)
+    "$text (when last watched, ${if mins < 1 { "just now" } else { "${mins}m ago" }}; open the view to update)"
+}
