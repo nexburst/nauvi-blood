@@ -89,6 +89,7 @@ pub fn Batcher.flush<T: kube.Keyed + std.Clone>(mut b: Batcher<T>) -> Option<Bat
 pub struct Tracker<T> {
     priv server: str
     priv poll_ms: u64
+    /// The rows of the list that is told by the next `InitDone`.
     priv init: Vec<T>
     /// The rows of the last list, only for a kind that is polled.
     priv known: Option<Vec<T>>
@@ -108,7 +109,6 @@ pub fn Tracker.step<T: kube.Keyed + std.Clone>(mut t: Tracker<T>, e: WatchEvent,
     match e {
         .Quiet => ()
         .Init => t.init = []
-        .Page { list } => for n in arr(list, list.root(), ["items"]) { t.init.push(convert(list, n)) }
         .InitDone => t.listed(mut out)
         .Apply { j, n } => {
             out.push(.Applied { item: convert(j, n) })
@@ -168,8 +168,12 @@ pub fn watch_updates<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Pro
     let t: Tracker<T> = Tracker.new(prober.server(), q.poll_ms)
     let w = Watcher.open(c, prober, q)
     while !t.done {
-        match move (try w.next(0)) {
-            .Ok(e) => for u in t.step(e, convert) { sink(u) }
+        let rows: Vec<T> = []
+        match move (try w.next(0, mut rows, convert)) {
+            .Ok(e) => {
+                if e is .InitDone { t.init = rows }
+                for u in t.step(e, convert) { sink(u) }
+            }
             .Err(e) => {
                 w.close()
                 fail e
@@ -195,12 +199,14 @@ pub fn watch_batched<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Pro
             listed = false
             let _ = std.mem.trim_heap()
         }
-        match move (try w.next(due)) {
+        let rows: Vec<T> = []
+        match move (try w.next(due, mut rows, convert)) {
             .Err(e) => {
                 w.close()
                 fail e
             }
             .Ok(e) => {
+                if e is .InitDone { t.init = rows }
                 let failed = e is .Failed { .. }
                 if failed || (due != 0 && std.sys.Clock.now() >= due) {
                     due = 0

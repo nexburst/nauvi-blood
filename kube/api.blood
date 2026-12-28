@@ -93,6 +93,28 @@ pub fn Client.get(mut c: Client, path: str) -> base.Json needs { Online } fails 
     c.ask_json(Request { path: path.clone(), headers: [Header { name: "accept", value: "application/json" }] })?
 }
 
+/// GETs a list and puts the row of each item in `rows`, see [[base.Json.parse_items]]. Answers the list
+/// without them.
+pub fn Client.get_rows<T: std.Clone>(mut c: Client, path: str, mut rows: Vec<T>, convert: (base.Json, u32) -> T) -> base.Json needs { Online } fails { Error } {
+    let r = Request { path: path.clone(), headers: [Header { name: "accept", value: "application/json" }] }
+    let body = c.ask(r)?.body.into_vec()
+    let (before, checked) = (rows.len(), shape_of(path) == .Many)
+    if checked && std.bytes.is_valid_utf8(body.view_of()) {
+        match move base.Json.parse_items(body, mut rows, { j, n => object_fault(j, n, r.entry).is_none() }, convert) {
+            .Ok(j) => {
+                if shape_fault(j, .Many, r.entry) is .Some(f) { fail unreadable(f) }
+                return j
+            }
+            .Err(back) => body = back
+        }
+        rows.truncate(before)
+    }
+    let j = read_json(body)?
+    if checked { if shape_fault(j, .Many, r.entry) is .Some(f) { fail unreadable(f) } }
+    for n in j.items(j.get(j.root(), "items")) { rows.push(convert(j, n)) }
+    j
+}
+
 /// `s` as one segment of a path or a query value.
 pub fn quote(s: str) -> str {
     let out = ""

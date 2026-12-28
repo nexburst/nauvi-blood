@@ -14,8 +14,6 @@ pub struct WatchQuery {
 pub enum WatchEvent {
     /// A new list starts; what it does not hold is gone.
     Init
-    /// Some of the list's `items`.
-    Page { list: base.Json }
     InitDone
     /// The object at `n` is new or changed.
     Apply { j: base.Json, n: u32 }
@@ -77,8 +75,9 @@ fn Watcher.hold(mut w: Watcher, move lines: kube.Lines) needs { std.sys.Net, std
 }
 
 /// The next event, `Quiet` when there was none by `deadline` ([[kube.deadline_in]]; 0 waits on).
-/// Listing and connecting are not cut short by it. Fails only when the task is cancelled.
-pub fn Watcher.next(mut w: Watcher, deadline: u64) -> WatchEvent needs { kube.Online } fails { kube.NetError } {
+/// Listing and connecting are not cut short by it. Fails only when the task is cancelled. The rows
+/// that `convert` makes of a list are in `rows` when it says `InitDone`.
+pub fn Watcher.next<T: std.Clone>(mut w: Watcher, deadline: u64, mut rows: Vec<T>, convert: (base.Json, u32) -> T) -> WatchEvent needs { kube.Online } fails { kube.NetError } {
     while true {
         if w.lost {
             w.client.recover()?
@@ -91,7 +90,7 @@ pub fn Watcher.next(mut w: Watcher, deadline: u64) -> WatchEvent needs { kube.On
             if until < w.resume { return .Quiet }
             continue
         }
-        match move (try w.step(deadline)) {
+        match move (try w.step(deadline, mut rows, convert)) {
             .Ok(.Some(e)) => return e
             .Ok(.None) => ()
             .Err(e) => {
@@ -117,7 +116,7 @@ pub fn Watcher.next(mut w: Watcher, deadline: u64) -> WatchEvent needs { kube.On
 }
 
 /// One step, `None` when it has nothing to tell.
-fn Watcher.step(mut w: Watcher, deadline: u64) -> Option<WatchEvent> needs { kube.Online } fails { kube.Error } {
+fn Watcher.step<T: std.Clone>(mut w: Watcher, deadline: u64, mut rows: Vec<T>, convert: (base.Json, u32) -> T) -> Option<WatchEvent> needs { kube.Online } fails { kube.Error } {
     match w.phase {
         .Empty => {
             w.phase = .Listing { more: "" }
@@ -127,12 +126,12 @@ fn Watcher.step(mut w: Watcher, deadline: u64) -> Option<WatchEvent> needs { kub
         .Listing { more } => {
             let query = if w.query.poll_ms > 0 { "" } else { "&limit=$LIST_PAGE" }
             if !more.is_empty() { query.push("&continue=${kube.quote(more)}") }
-            let list = w.client.get(w.url(query))?
+            let list = w.client.get_rows(w.url(query), mut rows, convert)?
             let (version, next) = (list.text(list.root(), ["metadata", "resourceVersion"]), list.text(list.root(), ["metadata", "continue"]))
             if version.is_empty() && next.is_empty() && w.query.poll_ms == 0 { fail no_version() }
             w.version = version
             w.phase = if next.is_empty() { .Listed } else { .Listing { more: next } }
-            .Some(.Page { list })
+            .None
         }
         .Listed => {
             if w.query.poll_ms > 0 {

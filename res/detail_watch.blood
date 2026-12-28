@@ -34,7 +34,6 @@ struct DetailTracker {
 fn DetailTracker.object(mut t: DetailTracker, e: WatchEvent) {
     match e {
         .Init => t.listed = .None
-        .Page { list } => for n in arr(list, list.root(), ["items"]) { t.listed = .Some(kept(list, n)) }
         .InitDone => {
             t.current = std.mem.replace<Option<Kept>>(mut t.listed, .None)
             t.known = true
@@ -84,11 +83,12 @@ fn DetailTracker.flush(mut t: DetailTracker, r: ResourceRef, events: [Kept]) -> 
 /// The events of a watch, by key.
 struct EventStore { items: Map<str, Kept> = [], listed: Map<str, Kept> = [] }
 
+fn EventStore.list(mut s: EventStore, events: [Kept]) { for e in events { s.listed.insert("${ns_at(e.j, e.n)}/${name_at(e.j, e.n)}", e.clone()) } }
+
 /// True when the events changed.
 fn EventStore.take(mut s: EventStore, e: WatchEvent) -> bool {
     match e {
         .Init => s.listed = []
-        .Page { list } => for n in arr(list, list.root(), ["items"]) { s.listed.insert("${ns_at(list, n)}/${name_at(list, n)}", kept(list, n)) }
         .InitDone => {
             s.items = std.mem.replace<Map<str, Kept>>(mut s.listed, [])
             return true
@@ -129,14 +129,18 @@ fn detail_loop(mut objects: Watcher, mut events: Watcher, server: str, r: Resour
     while true {
         let turn = kube.deadline_in(std.num.max(flush_ms / 2, 1))
         while true {
-            let e = objects.next(turn)?
+            let listed: Vec<Kept> = []
+            let e = objects.next(turn, mut listed, kept)?
+            if e is .InitDone { t.listed = listed.try_pop() }
             if e is .Quiet { break }
             if e is .Failed { error } { if t.failed(kube.failure_text(error, server)) is .Some(s) { sink(s) } } else { t.object(e) }
             if std.sys.Clock.now() >= turn { break }
         }
         turn = kube.deadline_in(std.num.max(flush_ms / 2, 1))
         while true {
-            let e = events.next(turn)?
+            let listed: Vec<Kept> = []
+            let e = events.next(turn, mut listed, kept)?
+            if e is .InitDone { store.list(listed.view_of()) }
             if e is .Quiet { break }
             if store.take(e) && t.current.is_some() { t.dirty = true }
             if std.sys.Clock.now() >= turn { break }

@@ -77,8 +77,9 @@ fn track(mut t: Tracker<PodInfo>, events: [str]) -> str needs { std.sys.Clock } 
         for n in names.split(",") { if !n.is_empty() { items.push("{\"metadata\": {\"name\": \"$n\", \"namespace\": \"a\"}, \"status\": {\"phase\": \"Running\"}}") } }
         let j = js("{\"items\": [${base.join(items, ",")}]}")
         let n = j.item(j.get(j.root(), "items"), 0)
+        let list = j.clone()
         let events: Vec<WatchEvent> = match e.byte(0) {
-            '[' => [.Init, .Page { list: j }, .InitDone]
+            '[' => [.Init, .InitDone]
             '+' => [.Apply { j, n }]
             '-' => [.Delete { j, n }]
             _ => [.Failed { error: match e {
@@ -89,7 +90,10 @@ fn track(mut t: Tracker<PodInfo>, events: [str]) -> str needs { std.sys.Clock } 
             } }]
         }
         let told: Vec<kube.Update<PodInfo>> = []
-        for one in events { for u in t.step(one, pod_info) { told.push(u.clone()) } }
+        for one in events {
+            if one is .InitDone { for i in arr(list, list.root(), ["items"]) { t.init.push(pod_info(list, i)) } }
+            for u in t.step(one, pod_info) { told.push(u.clone()) }
+        }
         out.push(update_words(told))
     }
     base.join(out, " | ")

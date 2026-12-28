@@ -5,10 +5,6 @@ fn cm_event(uid: str, labels: str) -> WatchEvent {
     .Apply { n: j.root(), j }
 }
 
-fn cm_list(uid: str, labels: str) -> WatchEvent {
-    match cm_event(uid, labels) { .Apply { j, n } => .Page { list: js("{\"items\": [${compact_json(j, n)}]}") }, _ => .Quiet }
-}
-
 /// The uid and labels of a detail, or what else was told.
 fn detail_words(s: Option<DetailState>) -> str {
     match s {
@@ -27,11 +23,12 @@ test "a detail is sent after the first list, then for changes" { provide { std.s
     let r = test_ref("", "ConfigMap", "configmaps", true)
     let t = DetailTracker {}
     let rows: Vec<(WatchEvent, str)> = [
-        (.Quiet, "nothing"), (.Init, "nothing"), (cm_list("u1", r#"{"a": "1"}"#), "nothing"), (.InitDone, "u1 a"), (.Quiet, "nothing"), (cm_event("u1", r#"{"a": "1"}"#), "nothing")
+        (.Quiet, "nothing"), (.Init, "nothing"), (.Quiet, "nothing"), (.InitDone, "u1 a"), (.Quiet, "nothing"), (cm_event("u1", r#"{"a": "1"}"#), "nothing")
         (cm_event("u1", r#"{"a": "1", "b": "2"}"#), "u1 a b"), (.Delete { j: base.Json.empty(), n: 0 }, "deleted"), (cm_event("u2", r#"{"c": "3"}"#), "u2 c")
         (.Init, "nothing"), (.InitDone, "deleted")
     ]
     for i in 0..rows.len() {
+        if i == 2 { if cm_event("u1", r#"{"a": "1"}"#) is .Apply { j, n } { t.listed = .Some(kept(j, n)) } }
         t.object(rows[i].0)
         std.test.assert_eq("step $i", detail_words(t.flush(r, [])), rows[i].1)
     }
@@ -49,7 +46,9 @@ test "the events of the object are in its detail" { provide { std.sys.Clock.Live
     let store = EventStore {}
     let event = r#"{"metadata": {"name": "x.REASON", "namespace": "ns"}, "involvedObject": {"uid": "UID", "name": "x", "kind": "Pod"}, "reason": "REASON", "type": "Warning", "message": "m", "count": 2}"#
     let list = js("{\"items\": [${event.replace("REASON", "BackOff").replace("UID", "u1")}, ${event.replace("REASON", "Other").replace("UID", "old")}]}")
-    assert !store.take(.Init) && !store.take(.Page { list }) && store.take(.InitDone)
+    assert !store.take(.Init)
+    for n in arr(list, list.root(), ["items"]) { store.list([kept(list, n)]) }
+    assert store.take(.InitDone)
     let t = DetailTracker {}
     t.object(cm_event("u1", "{}"))
     match t.flush(pod_ref(), store.items.values()) {

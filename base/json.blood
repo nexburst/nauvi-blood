@@ -46,6 +46,63 @@ pub fn Json.parse(move src: Vec<u8>) -> Json fails { JsonError } {
     Json { src, nodes }
 }
 
+/// Reads the object of a list and adds the row that `convert` makes of every item of its field `items`
+/// to `rows`. The nodes of an item are gone after that, so a list of any length takes the memory of
+/// its text and one item. Answers the object with its `items` empty, or, for anything but such a list,
+/// or when `good` says false for an item, the text: [[Json.parse]] knows what is wrong with it.
+pub fn Json.parse_items<T: std.Clone>(move src: Vec<u8>, mut rows: Vec<T>, good: (Json, u32) -> bool, convert: (Json, u32) -> T) -> Result<Json, Vec<u8>> {
+    let j = Json { src, nodes: [JsonNode { kind: .Missing, next: 1 }] }
+    if j.src.len() < 0xffff_fff0 { if (try parse_list(mut j, mut rows, good, convert)) is .Ok(true) { return .Ok(j) } }
+    let Json { src: back, .. } = j
+    .Err(back)
+}
+
+fn Json.byte(j: Json, at: u64) -> u8 { if at < j.src.len() { j.src[at] } else { 0 } }
+
+fn Json.skip(j: Json, from: u64) -> u64 { skip_space(j.src.view_of(), from) }
+
+fn parse_list<T: std.Clone>(mut j: Json, mut rows: Vec<T>, good: (Json, u32) -> bool, convert: (Json, u32) -> T) -> bool fails { JsonError } {
+    let i = j.skip(0)
+    if j.byte(i) != 123 { return false }
+    j.nodes.push(JsonNode { kind: .Object, start: i.to_u32() })
+    let seen = false
+    while true {
+        // `{` or a comma.
+        i = j.skip(i + 1)
+        if j.byte(i) != 34 { return false }
+        let key = j.nodes.len().to_u32()
+        i = j.skip(parse_string(j.src.view_of(), i, mut j.nodes)?)
+        if j.byte(i) != 58 { return false }
+        i = j.skip(i + 1)
+        if j.is(key, "items") {
+            if seen || j.byte(i) != 91 { return false }
+            seen = true
+            let list = j.nodes.len()
+            j.nodes.push(JsonNode { kind: .List, start: i.to_u32(), next: list.to_u32() + 1 })
+            let more = j.byte(j.skip(i + 1)) != 93
+            if !more { i = j.skip(i + 1) }
+            while more {
+                let item = j.nodes.len()
+                i = j.skip(parse_value(j.src.view_of(), j.skip(i + 1), mut j.nodes, 2)?)
+                if !good(j, item.to_u32()) { return false }
+                rows.push(convert(j, item.to_u32()))
+                j.nodes.truncate(item)
+                more = j.byte(i) == 44
+            }
+            if j.byte(i) != 93 { return false }
+            i = i + 1
+            j.nodes[list].end = i.to_u32()
+        } else { i = parse_value(j.src.view_of(), i, mut j.nodes, 1)? }
+        j.nodes[1].size = j.nodes[1].size + 1
+        i = j.skip(i)
+        if j.byte(i) == 125 { break }
+        if j.byte(i) != 44 { return false }
+    }
+    j.nodes[1].end = i.to_u32() + 1
+    j.nodes[1].next = j.nodes.len().to_u32()
+    seen && j.skip(i + 1) == j.src.len()
+}
+
 pub fn Json.parse_text(s: str) -> Json fails { JsonError } { Json.parse(std.bytes.of_str(s))? }
 
 /// A tree of a value that was built or changed.

@@ -102,14 +102,8 @@ pub fn Client.poll<T: Keyed + std.Clone>(mut c: Client, server: str, path: str, 
     sink(.State { state: .Connecting })
     let p: Poller<T> = Poller.new(interval_ms, server)
     while !p.done {
-        let listed: Result<Vec<T>, Error> = match move (try c.get(path)) {
-            .Ok(j) => {
-                let rows: Vec<T> = []
-                for i in j.items(j.get(j.root(), "items")) { rows.push(convert(j, i)) }
-                .Ok(rows)
-            }
-            .Err(e) => .Err(e)
-        }
+        let rows: Vec<T> = []
+        let listed: Result<Vec<T>, Error> = match move (try c.get_rows(path, mut rows, convert)) { .Ok(_) => .Ok(rows), .Err(e) => .Err(e) }
         if listed is .Err(.Net { error: .Cancelled }) { fail NetError.Cancelled }
         for u in p.step(listed) { sink(u) }
         // Lost: lists again, at once, when the server answers.

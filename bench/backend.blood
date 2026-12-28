@@ -57,9 +57,8 @@ fn follow(context: str, start: u64) needs { Live } fails { kube.Error } {
                 if batch.snapshot { mark("rows${batch.applied.len()}", start) } else { batches = batches + 1 }
                 if !batch.snapshot && batch.applied.any({ r => r.name == "zz-last" }) {
                     mark("last", start)
+                    // It goes on watching, as the app does, until it is measured and killed.
                     say("batches $batches")
-                    std.time.sleep(std.time.seconds(3))
-                    std.sys.Process.exit(0)
                 }
             }
         }
