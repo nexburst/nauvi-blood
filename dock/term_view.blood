@@ -1,0 +1,201 @@
+/// How a terminal looks: the same dark paper in both themes, each sign on its place of a grid.
+namespace dock
+
+fn color(t: vt.Terminal, c: vt.Color, bold: bool, plain: vt.ColorTarget) -> ui.Color {
+    let x: vt.Rgb = match c {
+        .Default => t.palette_color(plain)
+        // Bold text in one of the eight dark colours is written in the bright one.
+        .Indexed(i) => t.palette_color(.Palette(if bold && i < 8 { i + 8 } else { i }))
+        .Rgb { r, g, b } => vt.Rgb.new(r, g, b)
+    }
+    ui.Color.srgb(x.r, x.g, x.b, 1.0)
+}
+
+pub fn Term.view(t: Term, c: front.Ctx, mut v: ui.View<TermMsg>, name: str, w: f32) {
+    look.rule(mut v, "top", c.theme.border, true)
+    let paper = rgb(PAPER)
+    v.stack("pane", ui.Box { h: .Fill, style: v.style(ui.Style.plain().with_bg(paper)) }) { mut v =>
+        v.col("all", ui.Box { h: .Fill }) { mut v =>
+            if t.is_local() && !(t.kubectl.dismissed || t.kubectl.offer is .Nothing) {
+                v.col("offer", ui.Box { h: .Hug, pad: ui.Insets { left: PAD_X, right: PAD_X, top: PAD_Y } }) { mut v => bits.draw_kubectl_bar(t.kubectl, c.theme, mut v, "bar", w - 2.0 * PAD_X, paper, { what => .Kube { what: what.clone() } }) }
+            }
+            v.stack("screen", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                v.describe_pane_title(name)
+                t.ink(mut v)
+                t.links(mut v)
+            }
+            let k9s = c.settings.k9s_keys
+            let watched = t.press is .No && !(t.vt.modes().mouse_tracking is .Any)
+            v.on_input({ move e => match e.kind {
+                .Move => if watched { .Pass } else { .Send(.In { e: move e }) }
+                .Key { key, .. } => if t.takes(key, e.mods, k9s) { .Send(.In { e: move e }) } else { .Pass }
+                .Leave | .KeyUp { .. } | .Mods => .Pass
+                _ => .Send(.In { e: move e })
+            } })
+        }
+        if t.find.open { t.bar(c, mut v) }
+    }
+}
+
+/// Where the screen of a tab is: the node that takes the keys and tells its size.
+pub fn screen_id(n: u64) -> ui.Id { pane_of(n).child("all").child("screen") }
+
+fn pane_of(n: u64) -> ui.Id { frame_id().child("inner").child("body$n").child("in").child("pane") }
+
+fn Term.ink(t: Term, mut v: ui.View<TermMsg>) {
+    let g = t.grid
+    let geo = Geo { w: g.w, h: g.h, cw: g.cw, lh: g.lh, size: g.size }
+    let paper = rgb(PAPER)
+    let top = t.top()
+    let cursor: Option<(u64, u64, vt.CursorShape)> = if t.over { .None } else { match t.snap.cursor { .Visible { row, col, shape, .. } => .Some((row, std.num.min(col, g.cols - 1), shape)), _ => .None } }
+    for i in 0..t.snap.rows.len() {
+        let r = t.snap.rows[i]
+        let y = PAD_Y + i.to_f32() * g.lh
+        for b in r.bg_spans { let _ = v.paint_rect(ui.PaintRect { at: cells(g, b.start_col, b.end_col, y), fill: if b.color is .Default { color(t.vt, .Default, false, .Foreground) } else { color(t.vt, b.color, false, .Background) } }) }
+        // A cell in reversed default colours has no span of its own.
+        for x in r.runs { if x.style.has_attr(vt.ATTR_REVERSE) && x.style.fg() is .Default { let _ = v.paint_rect(ui.PaintRect { at: cells(g, x.start_col, x.end_col, y), fill: color(t.vt, .Default, false, .Foreground) }) } }
+        if t.find.open { t.marks(mut v, top + i, y) }
+        if t.vt.selection() is .Some(s) && !(t.find.open && t.find.at.is_some()) {
+            let (a, b) = s.ordered()
+            if top + i >= a.abs_row && top + i <= b.abs_row {
+                let from = if top + i == a.abs_row { a.col } else { 0 }
+                let to = if top + i == b.abs_row { b.col + 1 } else { g.cols }
+                let _ = v.paint_rect(ui.PaintRect { at: cells(g, from, std.num.max(from, to), y), fill: look.mix(rgb(0xffffff), 0.3, paper) })
+            }
+        }
+        for x in r.runs {
+            let st = x.style
+            if st.has_attr(vt.ATTR_HIDDEN) { continue }
+            let (bold, back) = (st.has_attr(vt.ATTR_BOLD), st.has_attr(vt.ATTR_REVERSE))
+            let ink = if back { color(t.vt, st.bg(), false, .Background) } else { color(t.vt, st.fg(), bold, .Foreground) }
+            if st.has_attr(vt.ATTR_DIM) { ink = look.mix(ink, 0.5, paper) }
+            let left = PAD_X + x.start_col.to_f32() * g.cw
+            let face = if st.has_attr(vt.ATTR_ITALIC) { look.CODE_ITALIC } else { ui.FACE_MONO }
+            write(mut v, geo, x.text, 0, x.text.len(), 0, y, left, ink, face)
+            // ponytail: there is no bold face of this font to load; the second stroke makes one.
+            if bold { write(mut v, geo, x.text, 0, x.text.len(), 0, y, left + 0.4, ink, face) }
+            let wide = (x.end_col - x.start_col).to_f32() * g.cw
+            if !(st.underline() is .None) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y + g.lh - 1.5, wide, 1.0), fill: ink }) }
+            if st.has_attr(vt.ATTR_STRIKE) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y + g.lh / 2.0, wide, 1.0), fill: ink }) }
+        }
+        for l in r.links { dashes(mut v, PAD_X + l.start_col.to_f32() * g.cw, y + g.lh - 1.0, (l.end_col - l.start_col).to_f32() * g.cw) }
+        if cursor is .Some((row, col, shape)) && row == i { t.cursor(mut v, geo, r, col, shape, y) }
+    }
+    if t.snap.scroll.scrollback_len > 0 && (v.is_hovered(t.id) || t.snap.scroll.viewport_offset > 0) {
+        let all = (t.snap.scroll.scrollback_len + g.rows).to_f32()
+        let tall = std.num.max(g.h * g.rows.to_f32() / all, 20.0f32)
+        let from = (t.snap.scroll.scrollback_len - t.snap.scroll.viewport_offset).to_f32() / t.snap.scroll.scrollback_len.to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(g.w - SLIDER, from * (g.h - tall), SLIDER, tall), fill: look.mix(rgb(0xffffff), 0.2, paper) })
+    }
+}
+
+fn cells(g: Grid, a: u64, b: u64, y: f32) -> ui.Rect { ui.Rect.new(PAD_X + a.to_f32() * g.cw, y, (b - a).to_f32() * g.cw, g.lh) }
+
+fn dashes(mut v: ui.View<TermMsg>, x: f32, y: f32, w: f32) {
+    let at: f32 = 0.0
+    while at < w { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + at, y, std.num.min(3.0f32, w - at), 1.0), fill: rgb(0xffffff) }); at += 6.0 }
+}
+
+fn Term.cursor(t: Term, mut v: ui.View<TermMsg>, geo: Geo, r: vt.RowSnapshot, col: u64, shape: vt.CursorShape, y: f32) {
+    let g = t.grid
+    let ink = color(t.vt, .Default, false, .Cursor)
+    let x = PAD_X + col.to_f32() * g.cw
+    if !t.marked.is_empty() {
+        let wide = code.columns(t.marked, 0, t.marked.len(), 0, 1).to_f32() * g.cw
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, wide, g.lh), fill: rgb(0x2b3138) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + g.lh - 1.0, wide, 1.0), fill: ink })
+        write(mut v, geo, t.marked, 0, t.marked.len(), 0, y, x, ink, ui.FACE_MONO)
+        return
+    }
+    if !t.focused { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, g.cw, g.lh), fill: ui.Color.clear(), border_w: 1.0, border_color: ink }); return }
+    if t.dim { return }
+    let at = match shape { .Bar => ui.Rect.new(x, y, 1.0, g.lh), .Underline => ui.Rect.new(x, y + g.lh - 1.0, g.cw, 1.0), _ => ui.Rect.new(x, y, g.cw, g.lh) }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: ink })
+    if !(shape is .Block) { return }
+    for q in r.runs {
+        if col < q.start_col || col >= q.end_col { continue }
+        let c = q.start_col
+        let i: u64 = 0
+        while i < q.text.len() {
+            let end = q.text.cluster_in(i, q.text.len()).end
+            let next = code.columns(q.text, i, end, c, 1)
+            if col < std.num.max(next, c + 1) { write(mut v, geo, q.text, i, end, 0, y, x, rgb(PAPER), ui.FACE_MONO); return }
+            c = next
+            i = end
+        }
+    }
+}
+
+fn Term.marks(t: Term, mut v: ui.View<TermMsg>, row: u64, y: f32) {
+    let g = t.grid
+    for i in 0..t.find.hits.len() {
+        let h = t.find.hits[i]
+        if h.abs_row > row { break }
+        if h.abs_row < row || h.start_col >= g.cols { continue }
+        let on = t.find.at == .Some(i)
+        // One that goes on in the next row is marked in this one.
+        let at = cells(g, h.start_col, std.num.min(std.num.max(h.end_col, h.start_col + 1), g.cols), y)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(if on { 0xd18616 } else { 0x6b5400 }), border_w: if on { 1.0 } else { 0.0 }, border_color: rgb(0xffd27a) })
+    }
+}
+
+/// The links on screen, as controls of their own: only what [[on_term]] would open.
+fn Term.links(t: Term, mut v: ui.View<TermMsg>) {
+    let ai = t.pane is .AskAi { .. }
+    for i in 0..t.snap.rows.len() {
+        let r = t.snap.rows[i]
+        for l in r.links {
+            let app = if ai { app_link(l.uri) } else { Option<str>.None }
+            if app is .Some(u) { t.link(mut v, i, l.start_col, l.end_col, u, describe_app_link(u)) } else if web_link(l.uri) is .Some(u) { t.link(mut v, i, l.start_col, l.end_col, u, u) }
+        }
+        if !ai || r.runs.is_empty() { continue }
+        // In plain text: only signs of one column can be part of one.
+        let line = ""
+        for x in r.runs {
+            while line.len() < x.start_col { line.push(" ") }
+            if x.text.len() == x.end_col - x.start_col { line.push(x.text) } else { while line.len() < x.end_col { line.push(" ") } }
+        }
+        for (a, b) in find_app_links(line) { let u = line[a..b].clone(); if app_link(u).is_some() { t.link(mut v, i, a, b, u, describe_app_link(u)) } }
+    }
+}
+
+fn Term.link(t: Term, mut v: ui.View<TermMsg>, row: u64, a: u64, b: u64, uri: str, tip: str) {
+    let g = t.grid
+    let at = cells(g, a, b, PAD_Y + row.to_f32() * g.lh)
+    let key = "link$row-$a"
+    let over = v.is_hovered(v.scope_id().child(key).child("line").child("hit"))
+    v.col(key, ui.Box { h: .Fill, pad: ui.Insets { top: at.y } }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed { pt: g.lh }, pad: ui.Insets { left: at.x } }) { mut v =>
+            v.col("hit", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: g.lh }, justify: .End }) { mut v =>
+                if over { v.rect("under", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style.plain().with_bg(rgb(0xffffff))) }) }
+            }
+            v.on_click(.Link { uri: uri.clone() })
+            v.describe_click_label(tip)
+            look.tip(mut v, tip)
+        }
+    }
+}
+
+fn Term.bar(t: Term, c: front.Ctx, mut v: ui.View<TermMsg>) {
+    let th = c.theme
+    let f = t.find
+    v.row("find-at", ui.Box { h: .Fixed { pt: 38.0 }, justify: .End, pad: ui.Insets { top: 6.0, right: 18.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(th.bg_raised), border_w: 1.0, border: .Some(th.border), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0), ..ui.Style.plain() })
+        v.row("bar", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 4.0, style: st }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Shut)
+            field(mut v, th, "find", "Find in terminal", "Enter: next, Shift+Enter: previous, Esc: close (${front.hint(.TerminalSearch, front.on_mac(), c.settings.k9s_keys)})", f.query, 200.0, false, { move change => .Query { change: move change } })
+            v.on_key(.Enter, ui.Mods {}, .Step { ahead: true })
+            v.on_key(.Enter, ui.Mods { shift: true }, .Step { ahead: false })
+            v.on_key(.Escape, ui.Mods {}, .Shut)
+            btn(mut v, th, "case", "Aa", "Match case", Btn { on: f.case, h: 20.4 }, .Case)
+            v.describe_switch(f.case)
+            let n = std.num.min(f.hits.len(), MARKED)
+            v.row("count", ui.Box { w: .Hug, h: .Hug, min_w: 72.0, justify: .Center }) { mut v => v.text("n", match_label(f.query.value, if f.hits.len() > MARKED { .None } else { f.at }, n), v.style(look.ink(look.SM, look.REGULAR, th.muted))) }
+            v.describe_live_polite()
+            btn(mut v, th, "up", "↑", "Previous match (Shift+Enter)", Btn { h: 20.4, off: n == 0 }, .Step { ahead: false })
+            btn(mut v, th, "down", "↓", "Next match (Enter)", Btn { h: 20.4, off: n == 0 }, .Step { ahead: true })
+            btn(mut v, th, "close", "×", "Close (Esc)", Btn { h: 20.4 }, .Shut)
+            v.describe_click_label("Close search")
+        }
+    }
+}

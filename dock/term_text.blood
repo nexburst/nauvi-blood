@@ -1,0 +1,136 @@
+/// The words of a terminal: notes the app writes into it, links, the search, and when its tab closes by itself.
+namespace dock
+
+/// A name of the cluster or a kubeconfig inside a line the app writes: it cannot add a line or a colour.
+pub fn term_line(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_scalar(if c < 0x20 || c >= 0x7f && c < 0xa0 { 0x20 } else { c }) }
+    base.single_line(out)
+}
+
+/// A message of the cluster, with the line ends a terminal needs.
+pub fn term_text(s: str) -> str { base.multi_line(s).replace("\n", "\r\n") }
+
+/// A line of the app's own, in grey.
+pub fn term_note(s: str) -> str { "\x1b[90m${term_text(s)}\x1b[0m\r\n" }
+
+pub const CLOSED_NOTE: str = "\r\n\x1b[90m[session closed]\x1b[0m\r\n"
+
+pub fn local_intro(context: str, ns: str, kubectl: str) -> str {
+    "\x1b[90mLocal shell: kubectl uses context ${term_line(context)}, namespace ${term_line(ns)}.\r\nChanging the app's namespace or context does not change this shell.\x1b[0m\r\n${bits.kubectl_intro(kubectl)}"
+}
+
+/// How an AI program was started.
+pub struct AiStart {
+    label: str
+    /// What it got: `new`, `updated` or `current` (the skill), or `prompt`.
+    skill: str
+    skill_path: str = ""
+    skill_error: str = ""
+    /// The nauvi CLI is on PATH.
+    nauvi: bool = true
+    cwd: str
+    /// From the settings of the cluster.
+    cwd_set: bool = false
+}
+
+pub fn ai_intro(a: AiStart, context: str, ns: str, kubectl: str) -> str {
+    let at = term_line(a.skill_path)
+    let got = match a.skill {
+        "new" => "the nauvi skill, installed now in $at"
+        "updated" => "the nauvi skill, updated in $at"
+        "current" => "the nauvi skill ($at)"
+        _ => "the nauvi guidance in its first prompt${if a.skill_error.is_empty() { "" } else { " (${term_line(a.skill_error)})" }}"
+    }
+    let cli = if a.nauvi { "" } else { "; the nauvi CLI is not on PATH, so only kubectl works" }
+    let folder = if a.cwd_set { "It runs in ${term_line(a.cwd)}, the working directory set for this cluster." } else {
+        "It runs in its own folder, ${term_line(a.cwd)}, not your home folder. Set a working directory in the cluster's settings to change it."
+    }
+    "\x1b[90mAsk AI: ${base.shorten(term_line(a.label), 200)}, with $got$cli; kubectl uses context ${term_line(context)}, namespace ${term_line(ns)}.\r\n$folder\r\nNo MCP server is set up. What it runs is up to its own approval prompts. When it exits, this tab is your shell.\x1b[0m\r\n${bits.kubectl_intro(kubectl)}"
+}
+
+/// Whether a tab closes with its session: a shell the user ended. The last output of an attached program or an AI one matters.
+pub fn closes_tab(pane: front.Pane, exited: bool) -> bool { exited && pane is .Shell { .. } | .LocalShell { .. } | .Debug { .. } | .NodeShell { .. } }
+
+// ---- Links ----
+
+/// A web address to open: http or https only, and without a user name, which can look like another host.
+pub fn web_link(uri: str) -> Option<str> {
+    let s = uri.trim()
+    let at = s.find("://") ?? return .None
+    let scheme = std.text.ascii_lower_str(s[..at].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = s[at + 3..].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    let host = std.text.ascii_lower_str(rest[..end].clone())
+    // ponytail: names outside ASCII would need punycode to show what they are, so they are not links.
+    if host.is_empty() || host.starts_with(":") { return .None }
+    for c in host.chars() { if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '.' || c == '_' || c == ':' || c == '[' || c == ']') { return .None } }
+    let out = "$scheme://$host${if end == rest.len() || rest.byte(end) != '/' { "/" } else { "" }}"
+    for c in rest[end..].chars() {
+        if base.is_hidden(c) { continue }
+        if c == ' ' { out.push("%20") } else { out.push_scalar(c) }
+    }
+    .Some(out)
+}
+
+const APP_SCHEME: str = "nauvi://"
+const APP_LINK_MAX: u64 = 2048
+
+pub fn app_link(uri: str) -> Option<str> {
+    let s = uri.trim()
+    if s.len() <= APP_LINK_MAX && s.len() > APP_SCHEME.len() && std.text.ascii_lower_str(s[..APP_SCHEME.len()].clone()) == APP_SCHEME { .Some(s) } else { .None }
+}
+
+/// Where `nauvi://` links are in a line, without the punctuation of the sentence around them.
+pub fn find_app_links(line: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while (try line[from..].find(APP_SCHEME)) is .Ok(k) {
+        let a = from + k
+        let b = a + APP_SCHEME.len()
+        while b < line.len() && in_link(line.byte(b)) { b += 1 }
+        from = b
+        while line.byte(b - 1) == '.' || line.byte(b - 1) == '/' && b > a + APP_SCHEME.len() { b -= 1 }
+        if b > a + APP_SCHEME.len() { out.push((a, b)) }
+    }
+    out
+}
+
+fn in_link(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '%' || c == '/' }
+
+/// Where such a link goes, in words.
+pub fn describe_app_link(uri: str) -> str {
+    let parts = std.text.split(uri[APP_SCHEME.len()..].clone(), "/")
+    if parts.len() != 6 { return "Open in nauvi: ${shown(uri)}" }
+    let p: Vec<str> = []
+    for x in parts { let plain = ""; std.enc.push_percent_decode_lossy(mut plain, x); p.push(shown(plain)) }
+    "Open ${p[3]} ${if p[4] == "_" { "" } else { "${p[4]}/" }}${p[5]} (${p[0]}) in nauvi"
+}
+
+fn shown(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_scalar(if base.is_hidden(c) { '?' } else { c }) }
+    out
+}
+
+// ---- The search ----
+
+/// At most so many matches are marked and counted.
+pub const MARKED: u64 = 1_000
+
+pub fn match_label(query: str, at: Option<u64>, count: u64) -> str {
+    if query.is_empty() { return "" }
+    if count == 0 { return "No matches" }
+    match at {
+        .Some(i) => "${i + 1} of $count"
+        .None => if count >= MARKED { "$MARKED+ matches" } else { "$count matches" }
+    }
+}
+
+/// The selection as the first query: one line of text, or nothing.
+pub fn initial_query(selection: str) -> str {
+    let s = selection.trim()
+    if s.contains("\n") || base.chars_len(s) > 200 { "" } else { s }
+}

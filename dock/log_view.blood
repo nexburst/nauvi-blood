@@ -9,13 +9,13 @@ fn rgb(x: u32) -> ui.Color { ui.Color.from_rgb(x, 1.0) }
 /// `.btn` of the toolbar.
 struct Btn { on: bool = false, amber: bool = false, off: bool = false, h: f32 = 24.0, w: f32 = 0.0, mono: bool = false, down: bool = false, count: u64 = 0 }
 
-fn btn(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, tip: str, b: Btn, move msg: LogMsg) {
+fn btn<M>(mut v: ui.View<M>, t: look.Theme, key: str, label: str, tip: str, b: Btn, move msg: M) {
     btn_frame(mut v, t, key, label, tip, b)
     if b.off { let _ = move msg } else { v.on_click(move msg) }
 }
 
 /// Without what a press does: a menu wants to know where it is.
-fn btn_frame(mut v: ui.View<LogMsg>, t: look.Theme, key: str, label: str, tip: str, b: Btn) {
+fn btn_frame<M>(mut v: ui.View<M>, t: look.Theme, key: str, label: str, tip: str, b: Btn) {
     let small = b.h < 24.0
     let over = !b.off && v.is_hovered(v.scope_id().child(key))
     let ink = if b.on { t.accent } else if b.amber { t.amber } else if over { t.text } else { t.muted }
@@ -58,7 +58,7 @@ fn Log.choice(l: Log, mut v: ui.View<LogMsg>, t: look.Theme, key: str, name: str
 }
 
 /// `.mini` for text.
-fn field(mut v: ui.View<LogMsg>, t: look.Theme, key: str, hint: str, tip: str, f: ui.TextField, w: f32, bad: bool, send: (move ui.FieldChange) -> LogMsg) {
+fn field<M>(mut v: ui.View<M>, t: look.Theme, key: str, hint: str, tip: str, f: ui.TextField, w: f32, bad: bool, send: (move ui.FieldChange) -> M) {
     let edge = if bad { t.red } else { t.border }
     let st = v.style(ui.Style {
         bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(edge), hover_border: .Some(edge), radius: 6.0, color: .Some(if f.value.is_empty() { t.muted } else { t.text }), caret_ink: .Some(t.accent)
@@ -256,7 +256,7 @@ fn Log.row(_l: Log, mut v: ui.View<LogMsg>, g: Geo, r: Row, x: Shown, from: u64,
 
 /// Text from a column on: signs that take one column each go together, the others each to their own place. Only what is in sight.
 fn write<M>(mut v: ui.View<M>, g: Geo, s: str, from: u64, to: u64, col: u64, y: f32, left: f32, ink: ui.Color, face: u8) {
-    let font = ui.Font.sized(look.SM, face)
+    let font = ui.Font.sized(g.size, face)
     let lo = std.num.max((0.0 - left) / g.cw - 1.0, 0.0f32).to_u64()
     let hi = std.num.max((g.w - left) / g.cw + 2.0, 0.0f32).to_u64()
     let (i, c) = (from, col)
@@ -268,7 +268,7 @@ fn write<M>(mut v: ui.View<M>, g: Geo, s: str, from: u64, to: u64, col: u64, y: 
         let a = if j > i && c < lo { std.num.min(lo - c, end - i) } else { 0 }
         let b = if j > i { std.num.min(end - i, hi - c) } else { end - i }
         if b > a && next >= lo && s.byte(i) >= 32 {
-            let _ = v.paint_text(s[i + a..i + b], ui.PaintText { at: ui.Rect.new(left + (c + a).to_f32() * g.cw, y, (b - a + 2).to_f32() * g.cw * 2.0, LOG_LINE), color: ink, font })
+            let _ = v.paint_text(s[i + a..i + b], ui.PaintText { at: ui.Rect.new(left + (c + a).to_f32() * g.cw, y, (b - a + 2).to_f32() * g.cw * 2.0, g.lh), color: ink, font })
         }
         c = next
         i = end

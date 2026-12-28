@@ -10,6 +10,7 @@ pub struct Tab {
     cluster: str
     /// One of them has one: what the tab shows.
     log: Vec<Log> = []
+    term: Vec<Term> = []
 }
 
 pub struct State {
@@ -38,13 +39,15 @@ pub enum Msg {
     Drag { dy: f32, done: bool }
     Slide { x: f32 }
     Log { n: u64, m: LogMsg }
+    Term { n: u64, m: TermMsg }
 }
 
-pub enum Job { Log { n: u64, j: LogJob } }
+pub enum Job { Log { n: u64, j: LogJob }, Term { n: u64, j: TermJob } }
 
 pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     match move job {
         .Log { n, j } => run_log(j, d, at, { move m => say(.Log { n, m: move m }) })
+        .Term { n, j } => run_term(j, d, at, { move m => say(.Term { n, m: move m }) })
     }
 }
 
@@ -69,6 +72,30 @@ fn State.tell_log(mut s: State, i: u64, move m: LogMsg, c: front.Ctx, mut out: f
     on_log(mut s.tabs[i].log[0], move m, c, mut o)
     s.settle(i, mut o)
     s.adopt_log(i, move o, mut out)
+}
+
+fn State.adopt_term(mut s: State, i: u64, move o: front.Out<TermMsg, TermJob>, mut out: front.Out<Msg, Job>) {
+    let (n, id) = (s.tabs[i].n, s.tabs[i].cluster.clone())
+    for k in 0..o.jobs.len() { o.jobs[k].cluster = .Some(id.clone()) }
+    out.adopt("t$n", move o, { move m => .Term { n, m: move m } }, { move j => .Term { n, j: move j } })
+}
+
+fn State.tell_term(mut s: State, i: u64, move m: TermMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let n = s.tabs[i].n
+    let o = front.Out.new<TermMsg, TermJob>()
+    let shut = on_term(mut s.tabs[i].term[0], move m, c, mut o)
+    s.adopt_term(i, move o, mut out)
+    if shut { s.close(n, mut out) }
+}
+
+/// The terminal on screen fits its pane, and one just opened starts.
+fn State.fit(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.expanded() || s.tabs[s.active].term.is_empty() { return }
+    let i = s.active
+    let r = c.rect(screen_id(s.tabs[i].n)) ?? return
+    let o = front.Out.new<TermMsg, TermJob>()
+    s.tabs[i].term[0].fit(r.w, r.h, c.settings.terminal_font_size, mut o)
+    s.adopt_term(i, move o, mut out)
 }
 
 /// A tab that wants to stream while too many do says so instead.
@@ -98,7 +125,11 @@ fn State.sight(mut s: State, mut out: front.Out<Msg, Job>) {
         s.adopt_log(i, move o, mut out)
     }
     let ids: Vec<ui.Id> = []
-    if on && !s.tabs[s.active].log.is_empty() { let n = s.tabs[s.active].n; ids = menu_ids(n); ids.push(pane_id(n)) }
+    if on {
+        let n = s.tabs[s.active].n
+        // A terminal shown takes the keys.
+        if s.tabs[s.active].log.is_empty() { ids.push(screen_id(n)); out.focus = .Some(screen_id(n)) } else { ids = menu_ids(n); ids.push(pane_id(n)) }
+    }
     out.want(.Watch { part: "dock", ids: move ids })
 }
 
@@ -128,6 +159,7 @@ pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>)
         }
         .Slide { x } => s.slide = std.num.max(x, 0.0f32)
         .Log { n, m: x } => if s.at(n) is .Some(i) { s.tell_log(i, move x, c, mut out) }
+        .Term { n, m: x } => if s.at(n) is .Some(i) { s.tell_term(i, move x, c, mut out) }
     }
 }
 
@@ -154,9 +186,25 @@ const STREAMS: [str; 6] = ["pod", "run", "lines", "search", "shell", "look"]
 pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match e {
         .Gone { cluster } => for n in s.tabs.filter({ x => x.cluster == cluster }).map({ x => x.n }) { s.close(n, mut out) }
-        .Laid => for i in 0..s.tabs.len() {
-            if s.tabs[i].log.is_empty() { continue }
-            if c.rect(pane_id(s.tabs[i].n)) is .Some(r) { s.tabs[i].log[0].geo.w = r.w; s.tabs[i].log[0].geo.h = r.h }
+        .Laid => {
+            for i in 0..s.tabs.len() {
+                if s.tabs[i].log.is_empty() { continue }
+                if c.rect(pane_id(s.tabs[i].n)) is .Some(r) { s.tabs[i].log[0].geo.w = r.w; s.tabs[i].log[0].geo.h = r.h }
+            }
+            s.fit(c, mut out)
+        }
+        .Settings => s.fit(c, mut out)
+        .Pasted { to, text } => for i in 0..s.tabs.len() {
+            if s.tabs[i].term.is_empty() || screen_id(s.tabs[i].n) != to { continue }
+            let o = front.Out.new<TermMsg, TermJob>()
+            s.tabs[i].term[0].pasted(text, mut o)
+            s.adopt_term(i, move o, mut out)
+        }
+        .AskAiSaid { token, line } => for i in 0..s.tabs.len() {
+            if s.tabs[i].term.is_empty() { continue }
+            let o = front.Out.new<TermMsg, TermJob>()
+            s.tabs[i].term[0].refused(token, line, mut o)
+            s.adopt_term(i, move o, mut out)
         }
         _ => ()
     }
@@ -166,6 +214,15 @@ pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut out: fron
     match k {
         .ToggleDock => { s.toggle(mut out); true }
         .NewLocalShell => { open(mut s, .LocalShell { ns: c.ns() }, c, mut out); true }
+        // Only from the terminal itself, or from its search.
+        .TerminalSearch => {
+            if !s.expanded() || s.tabs[s.active].term.is_empty() || !(s.tabs[s.active].term[0].focused || s.tabs[s.active].term[0].find.open) { return false }
+            let i = s.active
+            let o = front.Out.new<TermMsg, TermJob>()
+            s.tabs[i].term[0].find_open(mut o)
+            s.adopt_term(i, move o, mut out)
+            true
+        }
         _ => false
     }
 }
@@ -173,6 +230,8 @@ pub fn key(mut s: State, k: front.Command, _ix: u64, c: front.Ctx, mut out: fron
 /// Open a tab, or show the one with the same.
 pub fn open(mut s: State, pane: front.Pane, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     let local = pane is .LocalShell { .. } | .AskAi { .. }
+    let own = if c.info(c.cluster) is .Some(x) { x.ns ?? "" } else { "" }
+    let pane: front.Pane = if pane is .LocalShell { ns } { .LocalShell { ns: shell_ns([ns.clone()], own) } } else { pane.clone() }
     let spec = Spec { pane: pane.clone(), seq: if local { s.count + 1 } else { 0 }, context: if local { c.context_name(c.cluster) } else { "" } }
     let id = spec.id()
     s.collapsed = false
@@ -199,7 +258,10 @@ pub fn open(mut s: State, pane: front.Pane, c: front.Ctx, mut out: front.Out<Msg
                 s.tabs[i].log[0].begin(mut o)
                 s.settle(i, mut o)
                 s.adopt_log(i, move o, mut out)
-            } else { s.tabs.push(move tab) }
+            } else {
+                tab.term.push(Term.open("term/${c.win}/${s.count}", tab.spec.pane, tab.n))
+                s.tabs.push(move tab)
+            }
             s.counted(mut out)
         }
     }
