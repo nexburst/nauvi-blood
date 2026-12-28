@@ -76,7 +76,7 @@ def odd(items='[{"metadata": {"name": "a", "creationTimestamp": "2026-01-02T03:0
 ODD = {"gateway": '{"message":"login required","code":"SSO_EXPIRED"}', "lines": '{\n  "a": 1\n}\n', "null": "null", "text": '"x"', "array": "[]", "items-map": odd("{}"), "items-null": odd("null"), "items-text": odd('"x"'),
        "items-twice": '{"items": [], "metadata": {}, "items": []}', "entry-null": odd("[null]"), "entry-text": odd('["x"]'), "entry-bare": odd("[{}]"), "utf8": odd('[{"metadata": {"name": "a\udcff"}}]'),
        "surrogate": odd('[{"metadata": {"name": "a\\ud800b"}}]'), "name-map": odd('[{"metadata": {"name": {"a": 1}}}]'), "name-number": odd('[{"metadata": {"name": 7}}]'), "name-null": odd('[{"metadata": {"name": null}}]'),
-       "meta-null": odd('[{"metadata": null}]'), "meta-text": odd('[{"metadata": "x"}]'), "time-word": odd('[{"metadata": {"name": "a", "creationTimestamp": "yesterday"}}]'),
+       "meta-twice": odd('[{"metadata": {"name": "a"}, "metadata": {"name": "b"}}]'), "meta-null": odd('[{"metadata": null}]'), "meta-text": odd('[{"metadata": "x"}]'), "time-word": odd('[{"metadata": {"name": "a", "creationTimestamp": "yesterday"}}]'),
        "time-number": odd('[{"metadata": {"name": "a", "creationTimestamp": 5}}]'), "labels-list": odd('[{"metadata": {"name": "a", "labels": []}}]'), "label-number": odd('[{"metadata": {"name": "a", "labels": {"x": 1}}}]'),
        "good": odd()}
 

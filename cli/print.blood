@@ -27,8 +27,8 @@ priv fn nodes_table(nodes: [res.NodeInfo]) -> str {
 /// exec`.
 priv fn exec_in_pod(mut c: kube.Client, ns: str, pod: str, container: str, argv: [str]) -> u8 needs { Here } fails { kube.Error } {
     let r = shell.exec_command(mut c, ns, pod, container, argv)?
-    print_text(r.stdout)
-    print_error(r.stderr)
+    let _ = try std.sys.Stdio.write_out(r.stdout.view_of())
+    let _ = try std.sys.Stdio.write_err_bytes(r.stderr.view_of())
     if r.success { return 0 }
     // Our `error:` line starts a line of its own, also when the output did not end one (on a
     // terminal both streams share the screen).
@@ -39,7 +39,7 @@ priv fn exec_in_pod(mut c: kube.Client, ns: str, pod: str, container: str, argv:
 }
 
 /// Whether printing `s` leaves the cursor at the start of a line.
-priv fn ends_line(s: str) -> bool { s.is_empty() || s.ends_with("\n") }
+priv fn ends_line(s: Vec<u8>) -> bool { s.is_empty() || s[s.len() - 1] == 10 }
 
 /// `nauvi watch`: the changes of any resource type until interrupted.
 priv fn watch_and_print(mut c: kube.Client, resource: str, ns: str) needs { Here } fails { kube.Error } {

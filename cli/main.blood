@@ -20,8 +20,8 @@ fn run() -> u8 needs { Here } {
         i = i + 1
     }
     // The one thing the original does not have: which of the two programs is this?
-    if argv.len() == 1 && argv[0] == "--build" {
-        print_text("nauvi $VERSION, the port to Blood ($BUILT_WITH)\n")
+    if argv.contains("--build") && !argv.contains("--") {
+        print_text("nauvi $VERSION, the port to Blood ($BUILT_WITH), commit ${commit()}\n")
         return 0
     }
     match move (try parse_args(argv, lossy)) {
@@ -35,6 +35,16 @@ fn run() -> u8 needs { Here } {
             2
         }
     }
+}
+
+/// The commit this was built from: scripts/app.sh writes it in the app's Info.plist, one folder up.
+priv fn commit() -> str needs { std.sys.Fs, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let real = std.sys.Fs.resolve(exe) ?? exe
+    let list = std.sys.Fs.read_text(std.path.join(std.path.parent(std.path.parent(real) ?? "") ?? "", "Info.plist")) ?? ""
+    let at = list.find("<key>NauviCommit</key>") ?? return "unknown"
+    let from = list.find_from("<string>", at) ?? return "unknown"
+    list[from + 8..list.find_from("</string>", from) ?? list.len()].clone()
 }
 
 priv fn print_text(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }

@@ -9,4 +9,5 @@ if [ ! -f "$lib/crtend.o" ]; then
     docker run --rm --platform linux/arm64 -v "$lib:/out" alpine:3.22 \
         sh -c 'apk add -q musl-dev gcc && cp -L /usr/lib/*.a /usr/lib/*.o /usr/lib/gcc/*/*/*.a /usr/lib/gcc/*/*/*.o /out/' || exit 1
 fi
+scripts/blood pkg fetch >/dev/null || exit 1
 BLOOD_MUSL_SYSROOT=$root LIBRARY_PATH=$lib scripts/blood build nauvi.main --release --target aarch64-linux-musl -o target/linux/nauvi

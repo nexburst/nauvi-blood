@@ -326,6 +326,9 @@ What still differs from the original on purpose or because Blood 0.0.25 cannot d
 - 100 port-forwards to a server without multiplexing take 191 MB; the original takes at most 41 MB.
 - An answer that is not a list, an object or JSON is refused in the original's words, but only what every object has is checked: `metadata`, its texts, labels, annotations and the year of its times. A `spec` or `status` of the wrong shape reads as empty where the original refuses the whole list of pods, nodes or namespaces.
 - An error answer without a `code` keeps its HTTP status, and one that is a list is shown as it came: ` (429)` and `[]` where the original says ` (0)` (bug 33 in `BUGS.md`).
+- A field given twice in an object: the original takes the last one, the port the first. An answer with `Transfer-Encoding: identity`: the original waits for ever, the port reads it. A damaged gzip answer has other words, a creation time after the year 2262 has no age instead of `0s`, and the column in an error about a broken text can differ.
+- `nauvi watch` says "watch stream failed: " before the reason when its connection breaks.
+- The words of TLS and name errors are the original's, to the byte: they name the manual of rustls, which is not used here, and on Linux they are macOS's words for a name that is not found.
 - A server that cannot be reached and that the system gives up on before the 30 seconds are over: the error does not end with "(timed out after 30 s)".
 - A client key that is not a key fails with Blood's words, not with "failed to parse private key as RSA, ECDSA, or EdDSA".
 - `nauvi --build` says that this is the port; the original does not know it.

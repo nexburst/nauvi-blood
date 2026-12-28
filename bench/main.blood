@@ -2,7 +2,11 @@
 /// `bench TASK FILE TIMES [OUT]` prints the nanoseconds of every run, one per line.
 namespace bench
 
-fn objects(src: [u8]) -> base.Json { base.Json.parse(src.to_vec()) ?? base.Json.empty() }
+/// As every answer of a cluster is read, checks included.
+fn objects(src: [u8]) -> base.Json {
+    let j = kube.read_json(src.to_vec()) ?? base.Json.empty()
+    if kube.shape_fault(j, .Many, "struct DynamicObject").is_some() { base.Json.empty() } else { j }
+}
 
 fn items(j: base.Json) -> Vec<u32> { j.items(j.get(j.root(), "items")) }
 

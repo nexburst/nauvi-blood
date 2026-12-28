@@ -117,6 +117,8 @@ pub fn Door.close(move d: Door) needs { std.sys.Fs, std.sys.Net } {
     let Door { fd, path } = move d
     std.sys.Net.close_quiet(move fd)
     let _ = try std.sys.Fs.remove(path)
+    // The folder too, when nothing else is in it.
+    let _ = try std.sys.Fs.remove(std.path.parent(path) ?? "")
 }
 
 fn launch_text(cwd: str, args: Vec<str>) -> str { "$cwd\u{0}\u{0}${base.join(args, "\u{0}")}" }

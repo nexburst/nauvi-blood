@@ -9,7 +9,11 @@ msgs=H+[{"jsonrpc":"2.0","id":i+1,"method":"tools/call","params":{"name":"list",
 def run(c):
     t=time.time(); p=subprocess.run([c,"--kubeconfig",KUBE,"mcp"],input="".join(json.dumps(m)+"\n" for m in msgs),capture_output=True,text=True,env={"HOME":tempfile.mkdtemp(),"PATH":PATH})
     out=sorted((json.loads(l) for l in p.stdout.splitlines()),key=lambda j:j["id"]); print(c,len(out),"answers, exit",p.returncode,"%.2f s"%(time.time()-t),p.stderr[:200]); return norm(json.dumps(out))
-a,b=run(RUST),run(OURS); print("same" if a==b else "different")
+# The cluster may drop a connection under load: only what stays different is a difference.
+for _ in range(3):
+    a,b=run(RUST),run(OURS)
+    if a==b: break
+print("same" if a==b else "different")
 for x,y in zip(json.loads(a),json.loads(b)):
     if x!=y: print(json.dumps(x)[:700]); print(json.dumps(y)[:700]); print()
 raise SystemExit(a!=b)

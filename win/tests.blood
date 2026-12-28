@@ -117,3 +117,18 @@ test "a link names its kind at the version served, and says why it cannot be sho
     std.test.assert_eq("a table of all", link_problem(bare, "a", served), "")
     std.test.assert_eq("title", link_title(bare), "the Pod table")
 }
+
+test "main: an argument that is not known stops the app before it opens" {
+    let cases: [(str, str); 16] = [
+        ("", ""), ("--kubeconfig k", ""), ("--kubeconfig k --config-dir d --context c nauvi://c/core/v1/Pod/a/b", ""), ("--play s --kubeconfig k --config-dir d", ""), ("--config-dir d --hand-over", "")
+        ("--ask-ai-show f nauvi://c/core/v1/Pod/a/b", ""), ("--ask-ai-show f", "--ask-ai-show takes a file and a link")
+        ("--kubeconfg k", "unexpected argument \"--kubeconfg\""), ("--kubeconfig=k", "unexpected argument \"--kubeconfig=k\""), ("-h", "unexpected argument \"-h\""), ("k", "unexpected argument \"k\"")
+        ("--kubeconfig", "--kubeconfig needs a value"), ("--kubeconfig --context c", "--kubeconfig needs a value"), ("--context a --context b", "--context is given twice")
+        ("--play s --config-dir d", "--play needs --kubeconfig too"), ("--play s --kubeconfig k", "--play needs --config-dir too")
+    ]
+    for (line, want) in cases {
+        let args: Vec<str> = []
+        for a in line.split(" ") { if !a.is_empty() { args.push(a.clone()) } }
+        std.test.assert_eq_str(line, wrong_args(args), want)
+    }
+}

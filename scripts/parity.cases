@@ -223,6 +223,7 @@
 @kc=odd-name-number get pods -o json
 @kc=odd-name-null problems
 @kc=odd-name-null get pods -o json
+@kc=odd-meta-twice get pods -o json
 @kc=odd-meta-null problems
 @kc=odd-meta-null get pods -o json
 @kc=odd-meta-text problems

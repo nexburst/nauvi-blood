@@ -58,7 +58,7 @@ pub fn Reply.error(r: Reply) -> Error {
 /// Sends `r`; an answer of 400 or more is an error.
 pub fn Client.ask(mut c: Client, r: Request) -> Reply needs { Online } fails { Error } {
     let reply = try { c.send(r)? } catch { e => fail Error.Net { error: e } }
-    if reply.status >= 400 { fail reply.error() }
+    if reply.status >= 400 && reply.status < 600 { fail reply.error() }
     reply
 }
 

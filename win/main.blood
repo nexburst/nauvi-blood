@@ -6,9 +6,43 @@
 /// `--play FILE` runs a script without a window on screen (see play.blood).
 namespace win
 
+priv const USAGE: str = "Usage: nauvi-desktop [--kubeconfig FILE] [--config-dir DIR] [--context NAME] [nauvi://LINK]\n       nauvi-desktop --play SCRIPT --kubeconfig FILE --config-dir DIR    without a window on screen\n       nauvi-desktop --version | --help"
+
+/// What is wrong with the arguments, `""` when nothing is.
+fn wrong_args(args: Vec<str>) -> str {
+    // `nauvi show` starts the app with this, a file and a link.
+    if !args.is_empty() && args[0] == contexts.SHOW_FLAG { return if args.len() == 3 { "" } else { "${args[0]} takes a file and a link" } }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        if a == "--hand-over" || contexts.is_link(a) { continue }
+        if a != "--kubeconfig" && a != "--config-dir" && a != "--context" && a != "--play" { return "unexpected argument ${std.json.encode(a)}" }
+        if seen.contains(a) { return "$a is given twice" }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return "$a needs a value" }
+        seen.push(a.clone())
+        i = i + 1
+    }
+    // A script clicks and types: never on a cluster or with settings nobody named.
+    if seen.contains("--play") { for a in ["--kubeconfig", "--config-dir"] { if !seen.contains(a) { return "--play needs $a too" } } }
+    ""
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakePost, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
+        // First of all: an argument that is not known must never end in an app on the default cluster.
+        if args.contains("--version") || args.contains("--help") {
+            let said = if args.contains("--version") { "nauvi-desktop ${desk.VERSION}\n" } else { "$USAGE\n" }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(said).view_of())
+            return 0
+        }
+        let wrong = wrong_args(args)
+        if !wrong.is_empty() {
+            std.sys.Stdio.eprintln("error: $wrong\n\n$USAGE")
+            return 2
+        }
         // Never in a played test: it reads the user's own rc files.
         if !args.contains("--play") { provide { SetEnv } { import_shell_env() } }
         let dir = value(args, "--config-dir") ?? (provide { std.sys.Env.Snapshot } { std.path.parent(shell.app_settings_path() ?? "") ?? "" })

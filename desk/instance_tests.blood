@@ -37,6 +37,7 @@ test "instance: a second launch hands over its arguments, a left socket is taken
     std.test.assert_eq("open", why(knock("$dir/open", "/", [])), "$dir/open is open to other users")
     std.sys.Fs.symlink(at, "$dir/link")?
     std.test.assert_eq("link", why(knock("$dir/link", "/", [])), "$dir/link is not a directory")
+    let _ = try std.sys.Fs.create_dir_mode(at, 0o700) // the last door took it along
     std.sys.Fs.write("$at/sock", std.bytes.of_str("x"))?
     std.test.assert_eq("file", why(knock(at, "/", [])), "$at/sock is not a socket")
     std.sys.Fs.remove_tree(dir)?

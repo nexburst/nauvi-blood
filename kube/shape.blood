@@ -56,7 +56,15 @@ pub fn shape_fault(j: base.Json, shape: Shape, entry: str) -> Option<JsonFault> 
 /// What is wrong with the object at `n`, as far as every object is alike: its `metadata`.
 pub fn object_fault(j: base.Json, n: u32, entry: str) -> Option<JsonFault> {
     if j.kind(n) != .Object { return .Some(wrong(j, n, entry)) }
-    let m = j.get(n, "metadata")
+    let m = base.NONE
+    let f = j.first(n)
+    while f != base.NONE {
+        if j.is(f - 1, "metadata") {
+            if m != base.NONE && entry.starts_with("struct ") { return .Some(fault_at(j, j.span(f - 1).1 + 1, "duplicate field `metadata`")) }
+            m = f
+        }
+        f = j.step(n, f)
+    }
     if m == base.NONE || (j.kind(m) == .Null && !entry.starts_with("struct ")) { return .None }
     if j.kind(m) != .Object { return .Some(wrong(j, m, "ObjectMeta")) }
     let x = j.first(m)

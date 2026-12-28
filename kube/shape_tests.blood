@@ -17,10 +17,10 @@ test "shape: which paths hold a list and which an object" {
 
 test "shape: an answer that is no list is an error in the original's words" {
     let object = "struct DynamicObject"
-    let cases: [(str, str); 12] = [
+    let cases: [(str, str); 13] = [
         ("{\"message\":\"login required\",\"code\":\"SSO_EXPIRED\"}", "missing field `items` at line 1 column 49"), ("null", "invalid type: null, expected struct ObjectList at line 1 column 4")
         ("[]", "invalid type: sequence, expected struct ObjectList at line 1 column 0"), ("{\n \"a\": 1\n}\n", "missing field `items` at line 3 column 1")
-        ("{\"items\": {}}", "invalid type: map, expected a sequence at line 1 column 10"), ("{\"items\": null}", ""), ("{\"items\": [{}]}", "")
+        ("{\"items\": {}}", "invalid type: map, expected a sequence at line 1 column 10"), ("{\"items\": null}", ""), ("{\"items\": [{\"metadata\": {}, \"metadata\": {}}]}", "duplicate field `metadata` at line 1 column 38"), ("{\"items\": [{}]}", "")
         ("{\"items\": [null]}", "invalid type: null, expected struct DynamicObject at line 1 column 15")
         ("{\"items\": [{\"metadata\": {\"name\": 7}}]}", "invalid type: integer `7`, expected a string at line 1 column 34")
         ("{\"items\": [{\"metadata\": {\"labels\": {\"x\": 1.5}}}]}", "invalid type: floating point `1.5`, expected a string at line 1 column 44")

@@ -28,7 +28,7 @@ target/nauvi-desktop --kubeconfig PATH                      # the app
 `nauvi --help` lists every command; they are the original's, with the same arguments. Without `--kubeconfig` both read `KUBECONFIG` and then
 `~/.kube/config`, as the original does. The app has a settings folder of its own (`~/Library/Application Support/com.nauvi.blood`),
 so an installed nauvi keeps its settings; `--config-dir DIR` takes another. `nauvi mcp` changes no cluster that either app marks read-only.
-Both programs call themselves `nauvi 0.5.0`; `nauvi --build` tells them apart, only this one knows it.
+Both programs call themselves `nauvi 0.5.0`; `nauvi --build` tells them apart, only this one knows it, with the commit it was built from.
 
 To see it next to the original, on a cluster of its own (needs docker and kubectl, takes a minute):
 
