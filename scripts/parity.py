@@ -251,6 +251,8 @@ def run(case, who):
         if "lines" in o:  # the reader goes away: `nauvi … | head -N`
             p.stdin.close()
             out = b"".join(p.stdout.readline() for _ in range(int(o["lines"])))
+            if "for" in o:  # not while the first answer is still being written: which of the two is faster would decide
+                time.sleep(0.5)
             p.stdout.close()
             p.stdin = p.stdout = None
             data = None

@@ -366,7 +366,7 @@ yaml pod/
 @for=3 watch nodes
 @for=3 @kc=limited watch nodes
 @for=3 @tty watch ns
-@for=3 @lines=2 watch pods -n $NS
+@for=3 @lines=2 watch services -n kube-system
 watch nope
 @kc=dead watch pods
 
