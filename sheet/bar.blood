@@ -72,6 +72,8 @@ pub enum BarMsg {
     Col { key: str }
     ColMove { key: str, by: i64 }
     ColHold { key: str, over: u64 }
+    /// The pointer also moves over a handle nobody holds.
+    ColOver { over: u64 }
     ColDrop
     DraftNew
     DraftEdit { id: str }
@@ -261,6 +263,7 @@ fn on_bar(mut s: State, move m: BarMsg, c: front.Ctx, mut out: front.Out<Msg, Jo
             save_kind(s, k, mut out)
         }
         .ColHold { key, over } => s.bar.held = .Some((key, over))
+        .ColOver { over } => if s.bar.held is .Some(h) { s.bar.held = .Some((h.0.clone(), over)) }
         .ColDrop => if std.mem.replace(mut s.bar.held, .None) is .Some(h) {
             let (listed, _) = chooser_lists(s, c)
             let keys = keys_in_order(s, c)

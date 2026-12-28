@@ -537,15 +537,15 @@ fn choice(s: State, list: Vec<Column>, i: u64, movable: bool, k: desk.KindSettin
             v.on_input({ move e =>
                 let over = (i.to_f32() + e.y / COL_ROW + 0.5).floor()
                 let to = if over < 0.0 { 0 } else { std.num.min(over.to_u64(), n) }
-                match e.kind { .Down { button: .Left, .. } | .Move => .Send(.Bar { m: .ColHold { key: own.clone(), over: to } }), .Up { .. } => .Send(.Bar { m: .ColDrop }), _ => .Pass }
+                match e.kind { .Down { button: .Left, .. } => .Send(.Bar { m: .ColHold { key: own.clone(), over: to } }), .Move => .Send(.Bar { m: .ColOver { over: to } }), .Up { .. } => .Send(.Bar { m: .ColDrop }), _ => .Pass }
             })
             look.tip(mut v, "Drag to move (or Alt+↑/↓)")
         } else { gap(mut v, "lead", 16.0) }
         let fixed = key == "name"
         let act: Msg = .Bar { m: .Col { key: key.clone() } }
-        v.row("label", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: if movable { 9.0 } else { 11.0 }, right: 6.0 }, style: v.style(ui.Style { opacity: if fixed { look.faded(t, 0.6) } else { 1.0 }, ..ui.Style.plain() }) }) { mut v =>
+        v.row("label", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: if movable { 9.0 } else { 11.0 }, right: 6.0 } }) { mut v =>
             if !fixed { v.on_click(act.clone()) }
-            look.check(mut v, t, "box", col.label, column_on(k, col), false, if fixed { .Bar { m: .ColMove { key: key.clone(), by: 0 } } } else { act })
+            v.row("mark", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: if fixed { look.faded(t, 0.4) } else { 1.0 }, ..ui.Style.plain() }) }) { mut v => look.check(mut v, t, "box", col.label, column_on(k, col), false, if fixed { .Bar { m: .ColMove { key: key.clone(), by: 0 } } } else { act }) }
             if movable {
                 v.on_key(.Up, ui.Mods { opt: true }, .Bar { m: .ColMove { key: key.clone(), by: -1 } })
                 v.on_key(.Down, ui.Mods { opt: true }, .Bar { m: .ColMove { key: key.clone(), by: 1 } })
