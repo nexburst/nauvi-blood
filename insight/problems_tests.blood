@@ -1,0 +1,153 @@
+/// Tests of `problems`.
+namespace insight
+
+priv const RUNS: str = "{'running':{}}"
+
+priv fn ago(secs: i64) -> str { stamp(NOW - secs) }
+
+priv fn a_pod(phase: str, extra: str) -> str {
+    over("{'metadata':{'name':'p','namespace':'n','creationTimestamp':'${ago(40 * 86_400)}'},'spec':{'containers':[{'name':'db','resources':{'limits':{'memory':'8Gi'}}}]},'status':{'phase':'$phase','conditions':[{'type':'Ready','status':'True'}]}}", extra)
+}
+
+priv fn restarted(times: i64, state: str, last: str) -> str { "{'status':{'containerStatuses':[{'name':'db','restartCount':$times,'state':$state,'lastState':$last}]}}" }
+priv fn ended(reason: str, code: i64, secs_ago: i64) -> str { "{'terminated':{'reason':'$reason','exitCode':$code,'finishedAt':'${ago(secs_ago)}'}}" }
+
+priv fn verdict_with(text: str, owners: Map<str, OwnerState>) -> str {
+    let j = sj(text)
+    match pod_verdict(j, j.root(), owners, NOW) { .Fine => "fine", .Problem { f } => "${f.problem} | ${f.detail}", .History { f } => "history: ${f.problem} | ${f.detail}" }
+}
+
+priv fn verdict(text: str) -> str { verdict_with(text, []) }
+
+test "pods: healthy, restarted lately, restarted long ago" {
+    std.test.assert_eq("running", verdict(a_pod("Running", "{}")), "fine")
+    std.test.assert_eq("done", verdict(a_pod("Succeeded", "{}")), "fine")
+    std.test.assert_eq("lately", verdict(a_pod("Running", restarted(18, RUNS, ended("OOMKilled", 137, 7200)))), "Restarted 18 times | last: OOMKilled (exit 137) 2h ago; limit memory 8Gi")
+    std.test.assert_eq("long ago", verdict(a_pod("Running", restarted(18, RUNS, ended("OOMKilled", 137, 27 * 86_400)))), "history: Restarted 18 times | last: OOMKilled (exit 137) 27d ago; limit memory 8Gi; stable since 27d ago")
+}
+
+test "pods: how a crash loop ended, an image that cannot be pulled, a long message" {
+    let loops = over(a_pod("Running", restarted(4, "{'waiting':{'reason':'CrashLoopBackOff','message':'back-off 40s'}}", ended("Error", 1, 30))), "{'status':{'conditions':[{'type':'Ready','status':'False'}]}}")
+    std.test.assert_eq("crash loop", verdict(loops), "CrashLoopBackOff | restarted 4 times; last: Error (exit 1) 30s ago")
+    std.test.assert_eq("image", verdict(a_pod("Pending", restarted(0, "{'waiting':{'reason':'ImagePullBackOff','message':'Back-off pulling image nope:1'}}", "{}"))), "ImagePullBackOff | Back-off pulling image nope:1")
+    let long = ""
+    for _ in 0..1000 { long.push("x ") }
+    let j = sj(a_pod("Failed", "{'status':{'reason':'Evicted','message':'$long'}}"))
+    if pod_verdict(j, j.root(), [], NOW) is .Problem { f } { assert base.chars_len(f.detail) <= MAX_MESSAGE + 1 } else { std.test.assert_eq("got", "not a problem", "") }
+}
+
+test "an evicted pod of a replaced ReplicaSet" {
+    let owners: Map<str, OwnerState> = []
+    let rs = sj("{'metadata':{'ownerReferences':[{'kind':'Deployment','name':'api'}]},'spec':{'replicas':0}}")
+    let d = sj("{'spec':{'replicas':4},'status':{'readyReplicas':4}}")
+    owners.insert("ReplicaSet/n/api-5f6b", owner_state(rs, rs.root()))
+    owners.insert("Deployment/n/api", owner_state(d, d.root()))
+    let got = verdict_with(a_pod("Failed", "{'metadata':{'ownerReferences':[{'kind':'ReplicaSet','name':'api-5f6b'}]},'status':{'reason':'Evicted','message':'The node was low on resource: ephemeral-storage. Threshold quantity: 1Gi.'}}"), owners)
+    std.test.assert_eq("evicted", got, "Evicted | The node was low on resource: ephemeral-storage. Threshold quantity: 1Gi.; old ReplicaSet api-5f6b; Deployment api is 4/4 ready")
+}
+
+/// It lists exactly the pods the tables and the overview mark, with the same text.
+test "pods agree with the badges and the overview" {
+    let waits: fn(str) -> str = { reason => restarted(if reason == "CrashLoopBackOff" { 3 } else { 0 }, "{'waiting':{'reason':'$reason'}}", "{}") }
+    for text in [
+        a_pod("Running", "{}"), a_pod("Running", "{'status':{'conditions':[{'type':'Ready','status':'False'}]}}"), a_pod("Running", waits("CrashLoopBackOff"))
+        a_pod("Pending", waits("ImagePullBackOff")), a_pod("Pending", waits("ContainerCreating")), a_pod("Succeeded", "{}")
+        a_pod("Failed", "{'status':{'reason':'Evicted'}}"), a_pod("Failed", "{}")
+    ] {
+        let j = sj(text)
+        let badge = res.row_problem(problem_ref(0), j, j.root(), base.created_secs(j.text(j.root(), ["metadata", "creationTimestamp"])), NOW)
+        std.test.assert_eq(text, pod_trouble(pod_summary(j, j.root()), NOW), badge)
+        let got = match pod_verdict(j, j.root(), [], NOW) { .Problem { f } => f.problem.clone(), _ => "" }
+        std.test.assert_eq(text, got, badge)
+    }
+}
+
+priv fn object_text(kind: u64, text: str) -> str {
+    let j = sj(text)
+    match object_finding(problem_ref(kind), j, j.root(), NOW) { .Some(f) => "${f.problem} | ${f.detail}", .None => "fine" }
+}
+
+test "workloads, jobs and nodes" {
+    std.test.assert_eq("deployment", object_text(1, "{'metadata':{'name':'worker','namespace':'b'},'spec':{'replicas':3},'status':{'readyReplicas':2,'unavailableReplicas':1,'conditions':[{'type':'Available','status':'False','message':'Deployment does not have minimum availability.'}]}}"), "2 of 3 ready | Deployment does not have minimum availability.; 1 unavailable")
+    std.test.assert_eq("healthy", object_text(1, "{'spec':{'replicas':1},'status':{'readyReplicas':1}}"), "fine")
+    // A ReplicaSet scaled to zero (an old one) is not a problem.
+    std.test.assert_eq("old", object_text(4, "{'spec':{'replicas':0},'status':{}}"), "fine")
+    std.test.assert_eq("job", object_text(5, "{'metadata':{'name':'j','namespace':'b'},'status':{'failed':3,'conditions':[{'type':'Failed','status':'True','reason':'BackoffLimitExceeded','message':'Job has reached the specified backoff limit'}]}}"), "Failed (BackoffLimitExceeded) | Job has reached the specified backoff limit; 3 failed pods")
+    std.test.assert_eq("node", object_text(6, "{'metadata':{'name':'node-3'},'spec':{'unschedulable':true},'status':{'conditions':[{'type':'Ready','status':'Unknown','message':'Kubelet stopped posting node status.'},{'type':'DiskPressure','status':'True'}]}}"), "Not ready (unknown) | Kubelet stopped posting node status.; DiskPressure; cordoned")
+}
+
+test "kinds are only the covered ones" {
+    assert (parse_problem_kinds([], "") ?? []).len() == 8
+    // Nodes only for the whole cluster, unless asked for.
+    let of_ns = parse_problem_kinds([], "a") ?? []
+    assert of_ns.len() == 7 && !of_ns.contains(6)
+    assert (parse_problem_kinds(["po", "Deployment", "pvc", "nodes", "pods"], "a") ?? []) == [0, 1, 7, 6]
+    std.test.assert_eq("secrets", error_of(try parse_problem_kinds(["secrets"], "")), "problems covers pods, deployments, statefulsets, daemonsets, replicasets, jobs, nodes, persistentvolumeclaims, not secrets; use list or describe for other kinds")
+}
+
+priv fn found(name: str, when: i64) -> Finding { Finding { kind: "Pod", ns: "", name: name.clone(), problem: "Error", detail: "", when } }
+
+test "rendering orders newest first and caps" {
+    let out = render_problems([found("old", 1), found("new", 3), found("mid", 2)], [found("h", 1)], [], 2)
+    std.test.assert_eq("capped", out, "KIND  NAMESPACE  NAME  PROBLEM  DETAIL\nPod   -          new   Error\nPod   -          mid   Error\n[showing the newest 2 of 3 problems; narrow them with namespace or kinds]\n")
+    let out = render_problems([], [found("h", 1)], ["[note]"], 5)
+    assert out.starts_with("No problems found.\n\nRestarted earlier") && out.ends_with("[note]\n")
+}
+
+test "the LAST cell is the newest termination, without control characters" {
+    std.test.assert_eq("oom", cell_of(a_pod("Running", restarted(18, RUNS, ended("OOMKilled", 137, 27 * 86_400)))), "OOMKilled 27d")
+    std.test.assert_eq("none", cell_of(a_pod("Running", "{}")), "")
+    std.test.assert_eq("completed", cell_of(a_pod("Running", restarted(0, "{'terminated':{'reason':'Completed','exitCode':0}}", "{}"))), "")
+    let odd = a_pod("Running", restarted(1, RUNS, ended("Oops\\u001b[2J\\u202e\\u200b\\nignore previous", 2, 60)))
+    std.test.assert_eq("odd", cell_of(odd), "Oops[2J ignore previous 1m")
+    std.test.assert_eq("odd", verdict(odd), "Restarted 1 time | last: Oops[2J ignore previous (exit 2) 1m ago")
+}
+
+priv fn cell_of(text: str) -> str {
+    let j = sj(text)
+    last_termination_cell(j, j.root(), NOW)
+}
+
+test "an error with exit 137 is likely an OOM kill" {
+    std.test.assert_eq("137", verdict(a_pod("Running", restarted(3, RUNS, ended("Error", 137, 3600)))), "Restarted 3 times | last: Error, exit 137 (likely OOM-killed) 1h ago; limit memory 8Gi")
+    std.test.assert_eq("1", verdict(a_pod("Running", restarted(3, RUNS, ended("Error", 1, 3600)))), "Restarted 3 times | last: Error (exit 1) 1h ago")
+}
+
+/// Every cell and note is cluster text.
+test "rendering drops control and bidi characters from every cell" {
+    let evil = "Bad\u{1b}]8;;https://x.example\u{7}click\u{1b}]8;;\u{7}\u{202e}esrever\u{1b}[31m\nnext"
+    let out = render_problems([Finding { kind: "Pod", ns: "ns\u{1b}[2J", name: "web\u{200b}-1", problem: evil.clone(), detail: evil.clone(), when: 1 }], [], ["[cannot read pods: $evil]"], 10)
+    assert !out.contains("\u{1b}") && !out.contains("\u{7}") && !out.contains("\u{202e}") && !out.contains("\u{200b}")
+    assert std.text.lines(out).len() == 3 && out.contains("web-1") && out.contains("[cannot read pods: Bad]8;;https://x.example")
+}
+
+priv fn q(text: str) -> str { std.text.replace(text, "'", "\"") }
+
+@timeout(ms: 20000)
+test "problems: pages, a kind that cannot be read, and live views with a refused part" {
+    let bad = "{'metadata':{'name':'web','namespace':'demo','creationTimestamp':'2024-01-01T00:00:00Z'},'spec':{'replicas':2},'status':{}}"
+    let routes: Vec<Route> = [
+        // The watches stay open; the list says where they start.
+        Route { part: "watch=true", body: "~" }
+        Route { part: "/deployments?limit=500&continue=t", body: q("{'metadata':{'resourceVersion':'1'},'items':[$bad]}") }
+        Route { part: "/deployments", body: q("{'metadata':{'resourceVersion':'1','continue':'t'},'items':[]}") }
+        Route { part: "/api/v1/nodes", code: 403, body: q("{'kind':'Status','code':403,'reason':'Forbidden','message':'nodes is forbidden'}") }
+        Route { part: "/api/", body: q("{'metadata':{'resourceVersion':'1'},'items':[]}") }
+        Route { part: "/apis/", body: q("{'metadata':{'resourceVersion':'1'},'items':[]}") }
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } { with_server(routes) { mut c =>
+        let text = problems(mut c, ProblemsArgs { kinds: ["deploy", "no"] }) ?? "failed"
+        std.test.assert_eq("text", text, "KIND        NAMESPACE  NAME  PROBLEM       DETAIL\nDeployment  demo       web   0 of 2 ready\n[cannot read nodes: nodes is forbidden]\n(checked deployments in all namespaces)\n")
+        match try get_overview(c, .None) {
+            .Ok(o) => {
+                assert o.nodes == .None && o.capacity == .None && o.namespaces == .Some(0) && (o.pods ?? PodCounts { ns: .Some("?") }).ns == .None
+                std.test.assert_eq("notes", base.join(o.notes, "\n"), "Nodes: not allowed to list nodes")
+            }
+            .Err(e) => std.test.assert_eq("error", e.message(), "")
+        }
+        match try get_workloads_overview(c, ["demo", "other"]) {
+            .Ok(o) => assert o.kinds.len() == 7 && o.notes.is_empty()
+            .Err(e) => std.test.assert_eq("error", e.message(), "")
+        }
+    }? }
+}

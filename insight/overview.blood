@@ -1,0 +1,446 @@
+/// What the cluster overview keeps per object, and the pure functions that turn a set of them into its
+/// parts. See live.blood for the watches.
+namespace insight
+
+/// A pod pending longer than this is a problem.
+pub const PENDING_TOO_LONG_SECS: i64 = 300
+/// At most this many problem pods are listed (all are counted).
+priv const MAX_PROBLEM_PODS: u64 = 50
+/// At most this many Problem groups are sent (all are counted).
+pub const MAX_GROUPS: u64 = 5
+const MAX_GROUP_PODS: u64 = 50
+priv const MAX_GROUP_EVENTS: u64 = 5
+
+/// A warning event, linked to the object it is about.
+@derive(Eq, std.Json)
+pub struct EventInfo {
+    /// `namespace/name` of the event.
+    key: str
+    /// `Warning` or `Normal`.
+    kind: str
+    reason: str
+    message: str
+    /// `Kind/name` of the object.
+    object: str
+    object_api_version: str
+    object_kind: str
+    /// Empty for cluster-scoped objects.
+    object_namespace: str
+    object_name: str
+    /// When it last happened (Unix seconds).
+    time: i64
+    count: i64
+    /// The workload that owns the pod it is about, when the overview knows the pod.
+    owner_kind: str = ""
+    owner_name: str = ""
+}
+
+/// A pod worth looking at.
+@derive(Eq, std.Json)
+pub struct ProblemPod {
+    @std.Json(rename: "namespace")
+    ns: str
+    name: str
+    /// As in the Pods table.
+    status: str
+    /// Why it is listed: the status, "Not ready" or "Pending for 8d 14h".
+    reason: str
+    restarts: i64
+    /// Unix seconds.
+    created: i64
+    /// The workload that owns it, empty for none.
+    owner_kind: str
+    owner_name: str
+}
+
+/// The problem pods of one workload that share one reason. A pod without an owner is a group of its
+/// own, without `owner_kind` and `owner_name`.
+@derive(Eq, std.Json)
+pub struct ProblemGroup {
+    /// Namespace, owner (or pod) and reason.
+    key: str
+    @std.Json(rename: "namespace")
+    ns: str
+    owner_kind: str
+    owner_name: str
+    /// The reason of its worst pod.
+    reason: str
+    /// A waiting error or failed pods, not pending or not ready ones.
+    error: bool
+    /// How many problem pods it holds.
+    count: u64 = 0
+    /// How many pods the workload has in all.
+    owner_pods: u64
+    /// Restarts of its pods, summed.
+    restarts: i64 = 0
+    /// Its problem pods, worst first.
+    pods: Vec<ProblemPod> = []
+    /// The newest warning events of those pods; empty for a pod without an owner.
+    events: Vec<EventInfo> = []
+}
+
+/// The pods of a namespace; `["demo", 9]` in JSON.
+@derive(Eq)
+pub struct NamespacePods { ns: str, count: u64 }
+
+impl std.Json for NamespacePods {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(std.json.Value.parse("[${std.json.encode(x.ns)},${x.count}]") ?? .Null, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let v: std.json.Value = std.Json.from_json(bytes, mut at)?
+        let j = base.Json.of(v)
+        NamespacePods { ns: j.str_of(j.item(j.root(), 0)), count: std.num.max(j.int_or(j.item(j.root(), 1), [], 0), 0).to_u64() }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { NamespacePods.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a namespace and its pods", found: .Missing } }
+}
+
+/// Pod counts. A pod counts once: a crash-looping pod is in `waiting_errors`, not `running`.
+@derive(Eq, std.Json)
+pub struct PodCounts {
+    /// The namespace these were narrowed to because the user may not list pods across the cluster.
+    @std.Json(rename: "namespace")
+    ns: Option<str>
+    total: u64 = 0
+    running: u64 = 0
+    pending: u64 = 0
+    succeeded: u64 = 0
+    failed: u64 = 0
+    waiting_errors: u64 = 0
+    /// Most pods first.
+    by_namespace: Vec<NamespacePods> = []
+    /// The worst first.
+    problems: Vec<ProblemPod> = []
+    problems_total: u64 = 0
+    /// The worst first: errors before the rest, then the most pods.
+    groups: Vec<ProblemGroup> = []
+    groups_total: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct NodeCounts { total: u64, ready: u64 }
+
+/// Requests, limits and use against what the nodes can allocate. A container without a limit adds
+/// nothing to the limits.
+@derive(Eq, Copy, std.Json)
+pub struct Capacity {
+    cpu_requests_millicores: u64 = 0
+    cpu_limits_millicores: u64 = 0
+    /// Running containers without a limit: the limits above are no ceiling when this is not 0.
+    cpu_unlimited_containers: u64 = 0
+    cpu_allocatable_millicores: u64 = 0
+    /// 0 unless `metrics`.
+    cpu_usage_millicores: u64 = 0
+    memory_requests_bytes: u64 = 0
+    memory_limits_bytes: u64 = 0
+    memory_unlimited_containers: u64 = 0
+    memory_allocatable_bytes: u64 = 0
+    memory_usage_bytes: u64 = 0
+    /// Whether the use came from the metrics API.
+    metrics: bool = false
+    /// Pods bound to a node that have not finished.
+    pods: u64 = 0
+    pods_allocatable: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct RecentEvents {
+    /// As in [[PodCounts]].
+    @std.Json(rename: "namespace")
+    ns: Option<str>
+    /// Newest first, without the events of pods in a Problem group.
+    items: Vec<EventInfo>
+}
+
+/// The overview. A part the user may not see is `None`, with a line in `notes` saying why.
+@derive(Eq, std.Json)
+pub struct Overview {
+    namespaces: Option<u64>
+    nodes: Option<NodeCounts>
+    pods: Option<PodCounts>
+    /// Only when the nodes and the pods of the whole cluster are visible.
+    capacity: Option<Capacity>
+    /// Warnings only.
+    events: Option<RecentEvents>
+    notes: Vec<str>
+}
+
+/// The part of a pod the overview needs. In `state`, `Error` is a container that waits for something
+/// other than starting up, and `Unknown` a phase this version does not know.
+@derive(Eq)
+struct PodSummary {
+    ns: str
+    name: str
+    status: str
+    state: res.WorkloadStatus
+    ready: bool
+    terminating: bool
+    restarts: i64
+    created: i64
+    /// Bound to a node.
+    scheduled: bool
+    /// (cpu millicores, memory bytes), as the scheduler sums them.
+    requests: (u64, u64)
+    limits: (u64, u64)
+    /// Containers without a cpu / memory limit.
+    unlimited: (u64, u64)
+    owner_kind: str
+    owner_name: str
+}
+
+@derive(Eq)
+struct NodeSummary { ready: bool, allocatable: (u64, u64), pods: u64 }
+
+fn pod_summary(j: base.Json, n: u32) -> PodSummary {
+    let restarts: i64 = 0
+    for c in j.items(j.at(n, ["status", "containerStatuses"])) { restarts = restarts + j.int_or(c, ["restartCount"], 0) }
+    let (owner_kind, owner_name) = res.pod_workload(j, n) ?? ("", "")
+    PodSummary {
+        ns: j.text(n, ["metadata", "namespace"]), name: j.text(n, ["metadata", "name"]), status: res.printed_pod_status(j, n)
+        state: res.classify("", "Pod", j, n) ?? .Unknown, ready: is_ready(j, n), terminating: j.has(j.at(n, ["metadata", "deletionTimestamp"])), restarts
+        created: base.created_secs(j.text(n, ["metadata", "creationTimestamp"])), scheduled: j.has(j.at(n, ["spec", "nodeName"]))
+        requests: pod_resources(j, n, "requests"), limits: pod_resources(j, n, "limits"), unlimited: unlimited_containers(j, n), owner_kind, owner_name
+    }
+}
+
+priv fn is_ready(j: base.Json, n: u32) -> bool { j.is(j.get(j.find(j.at(n, ["status", "conditions"]), "type", "Ready"), "status"), "True") }
+
+priv fn pair_sum(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (a.0 + b.0, a.1 + b.1) }
+priv fn pair_max(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (std.num.max(a.0, b.0), std.num.max(a.1, b.1)) }
+
+/// An init container that keeps running.
+priv fn is_sidecar(j: base.Json, c: u32) -> bool { j.is(j.get(c, "restartPolicy"), "Always") }
+
+/// What the scheduler reserves for a pod, or the limits set: the app containers plus the sidecars, or
+/// the largest an init container needs (with the sidecars started before it), whichever is larger,
+/// plus the pod overhead.
+priv fn pod_resources(j: base.Json, pod: u32, field: str) -> (u64, u64) {
+    let sidecars: (u64, u64) = (0, 0)
+    let init: (u64, u64) = (0, 0)
+    for c in j.items(j.at(pod, ["spec", "initContainers"])) {
+        let needs_now = pair_sum(sidecars, amounts(j, j.at(c, ["resources", field.clone()])))
+        if is_sidecar(j, c) { sidecars = needs_now }
+        init = pair_max(init, needs_now)
+    }
+    let app = sidecars
+    for c in j.items(j.at(pod, ["spec", "containers"])) { app = pair_sum(app, amounts(j, j.at(c, ["resources", field.clone()]))) }
+    pair_sum(pair_max(app, init), amounts(j, j.at(pod, ["spec", "overhead"])))
+}
+
+/// How many long-running containers have no cpu / memory limit.
+priv fn unlimited_containers(j: base.Json, pod: u32) -> (u64, u64) {
+    let out: (u64, u64) = (0, 0)
+    for list in ["containers", "initContainers"] {
+        for c in j.items(j.at(pod, ["spec", list.clone()])) {
+            if list == "initContainers" && !is_sidecar(j, c) { continue }
+            let limits = j.at(c, ["resources", "limits"])
+            out = pair_sum(out, (if j.has(j.get(limits, "cpu")) { 0 } else { 1 }, if j.has(j.get(limits, "memory")) { 0 } else { 1 }))
+        }
+    }
+    out
+}
+
+fn node_summary(j: base.Json, n: u32) -> NodeSummary {
+    let alloc = j.at(n, ["status", "allocatable"])
+    NodeSummary { ready: is_ready(j, n), allocatable: amounts(j, alloc), pods: std.num.parse_u64(j.text(alloc, ["pods"])) ?? 0 }
+}
+
+fn event_info(j: base.Json, n: u32) -> EventInfo {
+    let time: i64 = 0
+    for at in [j.get(n, "lastTimestamp"), j.get(n, "eventTime"), j.get(n, "firstTimestamp"), j.at(n, ["metadata", "creationTimestamp"])] {
+        if !j.has(at) { continue }
+        time = base.created_secs(j.str_of(at))
+        break
+    }
+    let o = j.get(n, "involvedObject")
+    let (kind, name) = (j.text(o, ["kind"]), j.text(o, ["name"]))
+    EventInfo {
+        key: "${j.text(n, ["metadata", "namespace"])}/${j.text(n, ["metadata", "name"])}", kind: j.text(n, ["type"]), reason: j.text(n, ["reason"]), message: j.text(n, ["message"])
+        object: "$kind/$name", object_api_version: j.text(o, ["apiVersion"]), object_kind: kind, object_namespace: j.text(o, ["namespace"]), object_name: name
+        time, count: j.int_or(n, ["count"], 1)
+    }
+}
+
+/// An object as a live view keeps it.
+@derive(Eq)
+enum LiveItem {
+    Pod { p: PodSummary }
+    Node { n: NodeSummary }
+    Event { e: EventInfo }
+    Workload { w: WorkloadSummary }
+    App { a: AppObject }
+    /// Counted, or not of interest.
+    Nothing
+}
+
+/// Why `p` is a problem, or `""`: as [[res.row_problem]] says it, but a failed pod by its printed status.
+priv fn pod_trouble(p: PodSummary, now: i64) -> str {
+    if p.terminating { return "" }
+    match p.state {
+        .Error | .Failed => p.status.clone()
+        .Running => if p.ready { "" } else { res.not_ready_reason(p.status) }
+        .Pending => if p.created > 0 && now - p.created > PENDING_TOO_LONG_SECS { "Pending for ${res.duration_text(now - p.created)}" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn bump(mut m: Map<str, u64>, key: str) { m.insert(key.clone(), (m.lookup(key) ?? 0) + 1) }
+
+/// The counts, the pods per namespace and the problem pods, as of `now` (Unix seconds).
+fn pod_counts(ns: Option<str>, pods: [LiveItem], now: i64) -> PodCounts {
+    let c = PodCounts { ns: ns.clone() }
+    let by_namespace: Map<str, u64> = []
+    // Pods per workload, for "18 of 20 pods".
+    let by_owner: Map<str, u64> = []
+    let found: Vec<(PodSummary, str)> = []
+    for item in pods {
+        let p = match item { .Pod { p } => p.clone(), _ => continue }
+        c.total = c.total + 1
+        bump(mut by_namespace, p.ns)
+        if !p.owner_kind.is_empty() && !p.terminating { bump(mut by_owner, "${p.ns}/${p.owner_kind}/${p.owner_name}") }
+        match p.state {
+            .Running => c.running = c.running + 1
+            .Pending => c.pending = c.pending + 1
+            .Succeeded => c.succeeded = c.succeeded + 1
+            .Failed => c.failed = c.failed + 1
+            .Error => c.waiting_errors = c.waiting_errors + 1
+            _ => ()
+        }
+        let why = pod_trouble(p, now)
+        if !why.is_empty() { found.push((p, why)) }
+    }
+    for (n, count) in by_namespace.entries() { c.by_namespace.push(NamespacePods { ns: n.clone(), count }) }
+    c.by_namespace.sort_by_key({ x => (-x.count.to_i64(), x.ns.clone()) })
+    // Waiting errors and failed pods first, then the most restarts, then the oldest.
+    found.sort_by_key({ x => (x.0.state != .Error && x.0.state != .Failed, -x.0.restarts, x.0.created, (x.0.ns.clone(), x.0.name.clone())) })
+    c.problems_total = found.len()
+    c.groups = problem_groups(found, by_owner)
+    c.groups_total = c.groups.len()
+    c.groups.truncate(MAX_GROUPS)
+    for (p, why) in found { if c.problems.len() < MAX_PROBLEM_PODS { c.problems.push(problem_pod(p, why)) } }
+    c
+}
+
+priv fn problem_pod(p: PodSummary, reason: str) -> ProblemPod {
+    ProblemPod { ns: p.ns.clone(), name: p.name.clone(), status: p.status.clone(), reason: reason.clone(), restarts: p.restarts, created: p.created, owner_kind: p.owner_kind.clone(), owner_name: p.owner_name.clone() }
+}
+
+/// What the pods of one group share: the reason, with "Pending for 1h" and "Pending for 2h" alike, and
+/// a restarting pod's "Error" and "CrashLoopBackOff" alike (a crash loop flips between them).
+priv fn group_reason(p: PodSummary, reason: str) -> str {
+    if reason.starts_with("Pending for ") { "Pending" } else if reason == "Error" && p.restarts > 0 { "CrashLoopBackOff" } else { reason.clone() }
+}
+
+/// The groups of the problem pods `found` (worst first), worst first.
+priv fn problem_groups(found: Vec<(PodSummary, str)>, by_owner: Map<str, u64>) -> Vec<ProblemGroup> {
+    let out: Vec<ProblemGroup> = []
+    let index: Map<str, u64> = []
+    for (p, reason) in found {
+        let owner = if p.owner_kind.is_empty() { "${p.ns}/Pod/${p.name}" } else { "${p.ns}/${p.owner_kind}/${p.owner_name}" }
+        let key = "$owner/${group_reason(p, reason)}"
+        let i = index.lookup(key) ?? out.len()
+        if i == out.len() {
+            index.insert(key.clone(), i)
+            out.push(ProblemGroup {
+                key, ns: p.ns.clone(), owner_kind: p.owner_kind.clone(), owner_name: if p.owner_kind.is_empty() { "" } else { p.owner_name.clone() }, reason: reason.clone()
+                // The reason is the pod's status: red, not pending or not ready (amber).
+                error: reason == p.status, owner_pods: if p.owner_kind.is_empty() { 1 } else { by_owner.lookup(owner) ?? 1 }
+            })
+        }
+        out[i].count = out[i].count + 1
+        out[i].restarts = out[i].restarts + p.restarts
+        if out[i].pods.len() < MAX_GROUP_PODS { out[i].pods.push(problem_pod(p, reason)) }
+    }
+    out.sort_by_key({ g => (!g.error, -g.count.to_i64(), -g.restarts, g.key.clone()) })
+    out
+}
+
+/// `namespace/name` of the pods listed in groups with an owner, and the place of their group.
+priv fn grouped_pods(groups: Vec<ProblemGroup>) -> Map<str, u64> {
+    let out: Map<str, u64> = []
+    for i in 0..groups.len() { if !groups[i].owner_kind.is_empty() { for p in groups[i].pods { out.insert("${p.ns}/${p.name}", i) } } }
+    out
+}
+
+/// Gives each group with an owner the newest events of its pods; [[warning_events]] leaves them out.
+fn attach_group_events(mut groups: Vec<ProblemGroup>, events: [LiveItem]) {
+    let of = grouped_pods(groups)
+    let found: Vec<Vec<EventInfo>> = []
+    for _ in groups { found.push([]) }
+    for item in events {
+        if item is .Event { e } { if e.object_kind == "Pod" { if of.lookup("${e.object_namespace}/${e.object_name}") is .Some(i) { found[i].push(e.clone()) } } }
+    }
+    for i in 0..groups.len() { groups[i].events = newest_events(found[i], MAX_GROUP_EVENTS) }
+}
+
+/// The `n` newest events, newest first, without those of the pods listed in a group with an owner. An
+/// event about a pod in `pods` names the pod's workload.
+fn warning_events(events: [LiveItem], pods: Map<str, LiveItem>, groups: Vec<ProblemGroup>, n: u64) -> Vec<EventInfo> {
+    let grouped = grouped_pods(groups)
+    let out: Vec<EventInfo> = []
+    for item in events {
+        let e = match item { .Event { e } => e.clone(), _ => continue }
+        if e.object_kind == "Pod" {
+            let key = "${e.object_namespace}/${e.object_name}"
+            if grouped.contains(key) { continue }
+            if pods.get_view(key) is .Some(.Pod { p }) {
+                e.owner_kind = p.owner_kind.clone()
+                e.owner_name = p.owner_name.clone()
+            }
+        }
+        out.push(e)
+    }
+    newest_events(out, n)
+}
+
+/// The `n` newest events, newest first.
+fn newest_events(events: Vec<EventInfo>, n: u64) -> Vec<EventInfo> {
+    let out = events.clone()
+    out.sort_by_key({ e => (e.time, e.key.clone()) })
+    out.reverse()
+    out.truncate(n)
+    out
+}
+
+fn node_counts(nodes: [LiveItem]) -> NodeCounts {
+    let c = NodeCounts { total: 0, ready: 0 }
+    for item in nodes {
+        if item is .Node { n } {
+            c.total = c.total + 1
+            if n.ready { c.ready = c.ready + 1 }
+        }
+    }
+    c
+}
+
+/// Counts the pods bound to a node that have not finished, like the scheduler. `usage` is what the
+/// nodes use by the metrics API.
+fn capacity(pods: [LiveItem], nodes: [LiveItem], usage: Option<(u64, u64)>) -> Capacity {
+    let requests: (u64, u64) = (0, 0)
+    let limits = requests
+    let unlimited = requests
+    let allocatable = requests
+    let (bound, room): (u64, u64) = (0, 0)
+    for item in nodes {
+        if item is .Node { n } {
+            allocatable = pair_sum(allocatable, n.allocatable)
+            room = room + n.pods
+        }
+    }
+    for item in pods {
+        if item is .Pod { p } {
+            if !p.scheduled || p.state == .Succeeded || p.state == .Failed { continue }
+            bound = bound + 1
+            requests = pair_sum(requests, p.requests)
+            limits = pair_sum(limits, p.limits)
+            unlimited = pair_sum(unlimited, p.unlimited)
+        }
+    }
+    let used = usage ?? (0, 0)
+    Capacity {
+        cpu_requests_millicores: requests.0, cpu_limits_millicores: limits.0, cpu_unlimited_containers: unlimited.0, cpu_allocatable_millicores: allocatable.0, cpu_usage_millicores: used.0
+        memory_requests_bytes: requests.1, memory_limits_bytes: limits.1, memory_unlimited_containers: unlimited.1, memory_allocatable_bytes: allocatable.1, memory_usage_bytes: used.1
+        metrics: usage is .Some(_), pods: bound, pods_allocatable: room
+    }
+}
