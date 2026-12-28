@@ -1,0 +1,29 @@
+/// A tiny trend line for a cell. Decorative: the text beside it says the value.
+namespace bits
+
+/// `values` as points in a box of `w` × `h`: left to right, 0 at the bottom, `max` (`None`: the largest value) at the top. One value is
+/// a flat line.
+pub fn spark_points(values: Vec<f64>, w: f32, h: f32, max: Option<f64>) -> Vec<(f32, f32)> {
+    let top = max ?? 0.0
+    if max is .None { for x in values { if x > top { top = x } } }
+    let out: Vec<(f32, f32)> = []
+    if values.len() == 1 { return [(0.0, height(values[0], top, h)), (w, height(values[0], top, h))] }
+    for i in 0..values.len() { out.push((tenth(i.to_f32() * w / (values.len() - 1).to_f32()), height(values[i], top, h))) }
+    out
+}
+
+fn height(x: f64, top: f64, h: f32) -> f32 { tenth(if top > 0.0 { h - ((if x < top { x } else { top }) / top).to_f32() * h } else { h }) }
+
+fn tenth(n: f32) -> f32 { (n * 10.0).round() / 10.0 }
+
+/// 32 × 12 points in the accent, 6 points after the text. Nothing for fewer than two values.
+pub fn sparkline<Msg>(mut v: ui.View<Msg>, t: look.Theme, values: Vec<f64>) {
+    if values.len() < 2 { return }
+    let pts = spark_points(values, 32.0, 12.0, .None)
+    v.row("spark", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 6.0, ..ui.Insets.all(0.0) } }) { mut v =>
+        v.canvas_static("line", ui.Size { w: 34.0, h: 14.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.2, ink: t.accent, caps: ui.CAP_ROUND }
+            for i in 1..pts.len() { c.line(ui.canvas.Pt.new(pts[i - 1].0 + 1.0, pts[i - 1].1 + 1.0), ui.canvas.Pt.new(pts[i].0 + 1.0, pts[i].1 + 1.0), st) }
+        }
+    }
+}

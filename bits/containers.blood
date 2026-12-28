@@ -1,0 +1,113 @@
+/// The containers of a pod as state squares: `init:setup=done app=ready sidecar=waiting:CrashLoopBackOff`, as `res` writes the cell.
+namespace bits
+
+@derive(Copy, Eq, std.Show)
+pub enum ContainerState { Ready, Running, Waiting, Done, Failed, Unknown }
+
+@derive(Eq)
+pub struct Square { name: str, init: bool, state: ContainerState, reason: str = "", exit: Option<i64> = .None, stand: Stand }
+
+/// Waiting for something broken, not just starting.
+pub fn bad_waiting(reason: str) -> bool {
+    match reason {
+        "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" | "InvalidImageName" | "CreateContainerConfigError" | "CreateContainerError" | "RunContainerError" | "PreStartHookError" | "PostStartHookError" => true
+        _ => false
+    }
+}
+
+/// One square per entry of the cell, init containers first.
+pub fn squares(cell: str) -> Vec<Square> {
+    let out: Vec<Square> = []
+    for entry in cell.split(" ") {
+        let init = entry.starts_with("init:")
+        let body = if init { entry[5..].clone() } else { entry.clone() }
+        let eq = body.find("=") ?? 0
+        if eq == 0 { continue }
+        let parts: Vec<str> = []
+        let rest = body[eq + 1..].clone()
+        for p in rest.split(":") { parts.push(p.clone()) }
+        let state: ContainerState = match parts[0] { "ready" => .Ready, "running" => .Running, "waiting" => .Waiting, "done" => .Done, "failed" => .Failed, _ => .Unknown }
+        let reason = if parts.len() > 1 { parts[1].clone() } else { "" }
+        let exit: Option<i64> = if state == .Failed && parts.len() > 2 { (try std.text.parse_i64(parts[2])).ok() } else { .None }
+        let stand: Stand = match state { .Ready => .Ok, .Running => .Warn, .Waiting => if bad_waiting(reason) { .Bad } else { .Warn }, .Failed => .Bad, .Done => .Done, .Unknown => .Unknown }
+        out.push(Square { name: body[..eq].clone(), init, state, reason, exit, stand })
+    }
+    out
+}
+
+/// "sidecar: waiting, CrashLoopBackOff", "init container setup: completed".
+pub fn Square.text(s: Square) -> str {
+    let word = match s.state { .Ready => "running, ready", .Running => "running, not ready", .Waiting => "waiting", .Done => "completed", .Failed => "terminated with an error", .Unknown => "no status yet" }
+    let out = "${if s.init { "init container " } else { "" }}${s.name}: $word"
+    if !s.reason.is_empty() { out.push(", ${s.reason}") }
+    if s.exit is .Some(n) { out.push(", exit $n") }
+    out
+}
+
+/// Every container in words.
+pub fn squares_summary(list: Vec<Square>) -> str {
+    if list.is_empty() { return "No containers" }
+    let texts: Vec<str> = []
+    for s in list { texts.push(s.text()) }
+    "${list.len()} container${if list.len() == 1 { "" } else { "s" }}: ${base.join(texts, "; ")}"
+}
+
+/// To sort by: the worst container, then how many are as bad. A pod without containers comes below all others.
+pub fn squares_rank(list: Vec<Square>) -> i64 {
+    let (worst, count) = (-1i64, 0i64)
+    for s in list {
+        let r: i64 = match s.stand { .Ok => 0, .Done => 1, .Unknown => 2, .Warn => 3, .Bad => 4 }
+        if r > worst { worst = r; count = 1 } else if r == worst { count = count + 1 }
+    }
+    if worst < 0 { -1 } else { worst * 100 + count }
+}
+
+/// One square of `size` points: filled (ok), half filled (not ready), filled with a cross cut out in `behind` (broken), hollow (done),
+/// dashed (no status).
+pub fn square<Msg>(mut v: ui.View<Msg>, key: str, s: Stand, size: f32, ink: ui.Color, behind: ui.Color) {
+    let k = size / 10.0
+    let solid = s == .Ok || s == .Bad
+    let edge: f32 = if solid { 0.0 } else { 0.3 * k }
+    let st = ui.Style { bg: if solid { .Some(ink) } else { .None }, border_w: if solid || s == .Unknown { 0.0 } else { 1.4 * k }, border: .Some(ink), radius: 2.0 * k, ..ui.Style.plain() }
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, pad: ui.Insets.all(edge) }) { mut v =>
+        v.rect("box", ui.Box { h: .Fill, style: v.style(st) })
+        if solid && s == .Ok || s == .Done { return }
+        v.canvas_static("mark", ui.Size { w: size - 2.0 * edge, h: size - 2.0 * edge }) { mut c =>
+            match s {
+                .Bad => {
+                    let cut = ui.canvas.StrokeStyle { width: 1.5 * k, ink: behind, caps: ui.CAP_ROUND }
+                    c.line(ui.canvas.Pt.new(3.0 * k, 3.0 * k), ui.canvas.Pt.new(7.0 * k, 7.0 * k), cut)
+                    c.line(ui.canvas.Pt.new(7.0 * k, 3.0 * k), ui.canvas.Pt.new(3.0 * k, 7.0 * k), cut)
+                }
+                .Warn => c.line(ui.canvas.Pt.new(0.7 * k, 6.7 * k), ui.canvas.Pt.new(8.7 * k, 6.7 * k), ui.canvas.StrokeStyle { width: 4.0 * k, ink })
+                .Unknown => {
+                    let dash = ui.canvas.StrokeStyle { width: 1.2 * k, ink }
+                    let (lo, hi) = (0.7 * k, 8.7 * k)
+                    for i in 0..3u64 {
+                        let a = lo + i.to_f32() * 3.0 * k
+                        let b = std.num.min(a + 2.0 * k, hi)
+                        c.line(ui.canvas.Pt.new(a, lo), ui.canvas.Pt.new(b, lo), dash)
+                        c.line(ui.canvas.Pt.new(hi, a), ui.canvas.Pt.new(hi, b), dash)
+                        c.line(ui.canvas.Pt.new(lo + hi - a, hi), ui.canvas.Pt.new(lo + hi - b, hi), dash)
+                        c.line(ui.canvas.Pt.new(lo, lo + hi - a), ui.canvas.Pt.new(lo, lo + hi - b), dash)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// The squares of a cell, init containers a touch smaller and set apart by a thin rule. `behind` is the row's background.
+pub fn container_squares<Msg>(mut v: ui.View<Msg>, t: look.Theme, key: str, list: Vec<Square>, behind: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+        for i in 0..list.len() {
+            let s = list[i]
+            if i > 0 && !s.init && list[i - 1].init {
+                v.row("rule", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 10.0 }, justify: .Center }) { mut v => look.rule(mut v, "line", t.border_strong, false) }
+            }
+            square(mut v, "s$i", s.stand, if s.init { 8.0 } else { 10.0 }, s.stand.tone().color(t), behind)
+            look.tip(mut v, s.text())
+        }
+    }
+}

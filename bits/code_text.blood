@@ -1,0 +1,94 @@
+/// Messages mark names and commands with backticks (``Login to `prod` failed``). The window never shows the backticks: it draws the
+/// marked parts as code.
+namespace bits
+
+/// One run of a message: plain text, or a name or command to show as code.
+@derive(Eq, std.Show)
+pub struct Span { text: str, code: bool }
+
+/// `message` split at its backticks. A backtick without its closing one is dropped, and what follows it is plain text.
+pub fn code_spans(message: str) -> Vec<Span> {
+    let parts: Vec<str> = []
+    for p in message.split("`") { parts.push(p.clone()) }
+    let closed = if parts.len() % 2 == 1 { parts.len() } else { parts.len() - 1 }
+    let out: Vec<Span> = []
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        let code = i % 2 == 1 && i < closed
+        let n = out.len()
+        if n > 0 && out[n - 1].code == code { out[n - 1].text = "${out[n - 1].text}${parts[i]}" } else { out.push(Span { text: parts[i].clone(), code }) }
+    }
+    out
+}
+
+/// `message` without its backticks, for a tip or a single line.
+pub fn without_backticks(message: str) -> str { message.replace("`", "") }
+
+/// The message cut where a line may break: each part is a word, or the piece of one in one font. `space`: a space comes before it.
+struct Piece { text: str, code: bool, space: bool }
+
+fn pieces(spans: Vec<Span>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let space = false
+    for s in spans {
+        let word = ""
+        for ch in s.text.chars() {
+            if ch == ' ' || ch == '\n' {
+                if !word.is_empty() { out.push(Piece { text: word.clone(), code: s.code, space }) ; space = false }
+                word = ""
+                space = true
+            } else { word.push_char(ch) }
+        }
+        if !word.is_empty() { out.push(Piece { text: word, code: s.code, space }); space = false }
+    }
+    out
+}
+
+/// Which pieces go on which line of `w` points: words stay whole.
+fn wrap_pieces(list: Vec<Piece>, widths: Vec<f32>, gap: f32, w: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (start, x) = (0u64, 0.0f32)
+    let i = 0u64
+    while i < list.len() {
+        // A word and what is glued to it.
+        let (end, wide) = (i + 1, widths[i])
+        while end < list.len() && !list[end].space { wide = wide + widths[end]; end = end + 1 }
+        let need = if i == start { wide } else { gap + wide }
+        if i > start && x + need > w {
+            out.push((start, i))
+            start = i
+            x = wide
+        } else { x = x + need }
+        i = end
+    }
+    if start < list.len() { out.push((start, list.len())) }
+    out
+}
+
+/// `message` with its marked names as code, wrapped at `w` points, lines `line_h` high.
+pub fn code_text<Msg>(mut v: ui.View<Msg>, key: str, message: str, w: f32, size: f32, color: ui.Color, line_h: f32, centre: bool) {
+    let list = pieces(code_spans(message))
+    let plain = ui.Font.sized(size, look.REGULAR)
+    let code = ui.Font.sized(size * 0.92, look.MONO)
+    let widths: Vec<f32> = []
+    for p in list { widths.push(v.measure_text(p.text, if p.code { code } else { plain })) }
+    let gap = v.measure_text("a b", plain) - v.measure_text("ab", plain)
+    let lines = wrap_pieces(list, widths, gap, w)
+    v.col(key, ui.Box { w: .Hug, h: .Hug, max_w: w, align: if centre { .Center } else { .Start } }) { mut v =>
+        for n in 0..lines.len() {
+            v.row("l$n", ui.Box { w: .Hug, h: .Fixed { pt: line_h }, align: .Center }) { mut v =>
+                let i = lines[n].0
+                while i < lines[n].1 {
+                    // Pieces of one font are one text, spaces included.
+                    let from = i
+                    let s = ""
+                    while i < lines[n].1 && list[i].code == list[from].code {
+                        s = "$s${if list[i].space && i > lines[n].0 { " " } else { "" }}${list[i].text}"
+                        i = i + 1
+                    }
+                    v.text("t$from", s, v.style(ui.Style { font: if list[from].code { code } else { plain }, color: .Some(color), ..ui.Style.plain() }))
+                }
+            }
+        }
+    }
+}

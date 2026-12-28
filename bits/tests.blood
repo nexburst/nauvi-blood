@@ -1,0 +1,185 @@
+/// The cases of the original's lib/*.test.ts.
+namespace bits
+
+test "each status has the glyph of its state" {
+    for (word, want) in [("Running", State.Ok), ("Completed", State.Done), ("Pending", State.Pending), ("CrashLoopBackOff", State.Error), ("Failed", State.Failed), ("Superseded", State.Idle), ("Uninstalled", State.Idle), ("Unknown", State.Unknown)] {
+        assert phase_state(word) == .Some(want)
+    }
+    assert phase_state("Init:0/1").is_none() && phase_state("").is_none()
+    // A pod and a workload in the same state look the same.
+    for (a, b) in [("Running", "Running"), ("Pending", "Scaling"), ("Failed", "Failed")] { assert phase_state(a) == .Some(rollout_stand(b).state()) }
+    assert State.Pending.tone() == .Warn && State.Error.tone() == .Bad && Stand.Done.state().tone() == .Muted
+}
+
+test "a workload's status word: shape, order, tip" {
+    for (word, want) in [("Running", Stand.Ok), ("Scaling", Stand.Warn), ("Updating", Stand.Warn), ("Failed", Stand.Bad), ("Scaled down", Stand.Done), ("Paused", Stand.Done), ("Something new", Stand.Unknown)] {
+        assert rollout_stand(word) == want
+    }
+    let down = ["Failed", "Updating", "Scaling", "Scaled down", "Running", ""]
+    for i in 1..down.len() { assert rollout_rank(down[i - 1]) > rollout_rank(down[i]) }
+    assert rollout_title("Failed", "Rollout stalled (ProgressDeadlineExceeded)") == "Failed: Rollout stalled (ProgressDeadlineExceeded)"
+    assert rollout_title("Running", "") == "Running: every wanted pod is there and ready"
+    assert rollout_title("Odd", "") == "Odd" && rollout_title("", "") == ""
+}
+
+fn one(key: str, kind: str) -> str { "{\"key\":\"$key\",\"label\":\"$key\",\"kind\":\"$kind\",\"default_hidden\":false}" }
+
+fn kind_of(name: str, status: str) -> res.ResourceKind {
+    let cols = one("name", "text")
+    if !status.is_empty() { cols = "$cols,${one("status", status)}" }
+    let columns = std.json.decode<Vec<res.ColumnDef>>("[$cols]") ?? []
+    res.ResourceKind { resource: res.ResourceRef { group: "", version: "v1", kind: name.clone(), plural: "x", namespaced: true }, id: name.clone(), label: name.clone(), category: .Workloads, crd: false, verbs: [], short_names: [], columns, actions: [] }
+}
+
+fn row_of(cells: Vec<str>, problem: str) -> res.ResourceRow {
+    res.ResourceRow { key: "demo/x", name: "x", ns: "demo", created: 0, cells: cells.clone(), status: "", problem: problem.clone() }
+}
+
+test "the stripe of a row that needs attention" {
+    let pods = kind_of("Pod", "status")
+    let deployments = kind_of("Deployment", "rollout")
+    assert row_stripe(pods, row_of(["web", "Running"], "")).is_none()
+    assert row_stripe(deployments, row_of(["web", "Running"], "")).is_none()
+    assert row_stripe(deployments, row_of(["api", "Scaling"], "1 of 3 ready")) == .Some(.Warn)
+    assert row_stripe(deployments, row_of(["api", "Failed"], "deadline exceeded")) == .Some(.Bad)
+    assert row_stripe(pods, row_of(["db", "Pending"], "Pending")) == .Some(.Warn)
+    assert row_stripe(pods, row_of(["crashed", "CrashLoopBackOff"], "CrashLoopBackOff")) == .Some(.Bad)
+    assert row_stripe(pods, row_of(["web", "Running"], "0 of 1 ready")) == .Some(.Warn)
+    // The status says nothing about it.
+    assert row_stripe(kind_of("ConfigMap", ""), row_of(["x"], "something")) == .Some(.Bad)
+    assert row_stripe(pods, row_of(["x", "Init:0/1"], "stuck")) == .Some(.Bad)
+}
+
+test "container squares: states, text and order" {
+    let s = squares("init:setup=done app=ready sidecar=waiting:CrashLoopBackOff slow=running db=failed:OOMKilled:137")
+    let looks = [Stand.Done, Stand.Ok, Stand.Bad, Stand.Warn, Stand.Bad]
+    let texts = ["init container setup: completed", "app: running, ready", "sidecar: waiting, CrashLoopBackOff", "slow: running, not ready", "db: terminated with an error, OOMKilled, exit 137"]
+    assert s.len() == 5 && s[0].init && !s[1].init && s[4].exit == .Some(137)
+    for i in 0..5u64 { assert s[i].stand == looks[i] && s[i].text() == texts[i] }
+    assert squares("a=waiting:ContainerCreating")[0].stand == .Warn && squares("a=waiting")[0].stand == .Warn
+    let f = squares("a=failed::2")
+    assert f[0].reason == "" && f[0].exit == .Some(2)
+    assert squares("").is_empty() && squares("  =ready broken").is_empty()
+    assert squares("a=sleeping")[0].stand == .Unknown
+    assert squares_summary(squares("app=ready")) == "1 container: app: running, ready"
+    assert squares_summary(squares("a=ready b=unknown")) == "2 containers: a: running, ready; b: no status yet"
+    assert squares_summary([]) == "No containers"
+    let up = ["", "a=ready", "a=ready b=ready", "a=done", "a=running", "a=ready b=waiting:CrashLoopBackOff", "a=failed:Error:1 b=waiting:ErrImagePull"]
+    for i in 1..up.len() { assert squares_rank(squares(up[i - 1])) < squares_rank(squares(up[i])) }
+}
+
+test "marked names are code, and lines break between words" {
+    let s = code_spans("Login to `prod` failed: run `aws sso login`.")
+    assert s == [Span { text: "Login to ", code: false }, Span { text: "prod", code: true }, Span { text: " failed: run ", code: false }, Span { text: "aws sso login", code: true }, Span { text: ".", code: false }]
+    assert code_spans("no marks") == [Span { text: "no marks", code: false }] && code_spans("a `b") == [Span { text: "a b", code: false }] && code_spans("").is_empty()
+    assert without_backticks("for `kind-dev` (x)") == "for kind-dev (x)"
+    // The full stop stays with the code before it.
+    let p = pieces(s)
+    assert p.len() == 9 && !p[8].space && p[7].space
+    let ten: Vec<f32> = []
+    for _ in p { ten.push(10.0) }
+    assert wrap_pieces(p, ten, 1.0, 32.0) == [(0u64, 3u64), (3u64, 6u64), (6u64, 9u64)]
+    assert wrap_pieces([], [], 1.0, 32.0).is_empty()
+}
+
+const AT: i64 = 1_794_870_303_000
+
+fn utc() -> front.Ctx {
+    let c = front.Ctx {}
+    c.settings.time_zone = .Utc
+    c
+}
+
+test "clock times in UTC and in the computer's zone" {
+    let u = utc()
+    assert date_time(u, AT) == "2026-11-16 23:05:03 UTC" && hhmm(u, AT) == "23:05" && hhmmss(u, AT) == "23:05:03"
+    assert zone_name(u) == "UTC" && created_at(u, AT / 1000) == "Created 2026-11-16 23:05:03 UTC" && created_at(u, 0) == ""
+    assert from_clock(u, 2026, 11, 16, 23, 5, 3) == .Some(AT) && from_clock(u, 2026, 13, 16, 23, 5, 3).is_none()
+    assert !same_day(u, AT, AT + 5_100_000) && same_day(u, AT, AT + 60_000)
+    let here = front.Ctx { zone: front.Zone { steps: [(0, -21_600)] } }
+    assert date_time(here, AT) == "2026-11-16 17:05:03" && zone_suffix(here) == "" && zone_name(here) == "local time"
+    assert from_clock(here, 2026, 11, 16, 17, 5, 3) == .Some(AT)
+}
+
+test "the time in the status bar" {
+    let c = utc()
+    assert status_time(c) == ""
+    c.updated_ms = AT
+    for (ok, text, want) in [(Option<bool>.Some(true), "Live", "Live · last change 23:05:03"), (.Some(false), "Reconnecting…", "Stale since 23:05:03"), (.None, "Not live: refreshed every 30 s", "Updated 23:05:03"), (.Some(true), "Loaded", "Updated 23:05:03")] {
+        c.status = front.Status { ok, text: text.clone() }
+        assert status_time(c) == want
+    }
+}
+
+test "ages, durations and amounts" {
+    for (secs, want) in [(-5i64, "0s"), (0, "0s"), (45, "45s"), (60, "1m"), (185, "3m 5s"), (299, "4m 59s"), (321, "5m"), (760, "12m"), (3600, "1h"), (11_159, "3h 5m"), (742_920, "8d 14h"), (172_800, "2d"), (33_274_800, "1y 20d")] {
+        assert duration(secs * 1000) == want
+    }
+    let now: i64 = 1_000_000_000_000
+    assert event_times(821, now / 1000 - 41, now, "") == "821 times, last 41s ago" && event_times(1, now / 1000 - 10_800, now, "") == "3h ago"
+    assert event_times(3, 0, now, "2m") == "3 times, last 2m ago" && event_times(3, 0, now, "") == "3 times" && event_times(1, 0, now, "") == ""
+    for (ago, want) in [(5i64, "5s"), (119, "119s"), (190, "3m10s"), (11_560, "3h12m"), (86_399, "23h"), (259_200, "3d"), (677_100, "7d20h"), (-30, "0s")] { assert age(now / 1000 - ago, now) == want }
+    assert age(0, now) == ""
+    assert age_every_ms(now / 1000 - 599, now) == 1000 && age_every_ms(now / 1000 - 600, now) == 15_000 && age_every_ms(0, now) == 15_000
+    for (m, want) in [(0u64, "0m"), (250, "250m"), (999, "999m"), (1000, "1"), (1500, "1.5"), (2250, "2.25"), (4001, "4")] { assert cpu(m) == want }
+    for (m, want) in [(1u64, "0.001 cores"), (250, "0.25 cores"), (1000, "1 core"), (1500, "1.5 cores")] { assert cores(m) == want }
+    for (b, want) in [(0u64, "0 B"), (1023, "1023 B"), (1024, "1 KiB"), (524_288, "512 KiB"), (5_767_168, "5.5 MiB"), (5_788_139, "5.5 MiB"), (134_217_728, "128 MiB"), (1_610_612_736, "1.5 GiB"), (2_199_023_255_552, "2 TiB"), (2_305_843_009_213_693_952, "2048 PiB")] { assert memory(b) == want }
+}
+
+fn base_in(total: u64, search: str, status: str, spaces: Vec<str>) -> EmptyInput {
+    EmptyInput { label: "Deployments", plural: "deployments", group: "apps", can_create: true, total, search: search.clone(), status: status.clone(), namespaces: spaces.clone() }
+}
+
+test "why a list is empty" {
+    let e = empty_state(base_in(3, "checkout", "", []))
+    assert e.why == .Filter && e.title == "No Deployments match \"checkout\"" && e.detail == "The filter hides all 3. It stays on as you go from table to table."
+    assert e.actions.len() == 1 && e.actions[0].0 == .ClearFilter
+    assert empty_state(base_in(1, "x", "", ["demo"])).detail.contains("hides the only one in namespace demo")
+    // Without any row the filter is not the reason.
+    assert empty_state(base_in(0, "checkout", "", ["demo"])).why == .Namespace
+    let e = empty_state(base_in(0, "", "", ["empty-ns"]))
+    assert e.title == "No Deployments in namespace empty-ns" && e.actions.len() == 2 && e.actions[0].0 == .AllNamespaces && e.actions[1].0 == .Create
+    assert empty_state(base_in(0, "", "", ["a", "b"])).title == "No Deployments in namespaces a and b"
+    let e = empty_state(EmptyInput { label: "Deployments" })
+    assert e.title == "No Deployments in any namespace" && e.actions.is_empty()
+    assert empty_state(EmptyInput { label: "Nodes", namespaced: false, namespaces: ["demo"] }).title == "No Nodes in this cluster"
+    let e = empty_state(EmptyInput { label: "Secrets", plural: "secrets", denied: true, namespaces: ["team-b"] })
+    assert e.why == .Denied && e.title == "No access to Secrets in namespace team-b" && e.detail.contains("may not \"list\" secrets in namespace team-b")
+    assert empty_state(EmptyInput { label: "Deployments", plural: "deployments", group: "apps", denied: true }).detail.contains("may not \"list\" deployments.apps across all namespaces. Pick a namespace")
+    let e = empty_state(base_in(4, "", NEEDS_ATTENTION, []))
+    assert e.why == .Status && e.title == "No Deployments need attention" && e.detail == "All 4 are fine."
+    assert empty_state(base_in(2, "", "Failed", [])).title == "No Deployments with status Failed"
+    assert empty_state(EmptyInput { label: "Pods", synced: false, search: "x" }).why == .Loading
+}
+
+test "a cluster that does not answer, in plain words" {
+    let refused = "Cannot reach the cluster for `kind-dev` (https://127.0.0.1:6443): client error (Connect): tcp connect error: Connection refused (os error 111)"
+    let o = describe_outage("Cluster unreachable", refused, "kind-dev", "https://127.0.0.1:6443")
+    assert o.title == "Can't reach kind-dev" && o.cause == "Connection refused at 127.0.0.1:6443." && o.hint == RUNNING_HINT && o.detail == without_backticks(refused)
+    assert describe_outage("Cluster unreachable", "dial tcp 10.0.0.5:6443: connect: connection refused", "prod", "").cause == "Connection refused at 10.0.0.5:6443."
+    assert describe_outage("Cluster unreachable", "Cannot reach the cluster for `x`: no answer within 5 s", "x", "https://api.example:443").cause == "api.example did not answer in time."
+    let lost = "Lost the connection to the cluster (https://127.0.0.1:6443); retrying."
+    let o = describe_outage("Reconnecting…", lost, "kind-dev", "")
+    assert o.title == "Reconnecting to kind-dev…" && o.cause == "The connection to 127.0.0.1:6443 was lost."
+    assert describe_outage("Not connected", lost, "kind-dev", "").title == "Can't reach kind-dev"
+    assert describe_outage("Reconnecting… (demo, kube-system)", lost, "kind-dev", "").title == "Reconnecting to kind-dev…"
+    let login = "Login to `prod` failed: `aws` exited with 255"
+    let o = describe_outage("Login failed", login, "prod", "https://k")
+    assert o.title == "Can't log in to prod" && o.cause == login && o.detail == ""
+    assert describe_outage("Certificate problem", "x", "prod", "").title == "Certificate problem with prod"
+    assert describe_outage("Cluster unreachable", "", "", "").title == "Can't reach the cluster"
+    for (message, address, want) in [("dns error: failed to lookup address information", "api.corp:6443", "The name api.corp does not resolve."), ("No route to host (os error 113)", "10.1.1.1:6443", "No route to 10.1.1.1:6443."), ("operation timed out", "", "The cluster did not answer in time."), ("something else", "h:1", "h:1 did not answer.")] {
+        assert reach_cause(message, address).0 == want
+    }
+    for (server, want) in [("https://127.0.0.1:6443", "127.0.0.1:6443"), ("https://k.example", "k.example"), ("not a url", "not a url"), ("", "")] { assert server_address(server) == want }
+}
+
+test "sparkline points, colours and the summary line" {
+    assert spark_points([0.0, 5.0, 10.0], 20.0, 10.0, .None) == [(0.0f32, 10.0f32), (10.0f32, 5.0f32), (20.0f32, 0.0f32)]
+    assert spark_points([3.0], 20.0, 10.0, .None) == [(0.0f32, 0.0f32), (20.0f32, 0.0f32)] && spark_points([], 20.0, 10.0, .None).is_empty()
+    assert spark_points([0.0, 0.0], 10.0, 10.0, .None) == [(0.0f32, 10.0f32), (10.0f32, 10.0f32)]
+    assert spark_points([5.0, 40.0], 10.0, 10.0, .Some(20.0)) == [(0.0f32, 7.5f32), (10.0f32, 0.0f32)]
+    assert css_color("#3b82f6") == .Some(ui.Color.srgb(59u8, 130u8, 246u8, 1.0)) && css_color("#fff") == .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+    assert css_color("").is_none() && css_color("red").is_none() && css_color("#12345g").is_none()
+    assert summary_line(["3/3 ready", "", "RollingUpdate 25%/25%", "revision 4"]) == "3/3 ready · RollingUpdate 25%/25% · revision 4" && summary_line([]) == ""
+}
