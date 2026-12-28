@@ -16,14 +16,18 @@ fn height(x: f64, top: f64, h: f32) -> f32 { tenth(if top > 0.0 { h - ((if x < t
 
 fn tenth(n: f32) -> f32 { (n * 10.0).round() / 10.0 }
 
-/// 32 × 12 points in the accent, 6 points after the text. Nothing for fewer than two values.
+const K: f32 = 12.0 / 14.0
+
+fn boxed(p: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt.new((32.0 - 34.0 * K) / 2.0 + (p.0 + 1.0) * K, (p.1 + 1.0) * K) }
+
+/// 32 × 12 points in the accent, 6 points after the text; the line and a point around it are scaled into them, as in the original's svg. Nothing for fewer than two values.
 pub fn sparkline<Msg>(mut v: ui.View<Msg>, t: look.Theme, values: Vec<f64>) {
     if values.len() < 2 { return }
     let pts = spark_points(values, 32.0, 12.0, .None)
     v.row("spark", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 6.0, ..ui.Insets.all(0.0) } }) { mut v =>
-        v.canvas_static("line", ui.Size { w: 34.0, h: 14.0 }) { mut c =>
-            let st = ui.canvas.StrokeStyle { width: 1.2, ink: t.accent, caps: ui.CAP_ROUND }
-            for i in 1..pts.len() { c.line(ui.canvas.Pt.new(pts[i - 1].0 + 1.0, pts[i - 1].1 + 1.0), ui.canvas.Pt.new(pts[i].0 + 1.0, pts[i].1 + 1.0), st) }
+        v.canvas_static("line", ui.Size { w: 32.0, h: 12.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.2 * K, ink: t.accent, caps: ui.CAP_ROUND }
+            for i in 1..pts.len() { c.line(boxed(pts[i - 1]), boxed(pts[i]), st) }
         }
     }
 }
