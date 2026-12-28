@@ -95,13 +95,13 @@ test "exec: a command's output, error output and exit code" { provide { std.sys.
         send_frame(fd, [3], b"{\"status\":\"Failure\",\"reason\":\"NonZeroExitCode\",\"details\":{\"causes\":[{\"reason\":\"ExitCode\",\"message\":\"7\"}]}}")
         ""
     }) { mut c =>
-        match try exec_command(mut c, "n s", "p", "", ["sh", "-c", "a b&c"]) {
+        match try exec_command(mut c, "n+s", "p", "", ["sh", "-c", "a b&c"]) {
             .Ok(r) => got = "${r.stdout}|${r.stderr}|${r.success}|${r.exit_code}|${r.error}"
             .Err(e) => got = "$e"
         }
     }?
     std.test.assert_eq("result", got, "out put|err|false|7|")
-    assert seen.starts_with("GET /api/v1/namespaces/n%20s/pods/p/exec?&stdout=true&stderr=true&command=sh&command=-c&command=a%20b%26c HTTP/1.1")
+    assert seen.starts_with("GET /api/v1/namespaces/n%2Bs/pods/p/exec?&stdout=true&stderr=true&command=sh&command=-c&command=a%20b%26c HTTP/1.1")
 } }
 
 @timeout(ms: 30000)

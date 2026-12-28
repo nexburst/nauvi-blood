@@ -55,7 +55,8 @@ pub fn list_query(selector: str, field_selector: str) -> str {
 /// The path of an object; a namespaced one needs its namespace.
 pub fn object_path(r: ResourceRef, ns: str, name: str) -> str fails { kube.Error } {
     if r.namespaced && ns.is_empty() { fail kube.said("${r.kind} is namespaced: a namespace is required") }
-    r.path(ns, name)
+    // Without a name this is a path that is not sent (see Client.start), and never the list.
+    "${r.path(ns, "")}/${kube.quote(name)}"
 }
 
 pub fn get_resource(mut c: kube.Client, r: ResourceRef, ns: str, name: str) -> base.Json needs { kube.Online } fails { kube.Error } {

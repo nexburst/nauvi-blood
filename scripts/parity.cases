@@ -229,6 +229,17 @@ get pods -n $NS --field-selector status.phase=Pending -o wide
 get pods -n $NS --field-selector spec.bogus=1
 get pods -n nothere
 @bug=27 get pods -n 'bad/name'
+get pod '' -n $NS
+describe pod '' -n $NS
+describe pod/' ' -n $NS
+yaml pod/'a b' -n $NS
+yaml pod/'a<b' -n $NS
+get pods -n 'a b'
+events pod/'a b' -n $NS
+logs 'a b' -n $NS
+delete pod/'a b' -n $NS --yes
+delete pod/ -n $NS --yes
+scale deploy/'' 1 -n $NS
 @tty get pods -n $NS
 get deploy -n $NS
 get deploy -n $NS -o wide

@@ -71,15 +71,13 @@ priv fn texts(most: u64) -> Vec<str> {
     out
 }
 
-priv fn odd(s: str) -> bool { s.contains("/") || s == "." || s == ".." }
+priv fn odd(s: str) -> bool { s.is_empty() || s.contains("/") || s.contains(" ") || s == "." || s == ".." }
 
 test "aim: a request is for the object named, or is not sent" {
     let names = texts(3)
     let refused: u64 = 0
     for ns in texts(2) {
-        if ns.is_empty() { continue }
         for name in names {
-            if name.is_empty() { continue }
             let path = "/api/v1/namespaces/${quote(ns)}/pods/${quote(name)}"
             if (try one_object(path)) is .Err(_) {
                 assert odd(ns) || odd(name)
@@ -95,3 +93,20 @@ test "aim: a request is for the object named, or is not sent" {
     }
     assert refused > 1000
 }
+
+/// The fields a user entry can have, each there or not: what it logs in with is the first of them in kubectl's order, and one thing.
+test "aim: a user entry is one login, in the order of the original" { provide { std.sys.Host } {
+    let fields = ["auth-provider: {name: oidc, config: {}}", "username: u", "password: p", "token: t", "tokenFile: /f", "exec: {command: c}", "client-certificate-data: eA==", "client-key-data: eQ=="]
+    for i in 0..256 {
+        let has: Vec<bool> = []
+        for k in 0..8u64 { has.push(i >> k & 1 == 1) }
+        let there: Vec<str> = []
+        for k in 0..8 { if has[k] { there.push(fields[k].clone()) } }
+        let want = if has[0] { "provider oidc" } else if has[1] && has[2] { "basic u:p" } else if has[3] { "token t" } else if has[4] { "file /f" } else if has[5] { "exec c" } else { "none" }
+        let user = "{${std.text.join(there, ", ")}}"
+        std.test.assert_eq("$i", login_name(user), want)
+        // A certificate goes with any of them; half of one is told when it connects, before anything is sent.
+        let half = !Kubeconfig.parse(sample("{server: 'https://h'}", user), "")?.target(.None)?.identity_fault.is_empty()
+        assert half == (has[6] != has[7])
+    }
+} }

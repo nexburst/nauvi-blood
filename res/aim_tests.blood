@@ -1,0 +1,50 @@
+/// The whole way from the words of a command to the path of its request, for every case of a small world.
+namespace res
+
+priv fn aim_client(ns: str) -> kube.Client needs { std.sys.Fs } fails { kube.ConfigError } {
+    let text = "current-context: a\ncontexts: [{name: a, context: {cluster: x, user: u${if ns.is_empty() { "" } else { ", namespace: $ns" }}}}]\nclusters: [{name: x, cluster: {server: 'https://x'}}]\nusers: [{name: u, user: {token: t}}]\n"
+    kube.Client.new(kube.Kubeconfig.parse(text, "")?.target(.None)?)?
+}
+
+test "aim: the words of a command are the object of its request" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let pods = pod_ref()
+    let nodes = ResourceRef { group: "", version: "v1", kind: "Node", plural: "nodes", namespaced: false }
+    let tried: u64 = 0
+    let refused: u64 = 0
+    for context_ns in ["", "home"] {
+        let c = aim_client(context_ns)?
+        for first in ["k", "k/n", "k/", "/n", "/", "", "k/n/m"] {
+            for second in ["-", "", "n", "a/b"] {
+                for flag in ["-", "", "away"] {
+                    for r in [pods.clone(), nodes.clone()] {
+                        tried += 1
+                        let given: Option<str> = if second == "-" { .None } else { .Some(second.clone()) }
+                        let ns: Option<str> = if flag == "-" { .None } else { .Some(flag.clone()) }
+                        let split = try split_target(first, given)
+                        // The rule: `k n` or `k/n`, never both, never half; the namespace is the flag's, else the context's, else `default`.
+                        let bad = first == "k/" || first == "/n" || first == "/" || first.contains("/") && second != "-"
+                        assert (split is .Err(_)) == bad
+                        if split is .Ok(words) {
+                            let name = if first == "k/n" { "n" } else if first == "k/n/m" { "n/m" } else { second.clone() }
+                            assert words.0 == (if first.is_empty() { "" } else { "k" })
+                            assert (words.1 ?? "-") == name
+                            if name == "-" { continue }
+                            let place = object_namespace(c, r, ns)
+                            let path = try object_path(r, place, name)
+                            if r.namespaced && flag.is_empty() {
+                                assert path is .Err(_)
+                                refused += 1
+                                continue
+                            }
+                            let home = if context_ns.is_empty() { "default" } else { context_ns.clone() }
+                            let want = if r.namespaced { "/api/v1/namespaces/${if flag == "-" { home } else { flag.clone() }}/pods/" } else { "/api/v1/nodes/" }
+                            assert (path.ok() ?? "") == "$want${name.replace("/", "%2F")}"
+                        }
+                    }
+                }
+            }
+        }
+        c.close()
+    }
+    assert tried == 336 && refused > 10
+} }
