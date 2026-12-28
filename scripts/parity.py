@@ -242,7 +242,9 @@ def run(case, who):
     env.update(fill(e).partition("=")[::2] for e in o["env"])
     argv = [BIN[who], *([] if "plain" in o else ["--kubeconfig", kc]), *map(fill, case.args)]
     limit = float(o.get("for", 30))
-    if "tty" in o or "type" in o:
+    if "mcp" in o:
+        code, out, err = over_mcp(argv, env, home, fill(o["mcp"]), limit)
+    elif "tty" in o or "type" in o:
         code, out, err = on_terminal(argv, env, fill(o.get("type", "")).encode().decode("unicode_escape").encode(), limit)
     else:
         p = subprocess.Popen(argv, env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -273,6 +275,40 @@ def run(case, who):
         r = kubectl(*shlex.split(fill(o["after"])))
         got.append(r.stdout + r.stderr)
     return [s.replace(ns, "$NS").replace(home, "$HOME").replace(TMP, "$DIR").replace(BIN[who], "$BIN") for s in got]
+
+
+INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "parity", "version": "1"}}
+
+
+def over_mcp(argv, env, home, calls, limit):
+    """One session: each of `calls` (`TOOL {ARGS}` or a raw JSON line, `;;` between them) waits for the answer before."""
+    p = subprocess.Popen(argv, env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    timer = threading.Timer(limit, p.kill)
+    timer.start()
+    out = []
+
+    def send(line, answered=True):
+        p.stdin.write(line.encode() + b"\n")
+        p.stdin.flush()
+        if answered:
+            out.append(p.stdout.readline())
+
+    try:
+        send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INIT}))
+        send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}), False)
+        for i, call in enumerate(calls.split(";;")):
+            call = call.strip()
+            tool, _, args = call.partition(" ")
+            if not call.startswith("{"):
+                call = json.dumps({"jsonrpc": "2.0", "id": i + 2, "method": "tools/call", "params": {"name": tool, "arguments": json.loads(args or "{}")}})
+            send(call)
+    except BrokenPipeError:
+        pass
+    rest, err = p.communicate()
+    timer.cancel()
+    # The text of an answer by its lines.
+    text = lambda b: b.replace(b"\\n", b"\n")
+    return p.returncode, text(b"".join(out[1:]) + rest), err
 
 
 def on_terminal(argv, env, keys, limit):
@@ -360,7 +396,10 @@ def check(case):
     for attempt in range(1 if "seq" in case.opts else 3):
         case.tries = attempt + 1
         with ThreadPoolExecutor(2) as pool:
-            case.diff = compare(case, list(pool.map(lambda who: run(case, who), ("rust", "ours"))))
+            both = list(pool.map(lambda who: run(case, who), ("rust", "ours")))
+        if "SHOW" in os.environ:
+            print(f"--- {case.line}\n" + "\n".join(both[1]))
+        case.diff = compare(case, both)
         if not case.diff:
             break
         case.first = case.diff

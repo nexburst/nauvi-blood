@@ -6,6 +6,7 @@
 #   @tty            stdin, stdout and stderr on a terminal
 #   @type=KEYS      the same, typing KEYS once the output is quiet; `~` waits for quiet again, and
 #                   `%` for a shell's prompt
+#   @mcp=CALLS      a session of `nauvi mcp`: `TOOL {ARGUMENTS}` or a raw message, `;;` between them
 #   @for=SECS       Ctrl-C after that long
 #   @lines=N        the reader closes its end after N lines, like `| head`
 #   @sorted         lines may come in any order
@@ -516,6 +517,71 @@ show nope
 @stdin='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' @for=4 mcp
 @stdin='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' @for=4 mcp --allow-writes
 @kc=missing @for=4 mcp
+@mcp='list {"kind":"pods","namespace":"$NS"}' mcp
+@mcp='list {"kind":"deploy","namespace":"$NS","compact":true}' mcp
+@mcp='list {"kind":"pods","namespace":"$NS","columns":["name","status"],"limit":2}' mcp
+@mcp='list {"kind":"pods","label_selector":"app=web","namespace":"$NS"}' mcp
+@mcp='list {"kind":"pods","field_selector":"status.phase=Pending","namespace":"$NS"}' mcp
+@mcp='list {"kind":"nope"}' mcp
+@mcp='list {"kind":"cm","namespace":"nothere"}' mcp
+@mcp='list {"kind":"pods","columns":["bogus"]}' mcp
+@mcp='list {}' mcp
+@mcp='list {"kind":"pods","limit":0}' mcp
+@mcp='list {"kind":"pods","limit":-1}' mcp
+@mcp='list {"kind":5}' mcp
+@mcp='list {"kind":"pods","extra":1}' mcp
+@mcp='list {"kind":"nodes"}' mcp
+@mcp='get {"kind":"pod","name":"duo","namespace":"$NS"}' mcp
+@mcp='get {"kind":"secret/creds","namespace":"$NS"}' mcp
+@mcp='get {"kind":"cm","name":"settings","namespace":"$NS"}' mcp
+@mcp='get {"kind":"pod","name":"nothere","namespace":"$NS"}' mcp
+@mcp='get {"kind":"pods"}' mcp
+@mcp='describe {"kind":"deploy/web","namespace":"$NS"}' mcp
+@mcp='describe {"kind":"secret","name":"creds","namespace":"$NS"}' mcp
+@mcp='describe {"kind":"node","name":"$NODE"}' mcp
+@mcp='logs {"target":"duo","namespace":"$NS"}' mcp
+@mcp='logs {"target":"duo","namespace":"$NS","container":"side","tail":1}' mcp
+@mcp='logs {"target":"deploy/web","namespace":"$NS","tail":5}' mcp
+@mcp='logs {"target":"crashed","namespace":"demo","previous":true}' mcp
+@mcp='logs {"target":"nothere","namespace":"$NS"}' mcp
+@mcp='logs {"target":"duo","namespace":"$NS","since_seconds":1}' mcp
+@mcp='events {"namespace":"$NS","warnings_only":true}' mcp
+@mcp='events {"namespace":"$NS","kind":"pod","name":"stuck"}' mcp
+@mcp='events {"namespace":"demo","limit":2}' mcp
+@mcp='problems {"namespace":"$NS"}' mcp
+@mcp='problems {"namespace":"$NS","kinds":["pods"],"limit":1}' mcp
+@mcp='problems {"kinds":["nope"]}' mcp
+@mcp='top {}' mcp
+@mcp='top {"resource":"nodes"}' mcp
+@mcp='top {"namespace":"demo","sort_by":"memory","limit":2}' mcp
+@mcp='top {"sort_by":"bogus"}' mcp
+@mcp='image_vulnerabilities {}' mcp
+@mcp='scale {"kind":"deploy/web","replicas":1}' mcp
+@mcp='nope {}' mcp
+@mcp='{"jsonrpc":"2.0","id":9,"method":"ping"}' mcp
+@mcp='{"jsonrpc":"2.0","id":9,"method":"resources/list"}' mcp
+@mcp='{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{}}' mcp
+@mcp='list {"kind":"pods","namespace":"$NS"} ;; get {"kind":"nope/x"} ;; {"jsonrpc":"2.0","id":7,"method":"tools/list"}' mcp
+@kc=limited @mcp='list {"kind":"pods"}' mcp
+@kc=limited @mcp='list {"kind":"pods","namespace":"$NS"}' mcp
+@kc=dead @mcp='list {"kind":"pods"}' mcp
+@kc=missing @mcp='list {"kind":"pods"}' mcp
+@kc=trivy @mcp='image_vulnerabilities {}' mcp
+@kc=trivy @mcp='image_vulnerabilities {"image":"nginx:1.27","fixable":true}' mcp
+@kc=trivy @mcp='image_vulnerabilities {"severity":"high","limit":1}' mcp
+@mcp='list {"kind":"ns"}' --context nope mcp
+@seq=mcp @mcp='scale {"kind":"deploy","name":"web","namespace":"$NS","replicas":1}' mcp --allow-writes
+@seq=mcp @mcp='scale {"kind":"deploy/web","namespace":"$NS","replicas":-1}' mcp --allow-writes
+@seq=mcp @mcp='restart {"kind":"deploy/web","namespace":"$NS"}' mcp --allow-writes
+@seq=mcp @mcp='restart {"kind":"job/once","namespace":"$NS"}' mcp --allow-writes
+@seq=mcp @mcp='apply {"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: by-mcp}\n","namespace":"$NS","dry_run":true}' mcp --allow-writes
+@seq=mcp @mcp='apply {"manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: by-mcp}\n","namespace":"$NS"}' mcp --allow-writes
+@seq=mcp @mcp='apply {"manifest":"a: [b","namespace":"$NS"}' mcp --allow-writes
+@seq=mcp @mcp='delete {"kind":"cm/by-mcp","namespace":"$NS"}' mcp --allow-writes
+@seq=mcp @mcp='delete {"kind":"cm/by-mcp","namespace":"$NS"}' mcp --allow-writes
+@seq=mcp @mcp='delete {"kind":"cm"}' mcp --allow-writes
+@stdin='not json\n' mcp
+@stdin='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' mcp
 
 # --- Exec, attach, debug, node shell --------------------------------------------------------
 exec duo -n $NS -c main -- echo hi there
