@@ -1,0 +1,163 @@
+/// What the Helm views say and decide, without the views.
+namespace packs
+
+/// `namespace/name`: the key of a release.
+fn release_key(ns: str, name: str) -> str { "$ns/$name" }
+
+/// `chart-version`, as `helm list` shows it; `""` when unknown.
+fn chart_label(chart: str, version: str) -> str { if chart.is_empty() || version.is_empty() { chart.clone() } else { "$chart-$version" } }
+
+/// What the filter matches in a release, one field per line.
+fn release_hay(r: helm.HelmReleaseRow, charts: std.Map<str, helm.HelmChartInfo>) -> str {
+    let (chart, app) = match charts.lookup(release_key(r.ns, r.name)) { .Some(c) => (c.chart.clone(), c.app_version.clone()), .None => ("", "") }
+    base.join([r.name.clone(), r.ns.clone(), r.status.clone(), chart, app], "\n")
+}
+
+/// The places in `rows` of what the filter leaves, by namespace, then name.
+fn visible_releases(rows: Vec<helm.HelmReleaseRow>, charts: std.Map<str, helm.HelmChartInfo>, f: bits.Filter) -> Vec<u64> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..rows.len() { if f.hit(release_hay(rows[i], charts)) { out.push((release_key(rows[i].ns, rows[i].name), i)) } }
+    out.sort()
+    out.map({ x => x.1 })
+}
+
+/// The colour class of a release's status, as a pod's phase.
+fn status_phase(status: str) -> str {
+    match status {
+        "deployed" => "Running"
+        "failed" => "Failed"
+        "superseded" => "Superseded"
+        "uninstalled" => "Uninstalled"
+        "" => ""
+        // pending-install, pending-upgrade, pending-rollback, uninstalling
+        _ => "Pending"
+    }
+}
+
+/// The two revisions a diff starts with: the one before against the one shown, or the one shown against the next. `None` when there is
+/// only one. `history` is newest first.
+fn diff_pair(history: Vec<helm.HelmRevision>, shown: u32) -> Option<(u32, u32)> {
+    let (older, newer): (u32, u32) = (0, 0)
+    for h in history {
+        if h.revision < shown && h.revision > older { older = h.revision }
+        if h.revision > shown && (newer == 0 || h.revision < newer) { newer = h.revision }
+    }
+    if older > 0 { .Some((older, shown)) } else if newer > 0 { .Some((shown, newer)) } else { .None }
+}
+
+/// The revisions a rollback can go to: every stored one but the current.
+fn rollback_targets(history: Vec<helm.HelmRevision>, current: u32) -> Vec<u32> { history.map({ h => h.revision }).filter({ r => r != current }) }
+
+/// "5m", "3d" for seconds since 1970; `""` when unknown.
+fn age_of(secs: i64, now_ms: i64) -> str {
+    if secs == 0 { return "" }
+    let s = std.num.max(0i64, now_ms / 1000 - secs)
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" } else { "${s / 86400}d" }
+}
+
+/// The chart's name without its repository.
+fn bare_name(chart: str) -> str { let parts = chart.split("/"); parts[parts.len() - 1].clone() }
+
+/// What the filter matches in a chart, one field per line.
+fn chart_hay(c: helm.HelmChartVersion) -> str { base.join([c.name.clone(), c.description.clone(), c.app_version.clone()], "\n") }
+
+/// The places in `all` of the charts the filter leaves, by name.
+fn visible_charts(all: Vec<helm.HelmChartVersion>, f: bits.Filter) -> Vec<u64> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..all.len() { if f.hit(chart_hay(all[i])) { out.push((all[i].name.clone(), i)) } }
+    out.sort()
+    out.map({ x => x.1 })
+}
+
+fn low_or_digit(b: u8) -> bool { std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) }
+
+/// Only lowercase letters, digits, `-` and, with `dots`, `.`.
+fn plain_name(s: str, dots: bool) -> bool {
+    for i in 0..s.len() { if !low_or_digit(s.byte(i)) && s.byte(i) != 45 && !(dots && s.byte(i) == 46) { return false } }
+    true
+}
+
+/// Why a Helm release cannot have this name, `""`: it can. As the core checks it.
+fn release_name_error(name: str) -> str {
+    if name.is_empty() { return "Enter a release name." }
+    if name.len() > 53 { return "A release name has at most 53 characters." }
+    if !low_or_digit(name.byte(0)) || !plain_name(name, true) { return "Use lowercase letters, digits, '-' and '.', starting with a letter or digit." }
+    ""
+}
+
+/// Why a namespace cannot have this name, `""`: it can.
+fn namespace_error(ns: str) -> str {
+    if ns.is_empty() { return "Enter a namespace." }
+    if ns.len() > 63 || !low_or_digit(ns.byte(0)) || !low_or_digit(ns.byte(ns.len() - 1)) || !plain_name(ns, false) { return "A namespace is lowercase letters, digits and '-', starting and ending with a letter or digit." }
+    ""
+}
+
+/// A release name to start from: the chart's, made valid.
+fn default_release_name(chart: str) -> str {
+    let out = ""
+    let gap = false
+    for x in std.text.lower(bare_name(chart)).chars() {
+        let one = ""
+        one.push_scalar(x)
+        let plain = plain_name(one, true)
+        if plain { out.push(one) } else if !gap { out.push("-") }
+        gap = !plain
+    }
+    let from: u64 = 0
+    while from < out.len() && !low_or_digit(out.byte(from)) { from += 1 }
+    let out = out[from..std.num.min(out.len(), from + 53)].clone()
+    if out.is_empty() { "release" } else { out }
+}
+
+/// The versions of each `repo/chart`, in the order found.
+fn chart_sources(all: Vec<helm.HelmChartVersion>) -> Vec<(str, Vec<helm.HelmChartVersion>)> {
+    let out: Vec<(str, Vec<helm.HelmChartVersion>)> = []
+    for x in all { if out.find_index({ s => s.0 == x.name }) is .Some(i) { out[i].1.push(x.clone()) } else { out.push((x.name.clone(), [x.clone()])) } }
+    out
+}
+
+/// `wanted` if it is one of them, else the first, which is the newest; `""` when there are none.
+fn pick_version(all: Vec<helm.HelmChartVersion>, wanted: str) -> str {
+    if !wanted.is_empty() && all.any({ x => x.version == wanted }) { return wanted.clone() }
+    if all.is_empty() { "" } else { all[0].version.clone() }
+}
+
+/// The values when the chart's defaults change: the new ones if nobody edited the old ones, else the edits.
+fn next_values(now: str, old: str, new: str) -> str { if now == old { new.clone() } else { now.clone() } }
+
+/// `1.3.0 (app 2.5)`
+fn version_label(x: helm.HelmChartVersion) -> str { if x.app_version.is_empty() { x.version.clone() } else { "${x.version} (app ${x.app_version})" } }
+
+fn not_in_repos(chart: str) -> str { "Chart $chart is not in any configured repository. Add the repository it came from (Helm → Charts, or Settings), then try again." }
+
+/// The context looks like a local cluster, whose kubelets sign their own certificates (kind, minikube, k3d, Docker Desktop). Only for
+/// a hint beside the option, which stays off until ticked.
+fn looks_local(context: str) -> bool { context.starts_with("kind-") || context.starts_with("k3d-") || context == "minikube" || context == "docker-desktop" }
+
+/// What a dry run rendered and the real run then does.
+@derive(Eq)
+pub enum Order {
+    Chart { upgrade: bool, r: helm.HelmDeployRequest }
+    Addon { r: helm.MetricsAddonRequest }
+}
+
+fn Order.dry(o: Order) -> bool { match o { .Chart { r, .. } => r.dry_run, .Addon { r } => r.dry_run } }
+
+/// The same with or without `--dry-run`.
+fn Order.with_dry(o: Order, dry: bool) -> Order {
+    match o {
+        .Chart { upgrade, r } => .Chart { upgrade, r: helm.HelmDeployRequest { dry_run: dry, ..r.clone() } }
+        .Addon { r } => .Addon { r: helm.MetricsAddonRequest { dry_run: dry, ..r.clone() } }
+    }
+}
+
+/// Both do the same thing: what one showed still counts for the other.
+fn Order.same(o: Order, p: Order) -> bool { o.with_dry(true) == p.with_dry(true) }
+
+/// What it changes, for the question on a protected cluster.
+fn Order.change(o: Order) -> str {
+    match o {
+        .Chart { upgrade, r } => "${if upgrade { "Upgrade" } else { "Install" }} Helm release ${r.name}"
+        .Addon { .. } => "Install the metrics add-on"
+    }
+}

@@ -1,0 +1,316 @@
+/// The releases of the cluster, the panel of one, and the question before a rollback or an uninstall.
+namespace packs
+
+pub struct Releases {
+    rows: Vec<helm.HelmReleaseRow> = []
+    /// By release, for the revision its row shows.
+    charts: std.Map<str, helm.HelmChartInfo> = std.Map.new()
+    warnings: Vec<str> = []
+    error: str = ""
+    loaded: bool = false
+    filter: bits.FilterBox = bits.FilterBox {}
+    /// The places in `rows` of what the filter leaves.
+    shown: Vec<u64> = []
+    roll: look.Roll = look.Roll {}
+}
+
+pub enum ListMsg {
+    Are { list: helm.HelmReleaseList }
+    Failed { error: str }
+    Charts { list: Vec<helm.HelmChartInfo> }
+    Roll { e: look.Rolled }
+    Pick { ns: str, name: str }
+}
+
+/// The chart of a row, when it is that of the revision shown.
+fn Releases.chart(l: Releases, r: helm.HelmReleaseRow) -> Option<helm.HelmChartInfo> {
+    let c = l.charts.lookup(release_key(r.ns, r.name))
+    if c is .Some(x) && x.revision == r.revision { c } else { .None }
+}
+
+fn on_list(mut s: State, move m: ListMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Are { list } => {
+            s.list.rows = list.releases
+            s.list.warnings = list.warnings
+            s.list.error = ""
+            s.list.loaded = true
+            // Gone from the cluster; one in a namespace not listed may be there.
+            if s.rel.on && (c.selected.is_empty() || c.selected.contains(s.rel.ns)) && !s.list.rows.any({ r => r.ns == s.rel.ns && r.name == s.rel.name }) { s.rel = Rel {} }
+            let keys: Vec<helm.HelmRevisionKey> = []
+            for r in s.list.rows { if s.list.chart(r).is_none() { keys.push(helm.HelmRevisionKey { ns: r.ns.clone(), name: r.name.clone(), revision: r.revision, storage: r.storage }) } }
+            if !keys.is_empty() { out.stream("release-charts", .Charts { keys }) }
+            out.want(.Changed)
+            rematch(mut s, c, mut out)
+        }
+        .Failed { error } => {
+            s.list = Releases { error, loaded: true, filter: s.list.filter.clone(), charts: s.list.charts.clone() }
+            rematch(mut s, c, mut out)
+        }
+        .Charts { list } => {
+            for x in list { s.list.charts.insert(release_key(x.ns, x.name), x.clone()) }
+            rematch(mut s, c, mut out)
+        }
+        .Roll { e } => { let _ = s.list.roll.on(e, s.list.shown.len(), row_height(c)) }
+        .Pick { ns, name } => if !s.rel.on || s.rel.ns != ns || s.rel.name != name { open_release(mut s, ns, name, mut out) }
+    }
+}
+
+// ---- The panel ----
+
+@derive(Eq, Copy)
+pub enum RelTab { Overview, Values, Manifest, History, Resources }
+
+const REL_TABS: [(RelTab, str); 5] = [(.Overview, "Overview"), (.Values, "Values"), (.Manifest, "Manifest"), (.History, "History"), (.Resources, "Resources")]
+
+/// What a revision set and rendered, to compare with another's.
+pub struct Stored { revision: u32, reveal: bool, values: str, manifest: str }
+
+fn Stored.of(r: helm.HelmRelease, reveal: bool) -> Stored { Stored { revision: r.revision, reveal, values: r.values.clone(), manifest: r.manifest.clone() } }
+
+pub struct Rel {
+    on: bool = false
+    ns: str = ""
+    name: str = ""
+    tab: RelTab = .Overview
+    /// The revision asked for, 0: the newest.
+    revision: u32 = 0
+    /// Show the values of Secrets.
+    reveal: bool = false
+    /// The values with the chart's defaults.
+    all: bool = false
+    now: Option<helm.HelmRelease> = .None
+    error: str = ""
+    loading: bool = false
+    /// The values or the manifest, whichever tab is open.
+    ed: code.State = code.State.of("")
+    /// The two revisions compared, 0: none; their manifests instead of their values; what is known of the revisions.
+    from: u32 = 0
+    to: u32 = 0
+    manifests: bool = false
+    known: Vec<Stored> = []
+    diff: Option<code.Diff> = .None
+    same: bool = false
+    diff_error: str = ""
+}
+
+pub enum RelMsg {
+    Close
+    Tab { tab: RelTab }
+    Got { r: helm.HelmRelease }
+    /// The newest revision, to upgrade from.
+    Newest { r: helm.HelmRelease }
+    Failed { error: str }
+    Reveal { on: bool }
+    All
+    Code { m: code.Msg }
+    Manifests { on: bool }
+    Texts { list: Vec<Stored> }
+    NoTexts { error: str }
+    Diff { m: code.DiffMsg }
+    /// To this revision, 0: the one a rollback starts with.
+    Rollback { to: u32 }
+    Upgrade
+    Uninstall
+}
+
+fn Rel.revisions(r: Rel) -> Vec<u32> { if r.now is .Some(x) { x.history.map({ h => h.revision }) } else { [] } }
+
+fn Rel.newest(r: Rel) -> u32 { if r.now is .Some(x) && !x.history.is_empty() { x.history[0].revision } else { 0 } }
+
+fn Rel.is_newest(r: Rel) -> bool { if r.now is .Some(x) { x.revision == r.newest() } else { false } }
+
+fn Rel.older(r: Rel) -> Vec<helm.HelmRevision> {
+    let newest = r.newest()
+    if r.now is .Some(x) { x.history.filter({ h => h.revision != newest }) } else { [] }
+}
+
+fn Rel.revision_labels(r: Rel) -> Vec<str> {
+    let out: Vec<str> = [if r.newest() > 0 { "newest (${r.newest()})" } else { "newest" }]
+    for h in r.older() { out.push("${h.revision} (${h.status})") }
+    out
+}
+
+fn Rel.can_roll_back(r: Rel) -> bool { !r.older().is_empty() }
+
+fn Rel.text(r: Rel) -> str {
+    let .Some(x) = r.now else { return "" }
+    match r.tab { .Values => if r.all { x.computed_values.clone() } else { x.values.clone() }, .Manifest => x.manifest.clone(), _ => "" }
+}
+
+/// Puts what the tab shows in its editor.
+fn Rel.fill(mut r: Rel) {
+    let text = r.text()
+    if r.ed.is(text) { return }
+    r.ed = code.State.of(text)
+    r.ed.read_only = true
+}
+
+fn Rel.go(mut r: Rel, tab: RelTab) {
+    if r.tab == tab { return }
+    r.tab = tab
+    r.fill()
+    r.from = 0
+    r.to = 0
+    r.manifests = false
+    r.known = []
+    r.diff = .None
+    r.same = false
+    r.diff_error = ""
+}
+
+fn open_release(mut s: State, ns: str, name: str, mut out: front.Out<Msg, Job>) {
+    s.rel = Rel { on: true, ns: ns.clone(), name: name.clone() }
+    get_release(mut s, mut out)
+}
+
+/// Read the revision shown, again after it changed.
+fn get_release(mut s: State, mut out: front.Out<Msg, Job>) {
+    if !s.rel.on { return }
+    s.rel.loading = true
+    out.stream("release", .Get { ns: s.rel.ns.clone(), name: s.rel.name.clone(), revision: s.rel.revision, reveal: s.rel.reveal, upgrade: false })
+}
+
+/// The changes between the two revisions of the History tab, once both are known.
+fn compare(mut s: State, mut out: front.Out<Msg, Job>) {
+    let r = s.rel.clone()
+    let .Some(x) = r.now else { return }
+    if r.tab != .History { return }
+    if r.from == 0 {
+        let .Some((from, to)) = diff_pair(x.history, x.revision) else { return }
+        r.from = from
+        r.to = to
+    }
+    // The one shown is known, unless it hides what these are to show.
+    if r.reveal != x.secrets_hidden && !r.known.any({ k => k.revision == x.revision && k.reveal == r.reveal }) { r.known.push(Stored.of(x, r.reveal)) }
+    let a = r.known.find({ k => k.revision == r.from && k.reveal == r.reveal })
+    let b = r.known.find({ k => k.revision == r.to && k.reveal == r.reveal })
+    if a is .Some(a) && b is .Some(b) {
+        let (a, b) = if r.manifests { (a.manifest.clone(), b.manifest.clone()) } else { (a.values.clone(), b.values.clone()) }
+        r.same = a == b
+        r.diff = if r.same { .None } else { .Some(code.Diff.of(a, b, false)) }
+        r.diff_error = ""
+        out.stop("texts")
+    } else {
+        let wanted: Vec<u32> = []
+        if a.is_none() { wanted.push(r.from) }
+        if b.is_none() && r.to != r.from { wanted.push(r.to) }
+        out.stream("texts", .Texts { ns: r.ns.clone(), name: r.name.clone(), revisions: wanted, reveal: r.reveal })
+    }
+    s.rel = r
+}
+
+fn on_rel(mut s: State, move m: RelMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.rel.on { return }
+    match move m {
+        .Close => { s.rel = Rel {}; shut_menu(mut s, mut out) }
+        .Tab { tab } => { s.rel.go(tab); compare(mut s, mut out) }
+        .Got { r } => {
+            s.rel.now = .Some(move r)
+            s.rel.error = ""
+            s.rel.loading = false
+            s.rel.fill()
+            compare(mut s, mut out)
+        }
+        .Newest { r } => open_upgrade(mut s, r, c, mut out)
+        .Failed { error } => { s.rel.error = error; s.rel.loading = false }
+        .Reveal { on } => { s.rel.reveal = on; get_release(mut s, mut out) }
+        .All => { s.rel.all = !s.rel.all; s.rel.fill() }
+        .Code { m } => {
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.rel.ed, move m, c, mut o)
+            out.adopt("release-text", move o, { move m => .Rel { m: .Code { m: move m } } }, { move _j => .Helm })
+        }
+        .Manifests { on } => { s.rel.manifests = on; compare(mut s, mut out) }
+        .Texts { list } => { s.rel.known.append_move(list); compare(mut s, mut out) }
+        .NoTexts { error } => s.rel.diff_error = error
+        .Diff { m } => if s.rel.diff.clone() is .Some(d) { d.on(m); s.rel.diff = .Some(d) }
+        .Rollback { to } => if s.rel.now is .Some(x) && s.missing.is_empty() {
+            // From an older revision: to it. From the newest: to the one before.
+            let all = rollback_targets(x.history, s.rel.newest())
+            let to = if to > 0 { to } else if !s.rel.is_newest() { x.revision } else if all.is_empty() { 0 } else { all[0] }
+            if to > 0 { open_ask(mut s, Act { uninstall: false, ns: x.ns.clone(), name: x.name.clone(), revision: to, storage: x.storage }, c, mut out) }
+        }
+        .Uninstall => if s.rel.now is .Some(x) && s.missing.is_empty() { open_ask(mut s, Act { uninstall: true, ns: x.ns.clone(), name: x.name.clone(), revision: 0, storage: x.storage }, c, mut out) }
+        // From the newest revision: its chart, version and own values.
+        .Upgrade => if s.rel.now.clone() is .Some(x) && s.missing.is_empty() {
+            if s.rel.is_newest() { open_upgrade(mut s, x, c, mut out) } else { out.stream("newest", .Get { ns: x.ns.clone(), name: x.name.clone(), revision: 0, reveal: false, upgrade: true }) }
+        }
+    }
+}
+
+// ---- Rollback and uninstall ----
+
+/// A rollback or an uninstall, where the release is kept.
+@derive(Eq)
+pub struct Act { uninstall: bool, ns: str, name: str, revision: u32, storage: helm.HelmStorage }
+
+pub struct Ask {
+    on: bool = false
+    seq: u64 = 0
+    cluster: str = ""
+    a: Act = Act { uninstall: false, ns: "", name: "", revision: 0, storage: .Secret }
+    /// The release's newest revision.
+    current: u32 = 0
+    typed: ui.TextField = ui.TextField {}
+    busy: bool = false
+    error: str = ""
+}
+
+pub enum AskMsg {
+    Close
+    Typed { change: ui.FieldChange }
+    Go
+    Done { seq: u64, a: Act, said: str, error: str }
+}
+
+fn Ask.title(q: Ask) -> str { if q.a.uninstall { "Uninstall ${q.a.name}?" } else { "Roll back ${q.a.name} to revision ${q.a.revision}?" } }
+
+fn can_confirm(s: State) -> bool {
+    let q = s.ask
+    q.on && !q.busy && s.missing.is_empty() && if q.a.uninstall { q.typed.value == q.a.name } else { q.a.revision > 0 && q.a.revision != q.current }
+}
+
+fn open_ask(mut s: State, a: Act, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.seq += 1
+    s.ask = Ask { on: true, seq: s.seq, cluster: c.cluster.clone(), a: a.clone(), current: s.rel.newest() }
+    out.focus = .Some(if a.uninstall { dialog_id("ask").child("typed").child("field") } else { dialog_id("ask").child("buttons").child("confirm") })
+}
+
+fn on_ask(mut s: State, move m: AskMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Close => if s.ask.on && !s.ask.busy { s.ask = Ask {}; give_back(mut out) }
+        .Typed { change } => { let _ = s.ask.typed.apply_change(change) }
+        .Go => {
+            if !can_confirm(s) { return }
+            let a = s.ask.a.clone()
+            s.ask.busy = true
+            s.ask.error = ""
+            out.keep(front.Started {
+                job: .Act { seq: s.ask.seq, a: a.clone() }, cluster: .Some(s.ask.cluster.clone())
+                change: .Some(if a.uninstall { "Uninstall Helm release ${release_key(a.ns, a.name)}" } else { "Roll back Helm release ${release_key(a.ns, a.name)} to revision ${a.revision}" })
+                refused: .Some(.Ask { m: .Done { seq: s.ask.seq, a, said: "", error: CANCELLED } })
+            })
+        }
+        .Done { seq, a, said, error } => {
+            let mine = s.ask.on && s.ask.seq == seq
+            if !error.is_empty() {
+                // Its dialog went with the cluster it was for.
+                if mine { s.ask.busy = false; s.ask.error = error } else { say_done(mut out, .Error, error) }
+                return
+            }
+            say_done(mut out, .Success, said)
+            if !mine { return }
+            s.ask = Ask {}
+            give_back(mut out)
+            if a.uninstall && s.rel.on && s.rel.ns == a.ns && s.rel.name == a.name { s.rel = Rel {} }
+            changed(mut s, c, mut out)
+        }
+    }
+}
+
+/// Helm changed the cluster: read the list and the open release again.
+fn changed(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    get_release(mut s, mut out)
+    if s.view == front.HELM { load(mut s, c, mut out) }
+}

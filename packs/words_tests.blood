@@ -1,0 +1,92 @@
+/// The cases of helm.test.ts, helmCharts.test.ts and metricsAddons.test.ts.
+namespace packs
+
+fn a_row(move ns: str, move name: str, status: str) -> helm.HelmReleaseRow { helm.HelmReleaseRow { name, ns, revision: 1, status: status.clone(), updated: 0, storage: .Secret, history: [helm.HelmRevision { revision: 1, status: status.clone(), updated: 0 }] } }
+
+fn revs(list: Vec<u32>) -> Vec<helm.HelmRevision> { list.map({ r => helm.HelmRevision { revision: r, status: "superseded", updated: 0 } }) }
+
+fn a_version(name: str, version: str, description: str, app: str) -> helm.HelmChartVersion { helm.HelmChartVersion { name: name.clone(), version: version.clone(), app_version: app.clone(), description: description.clone() } }
+
+test "charts are labelled like helm list" {
+    for (chart, version, want) in [("nginx", "1.2.3", "nginx-1.2.3"), ("nginx", "", "nginx"), ("", "1.2.3", "")] { assert chart_label(chart, version) == want }
+}
+
+test "releases are found by name, namespace, status and chart, and sorted" {
+    let rows: Vec<helm.HelmReleaseRow> = [a_row("b", "web", "deployed"), a_row("a", "db", "failed"), a_row("a", "cache", "deployed")]
+    let charts = std.Map.new<str, helm.HelmChartInfo>()
+    charts.insert("a/cache", helm.HelmChartInfo { ns: "a", name: "cache", revision: 1, chart: "redis", chart_version: "1.0.0", app_version: "2.0", error: "" })
+    for (search, want) in [("", "a/cache a/db b/web"), ("REDIS", "a/cache"), ("failed", "a/db"), (" web ", "b/web")] {
+        let got = visible_releases(rows, charts, bits.Filter.read(search, false, false)).map({ i => release_key(rows[i].ns, rows[i].name) })
+        std.test.assert_eq("found", base.join(got, " "), want)
+    }
+}
+
+test "a release's status has the colour of a phase" {
+    for (status, want) in [("deployed", "Running"), ("failed", "Failed"), ("pending-upgrade", "Pending"), ("superseded", "Superseded"), ("uninstalled", "Uninstalled"), ("", "")] { assert status_phase(status) == want }
+}
+
+test "the revisions a diff starts with, and those a rollback offers" {
+    let h = revs([5, 3, 1])
+    assert diff_pair(h, 5) == .Some((3, 5))
+    assert diff_pair(h, 3) == .Some((1, 3))
+    assert diff_pair(h, 1) == .Some((1, 3))
+    assert diff_pair(revs([1]), 1).is_none()
+    assert rollback_targets(revs([3, 2, 1]), 3) == [2, 1]
+    assert rollback_targets(revs([1]), 1).is_empty()
+}
+
+test "ages of releases" {
+    let now: i64 = 1_000_000
+    for (secs, want) in [(0i64, ""), (now - 30, "30s"), (now - 600, "10m"), (now - 7200, "2h"), (now - 3 * 86400, "3d"), (now + 9, "0s")] { std.test.assert_eq("case", age_of(secs, now * 1000), want) }
+}
+
+test "chart names and the release names made of them" {
+    assert bare_name("bitnami/redis") == "redis"
+    assert bare_name("redis") == "redis"
+    for (chart, want) in [("bitnami/redis", "redis"), ("x/My_Chart", "my-chart"), ("x/_-", "release"), ("x/ñandú", "and")] { std.test.assert_eq("case", release_name_error(default_release_name(chart)), ""); if chart != "x/ñandú" { std.test.assert_eq("case", default_release_name(chart), want) } }
+    let long = ""
+    for _ in 0..80 { long.push("a") }
+    assert default_release_name("x/$long").len() == 53
+}
+
+test "release names and namespaces are checked like the core does" {
+    let long = ""
+    for _ in 0..54 { long.push("x") }
+    for ok in ["web", "my-app.v2", "0x"] { assert release_name_error(ok).is_empty() }
+    for bad in ["", "-rf", "Web", "a b", long] { assert !release_name_error(bad).is_empty() }
+    assert namespace_error("team-a").is_empty()
+    for bad in ["", "-a", "a-", "A", "a.b"] { assert !namespace_error(bad).is_empty() }
+}
+
+test "charts are found by name, description and app version, and sorted" {
+    let all: Vec<helm.HelmChartVersion> = [a_version("b/web", "1.0.0", "A web server", ""), a_version("a/redis", "18.0.0", "Data store", "7.2")]
+    for (search, want) in [("", "a/redis b/web"), ("WEB", "b/web"), ("store", "a/redis"), ("7.2", "a/redis"), ("nothing", "")] {
+        std.test.assert_eq("case", base.join(visible_charts(all, bits.Filter.read(search, false, false)).map({ i => all[i].name.clone() }), " "), want)
+    }
+}
+
+test "versions by repository, the one picked, and the values that follow it" {
+    let found: Vec<helm.HelmChartVersion> = [a_version("a/web", "1.3.0", "", ""), a_version("a/web", "1.2.0", "", ""), a_version("b/web", "1.2.0", "", "")]
+    let s = chart_sources(found)
+    assert s.map({ x => x.0.clone() }) == ["a/web", "b/web"]
+    assert s[0].1.map({ x => x.version.clone() }) == ["1.3.0", "1.2.0"]
+    for (wanted, want) in [("1.2.0", "1.2.0"), ("0.9.0", "1.3.0"), ("", "1.3.0")] { assert pick_version(s[0].1, wanted) == want }
+    assert pick_version([], "1.0.0").is_empty()
+    for (now, old, new, want) in [("", "", "a: 1\n", "a: 1\n"), ("a: 1\n", "a: 1\n", "a: 2\n", "a: 2\n"), ("a: 9\n", "a: 1\n", "a: 2\n", "a: 9\n")] { assert next_values(now, old, new) == want }
+}
+
+test "a dry run counts for the same request only" {
+    let r = helm.HelmDeployRequest { name: "web", ns: "apps", chart: "a/web", version: "1.0.0", values: "a: 1\n", create_namespace: true, dry_run: true }
+    let o = Order.Chart { upgrade: false, r: r.clone() }
+    assert o.same(o.with_dry(false))
+    assert !o.with_dry(false).dry()
+    for other in [helm.HelmDeployRequest { values: "a: 2\n", ..r.clone() }, helm.HelmDeployRequest { version: "1.1.0", ..r.clone() }, helm.HelmDeployRequest { storage: .ConfigMap, ..r.clone() }, helm.HelmDeployRequest { reveal: true, ..r.clone() }] { assert !o.same(.Chart { upgrade: false, r: other.clone() }) }
+    let m = helm.MetricsAddonRequest { addon: .MetricsServer, name: "metrics-server", ns: "kube-system", values: "replicas: 1\n", options: ["kubelet-insecure-tls"], create_namespace: true, dry_run: true, reveal: false }
+    let a = Order.Addon { r: m.clone() }
+    assert a.same(a.with_dry(false))
+    for other in [helm.MetricsAddonRequest { values: "replicas: 2\n", ..m.clone() }, helm.MetricsAddonRequest { options: [], ..m.clone() }, helm.MetricsAddonRequest { ns: "metrics", ..m.clone() }, helm.MetricsAddonRequest { addon: .Prometheus, ..m.clone() }] { assert !a.same(.Addon { r: other.clone() }) }
+}
+
+test "local clusters are known by their context's name" {
+    for (name, want) in [("kind-nauvi-test", true), ("k3d-dev", true), ("minikube", true), ("prod-eu", false), ("mykind-cluster", false)] { assert looks_local(name) == want }
+}

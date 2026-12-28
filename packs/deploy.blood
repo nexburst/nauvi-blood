@@ -1,0 +1,267 @@
+/// The dialog that installs a chart or a metrics add-on, or upgrades a release, with edited values. A dry run on the server comes
+/// first: the manifest of an install, the changes of an upgrade, under a line that says which objects would change. Only what the
+/// dry run showed is run for real.
+namespace packs
+
+@derive(Eq, Copy)
+pub enum Way { Install, Upgrade, Addon }
+
+@derive(Eq, Copy)
+pub enum At { Form, Preview, Done }
+
+pub struct Deploy {
+    on: bool = false
+    seq: u64 = 0
+    cluster: str = ""
+    way: Way = .Install
+    step: At = .Form
+    /// `repo/chart` to install; the bare name an upgrade's release records, and the version it runs.
+    chart: str = ""
+    was: str = ""
+    addon: Option<helm.MetricsAddon> = .None
+    /// The versions by `repo/chart`, and the one chosen.
+    sources: Vec<(str, Vec<helm.HelmChartVersion>)> = []
+    sources_loaded: bool = false
+    sources_error: str = ""
+    source: str = ""
+    version: str = ""
+    name: ui.TextField = ui.TextField {}
+    ns: ui.TextField = ui.TextField {}
+    create_ns: bool = true
+    reveal: bool = false
+    values: code.State = code.State.of("")
+    /// The defaults the values were filled from last.
+    defaults: str = ""
+    defaults_error: str = ""
+    options: Vec<str> = []
+    /// Why the user may not install the add-on there.
+    denied: str = ""
+    storage: helm.HelmStorage = .Secret
+    busy: bool = false
+    error: str = ""
+    /// The dry run and what it ran.
+    ran: Option<Order> = .None
+    preview: Option<helm.HelmDeployResult> = .None
+    /// The manifest it rendered, or what an upgrade changes.
+    shown: code.State = code.State.of("")
+    diff: code.Diff = code.Diff {}
+    notes: bool = false
+    result: Option<helm.HelmDeployResult> = .None
+}
+
+pub enum DepMsg {
+    Close
+    Versions { seq: u64, list: Vec<helm.HelmChartVersion>, error: str }
+    Defaults { seq: u64, values: str, error: str }
+    Name { change: ui.FieldChange }
+    Ns { change: ui.FieldChange }
+    CreateNs
+    Reveal
+    Option { id: str }
+    Reset
+    Look { seq: u64, ns: str }
+    Access { seq: u64, denied: str }
+    Values { m: code.Msg }
+    Shown { m: code.Msg }
+    Diff { m: code.DiffMsg }
+    Notes
+    Preview
+    Confirm
+    Back
+    Ran { seq: u64, o: Order, r: Option<helm.HelmDeployResult>, error: str }
+    OpenRelease
+}
+
+fn Deploy.versions(b: Deploy) -> Vec<helm.HelmChartVersion> { if b.sources.find({ x => x.0 == b.source }) is .Some(x) { x.1.clone() } else { [] } }
+
+fn Deploy.version_labels(b: Deploy) -> Vec<str> { b.versions().map({ x => "${version_label(x)}${if b.way == .Upgrade && x.version == b.was { " — current" } else { "" }}" }) }
+
+fn Deploy.title(b: Deploy) -> str {
+    match b.way {
+        .Install => "Install ${b.chart}"
+        .Upgrade => "Upgrade ${release_key(b.ns.value, b.name.value)}"
+        .Addon => "Install ${if b.addon is .Some(a) { a.title.clone() } else { "" }}"
+    }
+}
+
+/// What the form asks for, as a dry run.
+fn Deploy.order(b: Deploy) -> Order {
+    if b.addon is .Some(a) {
+        return .Addon { r: helm.MetricsAddonRequest {
+            addon: a.id, name: b.name.value.clone(), ns: b.ns.value.clone(), values: b.values.text(), options: b.options.clone(), create_namespace: b.create_ns, dry_run: true, reveal: b.reveal
+        } }
+    }
+    .Chart { upgrade: b.way == .Upgrade, r: helm.HelmDeployRequest {
+        name: b.name.value.clone(), ns: b.ns.value.clone(), chart: b.source.clone(), version: b.version.clone(), values: b.values.text(), create_namespace: b.way == .Install && b.create_ns, dry_run: true, reveal: b.reveal, storage: b.storage
+    } }
+}
+
+fn can_preview(s: State) -> bool {
+    let b = s.dep
+    let ready = if b.way == .Addon { b.denied.is_empty() } else { b.sources_loaded && !b.source.is_empty() && !b.version.is_empty() && b.defaults_error.is_empty() }
+    b.on && !b.busy && s.missing.is_empty() && ready && release_name_error(b.name.value).is_empty() && namespace_error(b.ns.value).is_empty()
+}
+
+fn new_deploy(mut s: State, way: Way, name: str, ns: str, values: str, c: front.Ctx) {
+    s.seq += 1
+    s.dep = Deploy { on: true, seq: s.seq, cluster: c.cluster.clone(), way, values: code.State.of(values) }
+    s.dep.name.set(name)
+    s.dep.ns.set(ns)
+}
+
+fn editor_id() -> ui.Id { dialog_id("deploy").child("pane").child("ed").child("ed").child("text") }
+
+fn open_install(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let chart = s.chart.name.clone()
+    let ns = c.ns()
+    new_deploy(mut s, .Install, default_release_name(chart), if ns.is_empty() { "default" } else { ns }, "", c)
+    s.dep.version = s.chart.version.clone()
+    s.dep.source = chart.clone()
+    s.dep.chart = chart.clone()
+    out.stream("sources", .Versions { seq: s.dep.seq, chart })
+    defaults(mut s, mut out)
+    out.focus = .Some(dialog_id("deploy").child("fields").child("name").child("field"))
+}
+
+fn open_upgrade(mut s: State, r: helm.HelmRelease, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    new_deploy(mut s, .Upgrade, r.name, r.ns, r.values, c)
+    s.dep.chart = r.chart.clone()
+    s.dep.was = r.chart_version.clone()
+    s.dep.version = r.chart_version.clone()
+    s.dep.storage = r.storage
+    out.stream("sources", .Versions { seq: s.dep.seq, chart: r.chart.clone() })
+    out.focus = .Some(pick_id(.DepVersion))
+}
+
+fn open_addon(mut s: State, a: helm.MetricsAddon, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    new_deploy(mut s, .Addon, a.release, a.ns, a.values, c)
+    s.dep.addon = .Some(a.clone())
+    ns_changed(mut s, mut out)
+    out.focus = .Some(dialog_id("deploy").child("fields").child("name").child("field"))
+}
+
+/// An install starts from the defaults of the version chosen.
+fn defaults(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.dep.defaults_error = ""
+    if s.dep.way != .Install || s.dep.source.is_empty() || s.dep.version.is_empty() { return }
+    out.stream("defaults", .Details { seq: s.dep.seq, chart: s.dep.source.clone(), version: s.dep.version.clone() })
+}
+
+/// Whether the user may install an add-on is asked for the namespace, shortly after it was typed.
+fn ns_changed(mut s: State, mut out: front.Out<Msg, Job>) { if s.dep.way == .Addon { out.after(250, .Dep { m: .Look { seq: s.dep.seq, ns: s.dep.ns.value.clone() } }) } }
+
+fn shut_deploy(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.dep = Deploy {}
+    shut_menu(mut s, mut out)
+    for x in ["sources", "defaults", "access"] { out.stop(x) }
+    give_back(mut out)
+}
+
+fn on_dep(mut s: State, move m: DepMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.dep.on && !(m is .Ran { .. }) { return }
+    let seq = s.dep.seq
+    match move m {
+        .Close => if !s.dep.busy { shut_deploy(mut s, mut out) }
+        .Versions { seq: q, list, error } => if q == seq { took_versions(mut s, list, error, mut out) }
+        .Defaults { seq: q, values, error } => if q == seq {
+            s.dep.defaults_error = error
+            if !s.dep.defaults_error.is_empty() { return }
+            let next = next_values(s.dep.values.text(), s.dep.defaults, values)
+            if !s.dep.values.is(next) { s.dep.values = code.State.of(next) }
+            s.dep.defaults = values
+        }
+        .Name { change } => { let _ = s.dep.name.apply_change(change) }
+        .Ns { change } => {
+            let was = s.dep.ns.value.clone()
+            let _ = s.dep.ns.apply_change(change)
+            shut_menu(mut s, mut out)
+            if s.dep.ns.value != was { ns_changed(mut s, mut out) }
+        }
+        .CreateNs => s.dep.create_ns = !s.dep.create_ns
+        .Reveal => s.dep.reveal = !s.dep.reveal
+        .Option { id } => if s.dep.options.find_index({ x => x == id }) is .Some(i) { let _ = try s.dep.options.remove(i) } else { s.dep.options.push(id) }
+        .Reset => if s.dep.addon is .Some(a) { s.dep.values = code.State.of(a.values) }
+        .Look { seq: q, ns } => if q == seq && ns == s.dep.ns.value && namespace_error(ns).is_empty() && s.dep.addon is .Some(a) { out.stream("access", .Access { seq, addon: a.id, ns }) }
+        .Access { seq: q, denied } => if q == seq { s.dep.denied = denied }
+        .Values { m } => {
+            // Escape is the dialog's when the editor has nothing to close with it.
+            if m is .In { e, .. } && e.kind is .Key { key: .Escape, .. } && !s.dep.values.find.open && s.dep.values.find.line.is_none() && s.dep.values.sels.list.len() == 1 { on_dep(mut s, .Close, c, mut out); return }
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.dep.values, move m, c, mut o)
+            out.adopt("values", move o, { move m => .Dep { m: .Values { m: move m } } }, { move _j => .Helm })
+        }
+        .Shown { m } => {
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.dep.shown, move m, c, mut o)
+            out.adopt("shown", move o, { move m => .Dep { m: .Shown { m: move m } } }, { move _j => .Helm })
+        }
+        .Diff { m } => s.dep.diff.on(m)
+        .Notes => s.dep.notes = !s.dep.notes
+        .Preview => if can_preview(s) { start(mut s, s.dep.order(), mut out) }
+        .Confirm => if s.dep.ran.clone() is .Some(o) && s.dep.step == .Preview && !s.dep.busy && o.same(s.dep.order()) { start(mut s, o.with_dry(false), mut out) }
+        .Back => if !s.dep.busy { s.dep.step = .Form; s.dep.error = "" }
+        .OpenRelease => if s.dep.result.clone() is .Some(r) {
+            shut_deploy(mut s, mut out)
+            out.want(.Release { ns: r.ns.clone(), name: r.name.clone() })
+        }
+        .Ran { seq: q, o, r, error } => ran(mut s, q, o, r, error, c, mut out)
+    }
+}
+
+fn took_versions(mut s: State, list: Vec<helm.HelmChartVersion>, error: str, mut out: front.Out<Msg, Job>) {
+    let b = s.dep.version.clone()
+    s.dep.sources_loaded = true
+    s.dep.sources_error = error.clone()
+    if !error.is_empty() { return }
+    s.dep.sources = chart_sources(list)
+    if s.dep.way == .Upgrade {
+        // Rather a repository that has the release's version.
+        let was = s.dep.was.clone()
+        let first = if s.dep.sources.find({ x => x.1.any({ y => y.version == was }) }) is .Some(x) { x.0.clone() } else if s.dep.sources.is_empty() { "" } else { s.dep.sources[0].0.clone() }
+        s.dep.source = first
+        if s.dep.source.is_empty() { s.dep.sources_error = not_in_repos(s.dep.chart) }
+    } else if !s.dep.sources.any({ x => x.0 == s.dep.source }) { s.dep.sources_error = "Chart ${s.dep.source} is no longer in its repository: update the repositories and try again." }
+    s.dep.version = pick_version(s.dep.versions(), b)
+    if s.dep.version != b { defaults(mut s, mut out) }
+}
+
+fn start(mut s: State, o: Order, mut out: front.Out<Msg, Job>) {
+    s.dep.busy = true
+    s.dep.error = ""
+    let seq = s.dep.seq
+    let job = front.Started<Msg, Job> { job: Job.Deploy { seq, o: o.clone() }, cluster: .Some(s.dep.cluster.clone()) }
+    if !o.dry() {
+        job.change = .Some(o.change())
+        job.refused = .Some(.Dep { m: .Ran { seq, o: o.clone(), r: .None, error: CANCELLED } })
+    }
+    out.keep(move job)
+}
+
+fn ran(mut s: State, seq: u64, o: Order, r: Option<helm.HelmDeployResult>, error: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let mine = s.dep.on && s.dep.seq == seq
+    if mine { s.dep.busy = false }
+    let .Some(x) = r else {
+        // Its dialog went with the cluster it was for.
+        if mine { s.dep.error = error.clone() } else if !o.dry() { say_done(mut out, .Error, error) }
+        return
+    }
+    if o.dry() {
+        if !mine { return }
+        s.dep.ran = .Some(o.clone())
+        s.dep.preview = .Some(x.clone())
+        s.dep.step = .Preview
+        s.dep.notes = false
+        s.dep.shown = code.State.of(x.manifest)
+        s.dep.shown.read_only = true
+        s.dep.diff = if s.dep.way == .Upgrade { code.Diff.of(x.previous_manifest, x.manifest, false) } else { code.Diff {} }
+        out.focus = .Some(dialog_id("deploy").child("buttons").child("confirm"))
+        return
+    }
+    say_done(mut out, .Success, x.summary)
+    if mine {
+        s.dep.result = .Some(x.clone())
+        s.dep.step = .Done
+        out.focus = .Some(dialog_id("deploy").child("buttons").child("close"))
+        changed(mut s, c, mut out)
+    }
+}

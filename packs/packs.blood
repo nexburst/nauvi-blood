@@ -1,28 +1,418 @@
 /// Helm: releases, charts, and the metrics add-ons.
 namespace packs
 
-pub struct State {}
+pub struct State {
+    /// Whether helm was looked for, and why it cannot be used.
+    looked: bool = false
+    missing: str = ""
+    /// The view of these two that is shown, `""`: another one.
+    view: str = ""
+    /// Counts the dialogs: an answer finds the one that asked.
+    seq: u64 = 0
+    /// Ages are counted from here; it moves every 30 s.
+    now: i64 = 0
+    list: Releases = Releases {}
+    rel: Rel = Rel {}
+    shelf: Shelf = Shelf {}
+    chart: Chart = Chart {}
+    ask: Ask = Ask {}
+    dep: Deploy = Deploy {}
+    menu: Option<Menu> = .None
+}
 
-pub enum Msg { Nothing }
+pub enum Msg {
+    /// A control asks this of the window.
+    Want { w: front.Want }
+    Helm { missing: str }
+    Focus { id: ui.Id }
+    /// Open the choices of a control, or shut them.
+    Menu { of: Pick }
+    Step { by: i64 }
+    Choose { i: u64 }
+    Shut
+    List { m: ListMsg }
+    Rel { m: RelMsg }
+    Shelf { m: ShelfMsg }
+    Chart { m: ChartMsg }
+    Ask { m: AskMsg }
+    Dep { m: DepMsg }
+}
 
-pub enum Job { Nothing }
+/// What has a list of choices.
+@derive(Eq, Copy)
+pub enum Pick { Revision, From, To, Version, Source, DepVersion, Ns }
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+pub struct Menu { of: Pick, lit: u64 = 0 }
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub enum Job {
+    Helm
+    List { namespaces: Vec<str> }
+    Charts { keys: Vec<helm.HelmRevisionKey> }
+    /// A release, `revision` 0: the newest. `upgrade`: to fill the dialog with.
+    Get { ns: str, name: str, revision: u32, reveal: bool, upgrade: bool }
+    /// Revisions to compare.
+    Texts { ns: str, name: str, revisions: Vec<u32>, reveal: bool }
+    Repos { ask: RepoAsk }
+    /// `seq` 0: for the panel, else for that dialog.
+    Versions { seq: u64, chart: str }
+    Details { seq: u64, chart: str, version: str }
+    Access { seq: u64, addon: helm.MetricsAddonId, ns: str }
+    Act { seq: u64, a: Act }
+    Deploy { seq: u64, o: Order }
+}
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub enum RepoAsk { List, Add { name: str, url: str }, Remove { name: str }, Update { names: Vec<str> } }
+
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Helm => say(.Helm { missing: match try helm.helm_version() { .Ok(_) => "", .Err(e) => e.message() } })
+        .List { namespaces } => say(.List { m: match move (try list(namespaces, d, at)) { .Ok(l) => .Are { list: move l }, .Err(e) => .Failed { error: res.describe_error(e) } } })
+        // The columns stay empty; the panel shows the chart anyway.
+        .Charts { keys } => if move (try charts_of(keys, d, at)) is .Ok(list) { say(.List { m: .Charts { list } }) }
+        .Get { ns, name, revision, reveal, upgrade } => say(.Rel { m: match move (try get(ns, name, revision, reveal, d, at)) {
+            .Ok(r) => if upgrade { .Newest { r } } else { .Got { r } }
+            .Err(e) => .Failed { error: res.describe_error(e) }
+        } })
+        .Texts { ns, name, revisions, reveal } => say(.Rel { m: match move (try texts(ns, name, revisions, reveal, d, at)) { .Ok(list) => .Texts { list }, .Err(e) => .NoTexts { error: res.describe_error(e) } } })
+        .Repos { ask } => repos(ask, { move m => say(.Shelf { m: move m }) })
+        .Versions { seq, chart } => {
+            let (list, error): (Vec<helm.HelmChartVersion>, str) = match move (try helm.chart_versions(chart)) { .Ok(l) => (l, ""), .Err(e) => ([], e.message()) }
+            say(if seq == 0 { .Chart { m: .Versions { list, error } } } else { .Dep { m: .Versions { seq, list, error } } })
+        }
+        .Details { seq, chart, version } => {
+            let (one, error): (Option<helm.HelmChartDetails>, str) = match move (try helm.chart_details(chart, version)) { .Ok(x) => (.Some(x), ""), .Err(e) => (.None, e.message()) }
+            say(if seq == 0 { .Chart { m: .Details { one, error } } } else { .Dep { m: .Defaults { seq, values: if one is .Some(x) { x.values.clone() } else { "" }, error } } })
+        }
+        // Not known: the dry run asks the API server.
+        .Access { seq, addon, ns } => say(.Dep { m: .Access { seq, denied: (try access(addon, ns, d, at)).ok() ?? "" } })
+        .Act { seq, a } => {
+            let (said, error) = match move (try act(a, d, at)) { .Ok(s) => (s, ""), .Err(e) => ("", e.message()) }
+            say(.Ask { m: .Done { seq, a, said, error } })
+        }
+        .Deploy { seq, o } => {
+            let dry = o.dry()
+            match move (try deploy(o, d, at)) {
+                .Ok(r) => {
+                    say(.Dep { m: .Ran { seq, o: o.clone(), r: .Some(r), error: "" } })
+                    // Look for the new Prometheus now rather than when what is known of it expires.
+                    if o is .Addon { r: x } && !dry && x.addon == .Prometheus { let _ = try look_again(d, at) }
+                }
+                .Err(e) => say(.Dep { m: .Ran { seq, o, r: .None, error: e.message() } })
+            }
+        }
+    }
+}
+
+fn list(namespaces: Vec<str>, d: desk.Desk, at: front.At) -> helm.HelmReleaseList needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    helm.list_helm_releases(mut c, namespaces)?
+}
+
+fn charts_of(keys: Vec<helm.HelmRevisionKey>, d: desk.Desk, at: front.At) -> Vec<helm.HelmChartInfo> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    helm.release_charts(mut c, keys)
+}
+
+fn get(ns: str, name: str, revision: u32, reveal: bool, d: desk.Desk, at: front.At) -> helm.HelmRelease needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    helm.get_helm_release(mut c, ns, name, if revision == 0 { Option<u32>.None } else { .Some(revision) }, reveal)?
+}
+
+fn texts(ns: str, name: str, revisions: Vec<u32>, reveal: bool, d: desk.Desk, at: front.At) -> Vec<Stored> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let out: Vec<Stored> = []
+    for x in revisions { out.push(Stored.of(helm.get_helm_release(mut c, ns, name, .Some(x), reveal)?, reveal)) }
+    out
+}
+
+fn access(addon: helm.MetricsAddonId, ns: str, d: desk.Desk, at: front.At) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let a = helm.metrics_addon_access(mut c, addon, ns)?
+    if a.allowed { "" } else { a.reason.clone() }
+}
+
+fn look_again(d: desk.Desk, at: front.At) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    let _ = d.prometheus(at.place, mut c, true)
+}
+
+/// What to do to the repositories, then what they are and the charts in them. None of it is about a cluster.
+fn repos(ask: RepoAsk, say: (move ShelfMsg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    if !(ask is .List) {
+        let added = ask is .Add { .. }
+        match move (try change_repos(ask)) {
+            .Ok((done, notes)) => say(.Changed { done, notes, added })
+            .Err(e) => say(.Changed { done: "", notes: [e.message()], added: false })
+        }
+    }
+    match move (try helm.list_repos()) {
+        .Ok(list) => {
+            let any = !list.is_empty()
+            say(.Repos { list, error: "" })
+            if !any { say(.Charts { list: [], error: "" }); return }
+        }
+        .Err(e) => { say(.Repos { list: [], error: e.message() }); say(.Charts { list: [], error: "" }); return }
+    }
+    match move (try helm.search_charts("", false)) {
+        .Ok(list) => say(.Charts { list, error: "" })
+        .Err(e) => say(.Charts { list: [], error: e.message() })
+    }
+}
+
+/// What was done, and a line for each repository that could not be updated.
+fn change_repos(ask: RepoAsk) -> (str, Vec<str>) needs { kube.Online } fails { kube.Error } {
+    match ask {
+        .List => ("", [])
+        .Add { name, url } => (helm.add_repo(name, url)?, [])
+        .Remove { name } => (helm.remove_repo(name)?, [])
+        .Update { names } => {
+            let r = helm.update_repos(names)?
+            (if r.updated.is_empty() { "" } else { "Updated ${if r.updated.len() == 1 { "repository" } else { "repositories" }} ${base.join(r.updated, ", ")}" }, r.failed)
+        }
+    }
+}
+
+/// What tells helm the cluster: its context by name, so helm cannot drift to another one, and for a kubeconfig that was added a private
+/// copy of the context as it was when its login command was checked. Remove the file afterwards; it has no path when there is none.
+fn aimed(d: desk.Desk, at: front.At) -> (helm.HelmTarget, shell.TempFile) needs { kube.Online } fails { kube.Error } {
+    let a = try { d.approved(at.place.cluster)? } catch { e => fail kube.said(e.message()) }
+    let context: Option<str> = .Some(a.target.context.clone())
+    match a.flat()? {
+        .Some(kc) => {
+            let file = shell.TempFile.create(.Yaml, shell.kubeconfig_yaml(kc))?
+            (helm.HelmTarget { kubeconfig: .Some(file.path.clone()), context }, file)
+        }
+        .None => (helm.HelmTarget { kubeconfig: a.target.kubeconfig.clone(), context }, shell.TempFile { path: "" })
+    }
+}
+
+fn act(a: Act, d: desk.Desk, at: front.At) -> str needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, .Change, at.confirm)?
+    let (t, file) = aimed(d, at)?
+    defer file.remove()
+    if a.uninstall { helm.helm_uninstall(t, a.ns, a.name, a.storage)? } else { helm.helm_rollback(t, a.ns, a.name, a.revision, a.storage)? }
+}
+
+fn deploy(o: Order, d: desk.Desk, at: front.At) -> helm.HelmDeployResult needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, if o.dry() { .DryRun } else { .Change }, at.confirm)?
+    let (t, file) = aimed(d, at)?
+    defer file.remove()
+    match o {
+        .Chart { upgrade, r } => if upgrade { helm.helm_upgrade(t, r)? } else { helm.helm_install(t, r)? }
+        .Addon { r } => helm.install_metrics_addon(t, r)?
+    }
+}
+
+// ---- What happens ----
+
+const CANCELLED: str = "Cancelled: nothing was changed"
+const CUT_OFF: str = "The connection to the cluster was closed before it answered: look whether the change was made."
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Want { w } => out.want(move w)
+        .Focus { id } => out.focus = .Some(id)
+        .Helm { missing } => { s.looked = true; s.missing = missing }
+        .Menu { of } => open_menu(mut s, of, c, mut out)
+        .Step { by } => if s.menu is .Some(m) {
+            let i = m.lit.to_i64() + by
+            if i >= 0 && i < s.choices(m.of, c).len().to_i64() { s.menu = .Some(Menu { of: m.of, lit: i.to_u64() }) }
+        }
+        .Choose { i } => if s.menu is .Some(m) {
+            let of = m.of
+            shut_menu(mut s, mut out)
+            choose(mut s, of, i, c, mut out)
+        }
+        .Shut => shut_menu(mut s, mut out)
+        .List { m } => on_list(mut s, move m, c, mut out)
+        .Rel { m } => on_rel(mut s, move m, c, mut out)
+        .Shelf { m } => on_shelf(mut s, move m, c, mut out)
+        .Chart { m } => on_chart(mut s, move m, c, mut out)
+        .Ask { m } => on_ask(mut s, move m, c, mut out)
+        .Dep { m } => on_dep(mut s, move m, c, mut out)
+    }
+}
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match e {
+        .Cluster => {
+            // The releases of one cluster never show for the next, nor does a dialog about it.
+            if s.ask.on || s.dep.on { give_back(mut out) }
+            s.list = Releases {}
+            s.rel = Rel {}
+            s.chart = Chart {}
+            s.ask = Ask {}
+            s.dep = Deploy {}
+            s.shelf.busy = false
+            shut_menu(mut s, mut out)
+            s.view = ""
+            enter(mut s, c, mut out)
+        }
+        .View => {
+            enter(mut s, c, mut out)
+            if c.view == front.HELM && c.release is .Some((ns, name)) { open_release(mut s, ns, name, mut out) }
+        }
+        .Refresh => { look(mut s, mut out); load(mut s, c, mut out) }
+        .Namespaces => if s.view == front.HELM { load(mut s, c, mut out) }
+        .Search => rematch(mut s, c, mut out)
+        .Tick => if s.view == front.HELM && c.now_ms - s.now >= 30_000 { s.now = c.now_ms }
+        .Gone { cluster } => {
+            if s.ask.busy && s.ask.cluster == cluster { s.ask.busy = false; s.ask.error = CUT_OFF }
+            if s.dep.busy && s.dep.cluster == cluster { s.dep.busy = false; s.dep.error = CUT_OFF }
+        }
+        .Pasted { .. } | .Settings => {
+            if s.dep.on { code.tell(mut s.dep.values, e, c); code.tell(mut s.dep.shown, e, c) }
+            if s.rel.on { code.tell(mut s.rel.ed, e, c) }
+            if s.chart.on { code.tell(mut s.chart.ed, e, c) }
+        }
+        _ => ()
+    }
+}
+
+/// The view changed: what belongs to the one left behind goes, the new one asks for its data.
+fn enter(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let now = if c.view == front.HELM || c.view == front.CHARTS { c.view.clone() } else { "" }
+    if now == s.view { return }
+    s.view = now
+    s.rel = Rel {}
+    s.chart = Chart {}
+    shut_menu(mut s, mut out)
+    if s.view.is_empty() { return }
+    look(mut s, mut out)
+    load(mut s, c, mut out)
+}
+
+/// Is helm there? Asked until it is.
+fn look(mut s: State, mut out: front.Out<Msg, Job>) { if !s.looked || !s.missing.is_empty() { out.stream("helm", .Helm) } }
+
+fn load(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.now = c.now_ms
+    if s.view == front.HELM { out.stream("releases", .List { namespaces: c.selected.clone() }) }
+    if s.view == front.CHARTS && !s.shelf.busy { out.stream("shelf", .Repos { ask: .List }) }
+    rematch(mut s, c, mut out)
+}
+
+/// What the filter leaves, and the count of it in the footer.
+fn rematch(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if s.view == front.HELM {
+        let _ = s.list.filter.set(c)
+        s.list.shown = visible_releases(s.list.rows, s.list.charts, s.list.filter.now)
+        count("${s.list.shown.len()} of ${s.list.rows.len()} releases", c, mut out)
+    } else if s.view == front.CHARTS {
+        let _ = s.shelf.filter.set(c)
+        s.shelf.shown = visible_charts(s.shelf.charts, s.shelf.filter.now)
+        count("${s.shelf.shown.len()} of ${s.shelf.charts.len()} charts", c, mut out)
+    }
+}
+
+fn count(text: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { if text != c.count { out.want(.Count { text: text.clone() }) } }
 
 /// Open the dialog that installs `metrics-server` or `prometheus` with helm.
-pub fn install_metrics(mut _s: State, _addon: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub fn install_metrics(mut s: State, addon: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    look(mut s, mut out)
+    for a in helm.metrics_addons() { if a.id.name() == addon { open_addon(mut s, a, c, mut out) } }
+}
 
-pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
+pub fn key(mut s: State, k: front.Command, ix: u64, _c: front.Ctx, mut out: front.Out<Msg, Job>) -> bool {
+    let open = s.rel.on || s.chart.on
+    if !open { return false }
+    if k == .Escape {
+        if s.menu.is_some() { shut_menu(mut s, mut out) } else { s.rel = Rel {}; s.chart = Chart {} }
+        return true
+    }
+    if k != .DetailTab { return false }
+    if s.rel.on { if ix < REL_TABS.len() { s.rel.go(REL_TABS[ix].0); compare(mut s, mut out) } } else if ix < CHART_TABS.len() { s.chart.go(CHART_TABS[ix].0) }
+    true
+}
 
+fn give_back(mut out: front.Out<Msg, Job>) { out.focus = .Some(ui.Id.none()) }
 
-pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn say_done(mut out: front.Out<Msg, Job>, level: front.Level, text: str) { out.want(.Notice { level, text: text.clone(), actions: [] }) }
 
-pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+// ---- Choices ----
 
-pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn side_id() -> ui.Id { front.root().child("page").child("main").child("part").child("packs") }
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+fn dialog_id(key: str) -> ui.Id { front.root().child("part").child("packs").child(key).child("place").child("dialog") }
+
+fn pick_id(of: Pick) -> ui.Id {
+    match of {
+        .Revision => side_id().child("release").child("in").child("bar").child("pick")
+        .From => side_id().child("release").child("in").child("diff-bar").child("from")
+        .To => side_id().child("release").child("in").child("diff-bar").child("to")
+        .Version => side_id().child("chart").child("in").child("bar").child("pick")
+        .Source => dialog_id("deploy").child("fields").child("source").child("pick")
+        .DepVersion => dialog_id("deploy").child("fields").child("version").child("pick")
+        .Ns => dialog_id("deploy").child("fields").child("ns").child("field")
+    }
+}
+
+/// The choices of a control, as they read, and which one holds.
+fn State.choices(s: State, of: Pick, c: front.Ctx) -> Vec<str> {
+    match of {
+        .Revision => s.rel.revision_labels()
+        .From | .To => s.rel.revisions().map({ r => "$r" })
+        .Version => s.chart.versions.map({ x => version_label(x) })
+        .Source => s.dep.sources.map({ x => x.0.clone() })
+        .DepVersion => s.dep.version_labels()
+        // What was typed narrows them, unless it is one of them.
+        .Ns => {
+            let typed = s.dep.ns.value.clone()
+            let all = c.namespaces.map({ n => n.name.clone() })
+            if all.contains(typed) { all } else { all.filter({ n => n.contains(typed) }) }
+        }
+    }
+}
+
+fn State.chosen(s: State, of: Pick, c: front.Ctx) -> u64 {
+    match of {
+        .Revision => if s.rel.revision == 0 { 0 } else { s.rel.older().find_index({ h => h.revision == s.rel.revision }).map({ move i => i + 1 }) ?? 0 }
+        .From => s.rel.revisions().find_index({ r => r == s.rel.from }) ?? 0
+        .To => s.rel.revisions().find_index({ r => r == s.rel.to }) ?? 0
+        .Version => s.chart.versions.find_index({ x => x.version == s.chart.version }) ?? 0
+        .Source => s.dep.sources.find_index({ x => x.0 == s.dep.source }) ?? 0
+        .DepVersion => s.dep.versions().find_index({ x => x.version == s.dep.version }) ?? 0
+        .Ns => s.choices(.Ns, c).find_index({ n => n == s.dep.ns.value }) ?? 0
+    }
+}
+
+fn open_menu(mut s: State, of: Pick, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let same = s.menu is .Some(m) && m.of == of
+    if same || s.choices(of, c).is_empty() { shut_menu(mut s, mut out); return }
+    s.menu = .Some(Menu { of, lit: s.chosen(of, c) })
+    out.want(.Watch { part: "packs", ids: [pick_id(of)] })
+    out.focus = .Some(pick_id(of))
+}
+
+fn shut_menu(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.menu.is_none() { return }
+    s.menu = .None
+    out.want(.Watch { part: "packs", ids: [] })
+}
+
+fn choose(mut s: State, of: Pick, i: u64, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let all = s.choices(of, c)
+    if i >= all.len() { return }
+    match of {
+        .Revision => {
+            s.rel.revision = if i == 0 { 0 } else { s.rel.older()[i - 1].revision }
+            get_release(mut s, mut out)
+        }
+        .From => { s.rel.from = s.rel.revisions()[i]; compare(mut s, mut out) }
+        .To => { s.rel.to = s.rel.revisions()[i]; compare(mut s, mut out) }
+        .Version => show_version(mut s, s.chart.versions[i].version, mut out)
+        .Source => {
+            s.dep.source = all[i].clone()
+            s.dep.version = pick_version(s.dep.versions(), s.dep.version)
+            defaults(mut s, mut out)
+        }
+        .DepVersion => { s.dep.version = s.dep.versions()[i].version.clone(); defaults(mut s, mut out) }
+        .Ns => { s.dep.ns.set(all[i]); ns_changed(mut s, mut out) }
+    }
+}
