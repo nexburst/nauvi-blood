@@ -13,6 +13,7 @@ k() { kubectl --kubeconfig "$kube" "$@"; }
 export HELM_CONFIG_HOME=$work/helm HELM_CACHE_HOME=$work/helm HELM_DATA_HOME=$work/helm
 h() { helm --kubeconfig "$kube" "$@" > /dev/null; }
 trap 'k delete ns nbd-play nbh-packs --wait=false > /dev/null; rm -rf "$work"' EXIT
+k wait --for=delete ns/nbd-play ns/nbh-packs --timeout=60s > /dev/null 2>&1 || true
 mkdir -p "$out" "$work/helm"
 k apply -f play/dock.yaml -f play/fwd.yaml > /dev/null
 python3 scripts/compare/reports.py | k apply -f - > /dev/null
@@ -32,10 +33,11 @@ ours() {
 {"version":1,"theme":"$1","welcomed":true,"tips":false,"check_updates":false,"kubeconfig_sources":["$work/more.yaml"],"favourites":["staging"],"image_security":{"enabled":true},
 "contexts":{"staging":{"display_name":"Staging EU","color":"#22c55e","mode":"protected"}}}
 J
-  sed "s#SHOT#$d#" scripts/compare/ours.txt > "$d/steps"
+  sed "s#SHOT#$d#; s#19080#$2#" scripts/compare/ours.txt > "$d/steps"   # both run at once, so each needs a port of its own
   HOME=$d/home target/nauvi-desktop --kubeconfig "$kube" --config-dir "$d/cfg" --play "$d/steps" 2>&1 | grep -v "INFO nauvi" || true
 }
-ours dark & ours light & wait
+ours dark 19080 & ours light 19081 & wait
+[ -n "$(ls "$work"/dark/18*.png "$work"/light/18*.png 2>/dev/null | sed -n 2p)" ] || { echo "ours stopped early"; [ -z "$KEEP" ] || cp -R "$work" "$KEEP"; exit 1; }
 ref() { VIEW=$1 node scripts/ref.mjs "$work/$1-$2.png" $([ "$2" = light ] && echo --light) --steps scripts/compare/ref.mjs || echo "no original for $1 $2"; }
 pair() {
   ref "$1" "$2"

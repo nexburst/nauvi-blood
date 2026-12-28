@@ -302,9 +302,9 @@ fn kind_line(c: front.Ctx, l: Line, at: LineAt, mut v: ui.View<Msg>) {
     let room = at.w - at.pad - 33.0 - end
     let two = v.measure_text(l.label, font) > room
     let faint = denied || !l.absent.is_empty()
-    let bg = if on { t.accent_soft } else { t.bg_sunken }
+    let bg = if on { look.on_rail(t) } else { t.bg_sunken }
     let ink = if faint { look.mix(t.text, 0.4, bg) } else { t.text }
-    let st = ui.Style { bg: if on { .Some(t.accent_soft) } else { .None }, hover_bg: if faint { .None } else if on { .Some(t.accent_soft) } else { .Some(t.bg_hover) }, radius: 6.0, pad: ui.Insets { right: 8.0 }, ..ui.Style.plain() }
+    let st = ui.Style { bg: if on { .Some(bg) } else { .None }, hover_bg: if faint { .None } else if on { .Some(bg) } else { .Some(t.bg_hover) }, radius: 6.0, pad: ui.Insets { right: 8.0 }, ..ui.Style.plain() }
     v.row("${if copy { "pin/" } else { "" }}${l.view}", ui.Box { h: .Fixed { pt: if two { 44.0 } else { 26.0 } }, align: .Center, style: v.style(st) }) { mut v =>
         if l.can_open(c) || !mine { v.on_click(if mine { .Go { view: l.view.clone() } } else { .Show { id: at.id.clone(), view: l.view.clone() } }) }
         v.describe_click_label("${l.label}${if copy { " (pinned)" } else { "" }}")

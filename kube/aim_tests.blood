@@ -1,0 +1,97 @@
+/// The one thing that must not break: a command acts on the cluster, namespace and object it names, or on nothing.
+/// Both tests try every case of a small world, against a rule written on its own.
+namespace kube
+
+/// One kubeconfig file of the small world: what contexts a and b are (0: not there, 1: cluster x, 2: cluster y), whether it has
+/// the clusters x and y, and its current context (0: none, 1: a, 2: b).
+@derive(Copy)
+priv struct Small { a: u64, b: u64, x: bool, y: bool, current: u64 }
+
+priv fn small(i: u64) -> Small { Small { a: i % 3, b: i / 3 % 3, x: i / 9 % 2 == 1, y: i / 18 % 2 == 1, current: i / 36 % 3 } }
+
+priv fn Small.text(s: Small, file: str) -> str {
+    let out = "apiVersion: v1\nusers: [{name: u, user: {token: $file}}]\n"
+    if s.current > 0 { out.push("current-context: ${if s.current == 1 { "a" } else { "b" }}\n") }
+    out.push("contexts: [")
+    if s.a > 0 { out.push("{name: a, context: {cluster: ${if s.a == 1 { "x" } else { "y" }}, user: u, namespace: a-$file}}, ") }
+    if s.b > 0 { out.push("{name: b, context: {cluster: ${if s.b == 1 { "x" } else { "y" }}, user: u, namespace: b-$file}}, ") }
+    out.push("]\nclusters: [")
+    if s.x { out.push("{name: x, cluster: {server: 'https://x-$file'}}, ") }
+    if s.y { out.push("{name: y, cluster: {server: 'https://y-$file'}}, ") }
+    out.push("]\n")
+    out
+}
+
+/// The rule: `asked`, or the first current context; the first file that has a name says what it is; anything missing is an error.
+priv fn meant(one: Small, two: Small, asked: str) -> str {
+    let which = if asked != "" { asked.clone() } else if one.current > 0 { if one.current == 1 { "a" } else { "b" } } else if two.current > 0 { if two.current == 1 { "a" } else { "b" } } else { return "" }
+    let (first, second) = if which == "a" { (one.a, two.a) } else if which == "b" { (one.b, two.b) } else { return "" }
+    let (cluster, from) = if first > 0 { (first, "one") } else if second > 0 { (second, "two") } else { return "" }
+    let (in_one, in_two) = if cluster == 1 { (one.x, two.x) } else { (one.y, two.y) }
+    if !in_one && !in_two { return "" }
+    "$which ${if cluster == 1 { "x" } else { "y" }}-${if in_one { "one" } else { "two" }} $which-$from one"
+}
+
+test "aim: a context is the one named, from the first file that has it, or an error" { provide { std.sys.Host } {
+    let tried: u64 = 0
+    let found: u64 = 0
+    for i in 0..108 {
+        let one = small(i)
+        let first = Kubeconfig.parse(one.text("one"), "")?
+        for k in 0..108 {
+            let two = small(k)
+            let kc = first.clone()
+            kc.merge(Kubeconfig.parse(two.text("two"), "")?)?
+            for asked in ["", "a", "b", "A"] {
+                let got = match try kc.target(if asked == "" { .None } else { .Some(asked.clone()) }) {
+                    .Ok(t) => "${t.context} ${t.endpoint.host} ${t.ns} ${if t.login is .Token { token } { token } else { "?" }}"
+                    .Err(_) => ""
+                }
+                let want = meant(one, two, asked)
+                if got != want { std.test.assert_eq("'$asked' of\n${one.text("one")}---\n${two.text("two")}", got, want) }
+                tried += 1
+                if got != "" { found += 1 }
+            }
+        }
+    }
+    // The world has both kinds, or it shows nothing.
+    assert tried == 46656 && found > 10000 && found < 40000
+} }
+
+/// Every text of up to `most` of these.
+priv fn texts(most: u64) -> Vec<str> {
+    let all = ["a", ".", "/", "%", "?", "#", " ", "é", "2F"]
+    let out: Vec<str> = [""]
+    let from: u64 = 0
+    for _ in 0..most {
+        let to = out.len()
+        for i in from..to { for c in all { out.push("${out[i]}$c") } }
+        from = to
+    }
+    out
+}
+
+priv fn odd(s: str) -> bool { s.contains("/") || s == "." || s == ".." }
+
+test "aim: a request is for the object named, or is not sent" {
+    let names = texts(3)
+    let refused: u64 = 0
+    for ns in texts(2) {
+        if ns.is_empty() { continue }
+        for name in names {
+            if name.is_empty() { continue }
+            let path = "/api/v1/namespaces/${quote(ns)}/pods/${quote(name)}"
+            if (try one_object(path)) is .Err(_) {
+                assert odd(ns) || odd(name)
+                refused += 1
+                continue
+            }
+            // As the API server reads it: up to the query, decoded, then cut at the slashes.
+            assert !odd(ns) && !odd(name) && !path.contains("?") && !path.contains("#")
+            let read = ""
+            std.enc.push_percent_decode_lossy(mut read, path)
+            assert std.text.split(read, "/") == ["", "api", "v1", "namespaces", ns.clone(), "pods", name.clone()].to_vec()
+        }
+    }
+    assert refused > 1000
+}

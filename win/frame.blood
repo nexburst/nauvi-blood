@@ -89,7 +89,7 @@ fn stage(w: Win, mut v: ui.View<Msg>) {
             v.col("body", ui.Box { h: .Fill }) { mut v => part(mut v) { mut v => draw_panel(w.parts, w.c, mut v) } }
             // Beside the panel's close mark.
             v.row("widen", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: 8.0, right: 44.0 } }) { mut v =>
-                look.icon_button(mut v, t, "wide", if w.c.wide { .Restore } else { .Maximize }, if w.c.wide { "Show the table again" } else { "Give the object the whole sheet" }, w.c.wide, .Key { k: .Widen, ix: 0 })
+                look.icon_button(mut v, t, "wide", if w.c.wide { .Narrow } else { .Widen }, if w.c.wide { "Show the table again" } else { "Give the object the whole sheet" }, w.c.wide, .Key { k: .Widen, ix: 0 })
                 look.tip(mut v, if w.c.wide { "Show the table again (W)" } else { "Give the object the whole sheet (W)" })
             }
         }

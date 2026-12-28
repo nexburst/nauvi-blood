@@ -228,7 +228,7 @@ get pods -n $NS --field-selector status.phase=Running
 get pods -n $NS --field-selector status.phase=Pending -o wide
 get pods -n $NS --field-selector spec.bogus=1
 get pods -n nothere
-get pods -n 'bad/name'
+@bug=27 get pods -n 'bad/name'
 @tty get pods -n $NS
 get deploy -n $NS
 get deploy -n $NS -o wide
@@ -597,6 +597,8 @@ exec duo -n $NS -c nope -- ls
 exec duo -n $NS -c side -- nope
 @bug=2 exec duo -n $NS -c side -- printf '\377\n'
 exec duo -n $NS -c side -- seq 1 20000
+@bug=27 yaml namespace/$NS/secrets/creds
+@bug=27 get pod "duo?x=1" -n $NS
 @lines=1 exec duo -n $NS -c side -- seq 1 20000
 exec nothere -n $NS -- ls
 exec stuck -n $NS -- ls

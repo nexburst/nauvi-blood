@@ -8,3 +8,13 @@ parse      pods-1000.json        rust     40.25 ms  blood      6.57 ms  blood/ru
 table      pods-1000.json        rust     71.71 ms  blood     13.17 ms  blood/rust 0.18 [0.18, 0.19]  rust/rust 0.997  memory     84 /     43 MB
 wide       pods-1000.json        rust     88.26 ms  blood     13.72 ms  blood/rust 0.16 [0.15, 0.16]  rust/rust 1.003  memory     83 /     43 MB
 yaml       pods-1000.json        rust    160.25 ms  blood    106.10 ms  blood/rust 0.66 [0.65, 0.67]  rust/rust 0.999  memory    191 /    123 MB
+json       pods-1000.json        rust     80.77 ms  blood     67.65 ms  blood/rust 0.84 [0.83, 0.85]  rust/rust 1.004  memory    146 /    133 MB
+problems   pods-1000.json        rust     63.82 ms  blood      8.08 ms  blood/rust 0.13 [0.12, 0.13]  rust/rust 1.006  memory     82 /     41 MB
+parse      pods-10000.json       rust    445.53 ms  blood     89.37 ms  blood/rust 0.20 [0.20, 0.21]  rust/rust 0.989  memory    770 /    387 MB
+table      pods-10000.json       rust    785.80 ms  blood    168.34 ms  blood/rust 0.21 [0.21, 0.22]  rust/rust 0.999  memory    788 /    404 MB
+wide       pods-10000.json       rust    949.64 ms  blood    169.57 ms  blood/rust 0.18 [0.17, 0.18]  rust/rust 1.003  memory    781 /    401 MB
+yaml       pods-10000.json       rust   1795.23 ms  blood   1148.60 ms  blood/rust 0.64 [0.63, 0.67]  rust/rust 0.973  memory   1803 /    989 MB
+json       pods-10000.json       rust    913.39 ms  blood    788.76 ms  blood/rust 0.86 [0.82, 0.88]  rust/rust 1.003  memory   1152 /   1091 MB
+problems   pods-10000.json       rust    686.30 ms  blood    107.82 ms  blood/rust 0.16 [0.15, 0.16]  rust/rust 0.989  memory    771 /    388 MB
+redact     manifest-200.yaml     rust      4.95 ms  blood      4.29 ms  blood/rust 0.87 [0.85, 0.87]  rust/rust 1.002  memory      5 /      4 MB
+kubeconfig kubeconfig-300.yaml   rust      3.74 ms  blood      1.35 ms  blood/rust 0.36 [0.36, 0.36]  rust/rust 0.999  memory      7 /      8 MB

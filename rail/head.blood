@@ -308,7 +308,7 @@ fn ask_ai(c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme
     let n = if c.ai_offered() { c.ai_list().len() } else { 0u64 }
     let hover = ui.Style { hover_bg: .Some(look.mix(t.accent, 0.2, t.bg)), ..ui.Style.plain() }
-    let st = ui.Style { bg: .Some(t.accent_soft), border_w: 1.0, border: .Some(t.accent), radius: 7.0, clip_children: true, ..ui.Style.plain() }
+    let st = ui.Style { bg: .Some(look.on_rail(t)), border_w: 1.0, border: .Some(t.accent), radius: 7.0, clip_children: true, ..ui.Style.plain() }
     v.row("ai", ui.Box { w: .Hug, h: .Fixed { pt: 23.0 }, style: v.style(st) }) { mut v =>
         v.row("ask", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), ..hover }) }) { mut v =>
             v.on_click(.Want { w: .AskAi { target: .None } })

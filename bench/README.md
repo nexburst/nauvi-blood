@@ -37,5 +37,8 @@ Leave the kubeconfig out to skip the cases on a real cluster.
 - The two do not parse JSON the same way. The port keeps one flat buffer with positions; the original builds a tree of objects (`serde_json::Value`).
   A good part of the lead in layers 1 to 3 comes from that choice, not from the language.
 - The original's backend writes every batch of rows as JSON for its web view. The port draws in the same process, so it has nothing to write.
+- Blood loses on the memory of a watch over 1,000 pods (26 against 12 MB). `vmmap` says 19 MB of it is freed: macOS keeps a few large blocks for
+  the next request, and the port reads the list into one large block where the original makes many small ones. It does not grow with more changes
+  (measured up to 150,000), and with 10,000 pods the order is the other way round.
 - `backend_bench.rs` and `core_bench.rs` call the original's own library, built with its own release profile (full LTO, one codegen unit).
 - One machine, macOS on Apple silicon. Nothing here says how either does on Linux or Windows.

@@ -188,7 +188,13 @@ pub fn watch_batched<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Pro
     let w = Watcher.open(c, prober, q)
     // When to send what was collected; 0 for nothing.
     let due: u64 = 0
+    // The list the rows were made of is freed by now: its memory goes back to the system.
+    let listed = false
     while !t.done {
+        if listed {
+            listed = false
+            let _ = std.mem.trim_heap()
+        }
         match move (try w.next(due)) {
             .Err(e) => {
                 w.close()
@@ -207,6 +213,7 @@ pub fn watch_batched<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Pro
                     match u {
                         .Snapshot { items } => {
                             due = 0
+                            listed = true
                             let batch = b.snapshot(items.clone())
                             sink(.Batch { batch: move batch })
                         }
@@ -225,6 +232,7 @@ pub fn watch_batched<T: kube.Keyed + std.Clone>(c: kube.Client, prober: kube.Pro
         }
     }
     w.close()
+    let _ = std.mem.trim_heap()
 }
 
 pub fn can_watch(kind: ResourceKind) -> bool { mask_in("watch", kind.verbs) }

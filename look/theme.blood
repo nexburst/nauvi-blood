@@ -145,6 +145,9 @@ pub fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style {
     ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
 }
 
+/// `accent_soft` (which is blended over the page) over the rail and the header.
+pub fn on_rail(t: Theme) -> ui.Color { mix(t.accent, if t.dark { 0.12 } else { 0.1 }, t.bg_sunken) }
+
 /// `color-mix(in srgb, a share, b)`.
 pub fn mix(a: ui.Color, share: f32, b: ui.Color) -> ui.Color { ui.Color.mix_srgb(b, a, share) }
 

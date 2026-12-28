@@ -6,6 +6,8 @@ import { tmpdir } from "node:os"; import { join } from "node:path"; import { str
 const f = join(mkdtempSync(join(tmpdir(), "icons-")), "i.mjs");
 writeFileSync(f, stripTypeScriptTypes(readFileSync(process.argv[2], "utf8")));
 const { ICONS } = await import(pathToFileURL(f));
+// The two of App.svelte (16x16 there): the details take the sheet, or give it back.
+Object.assign(ICONS, { widen: ["M3 4.5h18v15H3zM9 12h9M13.5 8.25L9 12l4.5 3.75"], narrow: ["M3 4.5h18v15H3zM15 4.5v15"] });
 const data = [], at = [0], names = Object.keys(ICONS);
 const line = (a, b, c, d) => data.push(0, a, b, c, d);
 const quad = (...p) => data.push(1, ...p);

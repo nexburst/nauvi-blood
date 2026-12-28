@@ -86,8 +86,14 @@ text printf '\033[31mred \033[1;32mbold green \033[0;44mon blue\033[0m \033[38;5
 key enter
 wait 500
 shot SHOT/09-terminal.png
-tap root/page/part/dock/frame/inner/strip/window/hide
+tap root/page/part/dock/frame/inner/strip/window/toggle
 wait 300
+key /
+key cmd+a
+key backspace
+quiet
+key escape
+quiet
 key cmd+k
 text services
 quiet
@@ -116,7 +122,7 @@ wait 700
 quiet
 shot SHOT/11-port-forwards.png
 key cmd+k
-text ns all
+text ns nbh-packs
 quiet
 key enter
 quiet
@@ -131,6 +137,11 @@ wait 800
 quiet
 shot SHOT/12-helm-release.png
 key escape
+quiet
+key cmd+k
+text ns nbd-play
+quiet
+key enter
 quiet
 key cmd+k
 text Image security
@@ -158,6 +169,7 @@ quiet
 key cmd+k
 text deployments
 quiet
+key down
 key enter
 wait 1200
 quiet

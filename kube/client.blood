@@ -248,11 +248,24 @@ fn Client.piece(mut c: Client, mut conn: Conn, mut a: Answer, mut out: std.bytes
     false
 }
 
+/// Refuses a path that leads elsewhere than its parts say. The API server takes `%2F` for `/`, so a namespace called
+/// `demo/secrets/db` is a Secret, and a proxy before it may walk up at `..`. No object can have such a name.
+fn one_object(path: str) fails { NetError } {
+    let asked = path[0..path.find("?") ?? path.len()].clone()
+    for part in std.text.split(asked, "/") {
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, part)
+        let why = if name.contains("/") { "contain '/'" } else if name == "." || name == ".." { "be '$name'" } else { continue }
+        fail NetError.Setup { detail: "Name parameter invalid: \"$name\": may not $why" }
+    }
+}
+
 /// Sends `r` and hands over the connection with the answer's body still on it: for streams and
 /// upgrades. A kept-alive connection the server closed meanwhile is replaced once.
 pub fn Client.start(mut c: Client, r: Request) -> (Conn, Answer)
     needs { Online }
     fails { NetError } {
+    one_object(r.path)?
     let full = c.dress(r)?
     let host = c.host()
     match std.mem.replace<Option<Conn>>(mut c.idle, .None) {

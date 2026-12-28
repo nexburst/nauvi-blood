@@ -38,8 +38,8 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 [PARITY.md](PARITY.md) says where every module went and **lists what still differs**. The most visible: the app is a native window instead of a
 web view, it does not install updates by itself, clicked `nauvi://` links do not reach it, and only macOS was built and run.
 
-[BUGS.md](BUGS.md) lists the BUGCOUNT bugs of the original that turned up on the way. They are fixed here. One of them shows Kubernetes Secrets in
-clear, so it is worth a look if you use the original.
+[BUGS.md](BUGS.md) lists the 28 bugs of the original that turned up on the way. They are fixed here. Two of them show Kubernetes Secrets in
+clear (1 and 27), so they are worth a look if you use the original.
 
 ## Which one is faster?
 

@@ -36,7 +36,7 @@ Written by `scripts/parity_table.py`, which fails when something of the original
 | `exec_credentials.rs` | `kube/exec_credentials.blood` |  |
 | `forward_client.rs` | `shell/forward_tunnel.blood` |  |
 | `get.rs` | `res/get.blood` |  |
-| `heap.rs` | - | gives glibc's freed pages back; Blood's allocator does not keep them on macOS |
+| `heap.rs` | `res/watch.blood` | `std.mem.trim_heap`, at the same two points |
 | `helm/addons.rs` | `helm/addons.blood` |  |
 | `helm/command.rs` | `helm/command.blood` |  |
 | `helm/decode.rs` | `helm/decode.blood` |  |
