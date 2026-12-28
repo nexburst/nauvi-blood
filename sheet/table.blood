@@ -249,7 +249,17 @@ fn row(s: State, c: front.Ctx, l: Laid, i: u64, h: f32, side: f32, open: str, mu
         }
     }
     let k = key.clone()
-    v.on_input({ move e => match e.kind { .Down { button: .Right, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y, at_end: false }), _ => .Pass } })
+    // Where the name is. Here on the row: a cell with an input of its own would keep the click from it.
+    let (from, to) = (0.0f32, 0.0f32)
+    if c.ai_offered() {
+        to = CHECK_W.to_f32() - side
+        for x in 0..l.cols.len() { from = to; to += l.w[x].to_f32(); if l.cols[x].key == "name" { break } }
+    }
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(.RowMenu { key: k.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y, at_end: false })
+        .Down { button: .Left, .. } => if e.mods.opt && e.x >= from && e.x < to { .Send(.AddAi { key: k.clone() }) } else { .Pass }
+        _ => .Pass
+    } })
 }
 
 /// Seen while the pointer is over the row, or always.
@@ -322,10 +332,6 @@ fn cell(s: State, c: front.Ctx, col: Column, w: f32, r: res.ResourceRow, bg: ui.
         }
         if hit { v.col("hit", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("l", ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(ui.Style.plain().with_bg(t.accent)) }) } }
         if link is .Some(x) && col.kind != .Owner { link_icon(mut v, x, bg, focused, t) }
-    }
-    if col.key == "name" && c.ai_offered() {
-        let k = r.key.clone()
-        v.on_input({ move e => match e.kind { .Down { button: .Left, .. } => if e.mods.opt { .Send(.AddAi { key: k.clone() }) } else { .Pass }, _ => .Pass } })
     }
     look.tip(mut v, tip)
 }
