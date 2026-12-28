@@ -72,3 +72,12 @@ priv fn watch_text(o: res.Output<res.ResourceRow>) -> str {
         }
     }
 }
+
+priv fn print_logs(mut c: kube.Client, ns: Option<str>, m: Matches) needs { Here } fails { kube.Error } {
+    let n = read_int(m.text("tail"), true) ?? (false, 0)
+    let o = logs.LogOptions { container: m.text("container"), previous: m.has("previous"), tail_lines: .Some(if n.0 { 0 - n.1.to_i64() } else { n.1.to_i64() }) }
+    match logs.parse_log_target(m.text("name"))? {
+        .Pod { name } => logs.print_pod_logs(mut c, ns, name, o, m.has("follow"))?
+        .Workload { kind, name } => logs.print_workload_logs(mut c, ns, kind, name, o, m.has("follow"))?
+    }
+}

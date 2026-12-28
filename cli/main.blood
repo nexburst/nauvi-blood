@@ -89,6 +89,17 @@ priv fn on_cluster(m: Matches, mut c: kube.Client) -> u8 needs { Here } fails { 
             (kind, .Some(name)) => res.print_describe(mut c, kind, name, ns)?
             (_, .None) => fail kube.said("describe needs <kind>/<name> or <kind> <name>")
         }
+        "logs" => print_logs(mut c, ns, m)?
+        "top" => match m.text("resource") {
+            "nodes" => {
+                if ns.is_some() { fail kube.said("nodes are not namespaced: drop -n") }
+                insight.print_top_nodes(mut c)?
+            }
+            "pods" => insight.print_top_pods(mut c, ns)?
+            x => fail kube.said("unknown resource for top: $x (use pods or nodes)")
+        }
+        "link" => print_link(mut c, m)?
+        "show" => return show(mut c, m)?
         "watch" => watch_and_print(mut c, m.text("resource"), ns.clone() ?? "")?
         "vulns" => {
             let severity = m.get("severity").map { move s => images.Severity.parse(s) }

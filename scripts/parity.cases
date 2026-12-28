@@ -1,0 +1,644 @@
+# One case per line: the arguments of `nauvi`, split like a shell does. Options come first:
+#   @plain          without `--kubeconfig` (KUBECONFIG is then /nonexistent)
+#   @kc=NAME        another kubeconfig of parity.py (limited, dead, badtoken, trivy, ...) or a path
+#   @env=K=V        an environment variable; may be repeated
+#   @stdin=TEXT     standard input (default: empty), with \n and the like
+#   @tty            stdin, stdout and stderr on a terminal
+#   @type=KEYS      the same, typing KEYS once the output is quiet; `~` waits for quiet again, and
+#                   `%` for a shell's prompt
+#   @for=SECS       Ctrl-C after that long
+#   @lines=N        the reader closes its end after N lines, like `| head`
+#   @sorted         lines may come in any order
+#   @seq=NAME       a write: these cases run in order, in a namespace of each binary's own; `node`
+#                   runs last, one binary after the other
+#   @after=ARGS     compares what kubectl prints for ARGS afterwards too
+# $NS is the case's namespace, $DIR the folder of files, $NODE a node, $KC the kind kubeconfig.
+
+# --- Help, version, completions -------------------------------------------------------------
+@plain
+@plain -h
+@plain --help
+@plain help
+@plain -V
+@plain --version
+@plain pods -h
+@plain pods --help
+@plain namespaces --help
+@plain get -h
+@plain get --help
+@plain describe --help
+@plain link --help
+@plain show --help
+@plain problems --help
+@plain mcp --help
+@plain watch --help
+@plain nodes --help
+@plain logs --help
+@plain tags --help
+@plain top --help
+@plain vulns -h
+@plain vulns --help
+@plain scale --help
+@plain restart --help
+@plain cordon --help
+@plain uncordon --help
+@plain drain --help
+@plain trigger --help
+@plain suspend --help
+@plain resume --help
+@plain evict --help
+@plain delete --help
+@plain apply --help
+@plain yaml --help
+@plain port-forward --help
+@plain exec -h
+@plain exec --help
+@plain attach --help
+@plain debug --help
+@plain node-shell --help
+@plain helm
+@plain helm -h
+@plain helm --help
+@plain helm list --help
+@plain helm get -h
+@plain helm get --help
+@plain completions --help
+@plain help get
+@plain help helm
+@plain help helm get
+@plain help nope
+@plain help help
+@plain completions bash
+@plain completions zsh
+@plain completions fish
+@plain completions elvish
+@plain completions powershell
+@plain completions tcsh
+@plain completions
+@plain @lines=1 completions bash
+@tty @plain --help
+@tty @plain get --help
+@tty @plain get
+@tty @plain @env=NO_COLOR=1 --help
+@tty @plain @env=TERM=dumb --help
+@plain @env=CLICOLOR_FORCE=1 get --help
+@plain @env=CLICOLOR_FORCE=1 get --nope
+
+# --- Usage errors ---------------------------------------------------------------------------
+@plain nope
+@plain pod
+@plain gte pods
+@plain get
+@plain get --nope
+@plain get --outptu yaml pods
+@plain get pods -o xml
+@plain get pods -o
+@plain get pods -o yam
+@plain get a b c
+@plain get pods -n demo -A
+@plain get pods -n demo -n demo
+@plain get --reveal=yes secret
+@plain scale deploy/web
+@plain scale deploy/web --replicas many
+@plain scale deploy/web --replicas 99999999999
+@plain scale deploy/web --replicas -1x
+@plain logs
+@plain logs x --tail ten
+@plain drain
+@plain drain n --timeout -5
+@plain drain n --timeout 1.5
+@plain port-forward web
+@plain exec web
+@plain exec web ls
+@plain exec -- ls
+@plain apply
+@plain apply x.yaml
+@plain helm nope
+@plain helm get
+@plain helm get x bogus
+@plain helm get x values --revision zero
+@plain helm get x --all --reveal --bogus
+@plain vulns --severity awful
+@plain top --all
+@plain problems --limit few
+@plain problems --kind
+@plain tags
+@plain cordon
+@plain delete
+@plain --kubeconfig
+@plain --context= pods extra
+@plain -x
+@plain -
+@plain -- pods
+
+# --- Kubeconfigs and connecting -------------------------------------------------------------
+@plain pods
+@plain @env=KUBECONFIG=$KC namespaces
+@plain @env=KUBECONFIG=/nonexistent:$KC namespaces
+@plain @env=KUBECONFIG=$DIR/two:$KC get ns -o name
+@plain get ns -o name --kubeconfig $KC
+@plain get --kubeconfig=$KC ns -o name
+@kc=missing pods
+@kc=empty pods
+@kc=garbage-file pods
+@kc=list-file pods
+@kc=binary-file pods
+@kc=folder pods
+@kc=nocurrent pods
+@kc=badcurrent pods
+@kc=nouser pods
+@kc=nocluster pods
+@kc=badurl pods
+@kc=dead pods
+@kc=dead get pods
+@kc=dead describe pod/x
+@kc=dead scale deploy/x --replicas 1
+@kc=dead helm list
+@kc=dead apply -f $DIR/cm.yaml
+@kc=dead exec x -- ls
+@kc=dead top
+@kc=dead logs x
+@kc=dead problems
+@kc=nohost pods
+@kc=noca pods
+@kc=insecure namespaces
+@kc=badca pods
+@kc=cafile pods
+@kc=badtoken pods
+@kc=badtoken get deploy
+@kc=anonymous pods
+@kc=anonymous get pods
+@kc=tokenfile pods
+@kc=plugin-gone pods
+@kc=plugin-fails pods
+@kc=plugin-junk pods
+@kc=plugin-asks pods
+@kc=html pods
+@kc=garbage pods
+@kc=err500 pods
+@kc=err500 get pods
+@kc=unauth pods
+@kc=blank pods
+@kc=bare pods
+--context nope pods
+--context kind-nauvi-blood namespaces
+@kc=two get pods -o name --context kind-nauvi-blood -n demo
+@kc=two get pod multi
+@kc=two get pod duo --context other -n $NS
+@kc=badtoken describe pod
+@kc=dead describe pod
+
+# --- Lists ----------------------------------------------------------------------------------
+pods
+pods -A
+pods -n demo
+pods -n $NS
+pods -n nothere
+pods --namespace=$NS
+@kc=limited pods
+@kc=limited pods -n $NS
+namespaces
+@kc=limited namespaces
+nodes
+@kc=limited nodes
+@lines=1 pods
+@lines=1 get pods -A
+@tty pods -n demo
+get pods
+get pods -A
+get pods -A -o wide
+get pods -n $NS
+get pods -n $NS -o wide
+get pods -n $NS -o name
+get pods -n $NS -o yaml
+get pods -n $NS -o json
+get po -n $NS -l app=web
+get pod -n $NS -l 'app in (web,db)' -o name
+get pods -n $NS -l app!=web -o name
+get pods -n $NS -l 'app==='
+get pods -n $NS --field-selector status.phase=Running
+get pods -n $NS --field-selector status.phase=Pending -o wide
+get pods -n $NS --field-selector spec.bogus=1
+get pods -n nothere
+get pods -n 'bad/name'
+@tty get pods -n $NS
+get deploy -n $NS
+get deploy -n $NS -o wide
+get deployments.apps -n $NS -o name
+get Deployment -n $NS
+get rs -n $NS
+get sts -n $NS -o wide
+get ds -A
+get jobs -n $NS
+get cronjobs -n $NS
+get cj nightly -n $NS -o yaml
+get svc -A
+get svc -n $NS -o wide
+get endpointslices -n demo
+get ep -n $NS
+get cm -n $NS
+get cm -n $NS -o yaml
+get secrets -n $NS
+get secrets -n $NS -o yaml
+get secret creds -n $NS -o json
+get secret creds -n $NS -o json --reveal
+get secret/creds -n $NS -o yaml --reveal
+get pvc -n $NS
+get pv
+get sc
+get pdb -n $NS
+get sa -n $NS
+get rolebindings -n $NS
+get clusterroles
+get clusterrolebindings -o name
+get roles -A
+get ns
+get ns -o wide
+get ns demo -o yaml
+get nodes
+get nodes -o wide
+get node $NODE -o json
+get events -n $NS -o name
+get leases -A
+get crd
+get apiservices
+get ingress -A
+get netpol -A
+get hpa -A
+get priorityclasses
+get csr
+get podmetrics
+get nodes.metrics.k8s.io -o name
+get pods/duo -n $NS
+get pod/duo -n $NS -o wide
+get pod duo -n $NS -o json
+get pod/duo extra -n $NS
+get pod duo -l app=x -n $NS
+get pod duo --field-selector a=b -n $NS
+get pod nothere -n $NS
+get deploy/nothere -n $NS
+get pod duo -n $NS -A
+get ns/demo -n $NS
+get nope
+get nope/x
+get /x
+get pod/
+get all
+get widgets.example.com
+@kc=ctxns get pod duo
+@kc=ctxns get cm settings -o yaml
+@kc=limited get pods
+@kc=limited get pods -n $NS -o name
+@kc=limited get nodes
+@kc=limited get secrets -n kube-system
+@kc=limited get pod duo -o name
+
+# --- One object -----------------------------------------------------------------------------
+describe pod/duo -n $NS
+describe pod duo -n $NS
+describe pod/broken -n $NS
+describe pod/stuck -n $NS
+describe pod/hungry -n default
+describe pod/multi -n demo
+describe deploy/web -n $NS
+describe rs -n $NS
+describe sts/db -n $NS
+describe ds/agent -n $NS
+describe svc/web -n $NS
+describe cm/settings -n $NS
+describe secret/creds -n $NS
+describe cj/nightly -n $NS
+describe job/fails -n $NS
+describe pvc/disk -n $NS
+describe pdb/guard -n $NS
+describe ns/demo
+describe node/$NODE
+describe sc/standard
+describe clusterrole/view
+describe rolebinding/limited-edit -n $NS
+describe pod/nothere -n $NS
+describe nope/x
+describe pod/duo other -n $NS
+@kc=ctxns describe pod/duo
+@kc=limited describe node/$NODE
+@kc=limited describe pod/duo
+@tty describe pod/duo -n $NS
+yaml duo -n $NS
+yaml pod/duo -n $NS
+yaml deploy/web -n $NS
+yaml cm/settings -n $NS
+yaml secret/creds -n $NS
+yaml secret/creds -n $NS --reveal
+yaml svc/web -n $NS
+yaml ns/demo
+yaml node/$NODE
+yaml crd/x
+yaml nothere -n $NS
+yaml nope/x
+yaml pod/
+@kc=ctxns yaml duo
+
+# --- Watch ----------------------------------------------------------------------------------
+@for=3 watch pods -n $NS
+@for=3 watch -n demo
+@for=3 watch deploy -n $NS
+@for=3 watch cm -n $NS
+@for=3 watch nodes
+@for=3 @kc=limited watch nodes
+@for=3 @tty watch ns
+@for=3 @lines=2 watch pods -n $NS
+watch nope
+@kc=dead watch pods
+
+# --- Helm -----------------------------------------------------------------------------------
+helm list
+helm list -A
+helm ls -n $NS
+helm list -n demo
+helm list -n nothere
+@kc=limited helm list
+@kc=limited helm list -n $NS
+helm get demo -n $NS
+helm get demo all -n $NS
+helm get demo values -n $NS
+helm get demo values --all -n $NS
+helm get demo values --revision 1 -n $NS
+helm get demo values --reveal --all -n $NS
+helm get demo manifest -n $NS
+helm get demo manifest --reveal -n $NS
+helm get demo notes -n $NS
+helm get demo notes --revision=1 -n $NS
+helm get demo history -n $NS
+helm get demo history --revision 1 -n $NS
+helm get demo --revision 9 -n $NS
+helm get nothere -n $NS
+@kc=ctxns helm get demo notes
+@kc=limited helm get demo notes
+
+# --- Vulnerabilities ------------------------------------------------------------------------
+vulns
+vulns -n $NS
+vulns -o json -n $NS
+vulns nginx:1.27 -n demo
+@kc=limited vulns
+@kc=trivy vulns
+@kc=trivy vulns -A
+@kc=trivy vulns -n shop
+@kc=trivy vulns -n lab
+@kc=trivy vulns --severity high
+@kc=trivy vulns --severity critical --fixable
+@kc=trivy vulns --fixable
+@kc=trivy vulns -o json
+@kc=trivy vulns nginx:1.27
+@kc=trivy vulns nginx:1.27 -o json
+@kc=trivy vulns nginx:1.27 --fixable --severity high
+@kc=trivy vulns redis:7
+@kc=trivy vulns ghcr.io/org/app:v1
+@kc=trivy vulns sha256:ab12ab12ab12
+@kc=trivy vulns ab12
+@kc=trivy vulns nothere:1
+@kc=trivy get vulnerabilityreports
+@kc=trivy get vuln -n shop -o name
+
+# --- Tags -----------------------------------------------------------------------------------
+@plain tags busybox:1.36.0
+@plain tags busybox:1.36.0 --json
+@plain tags busybox:1.36.0 --image-id docker.io/library/busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
+@plain tags nginx
+@plain tags busybox:latest
+@plain tags 'Bad Image'
+@plain tags no-such-host.invalid/x:1
+@plain tags 127.0.0.1:1/x:1
+@plain tags ghcr.io/no-such-org-zz/none:1.0
+@plain tags busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+# --- Top ------------------------------------------------------------------------------------
+top
+top pods
+top pods -n demo
+top po -n demo
+top nodes
+top node
+top nodes -n demo
+top nope
+top pods -n nothere
+@kc=limited top
+@kc=limited top pods -n $NS
+@kc=limited top nodes
+@kc=bare top
+
+# --- Problems -------------------------------------------------------------------------------
+problems
+problems -A
+problems -n $NS
+problems -n demo
+problems -n nothere
+problems -n $NS -k pods
+problems -n $NS --kind pods,jobs
+problems -n $NS --kind pods --kind deployments
+problems -n $NS --kind po
+problems -k nope
+problems -n $NS --limit 1
+problems --limit 0
+@kc=limited problems
+@kc=limited problems -n $NS
+
+# --- Logs -----------------------------------------------------------------------------------
+logs duo -n $NS
+logs duo -n $NS -c main
+logs duo -n $NS -c side
+logs duo -n $NS -c setup
+logs duo -n $NS -c nope
+logs duo -n $NS --tail 3
+logs duo -n $NS --tail 0
+logs duo -n $NS --tail=-1
+logs pod/duo -n $NS
+logs multi -n demo -c init-setup
+logs crashed -n demo -p
+logs duo -n $NS -p
+logs duo -n $NS -p -f
+logs nothere -n $NS
+logs broken -n $NS
+logs stuck -n $NS
+logs hungry
+logs deploy/web -n $NS
+@sorted logs deploy/web -n $NS --tail 1
+logs sts/db -n $NS
+logs job/once -n $NS
+logs job/fails -n $NS
+logs ds/agent -n $NS
+logs svc/web -n $NS
+logs deploy/nothere -n $NS
+logs nope/x -n $NS
+@for=3 logs duo -n $NS -f --tail 2
+@for=3 @sorted logs deploy/web -n $NS -f
+@for=3 logs once -n $NS -f
+@lines=2 logs duo -n $NS
+@tty logs duo -n $NS --tail 2
+@kc=limited logs duo
+@kc=limited logs crashed -n demo
+
+# --- Links and views ------------------------------------------------------------------------
+link deploy/web -n $NS
+link pod duo -n $NS
+link node/$NODE
+link pods -n $NS
+link nope/x
+link pod/nothere -n $NS
+@kc=ctxns link pod/duo
+@env=NAUVI_LINK_KUBE_CONTEXT=kind-nauvi-blood @env=NAUVI_LINK_CONTEXT=catalog-id link deploy/web -n $NS
+@env=NAUVI_LINK_KUBE_CONTEXT=other @env=NAUVI_LINK_CONTEXT=catalog-id link deploy/web -n $NS
+show deploy/web -n $NS
+show pods
+show pods -n $NS
+show nope
+@tty show deploy/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=0000000000000000000000000000000000000000000000000000000000000000 @env=NAUVI_APP=/nonexistent/nauvi-desktop show deploy/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=0000000000000000000000000000000000000000000000000000000000000000 @env=NAUVI_APP=/usr/bin/false show deploy/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=short @env=NAUVI_APP=/usr/bin/true show deploy/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-opens show deploy/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-opens show pods -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-drops show deploy/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-reads show svc/web -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-checks show cm/settings -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-checks show sts -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-late show pod/duo -n $NS
+@env=NAUVI_ASK_AI_SESSION=tok @env=NAUVI_APP=$DIR/app-opens show ns
+
+# --- MCP ------------------------------------------------------------------------------------
+@plain mcp
+@stdin='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' @for=4 mcp
+@stdin='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' @for=4 mcp --allow-writes
+@kc=missing @for=4 mcp
+
+# --- Exec, attach, debug, node shell --------------------------------------------------------
+exec duo -n $NS -c main -- echo hi there
+exec duo -n $NS -- echo first
+exec duo -n $NS -c side -- sh -c 'echo out; echo err >&2; exit 7'
+exec duo -n $NS -c side -- sh -c 'printf out; printf err >&2; exit 7'
+exec duo -n $NS -c side -- sh -c 'exit 255'
+exec duo -n $NS -c side -- sh -c 'kill -9 $$'
+@tty exec duo -n $NS -c side -- sh -c 'printf out; exit 7'
+exec duo -n $NS -c nope -- ls
+exec duo -n $NS -c side -- nope
+exec duo -n $NS -c side -- printf '\377\n'
+exec duo -n $NS -c side -- seq 1 20000
+@lines=1 exec duo -n $NS -c side -- seq 1 20000
+exec nothere -n $NS -- ls
+exec stuck -n $NS -- ls
+exec nothere -- ls
+@kc=limited exec multi -n demo -- ls
+@kc=limited exec duo -n $NS -c side -- echo allowed
+@seq=attach @stdin='one\ntwo\nbye\n' attach echo -n $NS
+@seq=attach attach echo -n $NS
+attach nothere -n $NS
+attach duo -n $NS -c nope
+attach stuck -n $NS
+@kc=limited attach multi -n demo
+@seq=attach @type='echo $((40+2))\r~exit 5\r' attach shell -n $NS
+@seq=attach attach shell -n $NS
+@seq=debug @stdin='echo from debug\nexit 3\n' debug duo -n $NS
+@seq=debug @stdin='exit 0\n' debug duo -n $NS -c side --image busybox:1.36
+@seq=debug @type='%echo $((40+2))\r~%exit 6\r' debug duo -n $NS
+debug nothere -n $NS
+debug duo -n $NS -c nope
+debug stuck -n $NS
+@seq=debug debug duo -n $NS --image 'Bad Image'
+@kc=limited debug multi -n demo
+@seq=nodeshell @stdin='echo $((40+2))\nexit 3\n' node-shell $NODE -n $NS
+@seq=nodeshell @type='%echo $((40+2))\r~%exit 4\r' node-shell $NODE -n $NS --image busybox:1.36
+node-shell nothere
+node-shell $NODE -n nothere
+@kc=limited node-shell $NODE
+
+# --- Port-forward ---------------------------------------------------------------------------
+@for=3 port-forward deploy/web :8080 -n $NS
+@for=3 port-forward svc/web :80 -n $NS
+@for=3 port-forward svc/web :http -n $NS
+@for=3 port-forward sts/db :80 :81 -n $NS
+@for=3 port-forward pod/duo :80 -n $NS
+port-forward duo 0 -n $NS
+port-forward duo abc -n $NS
+port-forward duo 1:2:3 -n $NS
+port-forward duo 70000 -n $NS
+port-forward nothere :80 -n $NS
+port-forward svc/lost :80 -n $NS
+port-forward svc/web :99 -n $NS
+port-forward deploy/web :nope -n $NS
+port-forward cm/settings :80 -n $NS
+@for=3 port-forward stuck :80 -n $NS
+@kc=limited port-forward multi :80 -n demo
+
+# --- Writes ---------------------------------------------------------------------------------
+@seq=scale @after='get deploy web -n $NS -o jsonpath={.spec.replicas}' scale deploy/web --replicas 1 -n $NS
+@seq=scale scale deploy/web --replicas 1 -n $NS
+@seq=scale scale deploy/web --replicas=-1 -n $NS
+@seq=scale scale deploy/web --replicas +2 -n $NS
+@seq=scale scale sts/db --replicas 0 -n $NS
+@seq=scale scale ds/agent --replicas 1 -n $NS
+@seq=scale scale web --replicas 1 -n $NS
+@seq=scale scale deploy/nothere --replicas 1 -n $NS
+@seq=scale scale deploy/web --replicas 1
+@seq=scale restart deploy/web -n $NS
+@seq=scale restart ds/agent -n $NS
+@seq=scale restart job/once -n $NS
+@seq=scale restart deploy/nothere -n $NS
+@seq=cron @after='get cj nightly -n $NS -o jsonpath={.spec.suspend}' suspend cronjob/nightly -n $NS
+@seq=cron suspend cronjob/nightly -n $NS
+@seq=cron @after='get cj nightly -n $NS -o jsonpath={.spec.suspend}' resume cj/nightly -n $NS
+@seq=cron trigger cj/nightly -n $NS
+@seq=cron trigger deploy/web -n $NS
+@seq=cron trigger cj/nothere -n $NS
+@seq=cron suspend deploy/web -n $NS
+@seq=pods evict doomed -n $NS
+@seq=pods evict pod/nothere -n $NS
+@seq=pods evict deploy/web -n $NS
+@seq=pods delete pod/broken -n $NS
+@seq=pods delete pod/stuck -n $NS --force
+@seq=pods delete deploy/demo-app --force -n $NS
+@seq=pods delete deploy/demo-app -n $NS
+@seq=pods delete cm/other -n $NS
+@seq=pods delete cm/other -n $NS
+@seq=pods delete cm -n $NS
+@seq=pods delete nope/x -n $NS
+@seq=pods delete secret/creds
+@kc=limited delete pod/crashed -n demo
+@kc=limited scale deploy/web --replicas 1 -n demo
+@kc=limited restart deploy/web -n demo
+@kc=limited evict multi -n demo
+@seq=apply @after='get cm applied -n $NS -o jsonpath={.data}' apply -f $DIR/cm.yaml -n $NS
+@seq=apply apply -f $DIR/cm.yaml -n $NS
+@seq=apply apply -f $DIR/cm2.yaml -n $NS --dry-run
+@seq=apply @after='get cm applied -n $NS -o jsonpath={.data}' apply -f $DIR/cm2.yaml -n $NS
+@seq=apply apply -f $DIR/many.yaml -n $NS --dry-run
+@seq=apply @after='get cm,secret,deploy -n $NS -o name' apply -f $DIR/many.yaml -n $NS
+@seq=apply @after='get cm -n $NS -o name' apply -f $DIR/half.yaml -n $NS
+@seq=apply apply -f $DIR/list.yaml -n $NS
+@seq=apply apply -f $DIR/json.json -n $NS
+@seq=apply @stdin='apiVersion: v1\nkind: ConfigMap\nmetadata: {name: piped}\n' apply -f - -n $NS
+@seq=apply @stdin='' apply -f - -n $NS
+@seq=apply apply -f $DIR/nokind.yaml -n $NS
+@seq=apply apply -f $DIR/noname.yaml -n $NS
+@seq=apply apply -f $DIR/badkind.yaml -n $NS
+@seq=apply apply -f $DIR/bad.yaml -n $NS
+@seq=apply apply -f $DIR/none.yaml -n $NS
+@seq=apply apply -f $DIR/scalar.yaml -n $NS
+@seq=apply apply -f $DIR/badfield.yaml -n $NS
+@seq=apply apply -f $DIR/ns.yaml --dry-run
+@seq=apply apply -f $DIR/nothere.yaml
+@seq=apply apply -f $DIR/folder
+@seq=apply apply -f $DIR/cm.yaml -n nothere
+@kc=limited apply -f $DIR/cm.yaml -n demo
+
+# --- A node ---------------------------------------------------------------------------------
+@seq=node @after='get node $NODE -o jsonpath={.spec.unschedulable}' cordon $NODE
+@seq=node cordon $NODE
+@seq=node @after='get node $NODE -o jsonpath={.spec.unschedulable}' uncordon $NODE
+@seq=node uncordon $NODE
+@seq=node cordon nothere
+@seq=node drain nothere
+@seq=node @after='get pod on-node -n $NS -o name' drain $NODE --pod-selector parity=$NS,app!=x --timeout 30
+@seq=node drain $NODE --pod-selector 'a==='
+@seq=node drain $NODE --pod-selector parity=none
+@seq=node @kc=limited cordon $NODE
+@seq=node @kc=limited drain $NODE --pod-selector parity=$NS
