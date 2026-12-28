@@ -6,6 +6,11 @@ the MCP server for AI assistants and the desktop app, written again from the Rus
 > **Not for production clusters.** Blood is pre-alpha, and its TLS and cryptography are not audited. This is an experiment to compare
 > two languages on the same program. Use the original for real work.
 
+![nauvi problems by both programs, side by side: the same answer, Rust 24.9 ms, Blood 18.4 ms](docs/race.png)
+
+The same question to the same cluster, asked by both, with a clock: `scripts/race.py` does it on your machine
+([how](#build-and-run)). All the numbers, also the ones where Blood loses: [below](#which-one-is-faster).
+
 ![Pods in the original, left, and in this port, right](docs/compare/04-pods-dark.jpg)
 
 The original is on the left, the port on the right. All 18 views in both themes: [docs/compare](docs/compare/README.md).
@@ -31,12 +36,7 @@ scripts/setup.sh                                            # the official v0.5.
 scripts/race.py .100x/kind.kubeconfig problems              # one command, both programs, side by side with the clock
 ```
 
-```
-Rust  ██████████████████████████████████████████████████████████████ 26.4 ms
-Blood █████████████████████████████████████████████ 19.1 ms
-
-The same answer, byte for byte. Blood was first, 1.4 times as fast (median of 15).
-```
+That prints the picture above with your numbers; any other command works too, for example `get pods -A`.
 
 `~/.kube/config` is not used by any of the scripts here.
 
