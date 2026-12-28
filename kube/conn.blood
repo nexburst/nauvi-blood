@@ -445,6 +445,7 @@ priv fn inner_receive(mut i: Inner, mut link: Link, mut out: std.bytes.Bytes) ->
 priv fn inner_push(mut i: Inner, mut link: Link, rest: [u8]) -> Option<u64> needs { std.sys.Net } fails { NetError } {
     if !inner_flush(mut i, mut link)? { return .None }
     let n = std.num.min(rest.len(), 16384)
+    i.tx.reserve(tls.sealed_len(n))
     if i.session.seal(rest[0..n], mut i.tx) is .Err(e) { fail tls_error(e, "", 0) }
     let _ = inner_flush(mut i, mut link)?
     .Some(n)

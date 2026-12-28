@@ -1,0 +1,271 @@
+/// TLS servers and proxies on 127.0.0.1: who is trusted, and what goes where.
+namespace kube
+
+fn pem_bytes(text: str) -> Vec<u8> { std.slice.to_vec(std.bytes.of_str(text).view_of()) }
+
+fn tls_server(cert: str, key: str) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let id = tls.ServerIdentity.from_pem(pem_bytes(cert).view_of(), pem_bytes(key).view_of(), ["localhost"])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+/// Serves one TLS connection: reads a head, answers `ok`. What was read, or why not.
+fn tls_play(listener: std.os.Fd, cert: str, key: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let conn = match move (try std.sys.Net.accept(listener)) { .Ok(c) => c, .Err(e) => return "$e" }
+    match move tls_open(move conn, cert, key) {
+        .Ok(opened) => {
+            let text = ""
+            let stream: tls.io.Stream = opened
+            let rx = std.bytes.Bytes.new()
+            while !text.contains("\r\n\r\n") {
+                let (back, flow) = stream.read(mut rx)
+                stream = back
+                text = std.text.from_utf8_lossy(rx.view_of())
+                if flow is .Ended | .Failed { .. } { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let (back, _) = stream.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            back.close()
+            text
+        }
+        .Err(e) => e.clone()
+    }
+}
+
+/// The stream does not block: a read that brings nothing takes a millisecond.
+fn tls_open(move conn: std.os.Fd, cert: str, key: str) -> Result<tls.io.Stream, str> needs { std.sys.Net, std.sys.Clock } {
+    let server = match move (try tls_server(cert, key)) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            return .Err("$e")
+        }
+    }
+    defer server.close()
+    let _ = try std.sys.Net.set_nonblocking(conn, true)
+    let seed: [u8; 32] = [7; 32]
+    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move conn, seed)) {
+        match move (try hs.advance()) {
+            .Ok(.Open { stream }) => break .Ok(stream)
+            .Ok(.Waiting { hs: next }) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            }
+            .Err(e) => break .Err("$e")
+        }
+    }
+}
+
+fn tls_target(port: u16) -> Target {
+    let t = local_target(port)
+    t.server = "https://127.0.0.1:$port"
+    t.endpoint.secure = true
+    t.endpoint.ca_pem = pem_bytes(CA_PEM)
+    t.endpoint.own_ca = true
+    t
+}
+
+/// What a client with `t` gets from a TLS server with this certificate.
+fn tls_ask(cert: str, key: str, change: (mut Target) -> ()) -> str needs { Online, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let got = ""
+    let t = tls_target(port)
+    change(mut t)
+    scope {
+        let task = fork { tls_play(listener, cert, key) }
+        let c = Client.sharing(t, Logins.new())
+        got = body_text(try c.send(get_req("/x")))
+        c.close()
+        let _ = std.tasks.Task.join_ok(move task)
+    }
+    got
+}
+
+@timeout(ms: 60000)
+test "tls: only a certificate of the cluster's CA for this server is taken" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    std.test.assert_eq("good", tls_ask(GOOD_PEM, GOOD_KEY, { mut t => () })?, "200 ok")
+    let other = tls_ask(GOOD_PEM, GOOD_KEY, { mut t => t.endpoint.ca_pem = pem_bytes(NAMED_PEM) })?
+    std.test.assert_eq("other CA", other, "ServiceError: client error (Connect): invalid peer certificate: UnknownIssuer")
+    assert tls_ask(EXPIRED_PEM, EXPIRED_KEY, { mut t => () })?.starts_with("ServiceError: client error (Connect): invalid peer certificate: certificate expired: verification time ")
+    let named = tls_ask(NAMED_PEM, NAMED_KEY, { mut t => () })?
+    assert named.starts_with("ServiceError: client error (Connect): invalid peer certificate: certificate not valid for name \"127.0.0.1\"")
+    // tls-server-name
+    std.test.assert_eq("named", tls_ask(NAMED_PEM, NAMED_KEY, { mut t => t.endpoint.server_name = "other.example" })?, "200 ok")
+} }
+
+@timeout(ms: 60000)
+test "tls: insecure-skip-tls-verify takes any certificate, and nothing else does" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for c in [(EXPIRED_PEM, EXPIRED_KEY), (NAMED_PEM, NAMED_KEY)] {
+        std.test.assert_eq("skipped", tls_ask(c.0, c.1, { mut t => t.endpoint.skip_verify = true })?, "200 ok")
+        assert tls_ask(c.0, c.1, { mut t => () })? != "200 ok"
+    }
+} }
+
+/// An HTTP proxy for one tunnel, itself behind TLS if `secure`: answers CONNECT with
+/// `answer`, then passes bytes on to `port`. The request it got.
+fn proxy_play(listener: std.os.Fd, secure: bool, answer: str, port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    let (up, head) = if secure {
+        match move tls_open(move conn, GOOD_PEM, GOOD_KEY) {
+            .Ok(stream) => proxy_tls_pass(move stream, answer, port)
+            .Err(e) => return e.clone()
+        }
+    } else { proxy_plain_pass(move conn, answer, port) }
+    if move up is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    head
+}
+
+fn proxy_up(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } { (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)).ok() }
+
+fn proxy_plain_pass(move conn: std.os.Fd, answer: str, port: u16) -> (Option<std.os.Fd>, str) needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    let _ = play_one(conn, .Head, mut rx, mut seen) ?? false
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(answer).view_of())
+    let up = proxy_up(port)
+    if up is .Some(fd) {
+        let _ = try std.sys.Net.set_nonblocking(conn, true)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let until = deadline_in(3000)
+        let open = true
+        while open && std.sys.Clock.now() < until {
+            for way in [true, false] {
+                let some = std.bytes.Bytes.new()
+                match if way { try std.sys.Net.recv(conn, mut some) } else { try std.sys.Net.recv(fd, mut some) } {
+                    .Ok(n) => if n == 0 { open = false } else if way { let _ = try std.sys.Net.send(fd, some.view_of()) } else { let _ = try std.sys.Net.send(conn, some.view_of()) }
+                    .Err(e) => if e.kind != .WouldBlock { open = false }
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    std.sys.Net.close_quiet(move conn)
+    (up, if seen.is_empty() { "" } else { seen[0].clone() })
+}
+
+fn proxy_tls_pass(move conn: tls.io.Stream, answer: str, port: u16) -> (Option<std.os.Fd>, str) needs { std.sys.Net, std.sys.Clock } {
+    let stream: tls.io.Stream = conn
+    let head = ""
+    let rx = std.bytes.Bytes.new()
+    while !head.contains("\r\n\r\n") {
+        let (back, flow) = stream.read(mut rx)
+        stream = back
+        head = std.text.from_utf8_lossy(rx.view_of())
+        if flow is .Ended | .Failed { .. } { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let (after, _) = stream.write(std.bytes.of_str(answer).view_of())
+    stream = after
+    let up = proxy_up(port)
+    if up is .Some(fd) {
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let until = deadline_in(3000)
+        let open = true
+        while open && std.sys.Clock.now() < until {
+            let some = std.bytes.Bytes.new()
+            let (back, flow) = stream.read(mut some)
+            stream = back
+            if flow is .Ended | .Failed { .. } { open = false }
+            if some.len() > 0 { let _ = try std.sys.Net.send(fd, some.view_of()) }
+            let down = std.bytes.Bytes.new()
+            match try std.sys.Net.recv(fd, mut down) {
+                .Ok(n) => if n == 0 { open = false } else {
+                    let (sent, _) = stream.write(down.view_of())
+                    stream = sent
+                }
+                .Err(e) => if e.kind != .WouldBlock { open = false }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    stream.close()
+    (up, head)
+}
+
+/// What a client gets through a proxy, and the request that proxy got.
+fn proxy_ask(secure: bool, trusted: bool, user: str, answer: str) -> (str, str) needs { Online, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let trust = if trusted { ProxyTrust.from_pem(pem_bytes(CA_PEM).view_of())? } else { ProxyTrust.from_pem(pem_bytes(NAMED_PEM).view_of())? }
+    let (listener, port) = listen_here()?
+    defer std.sys.Net.close_quiet(move listener)
+    let (behind, behind_port) = listen_here()?
+    defer std.sys.Net.close_quiet(move behind)
+    let t = tls_target(behind_port)
+    t.endpoint.proxy_url = "${if secure { "https" } else { "http" }}://${user}127.0.0.1:$port"
+    t.endpoint.proxy_trust = trust
+    let out = ("", "")
+    scope {
+        let proxy = fork { proxy_play(listener, secure, answer, behind_port) ?? "" }
+        let served = fork { tls_play(behind, GOOD_PEM, GOOD_KEY) }
+        let c = Client.sharing(t, Logins.new())
+        let got = body_text(try c.send(get_req("/x")))
+        c.close()
+        let head = std.tasks.Task.join_ok(move proxy)
+        // A tunnel that was refused never reached the server.
+        if !got.starts_with("200") { hang_up(proxy_up(behind_port)) }
+        let _ = std.tasks.Task.join_ok(move served)
+        out = (got, head)
+    }
+    out
+}
+
+@timeout(ms: 60000)
+test "proxy: CONNECT tunnels, plain and inside TLS" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let ok = "HTTP/1.1 200 Connection established\r\n\r\n"
+    let (plain, head) = proxy_ask(false, true, "us%40er:p%3Ass@", ok)?
+    std.test.assert_eq("plain", plain, "200 ok")
+    assert head.starts_with("CONNECT 127.0.0.1:") && head.contains("Proxy-Authorization: Basic ${std.enc.base64_str(b"us@er:p:ss", .Standard)}")
+    let (nested, inside) = proxy_ask(true, true, "", ok)?
+    std.test.assert_eq("nested", nested, "200 ok")
+    assert inside.starts_with("CONNECT 127.0.0.1:") && !inside.contains("Proxy-Authorization")
+    let (refused, _) = proxy_ask(false, true, "", "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")?
+    std.test.assert_eq("407", refused, "ServiceError: client error (Connect): tunnel error: proxy authorization required")
+} }
+
+@timeout(ms: 60000)
+test "proxy: an https proxy's certificate is checked against the system and its own CA file" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (got, _) = proxy_ask(true, false, "", "HTTP/1.1 200 OK\r\n\r\n")?
+    std.test.assert_eq("untrusted", got, "ServiceError: client error (Connect): tunnel error: failed to create underlying connection: TLS with the proxy failed: invalid peer certificate: UnknownIssuer")
+} }
+
+@timeout(ms: 60000)
+test "proxy: SOCKS5 asks by name or address" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    // (host, bytes read for the request, what they are, the proxy's answer, what the client says)
+    let cases: Vec<(str, u64, str, Vec<u8>, str)> = [
+        ("k8s.example", 18, "050100030b6b38732e6578616d706c65", [5, 0, 0, 1, 0, 0, 0, 0, 0, 0], "200 {}")
+        ("10.1.2.3", 10, "050100010a010203", [5, 0, 0, 3, 1, 'x', 0, 0], "200 {}")
+        ("10.1.2.3", 10, "050100010a010203", [5, 5, 0, 1, 0, 0, 0, 0, 0, 0], "ServiceError: client error (Connect): SOCKS error: connection refused")
+    ]
+    for case in cases {
+        let (listener, port) = listen_here()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { play(listener, [.Accept, .Take { n: 3 }, .Raw { bytes: [5, 0] }, .Take { n: case.1 }, .Raw { bytes: case.3.clone() }, .Head, ok_json("{}"), .Shut]) }
+            let t = local_target(6443)
+            t.endpoint.host = case.0.clone()
+            t.endpoint.proxy_url = "socks5://127.0.0.1:$port"
+            let c = Client.sharing(t, Logins.new())
+            let got = body_text(try c.send(get_req("/x")))
+            c.close()
+            let seen = std.tasks.Task.join_ok(move server)
+            std.test.assert_eq(case.0, got, case.4)
+            std.test.assert_eq("hello", seen[0], "050100")
+            std.test.assert_eq("request", seen[1], "${case.2}192b")
+        }
+    }
+} } }
+
+test "proxy: a CA file and what can be wrong with one" { provide { std.sys.Host } {
+    let dir = std.test.TempDir.new()?
+    defer dir.close_quiet()
+    let file = dir.join("ca.pem")?
+    std.sys.write_text(file, "$CA_PEM$CA_PEM")?
+    std.test.assert_eq("two", ProxyTrust.from_ca_file(file)?.extra_roots(), 2)
+    let cases: Vec<(str, str)> = [("not a certificate\n", "has no PEM certificate"), ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "cannot be a CA")]
+    for c in cases {
+        std.sys.write_text(file, c.0)?
+        assert error_text(try ProxyTrust.from_ca_file(file)).contains(c.1)
+    }
+    assert error_text(try ProxyTrust.from_ca_file("ca.pem")).contains("full path")
+    assert error_text(try ProxyTrust.from_ca_file(dir.path())).contains("is not a file")
+    assert error_text(try ProxyTrust.from_ca_file(dir.join("missing.pem")?)).starts_with("Cannot read the proxy's CA file")
+} }
