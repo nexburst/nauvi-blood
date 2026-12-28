@@ -1,0 +1,260 @@
+/// The logs of every pod behind a Deployment, StatefulSet, DaemonSet, Job or ReplicaSet, merged.
+/// Streams come and go with the pods. What to start and stop is decided by the pure [[LogTracker]];
+/// [[stream_workload_logs]] carries it out.
+namespace logs
+
+/// Most containers one workload stream follows at the same time.
+pub const MAX_WORKLOAD_STREAMS: u64 = 20
+
+priv const BATCH_LINES: u64 = 500
+priv const BATCH_MS: u64 = 50
+
+@derive(Eq, Copy)
+pub enum WorkloadKind { Deployment, StatefulSet, DaemonSet, Job, ReplicaSet }
+
+/// kubectl's names and short names, any case.
+pub fn WorkloadKind.parse(s: str) -> WorkloadKind fails { kube.Error } {
+    let name = std.text.lower(s)
+    match name {
+        "deployment" | "deployments" | "deploy" => .Deployment
+        "statefulset" | "statefulsets" | "sts" => .StatefulSet
+        "daemonset" | "daemonsets" | "ds" => .DaemonSet
+        "job" | "jobs" => .Job
+        "replicaset" | "replicasets" | "rs" => .ReplicaSet
+        _ => fail kube.said("unsupported workload kind '$name' (use deploy, sts, ds, job or rs)")
+    }
+}
+
+pub fn WorkloadKind.name(k: WorkloadKind) -> str {
+    match k { .Deployment => "Deployment", .StatefulSet => "StatefulSet", .DaemonSet => "DaemonSet", .Job => "Job", .ReplicaSet => "ReplicaSet" }
+}
+
+fn WorkloadKind.path(k: WorkloadKind, ns: str, name: str) -> str {
+    let api = if k == .Job { "batch" } else { "apps" }
+    "/apis/$api/v1/namespaces/${kube.quote(ns)}/${std.text.lower(k.name())}s/${kube.quote(name)}"
+}
+
+/// What `nauvi logs <ref>` is about.
+@derive(Eq)
+pub enum LogTarget { Pod { name: str }, Workload { kind: WorkloadKind, name: str } }
+
+/// `name`, `pod/name` or `<kind>/name` (`deploy/web`, `sts/db`, ..).
+pub fn parse_log_target(s: str) -> LogTarget fails { kube.Error } {
+    let i = s.find("/") ?? return .Pod { name: s.clone() }
+    let kind = std.text.lower(s[0..i])
+    let name = s[i + 1..].clone()
+    if name.is_empty() { fail kube.said("missing name in '$s'") }
+    if kind == "pod" || kind == "pods" || kind == "po" { return .Pod { name } }
+    .Workload { kind: WorkloadKind.parse(kind)?, name }
+}
+
+/// The label selector `sel` in the form a query takes, `""` for none.
+pub fn selector_string(j: base.Json, sel: u32) -> str {
+    let labels = res.text_fields(j, j.get(sel, "matchLabels"))
+    labels.sort_by_key({ l => l.0.clone() })
+    let parts: Vec<str> = []
+    for l in labels { parts.push("${l.0}=${l.1}") }
+    for e in j.items(j.get(sel, "matchExpressions")) {
+        let key = j.text(e, ["key"])
+        let values: Vec<str> = []
+        for v in j.items(j.get(e, "values")) { values.push(j.str_of(v)) }
+        let list = base.join(values, ",")
+        match j.text(e, ["operator"]) {
+            "In" => parts.push("$key in ($list)")
+            "NotIn" => parts.push("$key notin ($list)")
+            "Exists" => parts.push(key)
+            "DoesNotExist" => parts.push("!$key")
+            _ => ()
+        }
+    }
+    base.join(parts, ",")
+}
+
+/// The label selector of a workload's pods.
+pub fn workload_selector(mut c: kube.Client, kind: WorkloadKind, ns: str, name: str) -> str needs { kube.Online } fails { kube.Error } {
+    let what = "${kind.name()} $ns/$name"
+    let j = try { c.get(kind.path(ns, name))? } catch { e => fail with_context(what, e) }
+    let selector = selector_string(j, j.at(j.root(), ["spec", "selector"]))
+    // An empty selector would match every pod of the namespace.
+    if selector.is_empty() { fail kube.said("$what has no label selector") }
+    selector
+}
+
+/// `e` with what was being done in front. An API error keeps its code.
+fn with_context(what: str, e: kube.Error) -> kube.Error {
+    match e {
+        .Api { status } => .Api { status: kube.Status { code: status.code, reason: status.reason.clone(), message: "$what: ${e.message()}", body: status.body.clone() } }
+        .Net { error: .Cancelled } => e.clone()
+        _ => kube.said("$what: ${e.message()}")
+    }
+}
+
+/// One log stream: a container of a pod.
+@derive(Eq)
+pub struct StreamKey { pod: str, container: str }
+
+@derive(Eq)
+pub struct ContainerView {
+    name: str
+    restarts: i64
+    /// Running or finished, so there is a log.
+    has_logs: bool
+}
+
+/// What the tracker needs to know about a pod.
+@derive(Eq)
+pub struct PodView { name: str, uid: str, containers: Vec<ContainerView> }
+
+impl kube.Keyed for PodView {
+    fn key(x: Self) -> str { x.name.clone() }
+    fn same(a: Self, b: Self) -> bool { a == b }
+}
+
+/// The regular containers of a pod, or only the container `wanted` (init containers too).
+pub fn PodView.of(j: base.Json, pod: u32, wanted: str) -> PodView {
+    let containers: Vec<ContainerView> = []
+    for list in ["containers", "initContainers"] {
+        for c in j.items(j.at(pod, ["spec", list.clone()])) {
+            let name = j.text(c, ["name"])
+            if (wanted.is_empty() && list != "containers") || (!wanted.is_empty() && name != wanted) { continue }
+            let st = j.find(j.at(pod, ["status", "containerStatuses"]), "name", name)
+            if st == base.NONE { st = j.find(j.at(pod, ["status", "initContainerStatuses"]), "name", name) }
+            containers.push(ContainerView {
+                name, restarts: j.int_or(st, ["restartCount"], 0)
+                has_logs: j.has(j.at(st, ["state", "running"])) || j.has(j.at(st, ["state", "terminated"]))
+            })
+        }
+    }
+    PodView { name: j.text(pod, ["metadata", "name"]), uid: j.text(pod, ["metadata", "uid"]), containers }
+}
+
+/// A step to carry out.
+@derive(Eq)
+pub enum LogAction {
+    /// Follow a container. `from_start`: its whole log (it appeared after the stream began, so nothing
+    /// is missed) instead of the user's tail and since.
+    Start { key: StreamKey, uid: str, from_start: bool }
+    /// The pod is gone.
+    Stop { key: StreamKey }
+    /// How many containers wait for a free slot changed.
+    Truncated { limit: u64, skipped: u64 }
+}
+
+priv struct Slot { key: StreamKey, uid: str, started: i64, latest: i64, running: bool }
+
+priv struct Waiting { key: StreamKey, uid: str, restarts: i64, from_start: bool }
+
+/// Decides which containers are followed, at most `limit` at a time.
+pub struct LogTracker {
+    priv limit: u64
+    priv active: Vec<Slot> = []
+    priv queued: Vec<Waiting> = []
+    priv seen_snapshot: bool = false
+    priv reported: u64 = 0
+}
+
+pub fn LogTracker.new(limit: u64) -> LogTracker { LogTracker { limit } }
+
+priv fn LogTracker.has_room(t: LogTracker) -> bool { t.active.count({ s => s.running }) < t.limit }
+
+priv fn LogTracker.start_or_queue(mut t: LogTracker, move w: Waiting, mut out: Vec<LogAction>) {
+    if t.has_room() {
+        t.active.push(Slot { key: w.key.clone(), uid: w.uid.clone(), started: w.restarts, latest: w.restarts, running: true })
+        out.push(.Start { key: w.key.clone(), uid: w.uid.clone(), from_start: w.from_start })
+    } else { t.queued.push(w) }
+}
+
+priv fn LogTracker.remove_pod(mut t: LogTracker, pod: str, mut out: Vec<LogAction>) {
+    for s in t.active { if s.key.pod == pod { out.push(.Stop { key: s.key.clone() }) } }
+    t.active.retain({ s => s.key.pod != pod })
+    t.queued.retain({ q => q.key.pod != pod })
+}
+
+priv fn LogTracker.known_uid(t: LogTracker, pod: str) -> Option<str> {
+    for s in t.active { if s.key.pod == pod { return .Some(s.uid.clone()) } }
+    for q in t.queued { if q.key.pod == pod { return .Some(q.uid.clone()) } }
+    .None
+}
+
+priv fn LogTracker.apply_pod(mut t: LogTracker, pod: PodView, from_start: bool, mut out: Vec<LogAction>) {
+    // The same name and a new identity: a StatefulSet's pod that was made again.
+    if t.known_uid(pod.name) is .Some(uid) { if uid != pod.uid { t.remove_pod(pod.name, mut out) } }
+    for c in pod.containers {
+        if !c.has_logs { continue }
+        let key = StreamKey { pod: pod.name.clone(), container: c.name.clone() }
+        let whole = from_start
+        if t.active.find_index({ s => s.key == key }) is .Some(i) {
+            t.active[i].latest = c.restarts
+            // Restarted after its stream ended: the new run is followed from its beginning.
+            if t.active[i].running || c.restarts <= t.active[i].started { continue }
+            let _ = try t.active.remove(i)
+            whole = true
+        } else if t.queued.find_index({ q => q.key == key }) is .Some(i) {
+            t.queued[i].restarts = c.restarts
+            continue
+        }
+        t.start_or_queue(Waiting { key, uid: pod.uid.clone(), restarts: c.restarts, from_start: whole }, mut out)
+    }
+}
+
+priv fn LogTracker.finish(mut t: LogTracker, mut out: Vec<LogAction>) {
+    while t.has_room() && !t.queued.is_empty() {
+        let next = t.queued.remove(0) ?? return
+        t.start_or_queue(next, mut out)
+    }
+    if t.queued.len() != t.reported {
+        t.reported = t.queued.len()
+        out.push(.Truncated { limit: t.limit, skipped: t.reported })
+    }
+}
+
+/// All the pods there are: the first list, and every later one. The pods of the first are followed
+/// with the user's tail and since, those first seen later from their beginning.
+pub fn LogTracker.snapshot(mut t: LogTracker, pods: Vec<PodView>) -> Vec<LogAction> {
+    let whole = t.seen_snapshot
+    t.seen_snapshot = true
+    let sorted = pods.clone()
+    sorted.sort_by_key({ p => p.name.clone() })
+    let stale: Set<str> = []
+    for s in t.active { let _ = stale.insert(s.key.pod.clone()) }
+    for q in t.queued { let _ = stale.insert(q.key.pod.clone()) }
+    for p in sorted { let _ = stale.remove(p.name) }
+    let gone = stale.items()
+    gone.sort()
+    let out: Vec<LogAction> = []
+    for pod in gone { t.remove_pod(pod, mut out) }
+    for p in sorted { t.apply_pod(p, whole, mut out) }
+    t.finish(mut out)
+    out
+}
+
+/// A pod is new or changed.
+pub fn LogTracker.applied(mut t: LogTracker, pod: PodView) -> Vec<LogAction> {
+    let out: Vec<LogAction> = []
+    t.apply_pod(pod, true, mut out)
+    t.finish(mut out)
+    out
+}
+
+pub fn LogTracker.deleted(mut t: LogTracker, pod: str) -> Vec<LogAction> {
+    let out: Vec<LogAction> = []
+    t.remove_pod(pod, mut out)
+    t.finish(mut out)
+    out
+}
+
+/// A stream ended by itself (the container exited, or it failed), which frees its slot. A `uid` that
+/// is not the pod's any more is a stale report.
+pub fn LogTracker.ended(mut t: LogTracker, key: StreamKey, uid: str) -> Vec<LogAction> {
+    let out: Vec<LogAction> = []
+    if t.active.find_index({ s => s.key == key && s.uid == uid }) is .Some(i) {
+        t.active[i].running = false
+        let latest = t.active[i].latest
+        if latest > t.active[i].started {
+            let _ = try t.active.remove(i)
+            t.start_or_queue(Waiting { key: key.clone(), uid: uid.clone(), restarts: latest, from_start: true }, mut out)
+        }
+    }
+    t.finish(mut out)
+    out
+}

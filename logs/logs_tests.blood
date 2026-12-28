@@ -1,0 +1,145 @@
+namespace logs
+
+priv const GONE: str = "unable to retrieve container logs for containerd://38505ea6f0ae"
+
+test "batch: flushes on size and on close" { provide { std.sys.Host } {
+    let ch = std.sync.Channel.unbounded<str>()
+    for i in 0..5u64 { let _ = ch.send("$i") }
+    ch.close()
+    let out: Vec<str> = []
+    batch_lines(ch, 2, 50, { move b => out.push(base.join(b, ",")) })
+    ch.release()
+    std.test.assert_eq_str("batches", base.join(out, "|"), "0,1|2,3|4")
+} }
+
+@timeout(ms: 20000)
+test "batch: flushes on the interval while the sender is open" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let ch = std.sync.Channel.unbounded<str>()
+    let out: Vec<str> = []
+    scope {
+        let feeder = fork {
+            let _ = ch.send("a")
+            let _ = ch.send("b")
+            std.sys.Clock.sleep(std.time.millis(300))
+            let _ = ch.send("c")
+            ch.close()
+        }
+        batch_lines(ch, 500, 50, { move b => out.push(base.join(b, ",")) })
+        feeder.join_ok()
+    }
+    ch.release()
+    std.test.assert_eq_str("batches", base.join(out, "|"), "a,b|c")
+} }
+
+test "logs: the texts of logs that are not there" {
+    let gone = "unable to retrieve container logs for containerd://1176904011d8d1adde"
+    let cases: [(str, bool, str); 6] = [
+        (gone.clone(), true, PREVIOUS_GONE)
+        (gone, false, RUN_GONE)
+        ("previous terminated container \"app\" in pod \"web-1\" not found", true, "This container has no previous run: it has not restarted since the pod started.")
+        ("container \"app\" in pod \"web-1\" is waiting to start: ContainerCreating", false, "The container has not started yet (ContainerCreating), so it has no logs yet.")
+        ("container \"app\" in pod \"web-1\" is waiting to start: image can't be pulled.", false, "The container has not started yet (image can't be pulled), so it has no logs yet.")
+        ("pods \"x\" is forbidden", false, "")
+    ]
+    for (message, previous, want) in cases {
+        std.test.assert_eq_str(message, log_unavailable_text(message, previous) ?? "", want)
+        if !want.is_empty() { assert log_unavailable(kube.said(want)) }
+    }
+    assert !PREVIOUS_GONE.contains("containerd") && !log_unavailable(kube.said("pods \"x\" is forbidden"))
+}
+
+test "logs: waiting keeps the whole reason of an API error" {
+    let api = kube.Error.Api { status: kube.Status { code: 400, reason: "BadRequest", body: "", message: "container \"app\" in pod \"web-1\" is waiting to start: trying and failing to pull image" } }
+    std.test.assert_eq_str("text", log_error(api, false).message(), "The container has not started yet (trying and failing to pull image), so it has no logs yet.")
+}
+
+test "logs: the kubelet's answer is told from a log line" {
+    let cases: [(str, str); 4] = [(GONE, "containerd://38505ea6f0ae"), ("$GONE\n", "containerd://38505ea6f0ae"), ("unable to retrieve container logs for my app, retrying", ""), ("hello", "")]
+    for (line, want) in cases { std.test.assert_eq_str(line, gone_id(line) ?? "", want) }
+    assert gone_line(GONE, true, { _ => true }).is_some()
+    // The workload wrote the line itself, with an id of no run.
+    assert gone_line(GONE, true, { _ => false }).is_none()
+    assert gone_line("hello", false, { _ => true }).is_none()
+    let seen = ""
+    let _ = gone_line(GONE, false, { id =>
+        seen = id.clone()
+        false
+    })
+    std.test.assert_eq_str("id", seen, "containerd://38505ea6f0ae")
+}
+
+test "logs: a container id must be a run in the status" {
+    let j = js(r#"{"status": {
+        "containerStatuses": [{"name": "app", "containerID": "containerd://now", "state": {"running": {}},
+            "lastState": {"terminated": {"exitCode": 1, "containerID": "containerd://before"}}}, {"name": "sidecar", "containerID": "containerd://side"}],
+        "initContainerStatuses": [{"name": "init", "state": {"terminated": {"exitCode": 0, "containerID": "containerd://init"}}}]}}"#)
+    let cases: [(str, str, bool); 7] = [
+        ("app", "containerd://now", true), ("app", "containerd://before", true), ("init", "containerd://init", true), ("", "containerd://side", true)
+        ("app", "containerd://side", false), ("app", "containerd://38505ea6f0ae", false), ("", "containerd://made-up", false)
+    ]
+    for (container, id, want) in cases { std.test.assert_eq("$container $id", status_has_container_id(j, j.root(), container, id), want) }
+    let none = js(r#"{"status": {}}"#)
+    assert !status_has_container_id(none, none.root(), "", "containerd://now")
+}
+
+test "logs: the options in the path" {
+    std.test.assert_eq_str("all", log_path("n s", "p", LogOptions { container: "app", previous: true, tail_lines: .Some(200), since_seconds: .Some(300), timestamps: true }, false),
+        "/api/v1/namespaces/n%20s/pods/p/log?container=app&previous=true&sinceSeconds=300&tailLines=200&timestamps=true")
+    std.test.assert_eq_str("none", log_path("n", "p", LogOptions {}, true), "/api/v1/namespaces/n/pods/p/log?follow=true")
+}
+
+test "logs: what is wrong with bytes that are not UTF-8" {
+    let cases: [(Vec<u8>, str); 6] = [
+        (b"ab\xffc", "invalid utf-8 sequence of 1 bytes from index 2"), (b"\xe2\x82", "incomplete utf-8 byte sequence from index 0")
+        (b"\xe2\x82a", "invalid utf-8 sequence of 2 bytes from index 0"), (b"\xc0\x80", "invalid utf-8 sequence of 1 bytes from index 0")
+        (b"\xf0\x9f\x98a", "invalid utf-8 sequence of 3 bytes from index 0"), (b"a\xc3\xa9", "")
+    ]
+    for (bytes, want) in cases { std.test.assert_eq_str(want, utf8_fault(bytes), want) }
+}
+
+/// The log `body` as it is streamed, by a pod whose status names (or not) the id in it.
+fn streamed(body: str, known: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let end = ""
+    let routes: Vec<Route> = [Route { part: "/log?", body: body.clone() }]
+    if known { routes.push(Route { part: "/pods/p", body: r#"{"status":{"containerStatuses":[{"name":"app","containerID":"containerd://38505ea6f0ae"}]}}"# }) }
+    with_server(routes) { mut c =>
+        let r = try stream_pod_logs(mut c, "n", "p", LogOptions { container: "app" }) { line =>
+            out.push(line.clone())
+            true
+        }
+        end = error_of(r)
+    }?
+    "${base.join(out, "|")} [$end]"
+}
+
+@timeout(ms: 20000)
+test "logs: a stream reports only a confirmed lone answer" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let cases: [(str, bool, str); 6] = [
+        ("$GONE\n", true, " [$RUN_GONE]")
+        ("$GONE\n", false, "$GONE []")
+        ("$GONE\nsecret work\nmore\n", true, "$GONE|secret work|more []")
+        ("a\r\nb", true, "a|b []")
+        ("", true, " []")
+        ("$GONE\nx\n$GONE", true, "$GONE|x|$GONE []")
+    ]
+    for (body, known, want) in cases { std.test.assert_eq_str(body, streamed(body, known)?, want) }
+} }
+
+@timeout(ms: 20000)
+test "logs: a whole log, one that is gone, one that is waiting" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let texts: Vec<str> = []
+    let routes: Vec<Route> = [
+        Route { part: "/pods/ok/", body: "one\ntwo\n" }, Route { part: "/pods/gone/log", body: GONE }
+        Route { part: "/pods/gone", body: r#"{"status":{"containerStatuses":[{"name":"app","containerID":"containerd://38505ea6f0ae"}]}}"# }
+        Route { part: "/pods/new", code: 400, body: r#"{"kind":"Status","code":400,"message":"container \"app\" is waiting to start: PodInitializing"}"# }
+    ]
+    with_server(routes) { mut c =>
+        for pod in ["ok", "gone", "new"] {
+            match try get_pod_logs(mut c, "n", pod, LogOptions { previous: pod == "gone" }) { .Ok(t) => texts.push(t.clone()), .Err(e) => texts.push(e.message()) }
+        }
+    }?
+    std.test.assert_eq_str("ok", texts[0], "one\ntwo\n")
+    std.test.assert_eq_str("gone", texts[1], PREVIOUS_GONE)
+    std.test.assert_eq_str("new", texts[2], "The container has not started yet (PodInitializing), so it has no logs yet.")
+} }

@@ -1,0 +1,164 @@
+namespace logs
+
+/// `name/uid app:restarts side:-`: a pod; `-` is a container without a log.
+fn view(text: str) -> PodView {
+    let words = std.text.split(text, " ")
+    let id = std.text.split(words[0], "/")
+    let containers: Vec<ContainerView> = []
+    for i in 1..words.len() {
+        let c = std.text.split(words[i], ":")
+        containers.push(ContainerView { name: c[0].clone(), restarts: std.text.parse_i64(c[1]) ?? 0, has_logs: c[1] != "-" })
+    }
+    PodView { name: id[0].clone(), uid: id[1].clone(), containers }
+}
+
+fn views(texts: [str]) -> Vec<PodView> {
+    let out: Vec<PodView> = []
+    for t in texts { out.push(view(t)) }
+    out
+}
+
+fn key(pod: str) -> StreamKey { StreamKey { pod: pod.clone(), container: "app" } }
+
+/// `start pod/container uid tail`, `stop ..`, `truncated limit skipped`.
+fn shown(actions: [LogAction]) -> str {
+    let out: Vec<str> = []
+    for a in actions {
+        out.push(match a {
+            .Start { key, uid, from_start } => "start ${key.pod}/${key.container} $uid ${if from_start { "whole" } else { "tail" }}"
+            .Stop { key } => "stop ${key.pod}/${key.container}"
+            .Truncated { limit, skipped } => "truncated $limit $skipped"
+        })
+    }
+    base.join(out, "; ")
+}
+
+test "workload logs: selectors" {
+    let j = js(r#"{"matchLabels": {"b": "2", "a": "1"}, "matchExpressions": [{"key": "tier", "operator": "In", "values": ["x", "y"]},
+        {"key": "legacy", "operator": "DoesNotExist"}, {"key": "env", "operator": "Exists"}, {"key": "z", "operator": "NotIn", "values": ["q"]}]}"#)
+    std.test.assert_eq_str("selector", selector_string(j, j.root()), "a=1,b=2,tier in (x,y),!legacy,env,z notin (q)")
+    std.test.assert_eq_str("empty", selector_string(j, base.NONE), "")
+}
+
+test "workload logs: targets" {
+    let cases: [(str, str); 9] = [
+        ("web-1", "Pod web-1"), ("pod/web-1", "Pod web-1"), ("deploy/web", "Deployment web"), ("STS/db", "StatefulSet db"), ("ds/agent", "DaemonSet agent")
+        ("job/migrate", "Job migrate"), ("rs/x", "ReplicaSet x"), ("cronjob/x", "unsupported workload kind 'cronjob' (use deploy, sts, ds, job or rs)"), ("deploy/", "missing name in 'deploy/'")
+    ]
+    for (text, want) in cases {
+        let got = match try parse_log_target(text) { .Ok(.Pod { name }) => "Pod $name", .Ok(.Workload { kind, name }) => "${kind.name()} $name", .Err(e) => e.message() }
+        std.test.assert_eq_str(text, got, want)
+    }
+}
+
+test "workload logs: colours are stable and in range" {
+    assert pod_color_index("web-7d9c-abcde", 12) == pod_color_index("web-7d9c-abcde", 12) && pod_color_index("web-7d9c-abcde", 12) < 12
+    // FNV-1a of "a" is 0xe40c292c.
+    std.test.assert_eq("a", pod_color_index("a", 12), 0xe40c292cu64 % 12)
+    std.test.assert_eq_str("pod", format_prefix("p", "c", false, false), "[p] ")
+    std.test.assert_eq_str("container", format_prefix("p", "c", true, false), "[p/c] ")
+    assert format_prefix("p", "c", false, true).starts_with("\x1b[38;5;") && format_prefix("p", "c", false, true).ends_with("m[p]\x1b[0m ")
+}
+
+test "tracker: the first pods get the user's tail, later ones are read whole" {
+    let t = LogTracker.new(20)
+    std.test.assert_eq_str("first", shown(t.snapshot(views(["b/u2 app:0", "a/u1 app:0"]))), "start a/app u1 tail; start b/app u2 tail")
+    std.test.assert_eq_str("waiting", shown(t.applied(view("c/u3 app:-"))), "")
+    std.test.assert_eq_str("running", shown(t.applied(view("c/u3 app:0"))), "start c/app u3 whole")
+    std.test.assert_eq_str("again", shown(t.applied(view("c/u3 app:0"))), "")
+}
+
+test "tracker: a pod that goes stops its streams, and a rollout goes on with the new pods" {
+    let t = LogTracker.new(20)
+    let _ = t.snapshot(views(["old/u1 app:0 side:0"]))
+    std.test.assert_eq_str("stop", shown(t.deleted("old")), "stop old/app; stop old/side")
+    std.test.assert_eq_str("new", shown(t.applied(view("new/u9 app:0"))), "start new/app u9 whole")
+    std.test.assert_eq_str("unknown", shown(t.deleted("unknown")), "")
+}
+
+test "tracker: a pod made again under its name" {
+    let t = LogTracker.new(20)
+    let _ = t.snapshot(views(["db-0/u1 app:0"]))
+    std.test.assert_eq_str("again", shown(t.applied(view("db-0/u2 app:0"))), "stop db-0/app; start db-0/app u2 whole")
+}
+
+test "tracker: a new list drops the pods that vanished" {
+    let t = LogTracker.new(20)
+    let _ = t.snapshot(views(["a/u1 app:0", "b/u2 app:0"]))
+    std.test.assert_eq_str("list", shown(t.snapshot(views(["b/u2 app:0", "n/u3 app:0"]))), "stop a/app; start n/app u3 whole")
+}
+
+test "tracker: the limit queues streams and starts them as slots free up" {
+    let t = LogTracker.new(2)
+    std.test.assert_eq_str("list", shown(t.snapshot(views(["a/a app:0", "b/b app:0", "c/c app:0", "d/d app:0"]))), "start a/app a tail; start b/app b tail; truncated 2 2")
+    std.test.assert_eq_str("deleted", shown(t.deleted("a")), "stop a/app; start c/app c tail; truncated 2 1")
+    std.test.assert_eq_str("ended", shown(t.ended(key("b"), "b")), "start d/app d tail; truncated 2 0")
+}
+
+test "tracker: a restarted container is followed again once its stream ended" {
+    let t = LogTracker.new(20)
+    let _ = t.snapshot(views(["p/u app:0"]))
+    std.test.assert_eq_str("still open", shown(t.applied(view("p/u app:1"))), "")
+    std.test.assert_eq_str("ended", shown(t.ended(key("p"), "u")), "start p/app u whole")
+    let t = LogTracker.new(20)
+    let _ = t.snapshot(views(["p/u app:0"]))
+    std.test.assert_eq_str("stale", shown(t.ended(key("p"), "other")), "")
+    std.test.assert_eq_str("over", shown(t.ended(key("p"), "u")), "")
+    std.test.assert_eq_str("no restart", shown(t.applied(view("p/u app:0"))), "")
+    std.test.assert_eq_str("restart", shown(t.applied(view("p/u app:1"))), "start p/app u whole")
+}
+
+test "pod view: which containers" {
+    let j = js(r#"{"metadata": {"name": "p", "uid": "u"}, "spec": {"initContainers": [{"name": "init"}], "containers": [{"name": "app"}, {"name": "side"}]},
+        "status": {"initContainerStatuses": [{"name": "init", "restartCount": 0, "state": {"terminated": {"exitCode": 0}}}],
+            "containerStatuses": [{"name": "app", "restartCount": 2, "state": {"running": {}}}, {"name": "side", "restartCount": 0, "state": {"waiting": {}}}]}}"#)
+    assert PodView.of(j, j.root(), "") == view("p/u app:2 side:-")
+    assert PodView.of(j, j.root(), "init") == view("p/u init:0")
+    assert PodView.of(j, j.root(), "nope").containers.is_empty()
+}
+
+fn pod_json(name: str, restarts: u64) -> str {
+    "{\"metadata\":{\"name\":\"$name\",\"uid\":\"$name\",\"resourceVersion\":\"5\"},\"spec\":{\"containers\":[{\"name\":\"app\"}]},\"status\":{\"containerStatuses\":[{\"name\":\"app\",\"restartCount\":$restarts,\"state\":{\"running\":{}}}]}}"
+}
+
+@timeout(ms: 30000)
+test "workload logs: merges pods, follows new ones, stops deleted ones" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let routes: Vec<Route> = [
+        Route { part: "/deployments/web", body: r#"{"spec":{"selector":{"matchLabels":{"app":"web"}}}}"# }
+        Route { part: "/deployments/all", body: r#"{"spec":{"selector":{}}}"# }
+        // The log of a stays open, that of b ends, c appears later, a is deleted at last.
+        Route { part: "/pods/a/log?container=app&follow=true&tailLines=5", body: "a1\na2\n~" }
+        Route { part: "/pods/b/log?container=app&follow=true&tailLines=5", body: "b1\n" }
+        Route { part: "/pods/c/log?container=app&follow=true", body: "c1\n~" }
+        Route { part: "watch=true", body: "{\"type\":\"ADDED\",\"object\":${pod_json("c", 0)}}\n{\"type\":\"DELETED\",\"object\":${pod_json("a", 0)}}\n~" }
+        Route { part: "/pods?labelSelector=app%3Dweb", body: "{\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[${pod_json("a", 0)},${pod_json("b", 0)}]}" }
+    ]
+    let seen: Vec<str> = []
+    let errors: Vec<str> = []
+    with_server(routes) { mut c =>
+        scope {
+            let token = std.tasks.scope_token()
+            let r = try stream_workload_logs(mut c, .Deployment, "n", "web", LogOptions { tail_lines: .Some(5) }) { ev =>
+                match ev {
+                    .Lines { lines } => for l in lines { seen.push("${l.pod}/${l.container}: ${l.line}") }
+                    .Started { pod, .. } => seen.push("started $pod")
+                    .Stopped { pod, reason, .. } => seen.push("stopped $pod ${match reason { .Deleted => "deleted", .Ended => "ended", .Failed { error } => error.clone() }}")
+                    .Truncated { .. } => ()
+                }
+                if seen.contains("stopped a deleted") && seen.contains("stopped b ended") && seen.contains("c/app: c1") { token.cancel() }
+            }
+            errors.push(error_of(r))
+        }
+        for (name, previous) in [("all", false), ("gone", false), ("web", true)] {
+            errors.push(error_of(try stream_workload_logs(mut c, .Deployment, "n", name, LogOptions { previous }) { _ => () }))
+        }
+    }?
+    seen.sort()
+    let want = "b/app: b1|c/app: c1|started a|started b|started c|stopped a deleted|stopped b ended"
+    seen.retain({ s => !s.starts_with("a/app") })
+    std.test.assert_eq_str("events", base.join(seen, "|"), want)
+    std.test.assert_eq_str("cancelled", errors[0], "")
+    std.test.assert_eq_str("no selector", errors[1], "Deployment n/all has no label selector")
+    assert errors[2].starts_with("Deployment n/gone: nothing at ")
+    std.test.assert_eq_str("previous", errors[3], "previous logs are not available for workload streams")
+} }
