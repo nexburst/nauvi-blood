@@ -2,7 +2,7 @@
 Package {
     name: "win"
     entry: "win.main"
-    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    ffi: Ffi { symbols: ["blood_ui_post_event", "setenv"] }
     deps: [
         Dep { name: "base", caps: [.Clock] }
         Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
