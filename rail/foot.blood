@@ -98,7 +98,7 @@ fn wake(s: State, c: front.Ctx, room: f32, mut v: ui.View<Msg>) {
             v.on_input({ move e =>
                 if e.kind is .Down { button: .Left, .. } { return .Send(.Wake) }
                 let what = ""
-                if e.kind is .Move { for (k, x) in knots { if (e.x - e.rect.x - x * w).abs() <= 5.0 { what = "${k.key} cleared ${bits.hhmm(c, k.at)}" } } }
+                if e.kind is .Move { for (k, x) in knots { if (e.x - x * w).abs() <= 5.0 { what = "${k.key} cleared ${bits.hhmm(c, k.at)}" } } }
                 if e.kind is .Move | .Leave && what != s.told { .Send(.Told { what }) } else { .Pass }
             })
         }
