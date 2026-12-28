@@ -109,7 +109,7 @@ pub fn out_of_reach<Msg>(c: front.Ctx, mut v: ui.View<Msg>, move retry: Msg, mov
             v.col("text", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 v.text("title", o.title, v.style(ui.Style { font: ui.Font.sized(look.XL, look.SEMIBOLD), color: .Some(t.text), ..text }))
                 code_text(mut v, "cause", if o.hint.is_empty() { o.cause.clone() } else { "${o.cause} ${o.hint}" }, 488.0, look.MD, t.muted, 21.0, true)
-                let small = v.style(ui.Style { font: ui.Font.sized(12.0, look.MONO), color: .Some(look.mix(t.muted, 0.85, t.bg)), ..text })
+                let small = v.style(ui.Style { font: ui.Font { line_height: 18.0, trim_line_height: false, ..ui.Font.sized(12.0, look.MONO) }, color: .Some(look.mix(t.muted, 0.85, t.bg)), ..text })
                 if c.trouble.lookup(c.cluster) is .Some(x) && !c.error.contains(front.RETRY_STOPPED) {
                     let failed = std.num.parse_u64(x[..x.find(" ") ?? 0]) ?? 0
                     v.text("retrying", "Retrying (attempt ${failed + 1})…", small)
@@ -117,8 +117,8 @@ pub fn out_of_reach<Msg>(c: front.Ctx, mut v: ui.View<Msg>, move retry: Msg, mov
                 if !o.detail.is_empty() { v.text("detail", o.detail, small) }
             }
             v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                look.button(mut v, t, "retry", "Retry now", "", look.ButtonSpec { kind: .Primary, h: 30.0 }, move retry)
-                if known { look.button(mut v, t, "settings", "Cluster settings", "", look.ButtonSpec { h: 30.0 }, move settings) } else { let _ = move settings }
+                look.button(mut v, t, "retry", "Retry now", "", look.ButtonSpec { kind: .Primary, h: 30.0, wide: true }, move retry)
+                if known { look.button(mut v, t, "settings", "Cluster settings", "", look.ButtonSpec { h: 30.0, wide: true }, move settings) } else { let _ = move settings }
             }
         }
     }
