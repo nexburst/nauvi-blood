@@ -1,0 +1,32 @@
+/// Starting YAML for "+ Create": a template for the common kinds, a skeleton for everything else.
+namespace act
+
+fn meta(name: str, ns: str) -> str { "metadata:\n  name: $name\n  namespace: $ns\n" }
+
+fn head_of(version: str, kind: str, name: str, ns: str) -> str { "apiVersion: $version\nkind: $kind\n${meta(name, ns)}" }
+
+/// The template of a kind, if it has one of its own.
+fn own_template(group: str, kind: str, ns: str) -> Option<str> {
+    .Some(match "$group/$kind" {
+        "apps/Deployment" => "${head_of("apps/v1", kind, "my-app", ns)}spec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: my-app\n  template:\n    metadata:\n      labels:\n        app: my-app\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n          ports:\n            - containerPort: 80\n"
+        "/Service" => "${head_of("v1", kind, "my-service", ns)}spec:\n  selector:\n    app: my-app\n  ports:\n    - port: 80\n      targetPort: 80\n"
+        "/ConfigMap" => "${head_of("v1", kind, "my-config", ns)}data:\n  key: value\n"
+        "/Secret" => "${head_of("v1", kind, "my-secret", ns)}type: Opaque\n# Plain text here; the cluster stores it base64-encoded in data.\nstringData:\n  password: change-me\n"
+        "batch/Job" => "${head_of("batch/v1", kind, "my-job", ns)}spec:\n  backoffLimit: 2\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: job\n          image: busybox:1.36\n          command: [\"sh\", \"-c\", \"echo hello\"]\n"
+        "batch/CronJob" => "${head_of("batch/v1", kind, "my-cronjob", ns)}spec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: Never\n          containers:\n            - name: job\n              image: busybox:1.36\n              command: [\"sh\", \"-c\", \"date\"]\n"
+        "networking.k8s.io/Ingress" => "${head_of("networking.k8s.io/v1", kind, "my-ingress", ns)}spec:\n  rules:\n    - host: example.local\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: my-service\n                port:\n                  number: 80\n"
+        "/PersistentVolumeClaim" => "${head_of("v1", kind, "my-claim", ns)}spec:\n  accessModes:\n    - ReadWriteOnce\n  resources:\n    requests:\n      storage: 1Gi\n"
+        "/Namespace" => "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: my-namespace\n"
+        _ => return .None
+    })
+}
+
+/// What "+ Create" starts with for a kind (none: a ConfigMap), in a namespace (`""`: all of them, so "default").
+fn template_for(r: Option<res.ResourceRef>, of: str) -> str {
+    let ns = if of.is_empty() { "default" } else { of.clone() }
+    let .Some(k) = r else { return own_template("", "ConfigMap", ns) ?? "" }
+    if own_template(k.group, k.kind, ns) is .Some(t) { return t }
+    let version = if k.group.is_empty() { k.version.clone() } else { "${k.group}/${k.version}" }
+    let name = "my-${std.text.lower(k.kind)}"
+    if k.namespaced { "${head_of(version, k.kind, name, ns)}spec: {}\n" } else { "apiVersion: $version\nkind: ${k.kind}\nmetadata:\n  name: $name\nspec: {}\n" }
+}

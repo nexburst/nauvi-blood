@@ -1,31 +1,346 @@
 /// Dialogs of actions: delete, scale, restart, drain, debug, node shells, and creating objects from YAML.
 namespace act
 
-pub struct State {}
+pub struct State {
+    /// The confirmation, or what came of it.
+    open: Option<Ask> = .None
+    /// Counts the dialogs: a late answer does not get into a newer one.
+    seq: u64 = 0
+    make: Make = Make {}
+    debug: Option<DebugBox> = .None
+    left: Left = Left {}
+}
 
-pub enum Msg { Nothing }
+/// An action that asks, on the cluster it was asked on: it runs there, whatever the window shows by then.
+pub struct Ask {
+    seq: u64
+    cluster: str
+    action: res.ActionDef
+    targets: Vec<front.Target>
+    /// The kind's name for several, "Pods".
+    plural: str
+    replicas: ui.TextField = ui.TextField {}
+    typed: ui.TextField = ui.TextField {}
+    busy: bool = false
+    error: str = ""
+    owners: Vec<Owner> = []
+    /// Of a bulk delete: how many went through, and what did not.
+    deleted: u64 = 0
+    failures: Vec<res.BulkItemResult> = []
+    drain: Option<Drain> = .None
+}
 
-pub enum Job { Nothing }
+@derive(Eq)
+pub struct Drain { lines: Vec<(str, bool)> = [], summary: Option<res.DrainSummary> = .None, error: str = "", finished: bool = false }
 
-pub fn run(move _job: Job, _d: desk.Desk, _at: front.At, _say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {}
+pub enum Msg {
+    Close
+    Confirm
+    Focus { id: ui.Id }
+    Replicas { change: ui.FieldChange }
+    /// Up and Down in the number of replicas.
+    Step { by: i64 }
+    Typed { change: ui.FieldChange }
+    Owners { seq: u64, list: Vec<Owner> }
+    /// How many replicas the workload asks for now.
+    Desired { seq: u64, n: i64 }
+    Did { did: Did }
+    Drained { seq: u64, step: DrainStep }
+    Make { m: MakeMsg }
+    Debug { m: DebugMsg }
+    Left { m: LeftMsg }
+}
 
-pub fn on(mut _s: State, move _m: Msg, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+/// An action that ran, and how it ended.
+pub struct Did { ask: Ask, text: str = "", failed: Vec<res.BulkItemResult> = [], error: str = "" }
 
-pub fn tell(mut _s: State, _e: front.Event, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
+pub enum DrainStep {
+    Event { e: res.DrainEvent }
+    End { summary: Option<res.DrainSummary>, error: str }
+    /// It never started.
+    Refused { error: str }
+}
+
+pub enum Job {
+    Run { ask: Ask }
+    Drain { seq: u64, node: str }
+    Owners { seq: u64, targets: Vec<front.Target> }
+    Desired { seq: u64, t: front.Target }
+    Containers { seq: u64, pod: front.Target }
+    Apply { seq: u64, text: str, ns: str, dry: bool, skip: bool }
+    Read { seq: u64, path: str }
+    Leftovers
+    Sweep { pods: Vec<shell.NodeShellPod> }
+}
+
+/// A drain gives up on disruption budgets after this long.
+const DRAIN_MS: u64 = 300_000
+/// Owners are looked up for this many objects; with more a delete says nothing about them.
+const LOOKUPS: u64 = 8
+/// Said when a dialog outlived the cluster it was opened on.
+const SWITCHED: str = "The window switched to another cluster: nothing was changed"
+const CANCELLED: str = "Cancelled: nothing was changed"
+const CUT_OFF: str = "The connection to the cluster was closed before it answered: look whether the change was made."
+
+pub fn run(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+    match move job {
+        .Run { ask } => say(.Did { did: match move (try act_on(d, at, ask)) {
+            .Ok((text, failed)) => Did { ask, text, failed }
+            .Err(e) => Did { ask, error: res.describe_error(e) }
+        } })
+        .Drain { seq, node } => {
+            let c = match move (try ready(d, at)) { .Ok(c) => move c, .Err(e) => { say(.Drained { seq, step: .Refused { error: res.describe_error(e) } }); return } }
+            defer c.close()
+            let end: DrainStep = match move (try res.drain_node(mut c, node, res.DrainOptions { timeout_ms: DRAIN_MS }, { e => say(.Drained { seq, step: .Event { e: e.clone() } }) })) {
+                .Ok(s) => .End { summary: .Some(s), error: "" }
+                .Err(e) => .End { summary: .None, error: res.describe_error(e) }
+            }
+            say(.Drained { seq, step: move end })
+        }
+        .Owners { seq, targets } => {
+            let list: Vec<Owner> = []
+            for t in targets { list.push(match move (try object(d, at, t)) { .Ok(j) => owner_of(j), .Err(_) => .Unknown }) }
+            say(.Owners { seq, list })
+        }
+        .Desired { seq, t } => if (try object(d, at, t)) is .Ok(j) && j.int(j.root(), ["spec", "replicas"]) is .Some(n) { say(.Desired { seq, n }) }
+        .Containers { seq, pod } => {
+            let names: Vec<str> = []
+            // Without them the debug container goes to the first one, and what is wrong shows when it starts.
+            if (try object(d, at, pod)) is .Ok(j) { for x in j.items(j.at(j.root(), ["spec", "containers"])) { names.push(j.text(x, ["name"])) } }
+            say(.Debug { m: .Containers { seq, names } })
+        }
+        .Apply { seq, text, ns, dry, skip } => say(.Make { m: match move (try apply(d, at, text, ns, dry, skip)) {
+            .Ok(list) => .Applied { seq, list, dry, error: "" }
+            .Err(e) => .Applied { seq, list: [], dry, error: res.describe_error(e) }
+        } })
+        .Read { seq, path } => say(.Make { m: match move (try read_file(path)) {
+            .Ok(text) => .Loaded { seq, text, error: "" }
+            .Err(e) => .Loaded { seq, text: "", error: "Could not read $path: ${e.message()}" }
+        } })
+        .Leftovers => say(.Left { m: .Found { pods: (try leftovers(d, at)).ok() ?? [] } })
+        .Sweep { pods } => {
+            say(.Left { m: .Swept { n: pods.len(), error: if (try sweep(d, at, pods)) is .Err(e) { res.describe_error(e) } else { "" } } })
+        }
+    }
+}
+
+/// A connection for a change that was allowed.
+fn ready(d: desk.Desk, at: front.At) -> kube.Client needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, .Change, at.confirm)?
+    d.client(at.place)?
+}
+
+fn act_on(d: desk.Desk, at: front.At, a: Ask) -> (str, Vec<res.BulkItemResult>) needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = ready(d, at)?
+    defer c.close()
+    let t = a.targets[0].clone()
+    if a.targets.len() > 1 {
+        let items: Vec<(str, str)> = []
+        for x in a.targets { items.push((x.ns.clone(), x.name.clone())) }
+        return ("Deleted ${items.len()} ${std.text.lower(a.plural)}", res.delete_many(mut c, t.kind, items).filter({ x => !x.error.is_empty() }))
+    }
+    (res.run_action(mut c, t.kind, t.ns, t.name, a.action.id, a.count())?, [])
+}
+
+fn object(d: desk.Desk, at: front.At, t: front.Target) -> base.Json needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    let c = d.client(at.place)?
+    defer c.close()
+    res.get_resource(mut c, t.kind, t.ns, t.name)?
+}
+
+fn act_id() -> ui.Id { front.root().child("part").child("act") }
+
+fn dialog_id(key: str) -> ui.Id { act_id().child(key).child("place").child("dialog") }
+
+/// How many replicas are typed, if it is a number there can be.
+fn Ask.count(a: Ask) -> Option<i32> {
+    if a.action.input != .Replicas { return .None }
+    let n = (try a.replicas.value.trim().parse_i64()).ok()?
+    if n < 0 || n > 2_147_483_647 { .None } else { .Some(n.to_i32()) }
+}
+
+fn Ask.can_confirm(a: Ask) -> bool {
+    !a.busy && (a.action.input != .Replicas || a.count().is_some()) && (!a.action.type_to_confirm || a.typed.value == a.targets[0].name)
+}
+
+/// Where its keyboard starts: the first field, else the safe button when the other one is filled red, else the one that does it.
+fn Ask.focus(a: Ask) -> ui.Id {
+    let body = dialog_id("ask")
+    if a.drain.is_some() || !a.failures.is_empty() { return body.child("buttons").child("close") }
+    if a.action.input == .Replicas { return body.child("replicas").child("field") }
+    if a.action.type_to_confirm { return body.child("typed").child("field") }
+    body.child("buttons").child(if is_destructive(a.action, a.count()) { "cancel" } else { "confirm" })
+}
+
+/// "Force delete Pod demo/web-1", for the question on a protected cluster.
+fn Ask.describe(a: Ask) -> str {
+    let kind = a.targets[0].kind.kind.clone()
+    if a.targets.len() > 1 { return "Delete ${a.targets.len()} $kind objects" }
+    if a.action.id == .Drain { return "Drain node ${shown(a.targets[0].name)}" }
+    "${verb_of(a.action.id)} $kind ${target_label(a.targets[0])}"
+}
+
+fn notice(mut out: front.Out<Msg, Job>, level: front.Level, text: str, move target: Option<front.Target>) {
+    // Noted with its object first; the banner then finds it there.
+    if target.is_some() { out.want(.Note { level, text: text.clone(), target }) }
+    out.want(.Notice { level, text: text.clone(), actions: [] })
+}
+
+/// The keyboard goes back to what is behind the dialogs.
+fn give_back(mut out: front.Out<Msg, Job>) { out.focus = .Some(ui.Id.none()) }
+
+/// Ask about an action and do it. Actions that go on have a place of their own.
+pub fn ask(mut s: State, action: res.ActionId, targets: Vec<front.Target>, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if targets.is_empty() { return }
+    let t = targets[0].clone()
+    match action {
+        .PortForward => { out.want(.AskForward { target: t, port: "" }); return }
+        .Attach => { out.want(.Dock { pane: .Attach { pod: t, container: "" } }); return }
+        .NodeShell => { out.want(.Dock { pane: .NodeShell { node: t.name, ns: shell.NODE_SHELL_NAMESPACE } }); return }
+        .Debug => { open_debug(mut s, t, mut out); return }
+        _ => ()
+    }
+    // Only a delete is for several.
+    if targets.len() > 1 && action != .Delete { return }
+    let kind = c.kinds.find({ k => k.resource.group == t.kind.group && k.resource.kind == t.kind.kind })
+    let all = if kind is .Some(k) && k.actions.any({ a => a.id == action }) { k.actions.clone() } else { res.actions_for(t.kind, ["delete"]) }
+    let .Some(def) = all.find({ a => a.id == action }) else { return }
+    s.seq += 1
+    let a = Ask { seq: s.seq, cluster: c.cluster.clone(), action: def.clone(), targets: targets.clone(), plural: if kind is .Some(k) { k.label.clone() } else { "${t.kind.kind}s" } }
+    if !needs_dialog(def, targets.len()) { start(a, mut out); return }
+    if action == .Delete && targets.len() <= LOOKUPS { out.run(.Owners { seq: s.seq, targets: targets.clone() }) }
+    if def.input == .Replicas { out.run(.Desired { seq: s.seq, t }) }
+    out.focus = .Some(a.focus())
+    s.open = .Some(a)
+}
+
+/// It runs on its cluster until it answers, whatever the window shows meanwhile.
+fn start(a: Ask, mut out: front.Out<Msg, Job>) {
+    out.keep(front.Started { job: .Run { ask: a.clone() }, cluster: .Some(a.cluster.clone()), change: .Some(a.describe()), refused: .Some(.Did { did: Did { ask: a.clone(), error: CANCELLED.clone() } }) })
+}
+
+/// Open the dialog that creates objects.
+pub fn create(mut s: State, yaml: str, c: front.Ctx, mut out: front.Out<Msg, Job>) { open_make(mut s, yaml, c, mut out) }
+
+pub fn on(mut s: State, move m: Msg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Close => close(mut s, mut out)
+        .Confirm => confirm(mut s, c, mut out)
+        .Focus { id } => out.focus = .Some(id)
+        .Replicas { change } => if s.open.clone() is .Some(a) { let _ = a.replicas.apply_change(change); s.open = .Some(a) }
+        .Step { by } => if s.open.clone() is .Some(a) {
+            a.replicas.set("${std.num.max(0, (a.count() ?? 0).to_i64() + by)}")
+            s.open = .Some(a)
+        }
+        .Typed { change } => if s.open.clone() is .Some(a) { let _ = a.typed.apply_change(change); s.open = .Some(a) }
+        .Owners { seq, list } => if s.open.clone() is .Some(a) && a.seq == seq { a.owners = list; s.open = .Some(a) }
+        .Desired { seq, n } => if s.open.clone() is .Some(a) && a.seq == seq && a.replicas.value.is_empty() {
+            a.replicas.set("$n")
+            s.open = .Some(a)
+        }
+        .Did { did } => ended(mut s, did, c, mut out)
+        .Drained { seq, step } => if s.open.clone() is .Some(a) && a.seq == seq && a.drain.clone() is .Some(was) {
+            let now = was.clone()
+            match move step {
+                .Event { e } => now.lines.push(drain_line(e))
+                .End { summary, error } => now = Drain { finished: true, summary, error, ..now }
+                .Refused { error } => { s.open = .Some(Ask { busy: false, drain: .None, error, ..a }); return }
+            }
+            if now.finished { out.focus = .Some(a.focus()) }
+            a.drain = .Some(now)
+            s.open = .Some(a)
+        }
+        .Make { m } => on_make(mut s, move m, c, mut out)
+        .Debug { m } => on_debug(mut s, move m, mut out)
+        .Left { m } => on_left(mut s, move m, c, mut out)
+    }
+}
+
+/// An unfinished drain stops with its dialog; the node stays cordoned.
+fn close(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.open is .Some(a) && a.drain is .Some(d) && !d.finished { out.stop("drain") }
+    s.open = .None
+    give_back(mut out)
+}
+
+fn confirm(mut s: State, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let .Some(a) = s.open.clone() else { return }
+    if a.drain.is_some() || !a.failures.is_empty() || !a.can_confirm() { return }
+    // Its objects are of a cluster the window no longer shows.
+    if a.cluster != c.cluster {
+        close(mut s, mut out)
+        notice(mut out, .Warning, SWITCHED, .None)
+        return
+    }
+    a.busy = true
+    a.error = ""
+    if a.action.id == .Drain {
+        a.drain = .Some(Drain {})
+        out.keep(front.Started {
+            stream: "drain", job: .Drain { seq: a.seq, node: a.targets[0].name.clone() }, cluster: .Some(a.cluster.clone())
+            change: .Some(a.describe()), refused: .Some(.Drained { seq: a.seq, step: .Refused { error: CANCELLED.clone() } })
+        })
+    } else { start(a, mut out) }
+    s.open = .Some(a)
+}
+
+fn ended(mut s: State, did: Did, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let Did { ask, text, failed, error } = did.clone()
+    let here = ask.cluster == c.cluster
+    let shown = s.open is .Some(a) && a.seq == ask.seq
+    let t = ask.targets[0].clone()
+    if !error.is_empty() || !failed.is_empty() {
+        let deleted = ask.targets.len() - failed.len()
+        if shown {
+            let a = Ask { busy: false, error, deleted, failures: failed, ..ask }
+            out.focus = .Some(a.focus())
+            s.open = .Some(a)
+            return
+        }
+        // Without a dialog, or its dialog was closed meanwhile.
+        let what = if ask.targets.len() == 1 { target_label(t) } else { "${ask.targets.len()} ${std.text.lower(ask.plural)}" }
+        let said = if error.is_empty() { "${failures_line(deleted, failed.len())} ${base.join(failed.map({ x => "${x.key}: ${x.error}" }), "; ")}" } else { "${ask.action.label.replace("…", "")} $what: $error" }
+        notice(mut out, .Error, said, if here && ask.targets.len() == 1 { .Some(t) } else { .None })
+        return
+    }
+    if shown { s.open = .None; give_back(mut out) }
+    let gone = ask.action.id is .Delete | .ForceDelete | .Evict
+    if gone && here && c.target is .Some(x) && ask.targets.any({ y => y.same(x) }) { out.want(.ClosePanel) }
+    // No link to an object that is gone.
+    notice(mut out, .Success, text, if gone || !here { .None } else { .Some(t) })
+}
+
+fn failures_line(deleted: u64, failed: u64) -> str { "$deleted of ${deleted + failed} deleted. $failed could not be deleted:" }
+
+pub fn tell(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    tell_make(mut s, e, c, mut out)
+    match e {
+        .Cluster => {
+            s.debug = .None
+            s.left = Left {}
+            if !c.cluster.is_empty() { out.run(.Leftovers) }
+        }
+        // Nothing it was asked still answers.
+        .Gone { cluster } => if s.open.clone() is .Some(a) && a.cluster == cluster && a.busy {
+            if a.drain.clone() is .Some(d) { if !d.finished { a.drain = .Some(Drain { finished: true, error: CUT_OFF.clone(), ..d.clone() }) } } else { a.error = CUT_OFF.clone() }
+            a.busy = false
+            out.focus = .Some(a.focus())
+            s.open = .Some(a)
+        }
+        _ => ()
+    }
+}
 
 pub fn key(mut _s: State, _k: front.Command, _ix: u64, _c: front.Ctx, mut _out: front.Out<Msg, Job>) -> bool { false }
 
-/// Ask about an action and do it.
-pub fn ask(mut _s: State, _action: res.ActionId, _targets: Vec<front.Target>, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
-
-/// Open the dialog that creates objects.
-pub fn create(mut _s: State, _yaml: str, _c: front.Ctx, mut _out: front.Out<Msg, Job>) {}
-
-
-pub fn banner(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn banner(s: State, c: front.Ctx, mut v: ui.View<Msg>) { left_banner(s.left, c.theme, mut v) }
 
 pub fn draw(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
 pub fn side(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
 
-pub fn over(_s: State, _c: front.Ctx, mut _v: ui.View<Msg>) {}
+pub fn over(s: State, c: front.Ctx, mut v: ui.View<Msg>) {
+    if s.open is .Some(a) { draw_ask(a, c, mut v) }
+    if s.debug is .Some(b) { draw_debug(b, c, mut v) }
+    if s.make.on { draw_make(s.make, c, mut v) }
+}

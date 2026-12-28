@@ -1,0 +1,209 @@
+namespace act
+
+fn rf(group: str, kind: str, namespaced: bool, version: str) -> res.ResourceRef { res.ResourceRef { group: group.clone(), version: version.clone(), kind: kind.clone(), plural: "${std.text.lower(kind)}s", namespaced } }
+
+test "templates of the common kinds, and a skeleton for the others" {
+    for (group, kind) in [("apps", "Deployment"), ("", "Service"), ("", "ConfigMap"), ("", "Secret"), ("batch", "Job"), ("batch", "CronJob"), ("networking.k8s.io", "Ingress"), ("", "PersistentVolumeClaim"), ("", "Namespace")] {
+        let y = template_for(.Some(rf(group, kind, kind != "Namespace", "v1")), "team-a")
+        assert own_template(group, kind, "x").is_some() && y.contains("kind: $kind\n")
+        assert y.starts_with("apiVersion: ${if group.is_empty() { "" } else { "$group/" }}v1\n") && line_of_path(y, parse_path("metadata.name")) is .Some(_)
+        assert kind == "Namespace" || y.contains("  namespace: team-a\n")
+    }
+    let secret = template_for(.Some(rf("", "Secret", true, "v1")), "x")
+    assert line_of_path(secret, parse_path("stringData.password")) is .Some(_) && !secret.contains("\ndata:")
+    assert own_template("example.com", "Widget", "x").is_none()
+    assert template_for(.Some(rf("example.com", "Widget", true, "v1alpha1")), "") == "apiVersion: example.com/v1alpha1\nkind: Widget\nmetadata:\n  name: my-widget\n  namespace: default\nspec: {}\n"
+    assert template_for(.Some(rf("example.com", "Cluster", false, "v1")), "team-a") == "apiVersion: example.com/v1\nkind: Cluster\nmetadata:\n  name: my-cluster\nspec: {}\n"
+    assert template_for(.None, "").contains("kind: ConfigMap\n")
+}
+
+fn rs_of(status: res.ApplyStatus) -> res.ApplyResult { res.ApplyResult { document: 1, line: 1, api_version: "v1", kind: "ConfigMap", name: "a", ns: "demo", status, message: "", takeovers: [] } }
+
+test "results of a manifest: labels, titles, the line they point at, one sentence" {
+    assert status_label(.Created, true) == "Would create" && status_label(.Created, false) == "Created" && status_label(.Configured, false) == "Updated" && status_label(.Skipped, false) == "Not applied"
+    assert result_title(rs_of(.Created)) == "ConfigMap demo/a"
+    assert result_title(res.ApplyResult { kind: "Namespace", ns: "", name: "x", ..rs_of(.Created) }) == "Namespace x"
+    assert result_title(res.ApplyResult { kind: "", document: 3, ..rs_of(.Created) }) == "Document 3"
+    let text = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: b\nspec:\n  replicas: -1\n"
+    assert result_line(res.ApplyResult { line: 6, message: "spec.replicas: Invalid value: -1: must be >= 0", ..rs_of(.Failed) }, text) == 11
+    // No field: the document's first line. A parser error: its own line.
+    assert result_line(res.ApplyResult { line: 6, message: "forbidden", ..rs_of(.Failed) }, text) == 6
+    assert result_line(res.ApplyResult { line: 9, message: "invalid YAML at line 9 column 1: x", ..rs_of(.Failed) }, text) == 9
+    assert !summarize([], true).1
+    assert summarize([rs_of(.Created), rs_of(.Created)], true) == ("Validation passed for 2 objects. Nothing was created yet.", true)
+    assert summarize([rs_of(.Failed), rs_of(.Created)], true).0 == "Validation failed for 1 of 2 objects."
+    assert summarize([rs_of(.Failed), rs_of(.Skipped)], false).0 == "Nothing was applied: 1 of 2 objects failed validation."
+    assert summarize([rs_of(.Failed), rs_of(.Created)], false).0 == "Applied 1 object; 1 failed."
+    assert summarize([rs_of(.Unchanged)], false) == ("Applied 1 object.", true)
+}
+
+test "the image of a debug container" {
+    assert valid_image("busybox:1.37") && valid_image("") && valid_image("  alpine:3.22 ") && !valid_image("busy box") && !valid_image("a\tb")
+    assert DEBUG_IMAGES[0] == shell.DEFAULT_DEBUG_IMAGE
+}
+
+fn on_node(name: str) -> front.Target { front.Target { kind: rf("", "Node", false, "v1"), ns: "", name: name.clone() } }
+
+fn here(cluster: str) -> front.Ctx { front.Ctx { cluster: cluster.clone() } }
+
+fn a_text(s: str) -> ui.TextField { let f = ui.TextField {}; f.set(s); f }
+
+fn said(o: front.Out<Msg, Job>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in o.wants { match w {
+        .Notice { text, .. } => out.push(text.clone())
+        .ClosePanel => out.push("close panel")
+        .Unsaved { on, .. } => out.push("unsaved $on")
+        .Dock { .. } => out.push("dock")
+        _ => ()
+    } }
+    out
+}
+
+test "an action asks, runs on its own cluster and says how it ended" {
+    let s = State {}
+    let c = here("one")
+    // Runs at once.
+    let o = front.Out.new<Msg, Job>()
+    ask(mut s, .Cordon, [on_node("n1")], c, mut o)
+    assert s.open.is_none() && o.jobs.len() == 1 && o.jobs[0].cluster == .Some("one") && o.jobs[0].change == .Some("Cordon Node n1")
+    assert o.jobs[0].job is .Run { ask: a } && a.targets[0].name == "n1"
+    // Asks, and starts on the safe button.
+    o = front.Out.new<Msg, Job>()
+    ask(mut s, .Delete, [tg("demo", "web-1")], c, mut o)
+    let a = s.open.clone() ?? return assert false
+    assert a.can_confirm() && o.focus == .Some(dialog_id("ask").child("buttons").child("cancel")) && a.describe() == "Delete Pod demo/web-1"
+    assert o.jobs.len() == 1 && o.jobs[0].job is .Owners { .. }
+    on(mut s, .Owners { seq: a.seq + 9, list: [.Nobody] }, c, mut o)
+    assert s.open is .Some(x) && x.owners.is_empty()
+    // Another cluster is shown by the time it is confirmed.
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Confirm, here("two"), mut o)
+    assert s.open.is_none() && o.jobs.is_empty() && said(o) == [SWITCHED.clone()]
+    // An error stays in the dialog; it can be confirmed again.
+    ask(mut s, .Delete, [tg("demo", "web-1")], c, mut o)
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Confirm, c, mut o)
+    on(mut s, .Confirm, c, mut o)
+    assert o.jobs.len() == 1 && s.open is .Some(x) && x.busy
+    let now = s.open.clone() ?? return assert false
+    on(mut s, .Did { did: Did { ask: now.clone(), error: "boom" } }, c, mut o)
+    assert s.open is .Some(x) && x.error == "boom" && x.can_confirm() && said(o).is_empty()
+    // It worked: the dialog and the panel of the object close.
+    c.target = .Some(tg("demo", "web-1"))
+    on(mut s, .Did { did: Did { ask: now.clone(), text: "Deleted Pod/demo/web-1" } }, c, mut o)
+    assert s.open.is_none() && said(o) == ["close panel", "Deleted Pod/demo/web-1"]
+    // Closed meanwhile: a failure is not lost.
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Did { did: Did { ask: now, error: "boom" } }, c, mut o)
+    assert said(o)[0].ends_with("demo/web-1: boom")
+}
+
+test "replicas and typed names are checked, several deletes report each failure" {
+    let s = State {}
+    let c = here("one")
+    let o = front.Out.new<Msg, Job>()
+    let web = front.Target { kind: rf("apps", "Deployment", true, "v1"), ns: "demo", name: "web" }
+    ask(mut s, .Scale, [web.clone()], c, mut o)
+    let a = s.open.clone() ?? return assert false
+    // Not before it is known, or typed, how many there are.
+    assert !a.can_confirm() && o.focus == .Some(dialog_id("ask").child("replicas").child("field"))
+    on(mut s, .Desired { seq: a.seq, n: 3 }, c, mut o)
+    assert s.open is .Some(x) && x.count() == .Some(3) && x.can_confirm()
+    on(mut s, .Desired { seq: a.seq, n: 9 }, c, mut o)
+    on(mut s, .Step { by: -1 }, c, mut o)
+    assert s.open is .Some(x) && x.count() == .Some(2)
+    for bad in ["", "-1", "1.5", "x", "99999999999"] { a.replicas.set(bad); assert !a.can_confirm() }
+    ask(mut s, .ForceDelete, [tg("demo", "web-1")], c, mut o)
+    let f = s.open.clone() ?? return assert false
+    assert !f.can_confirm() && o.focus == .Some(dialog_id("ask").child("typed").child("field"))
+    f.typed.set("web-")
+    assert !f.can_confirm()
+    f.typed.set("web-1")
+    assert f.can_confirm()
+    ask(mut s, .Delete, [tg("demo", "a"), tg("demo", "b"), tg("demo", "c")], c, mut o)
+    let many = s.open.clone() ?? return assert false
+    assert many.describe() == "Delete 3 Pod objects"
+    on(mut s, .Did { did: Did { ask: many, failed: [res.BulkItemResult { key: "demo/b", error: "no" }] } }, c, mut o)
+    assert s.open is .Some(x) && failures_line(x.deleted, x.failures.len()) == "2 of 3 deleted. 1 could not be deleted:"
+    // Only a delete is for several.
+    s.open = .None
+    ask(mut s, .Restart, [web.clone(), web], c, mut o)
+    assert s.open.is_none()
+}
+
+test "a drain shows its lines, and stops when its dialog is closed" {
+    let s = State {}
+    let c = here("one")
+    let o = front.Out.new<Msg, Job>()
+    ask(mut s, .Drain, [on_node("n1")], c, mut o)
+    on(mut s, .Confirm, c, mut o)
+    let a = s.open.clone() ?? return assert false
+    assert o.jobs[0].stream == "drain" && o.jobs[0].cluster == .Some("one")
+    on(mut s, .Drained { seq: a.seq, step: .Event { e: .Cordoned { node: "n1" } } }, c, mut o)
+    assert s.open is .Some(x) && x.drain is .Some(d) && d.lines == [("Node n1 cordoned", false)]
+    let going = s.open.clone()
+    on(mut s, .Close, c, mut o)
+    assert o.stops == ["drain"] && s.open.is_none()
+    // Refused: the question is back, with why.
+    s.open = going.clone()
+    on(mut s, .Drained { seq: a.seq, step: .Refused { error: "no" } }, c, mut o)
+    assert s.open is .Some(x) && x.drain.is_none() && x.error == "no" && x.can_confirm()
+    // The cluster is gone.
+    s.open = going.clone()
+    tell(mut s, .Gone { cluster: "one" }, c, mut o)
+    assert s.open is .Some(x) && x.drain is .Some(d) && d.finished && d.error == CUT_OFF
+    s.open = going
+    on(mut s, .Drained { seq: a.seq, step: .End { summary: .Some(res.DrainSummary { evicted: 1 }), error: "" } }, c, mut o)
+    o = front.Out.new<Msg, Job>()
+    on(mut s, .Close, c, mut o)
+    assert o.stops.is_empty()
+}
+
+test "the create dialog: edits are asked about, results lead somewhere, a new kind is looked up" {
+    let s = State {}
+    let c = here("one")
+    let o = front.Out.new<Msg, Job>()
+    create(mut s, "", c, mut o)
+    assert s.make.on && s.make.ed.text().contains("kind: ConfigMap") && !s.make.dirty
+    on(mut s, making(.Go { dry: true, skip: false }), c, mut o)
+    assert s.make.busy && o.jobs.len() == 1 && o.jobs[0].change.is_none()
+    // Busy: it does not close.
+    on(mut s, making(.Close), c, mut o)
+    assert s.make.on
+    on(mut s, making(.Applied { seq: s.make.seq, list: [rs_of(.Created)], dry: true, error: "" }), c, mut o)
+    assert !s.make.busy && s.make.results.len() == 1
+    s.make.ed.set("kind: X")
+    edited(mut s, mut o)
+    assert said(o) == ["unsaved true"]
+    on(mut s, making(.Close), c, mut o)
+    assert s.make.on && s.make.asking == .Some(.Close)
+    on(mut s, making(.Answer { lose: false }), c, mut o)
+    assert s.make.on && s.make.dirty
+    o = front.Out.new<Msg, Job>()
+    on(mut s, making(.Go { dry: false, skip: false }), c, mut o)
+    assert o.jobs[0].change == .Some("Create or update the objects of the manifest") && o.jobs[0].cluster == .Some("one")
+    on(mut s, making(.Applied { seq: s.make.seq, list: [rs_of(.Created)], dry: false, error: "" }), c, mut o)
+    // Applied: nothing to lose any more, and its kind is not known yet.
+    assert !s.make.dirty && said(o) == ["unsaved false"] && o.wants.any({ w => w is .KindsAgain })
+    on(mut s, making(.Close), c, mut o)
+    assert !s.make.on
+}
+
+test "node shells left behind" {
+    let s = State {}
+    let c = here("one")
+    let o = front.Out.new<Msg, Job>()
+    on(mut s, .Left { m: .Found { pods: [shell.NodeShellPod { r#namespace: "kube-system", name: "x", node: "n" }] } }, c, mut o)
+    on(mut s, .Left { m: .Delete }, c, mut o)
+    assert s.left.busy && o.jobs[0].change == .Some("Delete the node shell pods left behind")
+    on(mut s, .Left { m: .Swept { n: 1, error: "" } }, c, mut o)
+    assert s.left.pods.is_empty() && said(o) == ["Deleted 1 node shell pod"]
+}
+
+test "a line noted with its object is in the notifications once" {
+    let list: Vec<front.Note> = []
+    let n = front.Note { id: 1, at: 5, level: .Success, text: "Cordoned Node/n1", cluster: "one", target: .Some(on_node("n1")) }
+    assert front.add_note(mut list, n.clone()) && !front.add_note(mut list, front.Note { target: .None, ..n.clone() })
+    assert list.len() == 1 && list[0].count == 1 && list[0].target.is_some()
+}

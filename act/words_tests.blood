@@ -1,0 +1,71 @@
+namespace act
+
+fn act_of(id: res.ActionId, destructive: bool, input: res.ActionInput) -> res.ActionDef { res.ActionDef { id, label: "", destructive, input } }
+
+fn tg(ns: str, name: str) -> front.Target { front.Target { kind: res.ResourceRef { group: "", version: "v1", kind: "Pod", plural: "pods", namespaced: true }, ns: ns.clone(), name: name.clone() } }
+
+const EVIL: str = "web\u{202e}1-bup\n\u{1b}[2Jok"
+
+test "names in a confirmation: where, how many, no control or bidi characters" {
+    assert target_label(tg("demo", "web")) == "demo/web" && target_label(tg("", "node-1")) == "node-1"
+    assert target_label(tg("de\u{202e}mo", EVIL)) == "de mo/web 1-bup [2Jok"
+    assert confirm_copy(act_of(.Delete, true, .None), "Pod", 1, .None, EVIL).title == "Delete pod web 1-bup [2Jok?"
+    assert delete_lead([.By { kind: "ReplicaSet", name: EVIL.clone() }], "Pod") == "Its ReplicaSet web 1-bup [2Jok creates a replacement."
+    assert delete_lead([.By { kind: "Job\n\u{202e}", name: "m" }], "Pod") == "Its owner, Job m, may create a replacement."
+    let long = "a".repeat(253)
+    assert target_label(tg("", long)) == long
+    let many: Vec<front.Target> = []
+    for i in 0..11 { many.push(tg("demo", "p$i")) }
+    let l = list_targets(many)
+    assert l.len() == 9 && l[0] == "demo/p0" && l[8] == "…and 3 more"
+}
+
+test "which actions ask, and which are destructive" {
+    assert !needs_dialog(act_of(.Cordon, false, .None), 1) && needs_dialog(act_of(.Restart, false, .None), 1)
+    assert needs_dialog(act_of(.Delete, true, .None), 1) && needs_dialog(act_of(.Scale, false, .Replicas), 1) && needs_dialog(act_of(.Cordon, false, .None), 2)
+    let scale = act_of(.Scale, false, .Replicas)
+    assert is_destructive(scale, .Some(0)) && !is_destructive(scale, .Some(3)) && !is_destructive(scale, .None) && is_destructive(act_of(.Delete, true, .None), .Some(3))
+}
+
+test "the words of a confirmation" {
+    let del = act_of(.Delete, true, .None)
+    assert confirm_copy(del, "Pod", 1, .None, "web-1") == Copy { title: "Delete pod web-1?", button: "Delete" }
+    assert confirm_copy(del, "ConfigMap", 1, .None, "app").title == "Delete ConfigMap app?"
+    assert confirm_copy(del, "Pod", 3, .None, "x") == Copy { title: "Delete 3 pods?", button: "Delete 3" }
+    assert confirm_copy(act_of(.ForceDelete, true, .None), "Pod", 1, .None, "x").warning.contains("stuck terminating")
+    assert confirm_copy(act_of(.Drain, true, .None), "Node", 1, .None, "x").warning.contains("PodDisruptionBudget")
+    let e = confirm_copy(act_of(.Evict, true, .None), "Pod", 1, .None, "x")
+    assert e.title == "Evict Pod" && e.button == "Evict" && e.warning.contains("PodDisruptionBudget")
+    let s = act_of(.Scale, false, .Replicas)
+    assert confirm_copy(s, "Deployment", 1, .Some(3), "x").button == "Scale to 3" && confirm_copy(s, "Deployment", 1, .Some(3), "x").warning.is_empty()
+    assert confirm_copy(s, "Deployment", 1, .Some(0), "x").button == "Scale to 0" && confirm_copy(s, "Deployment", 1, .Some(0), "x").warning.contains("stops every pod")
+    assert confirm_copy(act_of(.Cordon, false, .None), "Node", 2, .None, "x") == Copy { title: "Cordon 2 Nodes", lead: "Cordon:", button: "Cordon" }
+}
+
+fn rs() -> Owner { .By { kind: "ReplicaSet", name: "web-5d8f" } }
+
+test "permanently only when nothing owns the objects" {
+    let cases: [(Vec<Owner>, str); 9] = [
+        ([rs()], "Its ReplicaSet web-5d8f creates a replacement."), ([.By { kind: "Job", name: "migrate" }], "Its owner, Job migrate, may create a replacement.")
+        ([.Nobody], "Nothing owns this pod, so it is deleted permanently."), ([.Unknown], ""), ([], "")
+        ([.Nobody, .Nobody], "Nothing owns these pods, so they are deleted permanently."), ([rs(), rs()], "Each has an owner that may create a replacement.")
+        ([rs(), .Nobody, .Nobody], "1 of them has an owner that may create a replacement; the other 2 are deleted permanently."), ([rs(), .Unknown], "")
+    ]
+    for (o, want) in cases { assert delete_lead(o, "Pod") == want }
+    let j = base.Json.parse_text("{\"metadata\":{\"ownerReferences\":[{\"kind\":\"A\",\"name\":\"a\"},{\"kind\":\"ReplicaSet\",\"name\":\"b\",\"controller\":true}]}}")?
+    assert owner_of(j) == .By { kind: "ReplicaSet", name: "b" }
+    assert owner_of(base.Json.parse_text("{\"metadata\":{\"ownerReferences\":[{\"kind\":\"A\",\"name\":\"a\"}]}}")?) == .Nobody && owner_of(base.Json.parse_text("{}")?) == .Nobody
+}
+
+test "the lines of a drain" {
+    let cases: [(res.DrainEvent, str, bool); 6] = [
+        (.Cordoned { node: "n1" }, "Node n1 cordoned", false), (.Planned { to_evict: 3, skipped: 2, unmanaged: 0 }, "3 pods to evict, 2 skipped", false)
+        (.Planned { to_evict: 3, skipped: 2, unmanaged: 1 }, "3 pods to evict, 2 skipped (1 without a controller will not be recreated)", false)
+        (.Evicted { ns: "a", name: "b" }, "Evicted a/b", false), (.WaitingOnPdb { ns: "a", name: "b", message: "" }, "a/b: blocked by a PodDisruptionBudget, retrying", true)
+        (.Failed { ns: "a", name: "b", error: "boom" }, "a/b: failed. boom", true)
+    ]
+    for (e, want, bad) in cases { assert drain_line(e) == (want.clone(), bad) }
+    assert drain_summary(res.DrainSummary { evicted: 2 }) == "2 evicted, 0 failed, 0 skipped. The node stays cordoned until you uncordon it."
+    assert drain_summary(res.DrainSummary { evicted: 2, failed: 1, still_terminating: 1 }) == "2 evicted, 1 failed, 0 skipped, 1 still terminating."
+    assert leftover_text(1).starts_with("A node shell pod") && leftover_text(3).starts_with("3 node shell pods")
+}

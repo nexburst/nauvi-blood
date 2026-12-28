@@ -1,0 +1,342 @@
+/// The dialog that creates objects from YAML: an editor, what a check or a real run says about each document, and a file to open.
+namespace act
+
+pub struct Make {
+    on: bool = false
+    seq: u64 = 0
+    cluster: str = ""
+    /// Where objects without a namespace go (`""`: "default").
+    ns: str = ""
+    /// The text that is not an edit to lose: the template, or what was applied.
+    base: str = ""
+    ed: code.State = code.State.of("")
+    dirty: bool = false
+    busy: bool = false
+    /// What the results are of, and what runs now: a check only.
+    dry: bool = true
+    results: Vec<res.ApplyResult> = []
+    done: bool = false
+    error: str = ""
+    /// "Discard changes?" is asked, for closing or for opening a file.
+    asking: Option<Lose> = .None
+    /// The path being typed, and why it could not be read.
+    path: Option<ui.TextField> = .None
+    path_error: str = ""
+}
+
+@derive(Eq, Copy)
+pub enum Lose { Close, Open }
+
+pub enum MakeMsg {
+    Close
+    Answer { lose: bool }
+    Code { m: code.Msg }
+    Go { dry: bool, skip: bool }
+    Applied { seq: u64, list: Vec<res.ApplyResult>, dry: bool, error: str }
+    Pick { i: u64 }
+    OpenFile
+    Path { change: ui.FieldChange }
+    Read
+    PathShut
+    Loaded { seq: u64, text: str, error: str }
+}
+
+fn making(move m: MakeMsg) -> Msg { .Make { m } }
+
+fn editor_id() -> ui.Id { dialog_id("create").child("pane").child("ed").child("text") }
+
+fn Make.clear(mut b: Make) {
+    b.results = []
+    b.done = false
+    b.error = ""
+    b.ed.mark_line(.None)
+}
+
+fn open_make(mut s: State, yaml: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    s.seq += 1
+    let text = if yaml.is_empty() { template_for(match c.kind() { .Some(k) => .Some(k.resource.clone()), .None => .None }, c.ns()) } else { yaml.clone() }
+    s.make = Make { on: true, seq: s.seq, cluster: c.cluster.clone(), ns: c.ns(), base: text.clone(), ed: code.State.of(text) }
+    out.focus = .Some(editor_id())
+}
+
+fn shut_make(mut s: State, mut out: front.Out<Msg, Job>) {
+    if s.make.dirty { out.want(.Unsaved { part: "act", on: false }) }
+    s.make = Make {}
+    give_back(mut out)
+}
+
+fn apply(d: desk.Desk, at: front.At, text: str, ns: str, dry: bool, skip: bool) -> Vec<res.ApplyResult> needs { kube.Online, std.tasks.Tasks } fails { kube.Error } {
+    d.allow(at.place, if dry { .DryRun } else { .Change }, at.confirm)?
+    let c = d.client(at.place)?
+    defer c.close()
+    res.apply_manifests(mut c, res.discover(mut c)?, text, ns, res.ManifestOptions { dry_run: dry, skip_invalid: skip })
+}
+
+/// Nobody writes a manifest this long; a wrong file is not worth the memory.
+const FILE_MAX: u64 = 10_000_000
+
+fn read_file(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let p = contexts.expand_home(path.trim())
+    if p.is_empty() { fail kube.said("type its path") }
+    let text: Option<str> = try std.sys.Fs.read_text(p)
+    let .Some(s) = text else { fail kube.said("there is no text file there that you may read") }
+    if s.len() > FILE_MAX { fail kube.said("it is too big") }
+    s
+}
+
+fn on_make(mut s: State, move m: MakeMsg, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    match move m {
+        .Close => {
+            if !s.make.on || s.make.busy || s.make.asking.is_some() { return }
+            if s.make.dirty { lose(mut s, .Close, mut out) } else { shut_make(mut s, mut out) }
+        }
+        .Answer { lose } => {
+            let .Some(why) = s.make.asking else { return }
+            s.make.asking = .None
+            if !lose { out.focus = .Some(editor_id()); return }
+            if why == .Close { shut_make(mut s, mut out) } else { ask_path(mut s, mut out) }
+        }
+        .Code { m } => {
+            let rev = s.make.ed.rev
+            let o = front.Out.new<code.Msg, code.Job>()
+            code.on(mut s.make.ed, move m, c, mut o)
+            out.adopt("create", move o, { move m => making(.Code { m: move m }) }, { move _j => .Leftovers })
+            if s.make.ed.rev != rev { s.make.ed.mark_line(.None); edited(mut s, mut out) }
+        }
+        .Go { dry, skip } => {
+            if s.make.busy || s.make.ed.text().trim().is_empty() { return }
+            if s.make.cluster != c.cluster {
+                shut_make(mut s, mut out)
+                notice(mut out, .Warning, SWITCHED, .None)
+                return
+            }
+            s.make.busy = true
+            s.make.dry = dry
+            s.make.error = ""
+            s.make.ed.mark_line(.None)
+            let job: Job = .Apply { seq: s.make.seq, text: s.make.ed.text(), ns: s.make.ns.clone(), dry, skip }
+            if dry { out.run(move job) } else {
+                out.keep(front.Started {
+                    job: move job, cluster: .Some(s.make.cluster.clone()), change: .Some("Create or update the objects of the manifest")
+                    refused: .Some(making(.Applied { seq: s.make.seq, list: [], dry, error: CANCELLED.clone() }))
+                })
+            }
+        }
+        .Applied { seq, list, dry, error } => applied(mut s, seq, move list, dry, error, c, mut out)
+        .Pick { i } => {
+            if i >= s.make.results.len() { return }
+            let r = s.make.results[i].clone()
+            if !s.make.dry && is_ok(r.status) && c.kind_of(r.api_version, r.kind) is .Some(k) {
+                shut_make(mut s, mut out)
+                out.want(.Open { target: front.Target { kind: k.resource.clone(), ns: r.ns.clone(), name: r.name.clone() }, tab: "" })
+                return
+            }
+            s.make.ed.mark_line(.Some(result_line(r, s.make.ed.text())))
+        }
+        .OpenFile => if !s.make.busy { if s.make.dirty { lose(mut s, .Open, mut out) } else { ask_path(mut s, mut out) } }
+        .Path { change } => if s.make.path.clone() is .Some(f) {
+            let _ = f.apply_change(change)
+            s.make.path = .Some(f)
+            s.make.path_error = ""
+        }
+        .Read => if s.make.path is .Some(f) && !f.value.trim().is_empty() { out.run(.Read { seq: s.make.seq, path: f.value.clone() }) }
+        .PathShut => {
+            s.make.path = .None
+            s.make.path_error = ""
+            out.focus = .Some(editor_id())
+        }
+        .Loaded { seq, text, error } => {
+            if seq != s.make.seq || s.make.path.is_none() { return }
+            if !error.is_empty() { s.make.path_error = error; return }
+            s.make.path = .None
+            s.make.clear()
+            s.make.ed.set(text)
+            edited(mut s, mut out)
+            out.focus = .Some(editor_id())
+        }
+    }
+}
+
+fn applied(mut s: State, seq: u64, move list: Vec<res.ApplyResult>, dry: bool, error: str, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    let learned = !dry && list.any({ r => is_ok(r.status) && (r.kind == "CustomResourceDefinition" || c.kind_of(r.api_version, r.kind).is_none()) })
+    // New kinds need another look at what the cluster serves.
+    if learned { out.want(.KindsAgain) }
+    if !s.make.on || s.make.seq != seq {
+        // Its dialog went with the cluster it was for.
+        if !dry { if error.is_empty() { let (said, ok) = summarize(list, dry); notice(mut out, if ok { .Success } else { .Error }, said, .None) } else { notice(mut out, .Error, "Create resources: $error", .None) } }
+        return
+    }
+    s.make.busy = false
+    s.make.clear()
+    s.make.dry = dry
+    if !error.is_empty() { s.make.error = error.clone(); return }
+    s.make.done = true
+    if list.find({ r => r.status == .Failed }) is .Some(r) { s.make.ed.mark_line(.Some(result_line(r, s.make.ed.text()))) }
+    // These edits are used up; the objects show up in the table through its watch.
+    if !dry && list.any({ r => is_ok(r.status) }) {
+        s.make.base = s.make.ed.text()
+        edited(mut s, mut out)
+    }
+    s.make.results = list
+}
+
+/// Tells the window when there is something to lose, and when no longer.
+fn edited(mut s: State, mut out: front.Out<Msg, Job>) {
+    let dirty = !s.make.ed.is(s.make.base)
+    if dirty == s.make.dirty { return }
+    s.make.dirty = dirty
+    out.want(.Unsaved { part: "act", on: dirty })
+}
+
+fn lose(mut s: State, why: Lose, mut out: front.Out<Msg, Job>) {
+    s.make.asking = .Some(why)
+    out.focus = .Some(act_id().child("lose").child("place").child("dialog").child("buttons").child("keep"))
+}
+
+/// Where the file is: the window system has no open panel here.
+fn ask_path(mut s: State, mut out: front.Out<Msg, Job>) {
+    s.make.path = .Some(ui.TextField {})
+    s.make.path_error = ""
+    out.focus = .Some(dialog_id("file").child("path"))
+}
+
+fn tell_make(mut s: State, e: front.Event, c: front.Ctx, mut out: front.Out<Msg, Job>) {
+    if !s.make.on { return }
+    match e {
+        // The window asked already.
+        .Discard => {
+            s.make.ed.set(s.make.base)
+            s.make.dirty = false
+            s.make.asking = .None
+        }
+        .Cluster => s.make = Make {}
+        .Gone { cluster } => if s.make.busy && s.make.cluster == cluster { s.make.busy = false; s.make.error = CUT_OFF.clone() }
+        .Pasted { .. } | .Settings => code.tell(mut s.make.ed, e, c)
+        _ => ()
+    }
+    edited(mut s, mut out)
+}
+
+// ---- What it looks like ----
+
+/// How many lines a text takes in `w`, broken between words.
+fn lines_in(mut v: ui.View<Msg>, s: str, font: ui.Font, w: f32) -> u64 {
+    let n: u64 = 0
+    for l in s.split("\n") {
+        n += 1
+        let x: f32 = 0.0
+        for word in l.split(" ") {
+            let wide = v.measure_text("$word ", font)
+            if x > 0.0 && x + wide > w { n += 1; x = 0.0 }
+            // A word longer than a line is broken inside.
+            while x + wide > w { n += 1; wide = wide - w }
+            x += wide
+        }
+    }
+    n
+}
+
+fn takeover_text(r: res.ApplyResult, dry: bool) -> str {
+    if r.takeovers.is_empty() { "" } else { "${if dry { "Would take over" } else { "Took over" }} fields from ${base.join(r.takeovers.map({ t => "${t.manager} (${base.join(t.fields, ", ")})" }), "; ")}" }
+}
+
+fn draw_make(b: Make, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(960.0, c.w - 32.0)
+    let h = std.num.min(760.0, c.h - 32.0)
+    let small = ui.Font.sized(look.SM, look.REGULAR)
+    let ns = if b.ns.is_empty() { "default" } else { b.ns.clone() }
+    // The editor gets what the lines around it leave.
+    let left = h - 2.0 - 48.0 - 48.0
+    let error = base.multi_line(b.error)
+    let (said, ok) = if b.done { summarize(b.results, b.dry) } else { ("", true) }
+    for x in [error.clone(), said.clone()] { if !x.is_empty() { left -= 8.0 + 15.0 * lines_in(mut v, x, small, w - 34.0).to_f32() } }
+    let all: f32 = 0.0
+    let inner = w - 34.0 - 16.0
+    for r in b.results { all += row_h(mut v, r, b.dry, small, inner) }
+    let list_h = std.num.min(all, h * 0.3)
+    if list_h > 0.0 { left -= 6.0 + list_h }
+    frame(mut v, t, "create", "Create resources", w, .Fixed { pt: h }, ui.Insets.all(1.0), making(.Close)) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.row("title", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("t", "Create resources", v.style(look.ink(look.MD, look.BOLD, t.text)))
+                v.describe_heading()
+                if b.dirty { v.text("dot", "●", v.style(look.ink(10.0, look.REGULAR, t.amber))); look.tip(mut v, "Unsaved changes") }
+            }
+            v.row("hint", ui.Box { h: .Hug, align: .Center }) { mut v =>
+                let muted = look.ink(look.SM, look.REGULAR, t.muted)
+                v.text("a", "One or more documents, separated by ", v.style(muted))
+                v.text("code", "---", v.style(look.ink(look.SM, look.MONO, t.muted)))
+                v.text("b", ". Objects without a namespace go to ", v.style(muted))
+                v.text("ns", shown(ns), v.style(look.ink(look.SM, look.BOLD, t.muted)))
+                v.text("c", ".", v.style(muted))
+            }
+            look.button(mut v, t, "open", "Open file…", "", look.ButtonSpec { disabled: b.busy, h: ROW_H }, making(.OpenFile))
+        }
+        look.rule(mut v, "above", t.border, true)
+        v.col("pane", ui.Box { h: .Fixed { pt: left - 2.0 } }) { mut v => v.scope("ed", { move m => making(.Code { m: move m }) }) { mut v => code.draw(b.ed, c, mut v, "ed", "New resources YAML", w - 2.0, left - 2.0) } }
+        look.rule(mut v, "below", t.border, true)
+        if !error.is_empty() { said_line(mut v, "error", error, t.error_text) }
+        if !said.is_empty() { said_line(mut v, "summary", said, if ok { t.green } else { t.red }) }
+        if list_h > 0.0 {
+            gap(mut v, "g-list", 6.0)
+            v.scroll("results", ui.Box { h: .Fixed { pt: list_h }, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+                v.describe_pane_title("Results")
+                for i in 0..b.results.len() { draw_result(b, i, t, mut v) }
+            }
+        }
+        v.row("foot", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.text_box("status", if !b.busy { "" } else if b.dry { "Validating…" } else { "Creating…" }, .Fill, .Hug, v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+            v.describe_live_polite()
+            let empty = b.ed.text().trim().is_empty()
+            let failed = b.results.filter({ r => r.status == .Failed }).len()
+            let list: Vec<Press> = [Press { key: "close", label: if b.dirty { "Cancel" } else { "Close" }, disabled: b.busy, msg: making(.Close) }]
+            // Some documents failed but others are fine.
+            if failed > 0 && failed < b.results.len() && !b.busy { list.push(Press { key: "valid", label: "Create the valid ones only", msg: making(.Go { dry: false, skip: true }) }) }
+            list.push(Press { key: "check", label: "Validate", disabled: b.busy || empty, msg: making(.Go { dry: true, skip: false }) })
+            list.push(Press { key: "create", label: "Create", kind: .Primary, disabled: b.busy || empty, msg: making(.Go { dry: false, skip: false }) })
+            presses(mut v, t, list)
+        }
+    }
+    if b.asking.is_some() {
+        look.dialog(mut v, t, "lose", "Discard changes?", 400.0, making(.Answer { lose: false })) { mut v =>
+            line(mut v, "why", "You have edits that are not saved. They will be lost.", look.BASE, t.text)
+            v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v => presses(mut v, t, [Press { key: "keep", label: "Keep editing", msg: making(.Answer { lose: false }) }, Press { key: "lose", label: "Discard changes", kind: .Danger, msg: making(.Answer { lose: true }) }]) }
+        }
+    }
+    if b.path is .Some(f) {
+        frame(mut v, t, "file", "Open file", std.num.min(460.0, c.w - 32.0), .Hug, ui.Insets.xy(21.0, 19.0), making(.PathShut)) { mut v =>
+            title(mut v, t, "Open file")
+            field(mut v, t, "path", "Path of the YAML file", f, look.REGULAR, making(.Read), making(.PathShut), { move change => making(.Path { change: move change }) })
+            gap(mut v, "g-path", 4.0)
+            line(mut v, "hint", if b.path_error.is_empty() { "The path of a YAML or JSON file, for example ~/web.yaml." } else { base.single_line(b.path_error) }, look.SM, if b.path_error.is_empty() { t.muted } else { t.error_text })
+            gap(mut v, "g-hint", 4.0)
+            buttons(mut v, t, [Press { key: "cancel", label: "Cancel", msg: making(.PathShut) }, Press { key: "read", label: "Open", kind: .Primary, disabled: f.value.trim().is_empty(), msg: making(.Read) }])
+        }
+    }
+}
+
+fn said_line(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color) { v.col(key, ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0 } }) { mut v => line(mut v, "t", s, look.SM, color); v.describe_live_polite() } }
+
+fn row_h(mut v: ui.View<Msg>, r: res.ApplyResult, dry: bool, font: ui.Font, w: f32) -> f32 {
+    let h: f32 = 25.0
+    for x in [base.multi_line(r.message), takeover_text(r, dry)] { if !x.is_empty() { h += 4.0 + 15.0 * lines_in(mut v, x, font, w - 106.0).to_f32() } }
+    h
+}
+
+fn draw_result(b: Make, i: u64, t: look.Theme, mut v: ui.View<Msg>) {
+    let r = b.results[i].clone()
+    let ink = match r.status { .Created | .Configured => t.green, .Failed => t.red, .Skipped | .Pending => t.amber, .Unchanged => t.text }
+    v.col_ix(i, ui.Box { h: .Hug, gap: 4.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0), ..ui.Style.plain() }) }) { mut v =>
+        v.on_click(making(.Pick { i }))
+        look.tip(mut v, if !b.dry && is_ok(r.status) { "Open this object" } else { "Go to line ${result_line(r, b.ed.text())}" })
+        v.row("first", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("badge", ui.Box { w: .Hug, h: .Hug, min_w: 96.0 }) { mut v => v.text("t", status_label(r.status, b.dry), v.style(look.ink(look.SM, look.SEMIBOLD, ink))) }
+            v.text_box("what", base.one_line(result_title(r), 520), .Fill, .Hug, v.style(look.ink(look.SM, look.MONO, t.text)))
+            v.text("line", "line ${r.line}", v.style(look.ink(look.SM, look.REGULAR, t.muted)))
+        }
+        if !r.message.is_empty() { v.col("message", ui.Box { h: .Hug, pad: ui.Insets { left: 106.0 } }) { mut v => line(mut v, "t", base.multi_line(r.message), look.SM, if r.status == .Failed { t.error_text } else { t.text }) } }
+        let took = takeover_text(r, b.dry)
+        if !took.is_empty() { v.col("took", ui.Box { h: .Hug, pad: ui.Insets { left: 106.0 } }) { mut v => line(mut v, "t", base.single_line(took), look.SM, t.amber) } }
+    }
+}

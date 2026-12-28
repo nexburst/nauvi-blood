@@ -1,0 +1,201 @@
+/// The confirmation of an action, the failures of a bulk delete, and a drain while it goes on.
+namespace act
+
+const ROW_H: f32 = 24.0
+
+/// Something over the whole window, `w` wide. Escape and a press beside it send `close`.
+fn frame(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, w: f32, h: ui.Sizing, pad: ui.Insets, close: Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.83)), ..ui.Style.plain() }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("beside", ui.Box { h: .Fill })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad
+                clip_children: true, fade_enter: true, ..ui.Style.plain()
+            })
+            v.col("dialog", ui.Box { w: .Fixed { pt: w }, h, style: st }) { mut v =>
+                v.describe_dialog()
+                v.describe_pane_title(name)
+                body(mut v)
+            }
+        }
+    }
+}
+
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.rect(key, ui.Box { h: .Fixed { pt: h } }) }
+
+fn title(mut v: ui.View<Msg>, t: look.Theme, s: str) {
+    v.text_box("title", s, .Fill, .Hug, v.style(look.ink(look.MD, look.BOLD, t.text)))
+    v.describe_heading()
+    gap(mut v, "g-title", 10.0)
+}
+
+fn line(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { v.text_box(key, s, .Fill, .Hug, v.style(look.ink(size, look.REGULAR, color))) }
+
+/// The box of names, of failures, and of a drain's lines: 200 pt high at most.
+fn list_box(mut v: ui.View<Msg>, t: look.Theme, name: str, body: (mut ui.View<Msg>) -> ()) {
+    v.scroll("list", ui.Box { h: .Hug, max_h: 200.0, style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(11.0, 9.0), clip_children: true, ..ui.Style.plain() }) }) { mut v =>
+        v.describe_pane_title(name)
+        body(mut v)
+    }
+    gap(mut v, "g-list", 12.0)
+}
+
+fn warning(mut v: ui.View<Msg>, t: look.Theme, s: str) {
+    v.col("warning", ui.Box { h: .Hug, style: v.style(ui.Style { border_w: 1.0, border: .Some(t.amber), radius: 6.0, pad: ui.Insets.xy(11.0, 9.0), ..ui.Style.plain() }) }) { mut v => line(mut v, "t", s, look.SM, t.amber) }
+    gap(mut v, "g-warning", 12.0)
+}
+
+/// A field that sends `enter` on Enter; Escape closes as elsewhere in the dialog.
+fn field(mut v: ui.View<Msg>, t: look.Theme, key: str, name: str, f: ui.TextField, face: u8, enter: Msg, close: Msg, send: (move ui.FieldChange) -> Msg) {
+    let font = ui.Font.sized(look.BASE, face)
+    let st = v.style(ui.Style { bg: .Some(t.bg_raised), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_strong), radius: 7.0, color: .Some(t.text), caret_ink: .Some(t.accent), pad: ui.Insets.xy(10.0, 6.0), font, ..ui.Style.plain() })
+    v.text_field(key, "", f, ui.FieldSpec { h: .Fixed { pt: 29.0 }, font: .Some(font), style: st }, send)
+    v.describe_pane_title(name)
+    v.on_key(.Enter, ui.Mods {}, enter.clone())
+    v.on_key(.Escape, ui.Mods {}, close.clone())
+}
+
+struct Press { key: str, label: str, kind: look.Kind = .Plain, disabled: bool = false, msg: Msg }
+
+/// The buttons at the end of a dialog. Left and Right go from one to the next.
+fn buttons(mut v: ui.View<Msg>, t: look.Theme, list: Vec<Press>) {
+    v.row("buttons", ui.Box { h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v => presses(mut v, t, list) }
+}
+
+fn presses(mut v: ui.View<Msg>, t: look.Theme, list: Vec<Press>) {
+    let row = v.scope_id()
+    let on: Vec<u64> = []
+    for i in 0..list.len() { if !list[i].disabled { on.push(i) } }
+    for b in list {
+        look.button(mut v, t, b.key, b.label, "", look.ButtonSpec { kind: b.kind, disabled: b.disabled, h: ROW_H }, b.msg.clone())
+        if b.disabled { continue }
+        for i in 0..on.len() {
+            if list[on[i]].key != b.key { continue }
+            if i > 0 { v.on_key(.Left, ui.Mods {}, .Focus { id: row.child(list[on[i - 1]].key) }) }
+            if i + 1 < on.len() { v.on_key(.Right, ui.Mods {}, .Focus { id: row.child(list[on[i + 1]].key) }) }
+        }
+    }
+}
+
+/// Text with one name in it that stands out, on one line if it fits.
+fn with_name(mut v: ui.View<Msg>, key: str, before: str, name: str, after: str, face: u8, color: ui.Color, w: f32) {
+    let plain = ui.Font.sized(look.BASE, look.REGULAR)
+    let own = ui.Font.sized(look.BASE, face)
+    if v.measure_text(before, plain) + v.measure_text(name, own) + v.measure_text(after, plain) > w { line(mut v, key, "$before$name$after", look.BASE, color); return }
+    v.row(key, ui.Box { h: .Hug }) { mut v =>
+        if !before.is_empty() { v.text("a", before, v.style(look.ink(look.BASE, look.REGULAR, color))) }
+        v.text("n", name, v.style(look.ink(look.BASE, face, color)))
+        if !after.is_empty() { v.text("b", after, v.style(look.ink(look.BASE, look.REGULAR, color))) }
+    }
+}
+
+fn draw_ask(a: Ask, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let w = std.num.min(460.0, c.w - 32.0)
+    let kind = a.targets[0].kind.kind.clone()
+    let copy = confirm_copy(a.action, kind, a.targets.len(), a.count(), a.targets[0].name)
+    frame(mut v, t, "ask", copy.title, w, .Hug, ui.Insets.xy(21.0, 19.0), .Close) { mut v =>
+        title(mut v, t, copy.title)
+        if a.drain is .Some(d) { draw_drain(d, a.targets[0].name, t, w - 42.0, mut v) }
+        else if !a.failures.is_empty() { draw_failures(a, t, w - 66.0, mut v) }
+        else { draw_question(a, copy, c, w - 42.0, mut v) }
+    }
+}
+
+fn draw_drain(d: Drain, node: str, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
+    with_name(mut v, "lead", "Draining ", shown(node), "", look.BOLD, t.text, w)
+    gap(mut v, "g-lead", 8.0)
+    list_box(mut v, t, "Progress") { mut v =>
+        for i in 0..d.lines.len() { v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => line(mut v, "t", d.lines[i].0, look.SM, if d.lines[i].1 { t.amber } else { t.text }) } }
+        if !d.finished { v.col("more", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => line(mut v, "t", "Working…", look.SM, t.muted) } }
+    }
+    if !d.error.is_empty() { line(mut v, "error", base.multi_line(d.error), look.BASE, t.error_text) }
+    if d.summary is .Some(s) { line(mut v, "summary", drain_summary(s), look.BASE, if s.complete() { t.green } else { t.error_text }) }
+    gap(mut v, "g-end", if d.finished { 4.0 } else { 0.0 })
+    buttons(mut v, t, [Press { key: "close", label: if d.finished { "Close" } else { "Stop watching" }, msg: .Close }])
+}
+
+fn draw_failures(a: Ask, t: look.Theme, w: f32, mut v: ui.View<Msg>) {
+    line(mut v, "lead", failures_line(a.deleted, a.failures.len()), look.BASE, t.text)
+    gap(mut v, "g-lead", 8.0)
+    list_box(mut v, t, "Failures") { mut v =>
+        let mono = ui.Font.sized(look.SM, look.MONO)
+        for i in 0..a.failures.len() {
+            let name = base.one_line(a.failures[i].key, 507)
+            let error = base.single_line(a.failures[i].error)
+            // Beside its name, or below a long one.
+            let below = v.measure_text(name, mono) > w * 0.6
+            let b = ui.Box { h: .Hug, gap: if below { 0.0 } else { 4.0 }, pad: ui.Insets.xy(0.0, 1.0) }
+            if below { v.col_ix(i, b) { mut v => failure(name, error, .Fill, t, mut v) } } else { v.row_ix(i, b) { mut v => failure(name, error, .Hug, t, mut v) } }
+        }
+    }
+    buttons(mut v, t, [Press { key: "close", label: "Close", msg: .Close }])
+}
+
+fn failure(name: str, error: str, w: ui.Sizing, t: look.Theme, mut v: ui.View<Msg>) {
+    v.text_box("name", name, w, .Hug, v.style(look.ink(look.SM, look.MONO, t.text)))
+    line(mut v, "error", error, look.SM, t.error_text)
+}
+
+/// Where it runs: the cluster in its colour and mode, then the namespace.
+fn draw_where(a: Ask, c: front.Ctx, mut v: ui.View<Msg>) {
+    let t = c.theme
+    let spaces: Vec<str> = []
+    for x in a.targets { if !x.ns.is_empty() && !spaces.contains(x.ns) { spaces.push(x.ns.clone()) } }
+    let muted = look.ink(look.SM, look.REGULAR, t.muted)
+    v.row("where", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("chip", ui.Box { w: .Hug, h: .Hug, align: .Center, style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 10.0, pad: ui.Insets.xy(9.0, 2.0), ..ui.Style.plain() }) }) { mut v => bits.cluster_label(c, mut v, "cluster", a.cluster, "", look.ink(look.SM, look.REGULAR, t.text)) }
+        let _ = rail.mode_badge(c, a.cluster, mut v)
+        if spaces.is_empty() { return }
+        v.text("dot", "·", v.style(muted))
+        if spaces.len() > 1 { v.text("many", "${spaces.len()} namespaces", v.style(muted)); return }
+        v.row("ns", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            v.text("word", "namespace ", v.style(muted))
+            v.text("name", shown(spaces[0]), v.style(look.ink(look.SM, look.MONO, t.text)))
+        }
+    }
+    gap(mut v, "g-where", 10.0)
+}
+
+fn draw_question(a: Ask, copy: Copy, c: front.Ctx, w: f32, mut v: ui.View<Msg>) {
+    let t = c.theme
+    draw_where(a, c, mut v)
+    let lead = if a.action.id == .Delete { delete_lead(a.owners, a.targets[0].kind.kind) } else { copy.lead.clone() }
+    if !lead.is_empty() {
+        line(mut v, "lead", lead, look.BASE, t.text)
+        gap(mut v, "g-lead", 8.0)
+    }
+    // One object is named in the title; several are listed.
+    if a.targets.len() > 1 || a.action.id != .Delete {
+        list_box(mut v, t, "Objects") { mut v =>
+            let names = list_targets(a.targets)
+            for i in 0..names.len() { v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => v.text_box("t", names[i], .Fill, .Hug, v.style(look.ink(look.SM, look.MONO, t.text))) } }
+        }
+    }
+    if a.action.input == .Replicas {
+        v.col("replicas", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            line(mut v, "label", "Replicas", look.BASE, t.text)
+            field(mut v, t, "field", "Replicas", a.replicas, look.REGULAR, .Confirm, .Close, { move change => .Replicas { change: move change } })
+            v.on_key(.Up, ui.Mods {}, .Step { by: 1 })
+            v.on_key(.Down, ui.Mods {}, .Step { by: -1 })
+        }
+        gap(mut v, "g-replicas", 12.0)
+    }
+    if !copy.warning.is_empty() { warning(mut v, t, copy.warning) }
+    if a.action.type_to_confirm {
+        let name = shown(a.targets[0].name)
+        v.col("typed", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            with_name(mut v, "label", "Type ", name, " to confirm", look.MONO, t.text, w)
+            field(mut v, t, "field", "Type $name to confirm", a.typed, look.MONO, .Confirm, .Close, { move change => .Typed { change: move change } })
+        }
+        gap(mut v, "g-typed", 12.0)
+    }
+    if !a.error.is_empty() { line(mut v, "error", base.multi_line(a.error), look.BASE, t.error_text); gap(mut v, "g-error", 4.0) }
+    buttons(mut v, t, [
+        Press { key: "cancel", label: "Cancel", disabled: a.busy, msg: .Close }
+        Press { key: "confirm", label: if a.busy { "Working…" } else { copy.button.clone() }, kind: if is_destructive(a.action, a.count()) { .DangerFill } else { .Primary }, disabled: !a.can_confirm(), msg: .Confirm }
+    ])
+}

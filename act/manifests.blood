@@ -1,0 +1,185 @@
+/// What came of each document of "Create", and where in the text it is.
+namespace act
+
+/// What happened to one object ("Would create" when it was only checked).
+fn status_label(s: res.ApplyStatus, dry: bool) -> str {
+    match s {
+        .Created => if dry { "Would create" } else { "Created" }
+        .Configured => if dry { "Would update" } else { "Updated" }
+        .Unchanged => "Unchanged"
+        .Failed => "Failed"
+        .Skipped => "Not applied"
+        .Pending => "Checked on create"
+    }
+}
+
+/// `Deployment demo/web`, or `Document 2` if it could not be read.
+fn result_title(r: res.ApplyResult) -> str {
+    if r.kind.is_empty() { return "Document ${r.document}" }
+    let name = if r.name.is_empty() { "(no name)" } else { r.name.clone() }
+    "${r.kind} ${if r.ns.is_empty() { name } else { "${r.ns}/$name" }}"
+}
+
+/// The object is there, or will be.
+fn is_ok(s: res.ApplyStatus) -> bool { s == .Created || s == .Configured || s == .Unchanged }
+
+/// The line to point at: that of the field an error names, within its own document, else the one reported.
+fn result_line(r: res.ApplyResult, text: str) -> u64 {
+    let at = std.num.max(r.line.to_u64(), 1)
+    if r.status != .Failed || r.message.is_empty() || rx("\\bat line \\d+", r.message).is_some() { return at }
+    let doc: Vec<str> = []
+    let lines = text.split("\n")
+    for i in at - 1..lines.len() {
+        if i >= at && (lines[i] == "---" || lines[i].starts_with("--- ")) { break }
+        doc.push(lines[i].clone())
+    }
+    match error_line(r.message, base.join(doc, "\n")) { .Some(n) => at + n - 1, .None => at }
+}
+
+fn objects(n: u64) -> str { "$n object${if n == 1 { "" } else { "s" }}" }
+
+/// One sentence over all results, and whether it is good news.
+fn summarize(all: Vec<res.ApplyResult>, dry: bool) -> (str, bool) {
+    if all.is_empty() { return ("There are no objects in this YAML.", false) }
+    let failed = all.filter({ r => r.status == .Failed }).len()
+    let n = all.len()
+    if dry { return if failed > 0 { ("Validation failed for $failed of ${objects(n)}.", false) } else { ("Validation passed for ${objects(n)}. Nothing was created yet.", true) } }
+    if failed > 0 && all.filter({ r => r.status == .Skipped }).len() == n - failed { return ("Nothing was applied: $failed of ${objects(n)} failed validation.", false) }
+    let done = all.filter({ r => is_ok(r.status) }).len()
+    if failed > 0 { ("Applied ${objects(done)}; $failed failed.", false) } else { ("Applied ${objects(done)}.", true) }
+}
+
+// ---- The line of a field ----
+// ponytail: a copy of what panel/yaml_edit.blood knows; it belongs in `code`, for both.
+
+fn rx(pattern: str, s: str) -> Option<Vec<str>> {
+    let f = code.Pattern.read(pattern, true)?.find(s, 0)?
+    let out: Vec<str> = []
+    for g in f.spans { out.push(if g is .Some(x) { s[x.0..x.1].clone() } else { "" }) }
+    .Some(out)
+}
+
+@derive(Eq)
+enum Step { Key { name: str }, Item { n: u64 } }
+
+/// A line with something on it: its number from 1, its indent and its text.
+struct YamlLine { line: u64, indent: u64, text: str }
+
+fn yaml_lines(yaml: str) -> Vec<YamlLine> {
+    let out: Vec<YamlLine> = []
+    let n: u64 = 0
+    for raw in yaml.split("\n") {
+        n += 1
+        let text = raw.trim()
+        if text.is_empty() || text.starts_with("#") || text == "---" { continue }
+        out.push(YamlLine { line: n, indent: raw.len() - raw.trim_start().len(), text })
+    }
+    out
+}
+
+/// The key of a `key: value` line.
+fn yaml_key(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let q = text.byte(0)
+    if q == 34 || q == 39 {
+        let end = text.find_byte_from(1, { b => b == q })?
+        let rest = text[end + 1..].trim_start()
+        return if rest == ":" || rest.starts_with(": ") { .Some(text[1..end].clone()) } else { .None }
+    }
+    if q == 35 || q == 58 { return .None }
+    let at = text.find_byte_from(0, { b => b == 58 })?
+    if at + 1 < text.len() && text.byte(at + 1) != 32 { return .None }
+    .Some(text[..at].trim())
+}
+
+fn yaml_item(text: str) -> bool { text == "-" || text.starts_with("- ") }
+
+/// The line of `path`, or of the deepest part of it that is there, so an unknown field points at its parent.
+fn line_of_path(yaml: str, path: Vec<Step>) -> Option<u64> {
+    let es = yaml_lines(yaml)
+    let (lo, hi) = (0u64, es.len())
+    // The indent of the keys of the mapping that is searched.
+    let block = if es.is_empty() { 0u64 } else { es[0].indent }
+    let line: Option<u64> = .None
+    for s in path {
+        if lo >= hi { return line }
+        match s {
+            .Item { n } => {
+                if !yaml_item(es[lo].text) { return line }
+                let ind = es[lo].indent
+                let (seen, start) = (0u64, hi)
+                for j in lo..hi {
+                    if es[j].indent < ind { break }
+                    if es[j].indent == ind && yaml_item(es[j].text) {
+                        if seen == n { start = j; break }
+                        seen += 1
+                    }
+                }
+                if start == hi { return line }
+                let end = start + 1
+                while end < hi && es[end].indent > ind { end += 1 }
+                line = .Some(es[start].line)
+                lo = start
+                hi = end
+                block = ind + 2
+            }
+            .Key { name } => {
+                let found = hi
+                for j in lo..hi {
+                    let e = es[j]
+                    // The first key of a list item is on the line of its dash.
+                    let own: Option<str> = if e.indent == block { yaml_key(e.text) } else if e.indent + 2 == block && e.text.starts_with("- ") { yaml_key(e.text[2..]) } else { .None }
+                    if own is .Some(k) && k == name { found = j; break }
+                }
+                if found == hi { return line }
+                let end = found + 1
+                // Its children: deeper lines, and list items at its own indent.
+                while end < hi && (es[end].indent > block || es[end].indent == block && yaml_item(es[end].text)) { end += 1 }
+                line = .Some(es[found].line)
+                lo = found + 1
+                hi = end
+                block = if lo < hi { es[lo].indent } else { block + 2 }
+            }
+        }
+    }
+    line
+}
+
+
+/// `spec.containers[0].image`, with or without a dot in front.
+fn parse_path(s: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let word = ""
+    for c in "$s.".chars() {
+        if c == 46 || c == 91 || c == 93 {
+            if !word.is_empty() { out.push(if c == 93 { .Item { n: word.parse_u64() ?? 0 } } else { .Key { name: word.clone() } }) }
+            word = ""
+        } else { word.push_scalar(c) }
+    }
+    out
+}
+
+/// The field paths an error of the API server names, in order: `spec.replicas: Invalid value: -1: ...`, `.spec.foo: field not declared in
+/// schema`, `unknown field "spec.foo"`.
+fn paths_in(message: str) -> Vec<Vec<Step>> {
+    // A dot in front marks a path even with one part; without it there are at least two, so plain words do not count.
+    let seg = "[A-Za-z_$$][\\w$$-]*"
+    let more = "(?:\\.$seg|\\[\\d+\\])"
+    let out: Vec<Vec<Step>> = []
+    let .Some(p) = code.Pattern.read("(?:^|[\\s,(\"])(?:\\.($seg$more*)|($seg$more+))(?=:\\s|:$$|\")", true) else { return out }
+    let at: u64 = 0
+    while p.find(message, at) is .Some(f) {
+        let span = if f.spans[1].is_some() { f.spans[1] } else { f.spans[2] }
+        if span is .Some(x) { out.push(parse_path(message[x.0..x.1])) }
+        at = (f.spans[0] ?? (0u64, message.len())).1
+    }
+    out
+}
+
+/// The line an error points at: a position of the parser, or the first field that can be found.
+fn error_line(message: str, yaml: str) -> Option<u64> {
+    if rx("\\bat line (\\d+)", message) is .Some(m) { return (try m[1].parse_u64()).ok() }
+    for p in paths_in(message) { if line_of_path(yaml, p) is .Some(l) { return .Some(l) } }
+    .None
+}
+
