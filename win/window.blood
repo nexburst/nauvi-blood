@@ -96,6 +96,8 @@ pub struct Win {
     closing: bool = false
     closed: bool = false
     pending: Vec<Pending> = []
+    /// What had the keys before the question: it gets them back.
+    back: Option<ui.Id> = .None
     typed: ui.TextField = ui.TextField {}
     tip: Tip = Tip {}
     /// The node with the keyboard, whether it got it with the keyboard, and whether Enter and Space press it: a button that
@@ -163,7 +165,7 @@ fn Win.job(mut w: Win, move s: front.Started<Msg, Job>) {
         let what = base.single_line(what)
         let name = w.c.context_name(cluster)
         w.pending.push(Pending { cluster, name, what, job: .Some(move s) })
-        if w.pending.len() == 1 { w.ask_name() }
+        if w.pending.len() == 1 { w.back = if w.out.focus.is_some() { w.out.focus } else { .Some(w.focused) }; w.ask_name() }
     } else { w.out.jobs.push(move s) }
 }
 
@@ -851,7 +853,7 @@ fn Win.confirm(mut w: Win, yes: bool) {
             } else if move refused is .Some(m) { w.out.after(0, move m) }
         }
     }
-    if !w.pending.is_empty() { w.ask_name() }
+    if !w.pending.is_empty() { w.ask_name() } else if w.back is .Some(id) && !id.is_none() { w.out.focus = .Some(id) }
 }
 
 /// The panel's width for a wish of `w` in a window `win` wide.

@@ -40,6 +40,7 @@ test "a change to a protected cluster waits for its name, and never reaches anot
     defer d.close()
     let w = landed(d)
     w.c.settings.contexts.insert("one", desk.ContextSettings { mode: .Protected })
+    w.focused = ui.key("terminal")
     w.job(front.Started { job: .Version, change: .Some("Delete pod p") })
     w.job(front.Started { job: .Version })
     assert w.pending.len() == 1 && w.out.jobs.len() == 1
@@ -47,7 +48,7 @@ test "a change to a protected cluster waits for its name, and never reaches anot
     assert w.pending.len() == 1
     w.typed.set("one")
     w.on(d, .Confirm { yes: true })
-    assert w.pending.is_empty() && w.out.jobs.len() == 2 && w.out.jobs[1].confirm == "one"
+    assert w.pending.is_empty() && w.out.jobs.len() == 2 && w.out.jobs[1].confirm == "one" && w.out.focus == .Some(ui.key("terminal"))
     w.job(front.Started { job: .Version, change: .Some("Delete pod p"), refused: .Some(.Woke) })
     w.show(d, "two", "", false)
     w.out = front.Out.new<Msg, Job>()
