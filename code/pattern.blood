@@ -1,0 +1,390 @@
+/// Regular expressions as the original's search fields take them (JavaScript's, with `m`): classes, groups, `(?:)`, `(?=)`, `(?!)`,
+/// lazy and counted repeats, `\1`, `\b`. It tries one way after the other and gives up after [[PATTERN_STEPS]] steps, so a bad
+/// pattern cannot stop the window.
+// ponytail: no look-behind, no `\p{..}`, no named groups; Blood's own `regex` has them, 30,000 lines of it.
+namespace code
+
+const PATTERN_STEPS: u64 = 2_000_000
+
+@derive(Copy)
+enum Op {
+    Char { c: u32 }
+    Any
+    Class { from: u32, to: u32, not: bool }
+    /// Try the first, then the second.
+    Split { a: u32, b: u32 }
+    Jump { to: u32 }
+    Save { slot: u32 }
+    Start
+    End
+    Edge { not: bool }
+    Again { group: u32 }
+    /// What follows, up to `to`, must match here, or must not; nothing is taken.
+    Look { to: u32, not: bool }
+    /// A repeat that took nothing since `slot` stops.
+    Moved { slot: u32 }
+    Found
+}
+
+pub struct Pattern { priv ops: Vec<Op>, priv sets: Vec<(u32, u32)>, priv slots: u64, groups: u64, priv fold: bool }
+
+/// A match: where each group starts and ends, the whole first. `None`: a group that took no part.
+pub struct Found { spans: Vec<Option<(u64, u64)>> }
+
+struct Reader { s: str, i: u64 = 0, ops: Vec<Op> = [], sets: Vec<(u32, u32)> = [], groups: u64 = 0, loops: u64 = 0, bad: bool = false, depth: u64 = 0 }
+
+/// `None`: not a valid pattern.
+pub fn Pattern.read(s: str, case: bool) -> Option<Pattern> {
+    let r = Reader { s: s.clone() }
+    r.ops.push(.Save { slot: 0 })
+    pattern_either(mut r)
+    if r.bad || r.i < s.len() { return .None }
+    r.ops.push(.Save { slot: 1 })
+    r.ops.push(.Found)
+    // Positions of loops come after those of the groups.
+    let base = 2 * (r.groups + 1)
+    let ops: Vec<Op> = []
+    for op in r.ops {
+        ops.push(match op {
+            .Moved { slot } => .Moved { slot: slot + base.to_u32() }
+            .Save { slot } => if slot >= 1_000_000 { .Save { slot: slot - 1_000_000 + base.to_u32() } } else { op }
+            .Again { group } => { if group.to_u64() > r.groups { return .None }; op }
+            _ => op
+        })
+    }
+    .Some(Pattern { ops, sets: r.sets, slots: base + r.loops, groups: r.groups, fold: !case })
+}
+
+fn pattern_peek(r: Reader) -> u8 { if r.i < r.s.len() { r.s.byte(r.i) } else { 0 } }
+
+fn pattern_either(mut r: Reader) {
+    r.depth += 1
+    if r.depth > 100 { r.bad = true; return }
+    let from = r.ops.len()
+    let ends: Vec<u64> = []
+    loop {
+        pattern_row(mut r)
+        if r.bad || pattern_peek(r) != 124 { break }
+        r.i += 1
+        pattern_insert(mut r, from, .Split { a: 0, b: 0 })
+        ends.push(r.ops.len())
+        r.ops.push(.Jump { to: 0 })
+        r.ops[from] = .Split { a: (from + 1).to_u32(), b: r.ops.len().to_u32() }
+        from = r.ops.len()
+    }
+    for e in ends { r.ops[e] = .Jump { to: r.ops.len().to_u32() } }
+    r.depth -= 1
+}
+
+fn pattern_row(mut r: Reader) {
+    while r.i < r.s.len() && !r.bad {
+        let b = pattern_peek(r)
+        if b == 124 || b == 41 { return }
+        let from = r.ops.len()
+        if !pattern_one(mut r) { r.bad = true; return }
+        pattern_times(mut r, from)
+    }
+}
+
+/// `*`, `+`, `?`, `{2,3}` after a piece that starts at `from`, lazy with a `?` after them.
+fn pattern_times(mut r: Reader, from: u64) {
+    let least: u64 = 1
+    let most: u64 = 1
+    let b = pattern_peek(r)
+    if b == 42 { least = 0; most = 1_000_000; r.i += 1 }
+    else if b == 43 { most = 1_000_000; r.i += 1 }
+    else if b == 63 { least = 0; r.i += 1 }
+    else if b == 123 {
+        let end = r.s.find_byte_in(r.i, r.s.len(), 125u8)
+        let body = r.s[r.i + 1..end].clone()
+        let comma = (try body.find(",")).ok()
+        let a = match comma { .Some(k) => body[0..k].clone(), .None => body.clone() }
+        let z = match comma { .Some(k) => body[k + 1..body.len()].clone(), .None => body.clone() }
+        let lo: Option<u64> = try std.num.parse_u64(a)
+        let hi: Option<u64> = try std.num.parse_u64(z)
+        if z.is_empty() && comma.is_some() { hi = .Some(1_000_000) }
+        // `{` alone is a brace.
+        if end == r.s.len() || lo.is_none() || hi.is_none() { return }
+        least = lo ?? 0
+        most = hi ?? 0
+        if most < least || least > 1000 || most > 1000 && most != 1_000_000 { r.bad = true; return }
+        r.i = end + 1
+    } else { return }
+    let lazy = pattern_peek(r) == 63
+    if lazy { r.i += 1 }
+    let body: Vec<Op> = []
+    for k in from..r.ops.len() { body.push(r.ops[k]) }
+    if body.is_empty() { return }
+    r.ops.truncate(from)
+    if (least + if most == 1_000_000 { 1 } else { most - least }) * body.len() + from > 20_000 { r.bad = true; return }
+    for _ in 0..least { pattern_copy(mut r, body, from) }
+    if most == 1_000_000 {
+        let slot = r.loops.to_u32()
+        r.loops += 1
+        let top = r.ops.len()
+        r.ops.push(.Found)
+        r.ops.push(.Save { slot: 1_000_000 + slot })
+        pattern_copy(mut r, body, from)
+        r.ops.push(.Moved { slot })
+        r.ops.push(.Jump { to: top.to_u32() })
+        r.ops[top] = pattern_split(top + 1, r.ops.len(), lazy)
+        return
+    }
+    let outs: Vec<u64> = []
+    for _ in least..most {
+        outs.push(r.ops.len())
+        r.ops.push(.Found)
+        pattern_copy(mut r, body, from)
+    }
+    for o in outs { r.ops[o] = pattern_split(o + 1, r.ops.len(), lazy) }
+}
+
+fn pattern_split(body: u64, out: u64, lazy: bool) -> Op {
+    if lazy { .Split { a: out.to_u32(), b: body.to_u32() } } else { .Split { a: body.to_u32(), b: out.to_u32() } }
+}
+
+/// The ops of a piece read at `from`, put at the end.
+fn pattern_copy(mut r: Reader, body: Vec<Op>, from: u64) {
+    let by = (r.ops.len() - from).to_u32()
+    for op in body { r.ops.push(pattern_shift(op, from, by)) }
+}
+
+fn pattern_insert(mut r: Reader, at: u64, op: Op) {
+    let rest: Vec<Op> = []
+    for k in at..r.ops.len() { rest.push(r.ops[k]) }
+    r.ops.truncate(at)
+    r.ops.push(op)
+    for x in rest { r.ops.push(pattern_shift(x, at, 1)) }
+}
+
+fn pattern_shift(op: Op, from: u64, by: u32) -> Op {
+    let at = from.to_u32()
+    match op {
+        .Jump { to } => .Jump { to: if to >= at { to + by } else { to } }
+        .Split { a, b } => .Split { a: if a >= at { a + by } else { a }, b: if b >= at { b + by } else { b } }
+        .Look { to, not } => .Look { to: if to >= at { to + by } else { to }, not }
+        _ => op
+    }
+}
+
+fn pattern_one(mut r: Reader) -> bool {
+    let b = pattern_peek(r)
+    if b == 40 {
+        r.i += 1
+        let slot: Option<u64> = .None
+        let look: Option<u64> = .None
+        let not = false
+        if r.s.matches_at(r.i, "?:") { r.i += 2 }
+        else if r.s.matches_at(r.i, "?=") || r.s.matches_at(r.i, "?!") {
+            not = r.s.byte(r.i + 1) == 33
+            r.i += 2
+            look = .Some(r.ops.len())
+            r.ops.push(.Found)
+        } else if pattern_peek(r) == 63 { return false }
+        else {
+            r.groups += 1
+            slot = .Some(r.groups)
+            r.ops.push(.Save { slot: (2 * r.groups).to_u32() })
+        }
+        pattern_either(mut r)
+        if pattern_peek(r) != 41 { return false }
+        r.i += 1
+        if slot is .Some(n) { r.ops.push(.Save { slot: (2 * n + 1).to_u32() }) }
+        if look is .Some(at) { r.ops.push(.Found); r.ops[at] = .Look { to: r.ops.len().to_u32(), not } }
+        return true
+    }
+    if b == 42 || b == 43 || b == 63 { return false }
+    if b == 46 { r.i += 1; r.ops.push(.Any); return true }
+    if b == 94 { r.i += 1; r.ops.push(.Start); return true }
+    if b == 36 { r.i += 1; r.ops.push(.End); return true }
+    if b == 91 { return pattern_set(mut r) }
+    if b == 92 {
+        r.i += 1
+        let e = pattern_peek(r)
+        if e == 98 || e == 66 { r.i += 1; r.ops.push(.Edge { not: e == 66 }); return true }
+        if e >= 49 && e <= 57 { r.i += 1; r.ops.push(.Again { group: (e - 48).to_u32() }); return true }
+        let from = r.sets.len().to_u32()
+        if pattern_kind(mut r, e) { r.i += 1; r.ops.push(.Class { from, to: r.sets.len().to_u32(), not: false }); return true }
+        let .Some(c) = pattern_escape(mut r) else { return false }
+        r.ops.push(.Char { c })
+        return true
+    }
+    r.ops.push(.Char { c: pattern_take(mut r) })
+    true
+}
+
+fn pattern_take(mut r: Reader) -> u32 {
+    let c = r.s.scalar_at(r.i)
+    r.i += r.s.decode_char(r.i).len
+    c
+}
+
+/// The character an escape stands for; the reader is after the backslash.
+fn pattern_escape(mut r: Reader) -> Option<u32> {
+    if r.i >= r.s.len() { return .None }
+    let e = pattern_peek(r)
+    if e == 120 || e == 117 {
+        let n: u64 = if e == 120 { 2 } else { 4 }
+        if r.i + 1 + n <= r.s.len() && r.s.is_char_boundary(r.i + 1 + n) {
+            let hex: Option<u64> = try std.num.parse_u64_radix(r.s[r.i + 1..r.i + 1 + n], 16)
+            if hex is .Some(x) { r.i += 1 + n; return .Some(x.to_u32()) }
+        }
+    }
+    let c = pattern_take(mut r)
+    .Some(match e { 110 => 10, 116 => 9, 114 => 13, 102 => 12, 118 => 11, 48 => 0, _ => c })
+}
+
+/// `\d`, `\w`, `\s` and their opposites, as ranges.
+fn pattern_kind(mut r: Reader, e: u8) -> bool {
+    let list: Vec<(u32, u32)> = match e {
+        100 => [(48, 57)]
+        68 => [(0, 47), (58, 0x10ffff)]
+        119 => [(48, 57), (65, 90), (95, 95), (97, 122)]
+        87 => [(0, 47), (58, 64), (91, 94), (96, 96), (123, 0x10ffff)]
+        115 => [(9, 13), (32, 32), (0xa0, 0xa0), (0x1680, 0x1680), (0x2000, 0x200a), (0x2028, 0x2029), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000), (0xfeff, 0xfeff)]
+        83 => [(0, 8), (14, 31), (33, 0x9f), (0xa1, 0x167f), (0x1681, 0x1fff), (0x200b, 0x2027), (0x202a, 0x202e), (0x2030, 0x205e), (0x2060, 0x2fff), (0x3001, 0xfefe), (0xff00, 0x10ffff)]
+        _ => return false
+    }
+    for x in list { r.sets.push(x) }
+    true
+}
+
+fn pattern_set(mut r: Reader) -> bool {
+    r.i += 1
+    let not = pattern_peek(r) == 94
+    if not { r.i += 1 }
+    let from = r.sets.len().to_u32()
+    while r.i < r.s.len() && r.s.byte(r.i) != 93 {
+        let lo: u32 = 0
+        if r.s.byte(r.i) == 92 {
+            r.i += 1
+            let e = pattern_peek(r)
+            if pattern_kind(mut r, e) { r.i += 1; continue }
+            if e == 98 { r.i += 1; r.sets.push((8, 8)); continue }
+            let .Some(c) = pattern_escape(mut r) else { return false }
+            lo = c
+        } else { lo = pattern_take(mut r) }
+        let hi = lo
+        if pattern_peek(r) == 45 && r.i + 1 < r.s.len() && r.s.byte(r.i + 1) != 93 {
+            r.i += 1
+            if r.s.byte(r.i) == 92 { r.i += 1; hi = pattern_escape(mut r) ?? 0 } else { hi = pattern_take(mut r) }
+            if hi < lo { return false }
+        }
+        r.sets.push((lo, hi))
+    }
+    if r.i >= r.s.len() { return false }
+    r.i += 1
+    r.ops.push(.Class { from, to: r.sets.len().to_u32(), not })
+    true
+}
+
+/// Lower case of the alphabets that have it one to one.
+fn pattern_fold(c: u32) -> u32 {
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    if c >= 0xc0 && c <= 0xde && c != 0xd7 || c >= 0x391 && c <= 0x3a9 || c >= 0x410 && c <= 0x42f { return c + 32 }
+    if c >= 0x400 && c <= 0x40f { return c + 80 }
+    if c >= 0x100 && c <= 0x17e && c != 0x130 && c != 0x131 && (c < 0x139 || c > 0x148) && c < 0x178 { return if c % 2 == 0 { c + 1 } else { c } }
+    c
+}
+
+/// The first match that starts at `from` or after.
+pub fn Pattern.find(p: Pattern, s: str, from: u64) -> Option<Found> {
+    let at = from
+    let steps: u64 = 0
+    // A plain first character is looked for before anything is tried.
+    let head: Option<u32> = if p.ops.len() > 1 { match p.ops[1] { .Char { c } => .Some(c), _ => .None } } else { .None }
+    while at <= s.len() {
+        if head is .Some(c) {
+            if c < 128 {
+                let k = c.to_u8()
+                let fold = p.fold
+                let .Some(i) = s.find_byte_from(at, { b => b == k || fold && pattern_fold(b.to_u32()) == pattern_fold(c) }) else { return .None }
+                at = i
+            }
+        }
+        let slots = Vec.filled<u64>(p.slots, std.u64.MAX)
+        if pattern_run(p, s, at, 0, mut slots, mut steps) {
+            let spans: Vec<Option<(u64, u64)>> = []
+            for g in 0..=p.groups { spans.push(if slots[2 * g] == std.u64.MAX || slots[2 * g + 1] == std.u64.MAX { .None } else { .Some((slots[2 * g], slots[2 * g + 1])) }) }
+            return .Some(Found { spans })
+        }
+        if at >= s.len() || steps > PATTERN_STEPS { return .None }
+        at = s.next_grapheme(at)
+    }
+    .None
+}
+
+fn pattern_word(s: str, i: u64) -> bool { i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == 95) }
+
+fn pattern_run(p: Pattern, s: str, from: u64, start: u64, mut slots: Vec<u64>, mut steps: u64) -> bool {
+    // Other ways to try: where, at which position, and how much of the trail to take back.
+    let ways: Vec<(u64, u64, u64)> = []
+    let trail: Vec<(u64, u64)> = []
+    let pc = start
+    let i = from
+    loop {
+        steps += 1
+        if steps > PATTERN_STEPS { return false }
+        let ok = true
+        match p.ops[pc] {
+            .Found => return true
+            .Char { c } => {
+                if i >= s.len() { ok = false } else {
+                    let x = s.scalar_at(i)
+                    let len = s.decode_char(i).len
+                    if x == c || p.fold && pattern_fold(x) == pattern_fold(c) { i += len; pc += 1 } else { ok = false }
+                }
+            }
+            .Any => {
+                if i >= s.len() || s.byte(i) == 10 || s.byte(i) == 13 { ok = false } else { i += s.decode_char(i).len; pc += 1 }
+            }
+            .Class { from: a, to: b, not } => {
+                if i >= s.len() { ok = false } else {
+                    let x = s.scalar_at(i)
+                    let len = s.decode_char(i).len
+                    // Without case: the letter either way.
+                    let y = if p.fold { pattern_fold(x) } else { x }
+                    let z = if p.fold && y >= 97 && y <= 122 { y - 32 } else { y }
+                    let inside = false
+                    for k in a.to_u64()..b.to_u64() {
+                        let (lo, hi) = p.sets[k]
+                        if x >= lo && x <= hi || y >= lo && y <= hi || z >= lo && z <= hi { inside = true; break }
+                    }
+                    if inside != not { i += len; pc += 1 } else { ok = false }
+                }
+            }
+            .Split { a, b } => { ways.push((b.to_u64(), i, trail.len())); pc = a.to_u64() }
+            .Jump { to } => pc = to.to_u64()
+            .Save { slot } => { let k = slot.to_u64(); trail.push((k, slots[k])); slots[k] = i; pc += 1 }
+            .Moved { slot } => if slots[slot.to_u64()] == i { ok = false } else { pc += 1 }
+            .Start => if i == 0 || s.byte(i - 1) == 10 { pc += 1 } else { ok = false }
+            .End => if i == s.len() || s.byte(i) == 10 { pc += 1 } else { ok = false }
+            .Edge { not } => {
+                let edge = (i > 0 && pattern_word(s, i - 1)) != pattern_word(s, i)
+                if edge != not { pc += 1 } else { ok = false }
+            }
+            .Again { group } => {
+                let g = group.to_u64()
+                let (a, b) = (slots[2 * g], slots[2 * g + 1])
+                if a != std.u64.MAX && b != std.u64.MAX && b >= a {
+                    if s.matches_at(i, s[a..b]) { i += b - a } else { ok = false }
+                }
+                if ok { pc += 1 }
+            }
+            .Look { to, not } => {
+                let inner = slots.clone()
+                if pattern_run(p, s, i, pc + 1, mut inner, mut steps) != not {
+                    if !not { for k in 0..inner.len() { if inner[k] != slots[k] { trail.push((k, slots[k])); slots[k] = inner[k] } } }
+                    pc = to.to_u64()
+                } else { ok = false }
+            }
+        }
+        if ok { continue }
+        if ways.is_empty() { return false }
+        let (a, b, n) = ways[ways.len() - 1]
+        ways.truncate(ways.len() - 1)
+        pc = a
+        i = b
+        while trail.len() > n { let (k, was) = trail[trail.len() - 1]; trail.truncate(trail.len() - 1); slots[k] = was }
+    }
+}

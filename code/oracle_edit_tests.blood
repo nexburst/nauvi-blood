@@ -1,0 +1,9992 @@
+/// Random editing done by CodeMirror itself, for [[oracle_edits]]: each step is `ms¦what¦selections¦text`.
+/// Scripts stop where the text is no longer YAML that means something and CodeMirror and this editor indent it differently.
+namespace code
+
+const ORACLE_EDITS: [str; 110] = [
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶100¦sel:22-50¦22-50/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶200¦split¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+
+e
+  more
+¶300¦type:x¦23-23/0¦a: 1
+b:
+  - x: [1, 2]
+x
+e
+  more
+¶400¦type:a¦24-24/0¦a: 1
+b:
+  - x: [1, 2]
+xa
+e
+  more
+¶1400¦down¦26-26/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶1500¦sel:9-9,14-14¦9-9,14-14/1¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶1600¦sel:28-23¦28-23/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶1700¦swap¦28-23/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶1800¦sel:6-19¦6-19/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶1900¦undosel¦28-23/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶2000¦swap¦28-23/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶2100¦simplify¦23-23/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶2200¦sel:16-6¦16-6/0¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+¶2300¦sel:27-27,32-32¦27-27,32-32/1¦a: 1
+b:
+  - x: [1, 2]
+e
+xa
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶3300¦blank¦8-8/0¦spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶3400¦copyup¦8-8/0¦spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶4400¦down¦11-11/0¦spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶4500¦copydown¦14-14/0¦spec:
+  
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶4600¦bs¦12-12/0¦spec:
+  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶4700¦sel:6-6,69-69¦6-6,69-69/1¦spec:
+  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶4800¦redosel¦6-6,69-69/1¦spec:
+  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶5800¦bs¦5-5,66-66/1¦spec:  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+  - {name: tls, port: 443}
+¶5900¦type:a¦6-6,68-68/1¦spec:a  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+  a- {name: tls, port: 443}
+¶6000¦type:x¦7-7,70-70/1¦spec:ax  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+  ax- {name: tls, port: 443}
+¶6100¦split¦7-7,71-71/1¦spec:ax
+  
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+  ax
+- {name: tls, port: 443}
+¶7200¦down¦10-10,96-96/1¦  
+spec:ax
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+- {name: tls, port: 443}
+  ax
+¶7300¦type:}¦11-11,98-98/1¦  
+spec:ax}
+  
+
+  ports:
+    - name: http
+      port: 80
+    # note
+- {name: tls, port: 443}
+  ax}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶7400¦sel:19-19¦19-19/0¦one two  three
+
+   four, five
+six
+¶7500¦type:{¦20-20/0¦one two  three
+
+   {four, five
+six
+¶7600¦sel:19-26¦19-26/0¦one two  three
+
+   {four, five
+six
+¶8600¦gbs¦19-19/0¦one two  three
+
+   five
+six
+¶8700¦sel:23-23,27-27¦23-23,27-27/1¦one two  three
+
+   five
+six
+¶8800¦type::¦24-24,29-29/1¦one two  three
+
+   five:
+six:
+¶8900¦swap¦25-25,30-30/1¦one two  three
+
+   five
+:six
+:¶9000¦type:[¦26-26,32-32/1¦one two  three
+
+   five
+:[six
+:[¶9100¦bs¦25-25,30-30/1¦one two  three
+
+   five
+:six
+:¶9200¦redo¦25-25,30-30/1¦one two  three
+
+   five
+:six
+:¶9300¦undosel¦24-24,29-29/1¦one two  three
+
+   five:
+six:
+¶9400¦blank¦30-30,38-38/1¦one two  three
+
+   five:
+     
+six:
+  
+¶9500¦sel:33-33¦33-33/0¦one two  three
+
+   five:
+     
+six:
+  
+¶9600¦type:"¦34-34/0¦one two  three
+
+   five:
+     
+si"x:
+  
+"#
+    r#"one two  three
+
+   four, five
+six
+¶10600¦sel:11-11,31-31¦11-11,31-31/1¦one two  three
+
+   four, five
+six
+¶10700¦sel:0-0,23-23¦0-0,23-23/1¦one two  three
+
+   four, five
+six
+¶10800¦undosel¦11-11,31-31/1¦one two  three
+
+   four, five
+six
+¶10900¦type:{¦12-12,33-33/1¦one two  th{ree
+
+   four, five
+s{ix
+¶11900¦less¦12-12,33-33/1¦one two  th{ree
+
+   four, five
+s{ix
+¶12000¦redo¦12-12,33-33/1¦one two  th{ree
+
+   four, five
+s{ix
+¶12100¦blank¦16-16,37-37/1¦one two  th{ree
+
+
+   four, five
+s{ix
+
+¶12200¦gbs¦15-15,35-35/1¦one two  th{ree
+
+   four, five
+s{ix
+¶12300¦sel:18-18¦18-18/0¦one two  th{ree
+
+   four, five
+s{ix
+¶12400¦del¦18-18/0¦one two  th{ree
+
+  four, five
+s{ix
+¶12500¦type:x¦19-19/0¦one two  th{ree
+
+ x four, five
+s{ix
+¶13500¦type:{¦20-20/0¦one two  th{ree
+
+ x{} four, five
+s{ix
+¶14500¦type:{¦21-21/0¦one two  th{ree
+
+ x{{}} four, five
+s{ix
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶15600¦undosel¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶15700¦sel:22-22¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶15800¦redosel¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶16800¦undo¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶17800¦sel:36-36,51-51¦36-36,51-51/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶17900¦down¦43-43,58-58/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+  text here
+¶18000¦less¦43-43,56-56/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+text here
+¶18100¦copydown¦58-58,71-71/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text here
+¶18200¦sel:2-2,70-70¦2-2,70-70/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text here
+¶18300¦del¦2-2,69-69/1¦a:1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text her
+¶19300¦type:"¦3-3,71-71/1¦a:"1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text her"
+¶19400¦sel:21-21¦21-21/0¦a:"1
+b:
+  - x: [1, 2]
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text her"
+¶20400¦type:}¦22-22/0¦a:"1
+b:
+  - x: [1, 2]}
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text her"
+¶20500¦type:x¦23-23/0¦a:"1
+b:
+  - x: [1, 2]}x
+  - y: "two"
+  more
+c: |
+text here
+c: |
+text her"
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶20600¦sel:17-17¦17-17/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶21600¦type:'¦18-18/0¦a: 1
+b:
+  - x: [1', 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶21700¦sel:12-12,56-56¦12-12,56-56/1¦a: 1
+b:
+  - x: [1', 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶21800¦redo¦12-12,56-56/1¦a: 1
+b:
+  - x: [1', 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶21900¦enter¦17-17,64-64/1¦a: 1
+b:
+  - 
+    x: [1', 2]
+  - y: "two"
+c: |
+  text here
+  m
+  ore
+¶22000¦undosel¦12-12,56-56/1¦a: 1
+b:
+  - x: [1', 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶23000¦gdel¦12-12,55-55/1¦a: 1
+b:
+  - : [1', 2]
+  - y: "two"
+c: |
+  text here
+  m
+¶23100¦sel:17-17¦17-17/0¦a: 1
+b:
+  - : [1', 2]
+  - y: "two"
+c: |
+  text here
+  m
+¶24100¦sel:45-45¦45-45/0¦a: 1
+b:
+  - : [1', 2]
+  - y: "two"
+c: |
+  text here
+  m
+¶24200¦type:'¦46-46/0¦a: 1
+b:
+  - : [1', 2]
+  - y: "two"
+c: |
+  tex't here
+  m
+¶24300¦sel:32-12¦32-12/0¦a: 1
+b:
+  - : [1', 2]
+  - y: "two"
+c: |
+  tex't here
+  m
+¶25300¦copyup¦32-12/0¦a: 1
+b:
+  - : [1', 2]
+  - y: "two"
+  - : [1', 2]
+  - y: "two"
+c: |
+  tex't here
+  m
+¶25400¦type:'¦33-13/0¦a: 1
+b:
+  - ': [1', 2]
+  - y: "tw'o"
+  - : [1', 2]
+  - y: "two"
+c: |
+  tex't here
+  m
+¶26400¦type:}¦14-14/0¦a: 1
+b:
+  - '}'o"
+  - : [1', 2]
+  - y: "two"
+c: |
+  tex't here
+  m
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶29700¦sel:31-31¦31-31/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶29800¦sel:23-6¦23-6/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶29900¦type:]¦7-7/0¦a: 1
+b] - y: "two"
+c: |
+  text here
+  more
+¶30000¦split¦7-7/0¦a: 1
+b]
+ - y: "two"
+c: |
+  text here
+  more
+¶31000¦less¦7-7/0¦a: 1
+b]
+ - y: "two"
+c: |
+  text here
+  more
+¶31100¦sel:2-2¦2-2/0¦a: 1
+b]
+ - y: "two"
+c: |
+  text here
+  more
+¶32100¦redo¦2-2/0¦a: 1
+b]
+ - y: "two"
+c: |
+  text here
+  more
+¶33100¦up¦2-2/0¦a: 1
+b]
+ - y: "two"
+c: |
+  text here
+  more
+¶33200¦sel:23-23,43-43¦23-23,43-43/1¦a: 1
+b]
+ - y: "two"
+c: |
+  text here
+  more
+¶33300¦type:}¦24-24,45-45/1¦a: 1
+b]
+ - y: "two"
+c: }|
+  text here
+  more}
+¶33400¦sel:42-6¦42-6/0¦a: 1
+b]
+ - y: "two"
+c: }|
+  text here
+  more}
+¶33500¦sel:25-25¦25-25/0¦a: 1
+b]
+ - y: "two"
+c: }|
+  text here
+  more}
+¶33600¦more¦27-27/0¦a: 1
+b]
+ - y: "two"
+  c: }|
+  text here
+  more}
+¶34600¦next¦27-27/0¦a: 1
+b]
+ - y: "two"
+  c: }|
+  text here
+  more}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶34700¦blank¦15-15/0¦one two  three
+
+
+   four, five
+six
+¶35700¦type::¦16-16/0¦one two  three
+:
+
+   four, five
+six
+¶35800¦type:x¦17-17/0¦one two  three
+:x
+
+   four, five
+six
+¶35900¦sel:9-9,32-32¦9-9,32-32/1¦one two  three
+:x
+
+   four, five
+six
+¶36000¦sel:35-35¦35-35/0¦one two  three
+:x
+
+   four, five
+six
+¶36100¦type:a¦36-36/0¦one two  three
+:x
+
+   four, five
+siax
+¶36200¦sel:34-34¦34-34/0¦one two  three
+:x
+
+   four, five
+siax
+¶36300¦same¦34-34/0¦one two  three
+:x
+
+   four, five
+siax
+¶37300¦undosel¦36-36/0¦one two  three
+:x
+
+   four, five
+siax
+¶37400¦type:b¦37-37/0¦one two  three
+:x
+
+   four, five
+siabx
+¶37500¦sel:37-37¦37-37/0¦one two  three
+:x
+
+   four, five
+siabx
+¶37600¦type::¦38-38/0¦one two  three
+:x
+
+   four, five
+siab:x
+¶37700¦sel:12-12¦12-12/0¦one two  three
+:x
+
+   four, five
+siab:x
+¶37800¦undosel¦38-38/0¦one two  three
+:x
+
+   four, five
+siab:x
+"#
+    r#"one two  three
+
+   four, five
+six
+¶37900¦type:}¦1-1/0¦}one two  three
+
+   four, five
+six
+¶38900¦gbs¦0-0/0¦one two  three
+
+   four, five
+six
+¶39000¦type::¦1-1/0¦:one two  three
+
+   four, five
+six
+¶40000¦copydown¦17-17/0¦:one two  three
+:one two  three
+
+   four, five
+six
+¶40100¦sel:10-14¦10-14/0¦:one two  three
+:one two  three
+
+   four, five
+six
+¶41100¦swap¦10-14/0¦:one two  three
+:one two  three
+
+   four, five
+six
+¶41200¦sel:2-2¦2-2/0¦:one two  three
+:one two  three
+
+   four, five
+six
+¶41300¦sel:8-8,44-44¦8-8,44-44/1¦:one two  three
+:one two  three
+
+   four, five
+six
+¶41400¦sel:10-38¦10-38/0¦:one two  three
+:one two  three
+
+   four, five
+six
+¶41500¦type:{¦11-39/0¦:one two  {three
+:one two  three
+
+   fo}ur, five
+six
+¶42500¦undosel¦10-38/0¦:one two  three
+:one two  three
+
+   four, five
+six
+¶42600¦type::¦11-11/0¦:one two  :ur, five
+six
+¶42700¦sel:11-11¦11-11/0¦:one two  :ur, five
+six
+¶42800¦more¦13-13/0¦  :one two  :ur, five
+six
+"#
+    r#"one two  three
+
+   four, five
+six
+¶43800¦type:]¦1-1/0¦]one two  three
+
+   four, five
+six
+¶43900¦sel:0-0,3-3¦0-0,3-3/1¦]one two  three
+
+   four, five
+six
+¶44000¦sel:22-25¦22-25/0¦]one two  three
+
+   four, five
+six
+¶44100¦sel:19-19¦19-19/0¦]one two  three
+
+   four, five
+six
+¶45100¦type:"¦20-20/0¦]one two  three
+
+  "" four, five
+six
+¶46100¦gdel¦20-20/0¦]one two  three
+
+  " four, five
+six
+¶46200¦copydown¦35-35/0¦]one two  three
+
+  " four, five
+  " four, five
+six
+¶46300¦type: ¦36-36/0¦]one two  three
+
+  " four, five
+  "  four, five
+six
+¶46400¦sel:6-6¦6-6/0¦]one two  three
+
+  " four, five
+  "  four, five
+six
+¶46500¦type: ¦7-7/0¦]one t wo  three
+
+  " four, five
+  "  four, five
+six
+¶46600¦type:{¦8-8/0¦]one t {wo  three
+
+  " four, five
+  "  four, five
+six
+¶46700¦copyup¦8-8/0¦]one t {wo  three
+]one t {wo  three
+
+  " four, five
+  "  four, five
+six
+¶46800¦del¦8-8/0¦]one t {o  three
+]one t {wo  three
+
+  " four, five
+  "  four, five
+six
+¶47800¦undo¦8-8/0¦]one t {wo  three
+]one t {wo  three
+
+  " four, five
+  "  four, five
+six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶47900¦sel:22-22¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶48000¦undo¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶48100¦type:{¦23-23/0¦a: 1
+b:
+  - x: [1, 2]
+{}  - y: "two"
+c: |
+  text here
+  more
+¶49100¦type:{¦24-24/0¦a: 1
+b:
+  - x: [1, 2]
+{{}}  - y: "two"
+c: |
+  text here
+  more
+¶49200¦type:'¦25-25/0¦a: 1
+b:
+  - x: [1, 2]
+{{''}}  - y: "two"
+c: |
+  text here
+  more
+¶49300¦type:[¦26-26/0¦a: 1
+b:
+  - x: [1, 2]
+{{'['}}  - y: "two"
+c: |
+  text here
+  more
+¶49400¦next¦26-26/0¦a: 1
+b:
+  - x: [1, 2]
+{{'['}}  - y: "two"
+c: |
+  text here
+  more
+¶50400¦type:a¦27-27/0¦a: 1
+b:
+  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  more
+¶50500¦sel:8-8,64-64¦8-8,64-64/1¦a: 1
+b:
+  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  more
+¶51500¦type:b¦9-9,66-66/1¦a: 1
+b:
+b  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  mobre
+¶51600¦copyup¦9-9,81-81/1¦a: 1
+b:
+b  - x: [1, 2]
+b  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  mobre
+  mobre
+¶51700¦undo¦9-9,66-66/1¦a: 1
+b:
+b  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  mobre
+¶51800¦type:]¦10-10,68-68/1¦a: 1
+b:
+b]  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  mob]re
+¶52800¦type:b¦11-11,70-70/1¦a: 1
+b:
+b]b  - x: [1, 2]
+{{'[a'}}  - y: "two"
+c: |
+  text here
+  mob]bre
+"#
+    r#"one two  three
+
+   four, five
+six
+¶52900¦type:x¦1-1/0¦xone two  three
+
+   four, five
+six
+¶53000¦del¦1-1/0¦xne two  three
+
+   four, five
+six
+¶53100¦type: ¦2-2/0¦x ne two  three
+
+   four, five
+six
+¶53200¦blank¦16-16/0¦x ne two  three
+
+
+   four, five
+six
+¶54200¦sel:26-26,33-33¦26-26,33-33/1¦x ne two  three
+
+
+   four, five
+six
+¶54300¦copydown¦44-44,51-51/1¦x ne two  three
+
+
+   four, five
+six
+   four, five
+six
+¶54400¦sel:19-4¦19-4/0¦x ne two  three
+
+
+   four, five
+six
+   four, five
+six
+¶55400¦type:[¦20-5/0¦x ne[ two  three
+
+
+ ]  four, five
+six
+   four, five
+six
+¶55500¦sel:50-50¦50-50/0¦x ne[ two  three
+
+
+ ]  four, five
+six
+   four, five
+six
+¶55600¦redosel¦50-50/0¦x ne[ two  three
+
+
+ ]  four, five
+six
+   four, five
+six
+¶55700¦down¦54-54/0¦x ne[ two  three
+
+
+ ]  four, five
+six
+six
+   four, five
+¶55800¦sel:6-6,53-53¦6-6,53-53/1¦x ne[ two  three
+
+
+ ]  four, five
+six
+six
+   four, five
+¶56800¦redo¦6-6,53-53/1¦x ne[ two  three
+
+
+ ]  four, five
+six
+six
+   four, five
+¶56900¦type:[¦7-7,55-55/1¦x ne[ [two  three
+
+
+ ]  four, five
+six
+six
+   four, fi[ve
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶57900¦more¦2-2/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶58000¦next¦2-6/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶58100¦sel:23-23¦23-23/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶58200¦sel:55-55¦55-55/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶58300¦type:]¦56-56/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # ]note
+    - {name: tls, port: 443}
+¶58400¦type::¦57-57/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # ]:note
+    - {name: tls, port: 443}
+¶58500¦type:"¦58-58/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # ]:"note
+    - {name: tls, port: 443}
+¶59500¦copyup¦58-58/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+    # ]:"note
+    # ]:"note
+    - {name: tls, port: 443}
+¶59600¦less¦56-56/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+  # ]:"note
+    # ]:"note
+    - {name: tls, port: 443}
+¶60600¦simplify¦56-56/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+  # ]:"note
+    # ]:"note
+    - {name: tls, port: 443}
+¶61600¦type::¦57-57/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+  # ]:":note
+    # ]:"note
+    - {name: tls, port: 443}
+¶61700¦up¦42-42/0¦  spec:
+  ports:
+    - name: http
+  # ]:":note
+      port: 80
+    # ]:"note
+    - {name: tls, port: 443}
+¶62700¦undo¦57-57/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+  # ]:":note
+    # ]:"note
+    - {name: tls, port: 443}
+¶62800¦undosel¦56-56/0¦  spec:
+  ports:
+    - name: http
+      port: 80
+  # ]:"note
+    # ]:"note
+    - {name: tls, port: 443}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶62900¦sel:14-14,24-24¦14-14,24-24/1¦one two  three
+
+   four, five
+six
+¶63000¦sel:19-19,26-26¦19-19,26-26/1¦one two  three
+
+   four, five
+six
+¶63100¦next¦19-23,25-29/1¦one two  three
+
+   four, five
+six
+¶64100¦type:[¦20-24,28-32/1¦one two  three
+
+   [four], [five]
+six
+¶64200¦type:[¦21-25,31-35/1¦one two  three
+
+   [[four]], [[five]]
+six
+¶64300¦type:]¦22-22,29-29/1¦one two  three
+
+   [[]]], [[]]]
+six
+¶64400¦type:}¦23-23,31-31/1¦one two  three
+
+   [[]}]], [[]}]]
+six
+¶64500¦type: ¦24-24,33-33/1¦one two  three
+
+   [[]} ]], [[]} ]]
+six
+¶64600¦more¦26-26,35-35/1¦one two  three
+
+     [[]} ]], [[]} ]]
+six
+¶64700¦sel:29-9¦29-9/0¦one two  three
+
+     [[]} ]], [[]} ]]
+six
+¶64800¦redosel¦29-9/0¦one two  three
+
+     [[]} ]], [[]} ]]
+six
+¶64900¦sel:16-0¦16-0/0¦one two  three
+
+     [[]} ]], [[]} ]]
+six
+¶65900¦type:b¦1-1/0¦b     [[]} ]], [[]} ]]
+six
+¶66000¦type:b¦2-2/0¦bb     [[]} ]], [[]} ]]
+six
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶67000¦sel:28-28,31-31¦28-28,31-31/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶68000¦del¦28-28,30-30/1¦spec:
+  ports:
+    - name: htp      port: 80
+    # note
+    - {name: tls, port: 443}
+¶69000¦sel:1-1¦1-1/0¦spec:
+  ports:
+    - name: htp      port: 80
+    # note
+    - {name: tls, port: 443}
+¶69100¦sel:42-70¦42-70/0¦spec:
+  ports:
+    - name: htp      port: 80
+    # note
+    - {name: tls, port: 443}
+¶69200¦sel:38-38,84-84¦38-38,84-84/1¦spec:
+  ports:
+    - name: htp      port: 80
+    # note
+    - {name: tls, port: 443}
+¶69300¦simplify¦84-84/0¦spec:
+  ports:
+    - name: htp      port: 80
+    # note
+    - {name: tls, port: 443}
+¶70300¦sel:35-35¦35-35/0¦spec:
+  ports:
+    - name: htp      port: 80
+    # note
+    - {name: tls, port: 443}
+¶70400¦type:]¦36-36/0¦spec:
+  ports:
+    - name: htp     ] port: 80
+    # note
+    - {name: tls, port: 443}
+¶70500¦type:}¦37-37/0¦spec:
+  ports:
+    - name: htp     ]} port: 80
+    # note
+    - {name: tls, port: 443}
+¶71500¦del¦37-37/0¦spec:
+  ports:
+    - name: htp     ]}port: 80
+    # note
+    - {name: tls, port: 443}
+¶71600¦sel:5-5,31-31¦5-5,31-31/1¦spec:
+  ports:
+    - name: htp     ]}port: 80
+    # note
+    - {name: tls, port: 443}
+¶71700¦undosel¦37-37/0¦spec:
+  ports:
+    - name: htp     ]}port: 80
+    # note
+    - {name: tls, port: 443}
+¶71800¦type:"¦38-38/0¦spec:
+  ports:
+    - name: htp     ]}"port: 80
+    # note
+    - {name: tls, port: 443}
+¶71900¦redo¦38-38/0¦spec:
+  ports:
+    - name: htp     ]}"port: 80
+    # note
+    - {name: tls, port: 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶72900¦sel:57-57¦57-57/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶73000¦sel:85-85¦85-85/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶74000¦selline¦58-87/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶74100¦swap¦58-87/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶75100¦type:[¦59-88/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶75200¦sel:3-3,83-83¦3-3,83-83/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶75300¦copydown¦9-9,119-119/1¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+[    - {name: tls, port: 443}
+]¶75400¦undo¦3-3,83-83/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶76400¦sel:17-17¦17-17/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶76500¦type:'¦18-18/0¦spec:
+  ports:
+  ''  - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶76600¦type:x¦19-19/0¦spec:
+  ports:
+  'x'  - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶76700¦type:}¦20-20/0¦spec:
+  ports:
+  'x}'  - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶76800¦redosel¦20-20/0¦spec:
+  ports:
+  'x}'  - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]¶77800¦type: ¦21-21/0¦spec:
+  ports:
+  'x} '  - name: http
+      port: 80
+    # note
+[    - {name: tls, port: 443}
+]"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶77900¦type:}¦1-1/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶78000¦sel:60-60,64-64¦60-60,64-64/1¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶78100¦type:b¦61-61,66-66/1¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+ b   -b {name: tls, port: 443}
+¶79100¦less¦60-60,65-65/1¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+b   -b {name: tls, port: 443}
+¶80100¦sel:53-53¦53-53/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+b   -b {name: tls, port: 443}
+¶81100¦sel:79-88¦79-88/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+b   -b {name: tls, port: 443}
+¶81200¦type: ¦80-80/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+b   -b {name: tls, p 
+¶81300¦type:x¦81-81/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+b   -b {name: tls, p x
+¶81400¦more¦83-83/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  b   -b {name: tls, p x
+¶82400¦type:{¦84-84/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  b   -b {name: tls, p x{}
+¶83400¦type:x¦85-85/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  b   -b {name: tls, p x{x}
+¶83500¦type:b¦86-86/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  b   -b {name: tls, p x{xb}
+¶84500¦sel:11-88¦11-88/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  b   -b {name: tls, p x{xb}
+¶84600¦less¦9-78/0¦}spec:
+ports:
+  - name: http
+    port: 80
+  # note
+b   -b {name: tls, p x{xb}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶85600¦blank¦8-8/0¦spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶85700¦sel:50-44¦50-44/0¦spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶85800¦type::¦45-45/0¦spec:
+  
+  ports:
+    - name: http
+      por:    # note
+    - {name: tls, port: 443}
+¶85900¦type:"¦46-46/0¦spec:
+  
+  ports:
+    - name: http
+      por:""    # note
+    - {name: tls, port: 443}
+¶86000¦sel:76-76¦76-76/0¦spec:
+  
+  ports:
+    - name: http
+      por:""    # note
+    - {name: tls, port: 443}
+¶86100¦type:{¦77-77/0¦spec:
+  
+  ports:
+    - name: http
+      por:""    # note
+    - {name: tls, {port: 443}
+¶86200¦down¦78-78/0¦spec:
+  
+  ports:
+    - name: http
+      por:""    # note
+
+    - {name: tls, {port: 443}¶86300¦sel:39-65¦39-65/0¦spec:
+  
+  ports:
+    - name: http
+      por:""    # note
+
+    - {name: tls, {port: 443}¶87300¦type:{¦40-66/0¦spec:
+  
+  ports:
+    - name: http
+    {  por:""    # note
+
+    - }{name: tls, {port: 443}¶87400¦down¦40-66/0¦spec:
+  
+  ports:
+    - name: http
+    {  por:""    # note
+
+    - }{name: tls, {port: 443}¶87500¦type:[¦41-67/0¦spec:
+  
+  ports:
+    - name: http
+    {[  por:""    # note
+
+    - ]}{name: tls, {port: 443}¶87600¦type:[¦42-68/0¦spec:
+  
+  ports:
+    - name: http
+    {[[  por:""    # note
+
+    - ]]}{name: tls, {port: 443}¶87700¦type:a¦43-43/0¦spec:
+  
+  ports:
+    - name: http
+    {[[a]]}{name: tls, {port: 443}¶87800¦sel:42-28¦42-28/0¦spec:
+  
+  ports:
+    - name: http
+    {[[a]]}{name: tls, {port: 443}"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶87900¦copyup¦0-0/0¦a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶88900¦type:"¦1-1/0¦"a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶89000¦more¦3-3/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶89100¦sel:47-66¦47-66/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶90100¦copydown¦71-90/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+c: |
+  text here
+  more
+¶90200¦sel:58-58¦58-58/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+c: |
+  text here
+  more
+¶91200¦type:'¦59-59/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'e
+  more
+c: |
+  text here
+  more
+¶91300¦redo¦59-59/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'e
+  more
+c: |
+  text here
+  more
+¶91400¦enter¦62-62/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'
+  e
+  more
+c: |
+  text here
+  more
+¶91500¦sel:8-8,56-56¦8-8,56-56/1¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'
+  e
+  more
+c: |
+  text here
+  more
+¶92500¦undosel¦62-62/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'
+  e
+  more
+c: |
+  text here
+  more
+¶92600¦type:x¦63-63/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'
+  xe
+  more
+c: |
+  text here
+  more
+¶92700¦type:x¦64-64/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'
+  xxe
+  more
+c: |
+  text here
+  more
+¶92800¦sel:81-81¦81-81/0¦  "a: 1
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text her'
+  xxe
+  more
+c: |
+  text here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶93800¦type:b¦1-1/0¦bone two  three
+
+   four, five
+six
+¶93900¦sel:26-18¦26-18/0¦bone two  three
+
+   four, five
+six
+¶94900¦up¦25-17/0¦bone two  three
+   four, five
+
+six
+¶95000¦type:a¦18-18/0¦bone two  three
+ afive
+
+six
+¶95100¦type:a¦19-19/0¦bone two  three
+ aafive
+
+six
+¶95200¦type:]¦20-20/0¦bone two  three
+ aa]five
+
+six
+¶95300¦undo¦25-17/0¦bone two  three
+   four, five
+
+six
+"#
+    r#"one two  three
+
+   four, five
+six
+¶98800¦sel:29-29¦29-29/0¦one two  three
+
+   four, five
+six
+¶99800¦sel:7-7,18-18¦7-7,18-18/1¦one two  three
+
+   four, five
+six
+¶100800¦sel:34-9¦34-9/0¦one two  three
+
+   four, five
+six
+¶101800¦copyup¦68-9/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+¶101900¦up¦68-9/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+¶102900¦bs¦9-9/0¦one two  ¶103000¦del¦9-9/0¦one two  ¶104000¦undosel¦68-9/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+¶105000¦swap¦68-9/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+¶106000¦sel:51-51¦51-51/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+¶106100¦sel:65-65¦65-65/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+¶106200¦blank¦68-68/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+
+¶106300¦type::¦69-69/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+:
+¶107300¦type:x¦70-70/0¦one two  three
+
+   four, five
+six
+one two  three
+
+   four, five
+six
+:x
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶107400¦type: ¦1-1/0¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶108400¦sel:9-9,18-18¦9-9,18-18/1¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶109400¦sel:0-0,29-29¦0-0,29-29/1¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶110400¦sel:6-6,11-11¦6-6,11-11/1¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶110500¦sel:36-36,41-41¦36-36,41-41/1¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶110600¦sel:0-17¦0-17/0¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶111600¦sel:24-24¦24-24/0¦ a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶111700¦type:"¦25-25/0¦ a: 1
+b:
+  - x: [1, 2]
+ "" - y: "two"
+c: |
+  text here
+  more
+¶112700¦type:a¦26-26/0¦ a: 1
+b:
+  - x: [1, 2]
+ "a" - y: "two"
+c: |
+  text here
+  more
+¶112800¦type:{¦27-27/0¦ a: 1
+b:
+  - x: [1, 2]
+ "a{" - y: "two"
+c: |
+  text here
+  more
+¶112900¦type:'¦28-28/0¦ a: 1
+b:
+  - x: [1, 2]
+ "a{''" - y: "two"
+c: |
+  text here
+  more
+¶113900¦type:]¦29-29/0¦ a: 1
+b:
+  - x: [1, 2]
+ "a{']'" - y: "two"
+c: |
+  text here
+  more
+¶114000¦sel:15-15,23-23¦15-15,23-23/1¦ a: 1
+b:
+  - x: [1, 2]
+ "a{']'" - y: "two"
+c: |
+  text here
+  more
+¶115000¦sel:59-22¦59-22/0¦ a: 1
+b:
+  - x: [1, 2]
+ "a{']'" - y: "two"
+c: |
+  text here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶115100¦type:"¦1-1/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶115200¦sel:39-39¦39-39/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶115300¦type:b¦40-40/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b|
+  text here
+  more
+¶116300¦type:'¦41-41/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b'|
+  text here
+  more
+¶116400¦type:]¦42-42/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b']|
+  text here
+  more
+¶117400¦del¦42-42/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b']
+  text here
+  more
+¶117500¦sel:26-26,57-57¦26-26,57-57/1¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b']
+  text here
+  more
+¶117600¦sel:26-26,34-34¦26-26,34-34/1¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b']
+  text here
+  more
+¶118600¦sel:20-5¦20-5/0¦"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: b']
+  text here
+  more
+¶119600¦type:[¦21-6/0¦"a: 1[
+b:
+  - x: [1, ]2]
+  - y: "two"
+c: b']
+  text here
+  more
+¶119700¦blank¦27-27/0¦"a: 1[
+b:
+  - x: [1, ]2]
+  
+  - y: "two"
+c: b']
+  text here
+  more
+¶119800¦sel:31-31,66-66¦31-31,66-66/1¦"a: 1[
+b:
+  - x: [1, ]2]
+  
+  - y: "two"
+c: b']
+  text here
+  more
+¶119900¦copyup¦31-31,79-79/1¦"a: 1[
+b:
+  - x: [1, ]2]
+  
+  - y: "two"
+  - y: "two"
+c: b']
+  text here
+  more
+  more
+¶120000¦blank¦43-43,85-85/1¦"a: 1[
+b:
+  - x: [1, ]2]
+  
+  - y: "two"
+  
+  - y: "two"
+c: b']
+  text here
+  more
+  
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶120100¦sel:15-15,52-52¦15-15,52-52/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶120200¦sel:5-5¦5-5/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶121200¦copydown¦11-11/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶122200¦gbs¦10-10/0¦spec:
+spec
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶123200¦sel:62-81¦62-81/0¦spec:
+spec
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶123300¦sel:41-2¦41-2/0¦spec:
+spec
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶123400¦sel:76-26¦76-26/0¦spec:
+spec
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶123500¦sel:67-56¦67-56/0¦spec:
+spec
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶123600¦sel:44-86¦44-86/0¦spec:
+spec
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶123700¦type::¦45-45/0¦spec:
+spec
+  ports:
+    - name: http
+      p: 443}
+¶124700¦split¦45-45/0¦spec:
+spec
+  ports:
+    - name: http
+      p:
+ 443}
+¶125700¦copydown¦54-54/0¦spec:
+spec
+  ports:
+    - name: http
+      p:
+      p:
+ 443}
+¶125800¦type:[¦55-55/0¦spec:
+spec
+  ports:
+    - name: http
+      p:
+      p:[]
+ 443}
+¶125900¦less¦53-53/0¦spec:
+spec
+  ports:
+    - name: http
+      p:
+    p:[]
+ 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶131000¦sel:36-20¦36-20/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶132000¦type:b¦21-21/0¦spec:
+  ports:
+    -b  port: 80
+    # note
+    - {name: tls, port: 443}
+¶133000¦type:}¦22-22/0¦spec:
+  ports:
+    -b}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶133100¦copyup¦22-22/0¦spec:
+  ports:
+    -b}  port: 80
+    -b}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶133200¦type:"¦23-23/0¦spec:
+  ports:
+    -b}""  port: 80
+    -b}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶134200¦sel:55-55¦55-55/0¦spec:
+  ports:
+    -b}""  port: 80
+    -b}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶134300¦split¦55-55/0¦spec:
+  ports:
+    -b}""  port: 80
+    -b}  port: 80
+  
+  # note
+    - {name: tls, port: 443}
+¶134400¦type:x¦56-56/0¦spec:
+  ports:
+    -b}""  port: 80
+    -b}  port: 80
+  x
+  # note
+    - {name: tls, port: 443}
+¶134500¦sel:9-9¦9-9/0¦spec:
+  ports:
+    -b}""  port: 80
+    -b}  port: 80
+  x
+  # note
+    - {name: tls, port: 443}
+¶134600¦type:{¦10-10/0¦spec:
+  p{orts:
+    -b}""  port: 80
+    -b}  port: 80
+  x
+  # note
+    - {name: tls, port: 443}
+¶134700¦sel:61-61¦61-61/0¦spec:
+  p{orts:
+    -b}""  port: 80
+    -b}  port: 80
+  x
+  # note
+    - {name: tls, port: 443}
+¶134800¦sel:1-1,52-52¦1-1,52-52/1¦spec:
+  p{orts:
+    -b}""  port: 80
+    -b}  port: 80
+  x
+  # note
+    - {name: tls, port: 443}
+¶134900¦copydown¦7-7,76-76/1¦spec:
+spec:
+  p{orts:
+    -b}""  port: 80
+    -b}  port: 80
+    -b}  port: 80
+  x
+  # note
+    - {name: tls, port: 443}
+¶135900¦type:{¦8-8,78-78/1¦spec:
+s{pec:
+  p{orts:
+    -b}""  port: 80
+    -b}  port: 80
+    -b}  port: 8{0
+  x
+  # note
+    - {name: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶136000¦sel:21-21¦21-21/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶137000¦split¦21-21/0¦a: 1
+b:
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+  text here
+  more
+¶138000¦copyup¦21-21/0¦a: 1
+b:
+  - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+  text here
+  more
+¶138100¦sel:22-22¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+  text here
+  more
+¶139100¦sel:27-27¦27-27/0¦a: 1
+b:
+  - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+  text here
+  more
+¶139200¦sel:10-10,55-55¦10-10,55-55/1¦a: 1
+b:
+  - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+  text here
+  more
+¶139300¦type: ¦11-11,57-57/1¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   text here
+  more
+¶139400¦sel:61-61¦61-61/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   text here
+  more
+¶139500¦bs¦60-60/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   txt here
+  more
+¶140500¦blank¦71-71/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   txt here
+   
+  more
+¶140600¦split¦71-71/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   txt here
+   
+
+  more
+¶140700¦gdel¦71-71/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   txt here
+   
+  more
+¶140800¦split¦71-71/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   txt here
+   
+
+  more
+¶140900¦type::¦72-72/0¦a: 1
+b:
+   - x: [1, 2]
+  - x: [1, 2]
+
+  - y: "two"
+c: |
+   txt here
+   :
+
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶141000¦type:[¦1-1/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶141100¦sel:2-44¦2-44/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶142100¦type:b¦3-3/0¦[abext here
+  more
+¶142200¦sel:0-0,12-12¦0-0,12-12/1¦[abext here
+  more
+¶142300¦selline¦0-19/0¦[abext here
+  more
+¶143300¦undo¦2-44/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶147800¦comment¦2-2/0¦# one two  three
+
+   four, five
+six
+¶148800¦up¦2-2/0¦# one two  three
+
+   four, five
+six
+¶148900¦sel:29-29,34-34¦29-29,34-34/1¦# one two  three
+
+   four, five
+six
+¶149000¦more¦31-31,38-38/1¦# one two  three
+
+     four, five
+  six
+¶149100¦copydown¦53-53,60-60/1¦# one two  three
+
+     four, five
+  six
+     four, five
+  six
+¶149200¦sel:14-14¦14-14/0¦# one two  three
+
+     four, five
+  six
+     four, five
+  six
+¶149300¦copyup¦14-14/0¦# one two  three
+# one two  three
+
+     four, five
+  six
+     four, five
+  six
+¶149400¦sel:60-76¦60-76/0¦# one two  three
+# one two  three
+
+     four, five
+  six
+     four, five
+  six
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶152800¦gbs¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶152900¦sel:55-38¦55-38/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶153900¦next¦55-38/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶154000¦blank¦62-62/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    
+    - {name: tls, port: 443}
+¶154100¦sel:27-27,75-75¦27-27,75-75/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    
+    - {name: tls, port: 443}
+¶154200¦next¦27-31,75-75/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    
+    - {name: tls, port: 443}
+¶155200¦blank¦38-38,103-103/1¦spec:
+  ports:
+    - name: http
+      
+      port: 80
+    # note
+    
+    - {name: tls, port: 443}
+    
+¶155300¦blank¦39-39,105-105/1¦spec:
+  ports:
+    - name: http
+
+      
+      port: 80
+    # note
+    
+    - {name: tls, port: 443}
+
+    
+¶155400¦sel:75-28¦75-28/0¦spec:
+  ports:
+    - name: http
+
+      
+      port: 80
+    # note
+    
+    - {name: tls, port: 443}
+
+    
+¶155500¦gbs¦28-28/0¦spec:
+  ports:
+    - name: h- {name: tls, port: 443}
+
+    
+¶155600¦selline¦15-53/0¦spec:
+  ports:
+    - name: h- {name: tls, port: 443}
+
+    
+¶156600¦type:]¦16-16/0¦spec:
+  ports:
+]
+    
+¶156700¦sel:13-15¦13-15/0¦spec:
+  ports:
+]
+    
+¶156800¦sel:4-6¦4-6/0¦spec:
+  ports:
+]
+    
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶157800¦enter¦1-1/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶158800¦sel:80-80¦80-80/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶159800¦redosel¦80-80/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶159900¦type:[¦81-81/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por[t: 443}
+¶160000¦type:'¦82-82/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+¶160100¦copydown¦113-113/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+    - {name: tls, por['t: 443}
+¶161100¦type:"¦114-114/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+    - {name: tls, por['"t: 443}
+¶162100¦type:'¦115-115/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+    - {name: tls, por['"'t: 443}
+¶162200¦same¦115-115/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+    - {name: tls, por['"'t: 443}
+¶162300¦less¦113-113/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+  - {name: tls, por['"'t: 443}
+¶162400¦type:a¦114-114/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+  - {name: tls, por['"'at: 443}
+¶162500¦sel:60-102¦60-102/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+  - {name: tls, por['"'at: 443}
+¶162600¦sel:96-73¦96-73/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+  - {name: tls, por['"'at: 443}
+¶162700¦undo¦113-113/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, por['t: 443}
+  - {name: tls, por['"'t: 443}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶163700¦undosel¦0-0/0¦one two  three
+
+   four, five
+six
+¶163800¦sel:14-5¦14-5/0¦one two  three
+
+   four, five
+six
+¶163900¦sel:21-21,33-33¦21-21,33-33/1¦one two  three
+
+   four, five
+six
+¶164000¦sel:16-16,24-24¦16-16,24-24/1¦one two  three
+
+   four, five
+six
+¶165000¦type: ¦17-17,26-26/1¦one two  three
+
+    four,  five
+six
+¶166000¦same¦17-17,26-26/1¦one two  three
+
+    four,  five
+six
+¶166100¦type: ¦18-18,28-28/1¦one two  three
+
+     four,   five
+six
+¶166200¦simplify¦28-28/0¦one two  three
+
+     four,   five
+six
+¶166300¦same¦28-28/0¦one two  three
+
+     four,   five
+six
+¶166400¦type:x¦29-29/0¦one two  three
+
+     four,  x five
+six
+¶166500¦more¦31-31/0¦one two  three
+
+       four,  x five
+six
+¶166600¦sel:2-2,28-28¦2-2,28-28/1¦one two  three
+
+       four,  x five
+six
+¶167600¦copydown¦17-17,64-64/1¦one two  three
+one two  three
+
+       four,  x five
+       four,  x five
+six
+¶168600¦sel:55-55¦55-55/0¦one two  three
+one two  three
+
+       four,  x five
+       four,  x five
+six
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶168700¦type:x¦1-1/0¦xspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶168800¦enter¦2-2/0¦x
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶168900¦type:b¦3-3/0¦x
+bspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶169900¦sel:8-8,42-42¦8-8,42-42/1¦x
+bspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶170000¦sel:2-2,39-39¦2-2,39-39/1¦x
+bspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶171000¦type:a¦3-3,41-41/1¦x
+abspec:
+  ports:
+    - name: http
+    a  port: 80
+    # note
+    - {name: tls, port: 443}
+¶171100¦redo¦3-3,41-41/1¦x
+abspec:
+  ports:
+    - name: http
+    a  port: 80
+    # note
+    - {name: tls, port: 443}
+¶171200¦type:}¦4-4,43-43/1¦x
+a}bspec:
+  ports:
+    - name: http
+    a}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶171300¦sel:9-9,32-32¦9-9,32-32/1¦x
+a}bspec:
+  ports:
+    - name: http
+    a}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶171400¦undosel¦4-4,43-43/1¦x
+a}bspec:
+  ports:
+    - name: http
+    a}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶171500¦sel:7-7,92-92¦7-7,92-92/1¦x
+a}bspec:
+  ports:
+    - name: http
+    a}  port: 80
+    # note
+    - {name: tls, port: 443}
+¶172500¦up¦5-5,81-81/1¦a}bspec:
+x
+  ports:
+    - name: http
+    a}  port: 80
+    - {name: tls, port: 443}
+    # note
+¶172600¦type:"¦6-6,83-83/1¦a}bsp"ec:
+x
+  ports:
+    - name: http
+    a}  port: 80
+    - {name: tls, port: 443"}
+    # note
+¶172700¦sel:33-45¦33-45/0¦a}bsp"ec:
+x
+  ports:
+    - name: http
+    a}  port: 80
+    - {name: tls, port: 443"}
+    # note
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶172800¦undosel¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶173800¦selline¦0-5/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶173900¦sel:6-22¦6-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶174000¦sel:46-38¦46-38/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶175000¦del¦38-38/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:  here
+  more
+¶176000¦type:[¦39-39/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: [] here
+  more
+¶177000¦sel:18-18,28-28¦18-18,28-28/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: [] here
+  more
+¶178000¦selline¦8-35/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: [] here
+  more
+¶179000¦type:x¦9-9/0¦a: 1
+b:
+xc: [] here
+  more
+¶180000¦redosel¦9-9/0¦a: 1
+b:
+xc: [] here
+  more
+¶180100¦type:a¦10-10/0¦a: 1
+b:
+xac: [] here
+  more
+¶181100¦sel:6-22¦6-22/0¦a: 1
+b:
+xac: [] here
+  more
+¶182100¦redo¦6-22/0¦a: 1
+b:
+xac: [] here
+  more
+¶182200¦gdel¦6-6/0¦a: 1
+b more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶182300¦less¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶182400¦sel:84-82¦84-82/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶182500¦type:[¦85-83/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: [44]3}
+¶183500¦undo¦84-82/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶183600¦undosel¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶183700¦sel:66-18¦66-18/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶184700¦type:'¦67-19/0¦spec:
+  ports:
+   ' - name: http
+      port: 80
+    # note
+    - {n'ame: tls, port: 443}
+¶184800¦type:x¦20-20/0¦spec:
+  ports:
+   'x'ame: tls, port: 443}
+¶185800¦sel:5-5,19-19¦5-5,19-19/1¦spec:
+  ports:
+   'x'ame: tls, port: 443}
+¶185900¦same¦5-5,19-19/1¦spec:
+  ports:
+   'x'ame: tls, port: 443}
+¶186900¦type:a¦6-6,21-21/1¦spec:a
+  ports:
+   'ax'ame: tls, port: 443}
+¶187000¦sel:1-1,28-28¦1-1,28-28/1¦spec:a
+  ports:
+   'ax'ame: tls, port: 443}
+¶187100¦type:b¦2-2,30-30/1¦sbpec:a
+  ports:
+   'ax'ame: btls, port: 443}
+¶188100¦type: ¦3-3,32-32/1¦sb pec:a
+  ports:
+   'ax'ame: b tls, port: 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶188200¦sel:66-21¦66-21/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶188300¦sel:40-40,83-83¦40-40,83-83/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶188400¦type:a¦41-41,85-85/1¦spec:
+  ports:
+    - name: http
+      poart: 80
+    # note
+    - {name: tls, port: 4a43}
+¶188500¦up¦24-24,74-74/1¦spec:
+  ports:
+      poart: 80
+    - name: http
+    - {name: tls, port: 4a43}
+    # note
+¶188600¦copydown¦40-40,120-120/1¦spec:
+  ports:
+      poart: 80
+      poart: 80
+    - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    # note
+¶189600¦sel:9-9¦9-9/0¦spec:
+  ports:
+      poart: 80
+      poart: 80
+    - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    # note
+¶190600¦copydown¦18-18/0¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+    - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    # note
+¶190700¦up¦9-9/0¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+    - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    # note
+¶190800¦sel:67-67,135-135¦67-67,135-135/1¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+    - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    # note
+¶191800¦comment¦69-69,137-137/1¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+    # - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    # # note
+¶192800¦more¦71-71,141-141/1¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+      # - name: http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+      # # note
+¶192900¦type:{¦72-72,144-144/1¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+      # - name:{} http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    {}  # # note
+¶193000¦type:a¦73-73,146-146/1¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+      # - name:{a} http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    {a}  # # note
+¶193100¦selline¦56-80,140-158/0¦spec:
+  ports:
+  ports:
+      poart: 80
+      poart: 80
+      # - name:{a} http
+    - {name: tls, port: 4a43}
+    - {name: tls, port: 4a43}
+    {a}  # # note
+"#
+    r#"one two  three
+
+   four, five
+six
+¶193200¦undosel¦0-0/0¦one two  three
+
+   four, five
+six
+¶194200¦bs¦0-0/0¦one two  three
+
+   four, five
+six
+¶194300¦sel:7-7,26-26¦7-7,26-26/1¦one two  three
+
+   four, five
+six
+¶194400¦sel:10-10,16-16¦10-10,16-16/1¦one two  three
+
+   four, five
+six
+¶194500¦type::¦11-11,18-18/1¦one two  t:hree
+
+:   four, five
+six
+¶195500¦sel:36-36¦36-36/0¦one two  t:hree
+
+:   four, five
+six
+¶196500¦del¦36-36/0¦one two  t:hree
+
+:   four, five
+six
+¶196600¦type:a¦37-37/0¦one two  t:hree
+
+:   four, five
+six
+a¶197600¦copyup¦37-37/0¦one two  t:hree
+
+:   four, five
+six
+a
+a¶197700¦simplify¦37-37/0¦one two  t:hree
+
+:   four, five
+six
+a
+a¶197800¦redosel¦37-37/0¦one two  t:hree
+
+:   four, five
+six
+a
+a¶198800¦undosel¦37-37/0¦one two  t:hree
+
+:   four, five
+six
+a¶198900¦sel:1-1,37-37¦1-1,37-37/1¦one two  t:hree
+
+:   four, five
+six
+a"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶200900¦type:"¦1-1/0¦"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶201000¦type:b¦2-2/0¦"bspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶201100¦undo¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶201200¦gdel¦0-0/0¦:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶202200¦redo¦0-0/0¦:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶202300¦same¦0-0/0¦:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶202400¦split¦0-0/0¦
+:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶203400¦sel:76-74¦76-74/0¦
+:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶203500¦redo¦76-74/0¦
+:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶203600¦redosel¦76-74/0¦
+:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶204600¦sel:38-43¦38-43/0¦
+:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶205600¦comment¦40-45/0¦
+:
+  ports:
+    - name: http
+      # port: 80
+    # note
+    - {name: tls, port: 443}
+¶206600¦sel:27-27,46-46¦27-27,46-46/1¦
+:
+  ports:
+    - name: http
+      # port: 80
+    # note
+    - {name: tls, port: 443}
+¶206700¦type:{¦28-28,48-48/1¦
+:
+  ports:
+    - name: htt{p
+      # port: 80
+{    # note
+    - {name: tls, port: 443}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶206800¦down¦1-1/0¦
+one two  three
+   four, five
+six
+¶207800¦split¦1-1/0¦
+
+one two  three
+   four, five
+six
+¶207900¦undo¦1-1/0¦
+one two  three
+   four, five
+six
+¶208900¦swap¦2-2/0¦o
+ne two  three
+   four, five
+six
+¶209900¦redo¦2-2/0¦o
+ne two  three
+   four, five
+six
+¶210900¦sel:7-7¦7-7/0¦o
+ne two  three
+   four, five
+six
+¶211900¦type:}¦8-8/0¦o
+ne tw}o  three
+   four, five
+six
+¶212000¦type:}¦9-9/0¦o
+ne tw}}o  three
+   four, five
+six
+¶213000¦undosel¦7-7/0¦o
+ne two  three
+   four, five
+six
+¶213100¦type:[¦8-8/0¦o
+ne tw[o  three
+   four, five
+six
+¶213200¦sel:2-28¦2-28/0¦o
+ne tw[o  three
+   four, five
+six
+¶213300¦more¦4-32/0¦o
+  ne tw[o  three
+     four, five
+six
+¶214300¦sel:27-27¦27-27/0¦o
+  ne tw[o  three
+     four, five
+six
+¶214400¦sel:31-31¦31-31/0¦o
+  ne tw[o  three
+     four, five
+six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶215400¦less¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶216400¦selline¦0-5/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶217400¦type:b¦1-1/0¦bb:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶217500¦del¦1-1/0¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶218500¦redo¦1-1/0¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶218600¦undosel¦0-5/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶218700¦sel:46-25¦46-25/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶219700¦sel:21-21¦21-21/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶219800¦up¦18-18/0¦a: 1
+  - x: [1, 2]
+b:
+  - y: "two"
+c: |
+  text here
+  more
+¶220800¦type:[¦19-19/0¦a: 1
+  - x: [1, 2][]
+b:
+  - y: "two"
+c: |
+  text here
+  more
+¶220900¦type:x¦20-20/0¦a: 1
+  - x: [1, 2][x]
+b:
+  - y: "two"
+c: |
+  text here
+  more
+¶221900¦bs¦19-19/0¦a: 1
+  - x: [1, 2][]
+b:
+  - y: "two"
+c: |
+  text here
+  more
+¶222000¦sel:22-22,61-61¦22-22,61-61/1¦a: 1
+  - x: [1, 2][]
+b:
+  - y: "two"
+c: |
+  text here
+  more
+¶222100¦sel:2-2,15-15¦2-2,15-15/1¦a: 1
+  - x: [1, 2][]
+b:
+  - y: "two"
+c: |
+  text here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶222200¦sel:7-7,19-19¦7-7,19-19/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶222300¦down¦20-20,32-32/1¦a: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  text here
+  more
+¶222400¦sel:0-0,43-43¦0-0,43-43/1¦a: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  text here
+  more
+¶222500¦type:{¦1-1,45-45/1¦{a: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{ext here
+  more
+¶223500¦type:{¦2-2,47-47/1¦{{a: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{{ext here
+  more
+¶223600¦gdel¦2-2,46-46/1¦{{: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{{ here
+  more
+¶223700¦simplify¦46-46/0¦{{: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{{ here
+  more
+¶223800¦simplify¦46-46/0¦{{: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{{ here
+  more
+¶223900¦swap¦47-47/0¦{{: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{ {here
+  more
+¶224900¦sel:8-8,44-44¦8-8,44-44/1¦{{: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{ {here
+  more
+¶225900¦less¦6-6,40-40/1¦{{: 1
+- y: "two"
+b:
+  - x: [1, 2]
+c: |
+t{ {here
+  more
+¶226000¦type:b¦7-7,42-42/1¦{{: 1
+b- y: "two"
+b:
+  - x: [1, 2]
+c: |
+tb{ {here
+  more
+¶226100¦undosel¦8-8,44-44/1¦{{: 1
+  - y: "two"
+b:
+  - x: [1, 2]
+c: |
+  t{ {here
+  more
+¶226200¦less¦6-6,40-40/1¦{{: 1
+- y: "two"
+b:
+  - x: [1, 2]
+c: |
+t{ {here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶226300¦sel:2-6¦2-6/0¦one two  three
+
+   four, five
+six
+¶226400¦comment¦4-8/0¦# one two  three
+
+   four, five
+six
+¶227400¦copyup¦4-8/0¦# one two  three
+# one two  three
+
+   four, five
+six
+¶228400¦sel:12-14¦12-14/0¦# one two  three
+# one two  three
+
+   four, five
+six
+¶229400¦less¦12-14/0¦# one two  three
+# one two  three
+
+   four, five
+six
+¶229500¦type:'¦13-15/0¦# one two  t'hr'ee
+# one two  three
+
+   four, five
+six
+¶229600¦up¦13-15/0¦# one two  t'hr'ee
+# one two  three
+
+   four, five
+six
+¶229700¦gbs¦13-13/0¦# one two  t''ee
+# one two  three
+
+   four, five
+six
+¶229800¦sel:10-52¦10-52/0¦# one two  t''ee
+# one two  three
+
+   four, five
+six
+¶230800¦swap¦10-52/0¦# one two  t''ee
+# one two  three
+
+   four, five
+six
+¶231800¦del¦10-10/0¦# one two 
+¶232800¦sel:1-1¦1-1/0¦# one two 
+¶233800¦less¦1-1/0¦# one two 
+¶234800¦copydown¦12-12/0¦# one two 
+# one two 
+"#
+    r#"one two  three
+
+   four, five
+six
+¶235800¦gbs¦0-0/0¦one two  three
+
+   four, five
+six
+¶235900¦type:b¦1-1/0¦bone two  three
+
+   four, five
+six
+¶236900¦type:b¦2-2/0¦bbone two  three
+
+   four, five
+six
+¶237900¦type:]¦3-3/0¦bb]one two  three
+
+   four, five
+six
+¶238900¦comment¦5-5/0¦# bb]one two  three
+
+   four, five
+six
+¶239000¦type:'¦6-6/0¦# bb]'one two  three
+
+   four, five
+six
+¶240000¦type:'¦7-7/0¦# bb]''one two  three
+
+   four, five
+six
+¶240100¦sel:16-4¦16-4/0¦# bb]''one two  three
+
+   four, five
+six
+¶240200¦sel:31-31¦31-31/0¦# bb]''one two  three
+
+   four, five
+six
+¶240300¦sel:34-34,38-38¦34-34,38-38/1¦# bb]''one two  three
+
+   four, five
+six
+¶240400¦type:"¦35-35,40-40/1¦# bb]''one two  three
+
+   four, fi"ve
+s"ix
+¶240500¦bs¦34-34,38-38/1¦# bb]''one two  three
+
+   four, five
+six
+¶241500¦sel:16-16,26-26¦16-16,26-26/1¦# bb]''one two  three
+
+   four, five
+six
+¶241600¦sel:40-10¦40-10/0¦# bb]''one two  three
+
+   four, five
+six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶241700¦sel:24-24,40-40¦24-24,40-40/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶241800¦sel:16-16,40-40¦16-16,40-40/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶242800¦sel:35-35,48-48¦35-35,48-48/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶242900¦sel:37-37¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶243000¦undosel¦16-16,40-40/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶243100¦redo¦16-16,40-40/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶244100¦enter¦21-21,48-48/1¦a: 1
+b:
+  - x: [
+    1, 2]
+  - y: "two"
+c: |
+
+  text here
+  more
+¶244200¦sel:58-16¦58-16/0¦a: 1
+b:
+  - x: [
+    1, 2]
+  - y: "two"
+c: |
+
+  text here
+  more
+¶245200¦next¦58-16/0¦a: 1
+b:
+  - x: [
+    1, 2]
+  - y: "two"
+c: |
+
+  text here
+  more
+¶245300¦bs¦16-16/0¦a: 1
+b:
+  - x: [  more
+¶246300¦copyup¦16-16/0¦a: 1
+b:
+  - x: [  more
+  - x: [  more
+¶247300¦selline¦8-23/0¦a: 1
+b:
+  - x: [  more
+  - x: [  more
+¶247400¦type:a¦9-9/0¦a: 1
+b:
+a  - x: [  more
+¶248400¦type:[¦10-10/0¦a: 1
+b:
+a[]  - x: [  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶248500¦undosel¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶248600¦type:{¦1-1/0¦{a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶248700¦sel:27-36¦27-36/0¦{a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶248800¦type:[¦28-37/0¦{a: 1
+b:
+  - x: [1, 2]
+  - [y: "two"
+]c: |
+  text here
+  more
+¶249800¦sel:2-2,5-5¦2-2,5-5/1¦{a: 1
+b:
+  - x: [1, 2]
+  - [y: "two"
+]c: |
+  text here
+  more
+¶250800¦sel:24-24,30-30¦24-24,30-30/1¦{a: 1
+b:
+  - x: [1, 2]
+  - [y: "two"
+]c: |
+  text here
+  more
+¶250900¦type:a¦25-25,32-32/1¦{a: 1
+b:
+  - x: [1, 2]
+ a - [y:a "two"
+]c: |
+  text here
+  more
+¶251000¦redo¦25-25,32-32/1¦{a: 1
+b:
+  - x: [1, 2]
+ a - [y:a "two"
+]c: |
+  text here
+  more
+¶252000¦type:x¦26-26,34-34/1¦{a: 1
+b:
+  - x: [1, 2]
+ ax - [y:ax "two"
+]c: |
+  text here
+  more
+¶253000¦type:}¦27-27,36-36/1¦{a: 1
+b:
+  - x: [1, 2]
+ ax} - [y:ax} "two"
+]c: |
+  text here
+  more
+¶254000¦next¦27-27,36-36/1¦{a: 1
+b:
+  - x: [1, 2]
+ ax} - [y:ax} "two"
+]c: |
+  text here
+  more
+¶254100¦sel:18-18,33-33¦18-18,33-33/1¦{a: 1
+b:
+  - x: [1, 2]
+ ax} - [y:ax} "two"
+]c: |
+  text here
+  more
+¶254200¦undo¦26-26,34-34/1¦{a: 1
+b:
+  - x: [1, 2]
+ ax - [y:ax "two"
+]c: |
+  text here
+  more
+¶254300¦sel:0-0,50-50¦0-0,50-50/1¦{a: 1
+b:
+  - x: [1, 2]
+ ax - [y:ax "two"
+]c: |
+  text here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶254400¦type::¦1-1/0¦:one two  three
+
+   four, five
+six
+¶254500¦redo¦1-1/0¦:one two  three
+
+   four, five
+six
+¶255500¦gbs¦0-0/0¦one two  three
+
+   four, five
+six
+¶256500¦less¦0-0/0¦one two  three
+
+   four, five
+six
+¶256600¦del¦0-0/0¦ne two  three
+
+   four, five
+six
+¶256700¦same¦0-0/0¦ne two  three
+
+   four, five
+six
+¶257700¦del¦0-0/0¦e two  three
+
+   four, five
+six
+¶257800¦copydown¦13-13/0¦e two  three
+e two  three
+
+   four, five
+six
+¶257900¦del¦13-13/0¦e two  three
+ two  three
+
+   four, five
+six
+¶258900¦type:'¦14-14/0¦e two  three
+'' two  three
+
+   four, five
+six
+¶259000¦sel:9-9,17-17¦9-9,17-17/1¦e two  three
+'' two  three
+
+   four, five
+six
+¶259100¦type: ¦10-10,19-19/1¦e two  th ree
+'' t wo  three
+
+   four, five
+six
+¶260100¦split¦10-10,20-20/1¦e two  th 
+ree
+'' t 
+wo  three
+
+   four, five
+six
+¶260200¦sel:14-44¦14-44/0¦e two  th 
+ree
+'' t 
+wo  three
+
+   four, five
+six
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶260300¦type:x¦1-1/0¦xspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶261300¦type:a¦2-2/0¦xaspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶261400¦more¦4-4/0¦  xaspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶262400¦type:{¦5-5/0¦  xa{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶262500¦sel:11-50¦11-50/0¦  xa{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶263500¦copydown¦52-91/0¦  xa{spec:
+  ports:
+    - name: http
+      port: 80
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶263600¦type:a¦53-53/0¦  xa{spec:
+  ports:
+    - name: http
+      port: 80
+a0
+    # note
+    - {name: tls, port: 443}
+¶263700¦sel:41-41¦41-41/0¦  xa{spec:
+  ports:
+    - name: http
+      port: 80
+a0
+    # note
+    - {name: tls, port: 443}
+¶264700¦type:{¦42-42/0¦  xa{spec:
+  ports:
+    - name: http
+    {}  port: 80
+a0
+    # note
+    - {name: tls, port: 443}
+¶264800¦sel:42-42,76-76¦42-42,76-76/1¦  xa{spec:
+  ports:
+    - name: http
+    {}  port: 80
+a0
+    # note
+    - {name: tls, port: 443}
+¶264900¦gbs¦41-41,74-74/1¦  xa{spec:
+  ports:
+    - name: http
+    }  port: 80
+a0
+    # note
+    - {ame: tls, port: 443}
+¶265000¦split¦41-41,75-75/1¦  xa{spec:
+  ports:
+    - name: http
+    
+}  port: 80
+a0
+    # note
+    - {
+ame: tls, port: 443}
+¶265100¦type:"¦42-42,78-78/1¦  xa{spec:
+  ports:
+    - name: http
+    ""
+}  port: 80
+a0
+    # note
+    - {""
+ame: tls, port: 443}
+¶265200¦comment¦44-44,82-82/1¦  xa{spec:
+  ports:
+    - name: http
+    # ""
+}  port: 80
+a0
+    # note
+    # - {""
+ame: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶265300¦sel:39-39,47-47¦39-39,47-47/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶266300¦sel:37-37¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶266400¦next¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶267400¦type:b¦38-38/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:b |
+  text here
+  more
+¶267500¦type:'¦39-39/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:b' |
+  text here
+  more
+¶268500¦down¦51-51/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶268600¦sel:40-40,43-43¦40-40,43-43/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶268700¦sel:21-24¦21-24/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶268800¦copyup¦21-24/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶268900¦type:{¦22-25/0¦a: 1
+b:
+  - x: [1, 2]{
+  }- y: "two"
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶269000¦sel:21-21,61-61¦21-21,61-61/1¦a: 1
+b:
+  - x: [1, 2]{
+  }- y: "two"
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶269100¦sel:43-43,44-44¦43-43,44-44/1¦a: 1
+b:
+  - x: [1, 2]{
+  }- y: "two"
+  - x: [1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶270100¦bs¦42-42/0¦a: 1
+b:
+  - x: [1, 2]{
+  }- y: "two"
+  - x[1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+¶270200¦sel:63-63,87-87¦63-63,87-87/1¦a: 1
+b:
+  - x: [1, 2]{
+  }- y: "two"
+  - x[1, 2]
+  - y: "two"
+  text here
+c:b' |
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶270300¦sel:40-40,64-64¦40-40,64-64/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶270400¦same¦40-40,64-64/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶270500¦sel:48-48,56-56¦48-48,56-56/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶271500¦sel:47-47¦47-47/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶271600¦sel:62-62¦62-62/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶272600¦split¦62-62/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    
+- {name: tls, port: 443}
+¶272700¦swap¦63-63/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   
+ - {name: tls, port: 443}
+¶273700¦sel:61-61,65-65¦61-61,65-65/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   
+ - {name: tls, port: 443}
+¶273800¦type:a¦62-62,67-67/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   a
+ - a{name: tls, port: 443}
+¶274800¦type:[¦63-63,69-69/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   a[
+ - a[{name: tls, port: 443}
+¶275800¦type:x¦64-64,71-71/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   a[x
+ - a[x{name: tls, port: 443}
+¶275900¦sel:91-91¦91-91/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   a[x
+ - a[x{name: tls, port: 443}
+¶276000¦sel:41-41,57-57¦41-41,57-57/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   a[x
+ - a[x{name: tls, port: 443}
+¶277000¦simplify¦57-57/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   a[x
+ - a[x{name: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶284800¦simplify¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶284900¦sel:30-5¦30-5/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶285900¦type: ¦6-6/0¦a: 1
+ two"
+c: |
+  text here
+  more
+¶286900¦sel:8-8,16-16¦8-8,16-16/1¦a: 1
+ two"
+c: |
+  text here
+  more
+¶287000¦sel:0-0,23-23¦0-0,23-23/1¦a: 1
+ two"
+c: |
+  text here
+  more
+¶288000¦type:'¦1-1,25-25/1¦'a: 1
+ two"
+c: |
+  text 'here
+  more
+¶288100¦split¦1-1,26-26/1¦'
+a: 1
+ two"
+c: |
+  text '
+here
+  more
+¶288200¦blank¦2-2,30-30/1¦'
+
+a: 1
+ two"
+c: |
+  text '
+  
+here
+  more
+¶288300¦down¦7-7,35-35/1¦'
+a: 1
+
+ two"
+c: |
+  text '
+here
+  
+  more
+¶289300¦undo¦2-2,30-30/1¦'
+
+a: 1
+ two"
+c: |
+  text '
+  
+here
+  more
+¶289400¦type:b¦3-3,32-32/1¦'
+b
+a: 1
+ two"
+c: |
+  text '
+  b
+here
+  more
+¶289500¦sel:3-16¦3-16/0¦'
+b
+a: 1
+ two"
+c: |
+  text '
+  b
+here
+  more
+¶289600¦sel:28-28,42-42¦28-28,42-42/1¦'
+b
+a: 1
+ two"
+c: |
+  text '
+  b
+here
+  more
+¶290600¦less¦26-26,38-38/1¦'
+b
+a: 1
+ two"
+c: |
+text '
+  b
+here
+more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶290700¦type:'¦1-1/0¦'a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶290800¦undosel¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶290900¦type::¦1-1/0¦:a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶291900¦split¦1-1/0¦:
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶292000¦sel:0-60¦0-60/0¦:
+a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶292100¦type:x¦1-1/0¦x
+¶293100¦type:{¦2-2/0¦x{}
+¶293200¦same¦2-2/0¦x{}
+¶293300¦sel:0-0,4-4¦0-0,4-4/1¦x{}
+¶293400¦type:}¦1-1,6-6/1¦}x{}
+}¶293500¦type:"¦2-2,8-8/1¦}"x{}
+}"¶293600¦split¦2-2,9-9/1¦}"
+x{}
+}"
+¶294600¦sel:3-0¦3-0/0¦}"
+x{}
+}"
+¶295600¦sel:4-4¦4-4/0¦}"
+x{}
+}"
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶295700¦undosel¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶295800¦sel:46-38¦46-38/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶295900¦sel:57-57¦57-57/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶296900¦sel:5-5¦5-5/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶297000¦type:b¦6-6/0¦spec:b
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶297100¦type:[¦7-7/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶298100¦sel:59-80¦59-80/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶298200¦same¦59-80/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶299200¦type: ¦60-60/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # not ort: 443}
+¶300200¦del¦60-60/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # not rt: 443}
+¶301200¦type:'¦61-61/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # not 'rt: 443}
+¶301300¦type:]¦62-62/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # not ']rt: 443}
+¶302300¦sel:18-61¦18-61/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # not ']rt: 443}
+¶302400¦selline¦18-71/0¦spec:b[]
+  ports:
+    - name: http
+      port: 80
+    # not ']rt: 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶303400¦bs¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶303500¦comment¦2-2/0¦# spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶303600¦copyup¦2-2/0¦# spec:
+# spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶303700¦sel:13-13,13-13¦13-13/0¦# spec:
+# spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶303800¦type::¦14-14/0¦# spec:
+# spe:c:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶303900¦sel:56-79¦56-79/0¦# spec:
+# spe:c:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶304000¦sel:76-0¦76-0/0¦# spec:
+# spe:c:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶305000¦type:]¦1-1/0¦]name: tls, port: 443}
+¶305100¦sel:15-6¦15-6/0¦]name: tls, port: 443}
+¶305200¦less¦15-6/0¦]name: tls, port: 443}
+¶306200¦redo¦15-6/0¦]name: tls, port: 443}
+¶306300¦undo¦76-0/0¦# spec:
+# spe:c:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶306400¦gbs¦0-0/0¦name: tls, port: 443}
+¶306500¦comment¦2-2/0¦# name: tls, port: 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶306600¦gbs¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶307600¦type:]¦1-1/0¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶307700¦blank¦9-9/0¦]spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶307800¦redo¦9-9/0¦]spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶307900¦copydown¦12-12/0¦]spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶308900¦selline¦10-13/0¦]spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶309000¦sel:79-67¦79-67/0¦]spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶310000¦selline¦65-94/0¦]spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶310100¦sel:38-59¦38-59/0¦]spec:
+  
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶310200¦up¦29-50/0¦]spec:
+  
+  
+    - name: http
+      port: 80
+    # note
+  ports:
+    - {name: tls, port: 443}
+¶311200¦sel:27-27¦27-27/0¦]spec:
+  
+  
+    - name: http
+      port: 80
+    # note
+  ports:
+    - {name: tls, port: 443}
+¶311300¦sel:55-55¦55-55/0¦]spec:
+  
+  
+    - name: http
+      port: 80
+    # note
+  ports:
+    - {name: tls, port: 443}
+¶311400¦type:a¦56-56/0¦]spec:
+  
+  
+    - name: http
+      port: 80
+    # notea
+  ports:
+    - {name: tls, port: 443}
+¶311500¦type:a¦57-57/0¦]spec:
+  
+  
+    - name: http
+      port: 80
+    # noteaa
+  ports:
+    - {name: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶312500¦type:[¦1-1/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶313500¦up¦1-1/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶313600¦sel:38-38¦38-38/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶314600¦type:b¦39-39/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:b |
+  text here
+  more
+¶314700¦type:a¦40-40/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶314800¦sel:42-31¦42-31/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶314900¦sel:5-5¦5-5/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶315000¦redo¦5-5/0¦[a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶316000¦split¦5-5/0¦[a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶316100¦sel:23-23,59-59¦23-23,59-59/1¦[a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶316200¦sel:2-50¦2-50/0¦[a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+¶317200¦sel:8-8,56-56¦8-8,56-56/1¦[a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c:ba |
+  text here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶318400¦sel:29-29¦29-29/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶318500¦more¦31-31/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c: |
+  text here
+  more
+¶318600¦sel:47-47¦47-47/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c: |
+  text here
+  more
+¶319600¦type:b¦48-48/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c: |
+  texbt here
+  more
+¶319700¦sel:38-55¦38-55/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c: |
+  texbt here
+  more
+¶319800¦bs¦38-38/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c  more
+¶319900¦sel:18-0¦18-0/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c  more
+¶320000¦undosel¦38-38/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c  more
+¶320100¦simplify¦38-38/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c  more
+¶320200¦enter¦39-39/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c
+more
+¶320300¦type:a¦40-40/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c
+amore
+¶321300¦type: ¦41-41/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c
+a more
+¶321400¦simplify¦41-41/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c
+a more
+¶321500¦copydown¦48-48/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two"
+c
+a more
+a more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶321600¦type::¦1-1/0¦:one two  three
+
+   four, five
+six
+¶321700¦blank¦16-16/0¦:one two  three
+
+
+   four, five
+six
+¶321800¦split¦16-16/0¦:one two  three
+
+
+
+   four, five
+six
+¶321900¦type:}¦17-17/0¦:one two  three
+}
+
+
+   four, five
+six
+¶322000¦simplify¦17-17/0¦:one two  three
+}
+
+
+   four, five
+six
+¶322100¦type:'¦18-18/0¦:one two  three
+}''
+
+
+   four, five
+six
+¶322200¦sel:33-33¦33-33/0¦:one two  three
+}''
+
+
+   four, five
+six
+¶322300¦type::¦34-34/0¦:one two  three
+}''
+
+
+   four, fi:ve
+six
+¶323300¦type:x¦35-35/0¦:one two  three
+}''
+
+
+   four, fi:xve
+six
+¶323400¦sel:5-5,42-42¦5-5,42-42/1¦:one two  three
+}''
+
+
+   four, fi:xve
+six
+¶323500¦type:{¦6-6,44-44/1¦:one {two  three
+}''
+
+
+   four, fi:xve
+six
+{¶324500¦type:}¦7-7,46-46/1¦:one {}two  three
+}''
+
+
+   four, fi:xve
+six
+{}¶325500¦sel:28-28¦28-28/0¦:one {}two  three
+}''
+
+
+   four, fi:xve
+six
+{}¶325600¦sel:12-12,42-42¦12-12,42-42/1¦:one {}two  three
+}''
+
+
+   four, fi:xve
+six
+{}"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶325700¦type:x¦1-1/0¦xspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶325800¦type:x¦2-2/0¦xxspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶326800¦type:}¦3-3/0¦xx}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶327800¦sel:23-60¦23-60/0¦xx}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶328800¦type:}¦24-24/0¦xx}spec:
+  ports:
+    -}
+    - {name: tls, port: 443}
+¶328900¦sel:10-52¦10-52/0¦xx}spec:
+  ports:
+    -}
+    - {name: tls, port: 443}
+¶329000¦sel:54-51¦54-51/0¦xx}spec:
+  ports:
+    -}
+    - {name: tls, port: 443}
+¶329100¦sel:27-20¦27-20/0¦xx}spec:
+  ports:
+    -}
+    - {name: tls, port: 443}
+¶329200¦less¦25-20/0¦xx}spec:
+  ports:
+  -}
+  - {name: tls, port: 443}
+¶330200¦split¦20-20/0¦xx}spec:
+  ports:
+  
+- {name: tls, port: 443}
+¶331200¦sel:10-45¦10-45/0¦xx}spec:
+  ports:
+  
+- {name: tls, port: 443}
+¶331300¦less¦9-41/0¦xx}spec:
+ports:
+
+- {name: tls, port: 443}
+¶331400¦sel:11-11¦11-11/0¦xx}spec:
+ports:
+
+- {name: tls, port: 443}
+¶331500¦undo¦10-45/0¦xx}spec:
+  ports:
+  
+- {name: tls, port: 443}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶332500¦gdel¦0-0/0¦ two  three
+
+   four, five
+six
+¶333500¦type:{¦1-1/0¦{} two  three
+
+   four, five
+six
+¶334500¦sel:17-17,31-31¦17-17,31-31/1¦{} two  three
+
+   four, five
+six
+¶334600¦blank¦32-32,37-37/1¦{} two  three
+
+   four, five
+   
+six
+
+¶334700¦copyup¦32-32,41-41/1¦{} two  three
+
+   four, five
+   
+   
+six
+
+
+¶334800¦next¦32-32,41-41/1¦{} two  three
+
+   four, five
+   
+   
+six
+
+
+¶335800¦type: ¦33-33,43-43/1¦{} two  three
+
+   four, five
+    
+   
+six
+ 
+
+¶336800¦sel:37-37¦37-37/0¦{} two  three
+
+   four, five
+    
+   
+six
+ 
+
+¶337800¦simplify¦37-37/0¦{} two  three
+
+   four, five
+    
+   
+six
+ 
+
+¶337900¦type:"¦38-38/0¦{} two  three
+
+   four, five
+    
+   ""
+six
+ 
+
+¶338000¦type:'¦39-39/0¦{} two  three
+
+   four, five
+    
+   "''"
+six
+ 
+
+¶339000¦sel:13-34¦13-34/0¦{} two  three
+
+   four, five
+    
+   "''"
+six
+ 
+
+¶339100¦type::¦14-14/0¦{} two  three:   "''"
+six
+ 
+
+¶340100¦gdel¦14-14/0¦{} two  three:"''"
+six
+ 
+
+"#
+    r#"one two  three
+
+   four, five
+six
+¶340200¦sel:10-10¦10-10/0¦one two  three
+
+   four, five
+six
+¶341200¦type:"¦11-11/0¦one two  t"hree
+
+   four, five
+six
+¶342200¦sel:0-0,12-12¦0-0,12-12/1¦one two  t"hree
+
+   four, five
+six
+¶343200¦type: ¦1-1,14-14/1¦ one two  t"h ree
+
+   four, five
+six
+¶343300¦selline¦0-18/0¦ one two  t"h ree
+
+   four, five
+six
+¶343400¦sel:25-14¦25-14/0¦ one two  t"h ree
+
+   four, five
+six
+¶343500¦redosel¦25-14/0¦ one two  t"h ree
+
+   four, five
+six
+¶343600¦type:[¦26-15/0¦ one two  t"h [ree
+
+   fou]r, five
+six
+¶343700¦undo¦25-14/0¦ one two  t"h ree
+
+   four, five
+six
+¶343800¦sel:24-26¦24-26/0¦ one two  t"h ree
+
+   four, five
+six
+¶343900¦redo¦26-15/0¦ one two  t"h [ree
+
+   fou]r, five
+six
+¶344000¦sel:10-14¦10-14/0¦ one two  t"h [ree
+
+   fou]r, five
+six
+¶344100¦bs¦10-10/0¦ one two  [ree
+
+   fou]r, five
+six
+¶345100¦sel:24-24,27-27¦24-24,27-27/1¦ one two  [ree
+
+   fou]r, five
+six
+"#
+    r#"one two  three
+
+   four, five
+six
+¶346100¦sel:0-15¦0-15/0¦one two  three
+
+   four, five
+six
+¶347100¦gbs¦0-0/0¦
+   four, five
+six
+¶347200¦split¦0-0/0¦
+
+   four, five
+six
+¶348200¦type:x¦1-1/0¦x
+
+   four, five
+six
+¶348300¦swap¦2-2/0¦
+x
+   four, five
+six
+¶349300¦type:b¦3-3/0¦
+xb
+   four, five
+six
+¶349400¦type::¦4-4/0¦
+xb:
+   four, five
+six
+¶350400¦type:]¦5-5/0¦
+xb:]
+   four, five
+six
+¶350500¦type:]¦6-6/0¦
+xb:]]
+   four, five
+six
+¶350600¦sel:12-12,20-20¦12-12,20-20/1¦
+xb:]]
+   four, five
+six
+¶351600¦sel:0-0,14-14¦0-0,14-14/1¦
+xb:]]
+   four, five
+six
+¶352600¦sel:13-13,21-21¦13-13,21-21/1¦
+xb:]]
+   four, five
+six
+¶352700¦sel:0-0¦0-0/0¦
+xb:]]
+   four, five
+six
+¶353700¦sel:8-8,22-22¦8-8,22-22/1¦
+xb:]]
+   four, five
+six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶354700¦sel:10-18¦10-18/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶355700¦del¦10-10/0¦a: 1
+b:
+   2]
+  - y: "two"
+c: |
+  text here
+  more
+¶356700¦gbs¦8-8/0¦a: 1
+b:
+ 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶356800¦blank¦13-13/0¦a: 1
+b:
+ 2]
+ 
+  - y: "two"
+c: |
+  text here
+  more
+¶357800¦copydown¦15-15/0¦a: 1
+b:
+ 2]
+ 
+ 
+  - y: "two"
+c: |
+  text here
+  more
+¶357900¦type:x¦16-16/0¦a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+  text here
+  more
+¶358000¦sel:43-3¦43-3/0¦a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+  text here
+  more
+¶358100¦simplify¦3-3/0¦a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+  text here
+  more
+¶358200¦copydown¦8-8/0¦a: 1
+a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+  text here
+  more
+¶358300¦sel:56-4¦56-4/0¦a: 1
+a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+  text here
+  more
+¶358400¦sel:44-44,56-56¦44-44,56-56/1¦a: 1
+a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+  text here
+  more
+¶358500¦less¦42-42,52-52/1¦a: 1
+a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+text here
+more
+¶359500¦sel:5-5,16-16¦5-5,16-16/1¦a: 1
+a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+text here
+more
+¶360500¦sel:12-12,44-44¦12-12,44-44/1¦a: 1
+a: 1
+b:
+ 2]
+ 
+ x
+  - y: "two"
+c: |
+text here
+more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶367400¦sel:26-26¦26-26/0¦one two  three
+
+   four, five
+six
+¶367500¦sel:5-5¦5-5/0¦one two  three
+
+   four, five
+six
+¶367600¦selline¦0-15/0¦one two  three
+
+   four, five
+six
+¶368600¦more¦2-17/0¦  one two  three
+
+   four, five
+six
+¶368700¦split¦2-2/0¦  
+
+   four, five
+six
+¶368800¦sel:15-15¦15-15/0¦  
+
+   four, five
+six
+¶368900¦swap¦16-16/0¦  
+
+   four, fvie
+six
+¶369000¦sel:10-10,22-22¦10-10,22-22/1¦  
+
+   four, fvie
+six
+¶370000¦type:"¦11-11,24-24/1¦  
+
+   fou"r, fvie
+six
+"¶370100¦type: ¦12-12,26-26/1¦  
+
+   fou" r, fvie
+six
+" ¶370200¦redosel¦12-12,26-26/1¦  
+
+   fou" r, fvie
+six
+" ¶371200¦sel:8-8,12-12¦8-8,12-12/1¦  
+
+   fou" r, fvie
+six
+" ¶371300¦type:{¦9-9,14-14/1¦  
+
+   f{ou" {r, fvie
+six
+" ¶371400¦type:[¦10-10,16-16/1¦  
+
+   f{[ou" {[r, fvie
+six
+" "#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶372400¦type:'¦1-1/0¦'spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶372500¦type: ¦2-2/0¦' spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶372600¦type:'¦3-3/0¦' 'spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶373600¦type::¦4-4/0¦' ':spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶373700¦sel:35-35,87-87¦35-35,87-87/1¦' ':spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶373800¦del¦35-35,86-86/1¦' ':spec:
+  ports:
+    - name: http      port: 80
+    # note
+    - {name: tls, port: 43}
+¶373900¦blank¦62-62,106-106/1¦' ':spec:
+  ports:
+    - name: http      port: 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+¶374900¦sel:60-60,72-72¦60-60,72-72/1¦' ':spec:
+  ports:
+    - name: http      port: 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+¶375000¦sel:41-41,107-107¦41-41,107-107/1¦' ':spec:
+  ports:
+    - name: http      port: 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+¶376000¦next¦41-45,107-107/1¦' ':spec:
+  ports:
+    - name: http      port: 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+¶377000¦type:"¦42-46,110-110/1¦' ':spec:
+  ports:
+    - name: http      "port": 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+""¶378000¦sel:29-29¦29-29/0¦' ':spec:
+  ports:
+    - name: http      "port": 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+""¶379000¦undosel¦42-46,110-110/1¦' ':spec:
+  ports:
+    - name: http      "port": 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+""¶379100¦gbs¦42-42,105-105/1¦' ':spec:
+  ports:
+    - name: http      "": 80
+            
+    # note
+    - {name: tls, port: 43}
+    
+""#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶379200¦gdel¦0-0/0¦: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶379300¦type:'¦1-1/0¦'': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶380300¦copydown¦7-7/0¦'': 1
+'': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶381300¦comment¦9-9/0¦'': 1
+# '': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶381400¦sel:22-22,64-64¦22-22,64-64/1¦'': 1
+# '': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶381500¦undo¦7-7/0¦'': 1
+'': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶381600¦type:"¦8-8/0¦'': 1
+'""': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶382600¦type:"¦9-9/0¦'': 1
+'""': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶383600¦sel:38-61¦38-61/0¦'': 1
+'""': 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶383700¦type:b¦39-39/0¦'': 1
+'""': 1
+b:
+  - x: [1, 2]
+  - y: b  more
+¶383800¦up¦25-25/0¦'': 1
+'""': 1
+b:
+  - y: b  more
+  - x: [1, 2]
+¶383900¦sel:11-11¦11-11/0¦'': 1
+'""': 1
+b:
+  - y: b  more
+  - x: [1, 2]
+¶384000¦type::¦12-12/0¦'': 1
+'""':: 1
+b:
+  - y: b  more
+  - x: [1, 2]
+¶384100¦sel:10-10¦10-10/0¦'': 1
+'""':: 1
+b:
+  - y: b  more
+  - x: [1, 2]
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶384200¦sel:1-1¦1-1/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶385200¦type: ¦2-2/0¦a : 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶385300¦redosel¦2-2/0¦a : 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶386300¦type:{¦3-3/0¦a {}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶386400¦more¦5-5/0¦  a {}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶386500¦type::¦6-6/0¦  a {:}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶386600¦split¦6-6/0¦  a {:
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶387600¦blank¦11-11/0¦  a {:
+    
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶387700¦simplify¦11-11/0¦  a {:
+    
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶387800¦type:"¦12-12/0¦  a {:
+    ""
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶387900¦type:}¦13-13/0¦  a {:
+    "}"
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶388000¦sel:61-61,74-74¦61-61,74-74/1¦  a {:
+    "}"
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶388100¦same¦61-61,74-74/1¦  a {:
+    "}"
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶388200¦sel:29-29,49-49¦29-29,49-49/1¦  a {:
+    "}"
+}: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶389200¦redo¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶389300¦copyup¦0-0/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶389400¦sel:50-4¦50-4/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶389500¦blank¦59-59/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+      
+    # note
+    - {name: tls, port: 443}
+¶389600¦sel:39-39¦39-39/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+      
+    # note
+    - {name: tls, port: 443}
+¶389700¦sel:9-9,55-55¦9-9,55-55/1¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+      
+    # note
+    - {name: tls, port: 443}
+¶389800¦simplify¦55-55/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+      
+    # note
+    - {name: tls, port: 443}
+¶389900¦blank¦58-58/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    
+    # note
+    - {name: tls, port: 443}
+¶390000¦type:"¦59-59/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    ""
+    # note
+    - {name: tls, port: 443}
+¶391000¦down¦70-70/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    # note
+    ""
+    - {name: tls, port: 443}
+¶392000¦type:b¦71-71/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    # note
+    "b"
+    - {name: tls, port: 443}
+¶392100¦gdel¦71-71/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    # note
+    "b
+    - {name: tls, port: 443}
+¶392200¦copydown¦78-78/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    # note
+    "b
+    "b
+    - {name: tls, port: 443}
+¶392300¦gbs¦77-77/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+
+    # note
+    "b
+    "
+    - {name: tls, port: 443}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶392400¦sel:34-34¦34-34/0¦one two  three
+
+   four, five
+six
+¶393400¦comment¦36-36/0¦one two  three
+
+   four, five
+six
+# ¶394400¦sel:24-24,35-35¦24-24,35-35/1¦one two  three
+
+   four, five
+six
+# ¶395400¦type:}¦25-25,37-37/1¦one two  three
+
+   four,} five
+six
+#} ¶395600¦type: ¦26-26,39-39/1¦one two  three
+
+   four,}  five
+six
+#}  ¶395700¦type:b¦27-27,41-41/1¦one two  three
+
+   four,} b five
+six
+#} b ¶396700¦type:x¦28-28,43-43/1¦one two  three
+
+   four,} bx five
+six
+#} bx ¶396800¦type:x¦29-29,45-45/1¦one two  three
+
+   four,} bxx five
+six
+#} bxx ¶397800¦sel:17-38¦17-38/0¦one two  three
+
+   four,} bxx five
+six
+#} bxx ¶397900¦type: ¦18-18/0¦one two  three
+
+  
+#} bxx "#
+    r#"one two  three
+
+   four, five
+six
+¶400100¦sel:26-33¦26-33/0¦one two  three
+
+   four, five
+six
+¶400200¦sel:18-21¦18-21/0¦one two  three
+
+   four, five
+six
+¶401200¦type:b¦19-19/0¦one two  three
+
+  bur, five
+six
+¶401300¦sel:22-22,32-32¦22-22,32-32/1¦one two  three
+
+  bur, five
+six
+¶402300¦type:x¦23-23,34-34/1¦one two  three
+
+  bur,x five
+six
+x¶402400¦type:[¦24-24,37-37/1¦one two  three
+
+  bur,x[] five
+six
+x[]¶402500¦selline¦16-31,35-38/0¦one two  three
+
+  bur,x[] five
+six
+x[]¶402600¦redosel¦16-31,35-38/0¦one two  three
+
+  bur,x[] five
+six
+x[]¶403600¦type:"¦17-32,38-41/0¦one two  three
+
+"  bur,x[] five
+"six
+"x[]"¶403700¦del¦17-17,23-23/0¦one two  three
+
+""six
+""¶403800¦simplify¦17-17/0¦one two  three
+
+""six
+""¶403900¦undosel¦17-17,23-23/0¦one two  three
+
+""six
+""¶404000¦sel:0-0,7-7¦0-0,7-7/1¦one two  three
+
+""six
+""¶404100¦type:"¦1-1,9-9/1¦"one two"  three
+
+""six
+"""#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶404200¦sel:32-32,56-56¦32-32,56-56/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405200¦undosel¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405300¦enter¦1-1/0¦
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405400¦type:{¦2-2/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405500¦sel:72-24¦72-24/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405600¦sel:67-20¦67-20/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405700¦copydown¦139-92/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶405800¦type:x¦93-93/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+   xname: tls, port: 443}
+¶405900¦sel:35-35¦35-35/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+   xname: tls, port: 443}
+¶406000¦sel:83-83¦83-83/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+   xname: tls, port: 443}
+¶406100¦undo¦139-92/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶407100¦sel:95-95¦95-95/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶407200¦sel:70-128¦70-128/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶407300¦sel:123-123¦123-123/0¦
+{spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+"#
+    r#"one two  three
+
+   four, five
+six
+¶407400¦sel:8-8,29-29¦8-8,29-29/1¦one two  three
+
+   four, five
+six
+¶408400¦sel:10-10,29-29¦10-10,29-29/1¦one two  three
+
+   four, five
+six
+¶408500¦gbs¦9-9,24-24/1¦one two  hree
+
+   four, 
+six
+¶408600¦swap¦10-10,25-25/1¦one two h ree
+
+   four,
+ six
+¶408700¦sel:2-12¦2-12/0¦one two h ree
+
+   four,
+ six
+¶408800¦sel:8-8¦8-8/0¦one two h ree
+
+   four,
+ six
+¶409800¦sel:26-6¦26-6/0¦one two h ree
+
+   four,
+ six
+¶410800¦sel:3-3¦3-3/0¦one two h ree
+
+   four,
+ six
+¶410900¦sel:5-5,10-10¦5-5,10-10/1¦one two h ree
+
+   four,
+ six
+¶411900¦type::¦6-6,12-12/1¦one t:wo h :ree
+
+   four,
+ six
+¶412900¦sel:26-10¦26-10/0¦one t:wo h :ree
+
+   four,
+ six
+¶413900¦gdel¦10-10/0¦one t:wo h six
+¶414000¦gbs¦9-9/0¦one t:wo  six
+¶414100¦sel:11-13¦11-13/0¦one t:wo  six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶415100¦sel:58-54¦58-54/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶416100¦same¦54-58/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶417100¦sel:16-16,56-56¦16-16,56-56/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶417200¦type:]¦17-17,58-58/1¦a: 1
+b:
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+¶417300¦sel:22-60¦22-60/0¦a: 1
+b:
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+¶417400¦up¦19-57/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+b:
+¶417500¦selline¦5-58/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+b:
+¶417600¦copydown¦58-111/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+b:
+¶418600¦type:"¦59-112/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+"  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+"b:
+¶418700¦type: ¦60-60/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+" "b:
+¶418800¦type:'¦61-61/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+" ''"b:
+¶419800¦type:"¦62-62/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+  mo]re
+" '"'"b:
+¶419900¦up¦54-54/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+" '"'"b:
+  mo]re
+¶420000¦selline¦50-59/0¦a: 1
+  - x: []1, 2]
+  - y: "two"
+c: |
+  text here
+" '"'"b:
+  mo]re
+"#
+    r#"one two  three
+
+   four, five
+six
+¶420100¦sel:12-12,32-32¦12-12,32-32/1¦one two  three
+
+   four, five
+six
+¶420200¦swap¦13-13,33-33/1¦one two  there
+
+   four, five
+sxi
+¶420300¦copydown¦28-28,52-52/1¦one two  there
+one two  there
+
+   four, five
+sxi
+sxi
+¶421300¦sel:53-44¦53-44/0¦one two  there
+one two  there
+
+   four, five
+sxi
+sxi
+¶422300¦type:x¦45-45/0¦one two  there
+one two  there
+
+   four, fivex¶422400¦copydown¦60-60/0¦one two  there
+one two  there
+
+   four, fivex
+   four, fivex¶422500¦up¦45-45/0¦one two  there
+one two  there
+
+   four, fivex
+   four, fivex¶423500¦sel:4-2¦4-2/0¦one two  there
+one two  there
+
+   four, fivex
+   four, fivex¶423600¦sel:33-33¦33-33/0¦one two  there
+one two  there
+
+   four, fivex
+   four, fivex¶423700¦type:'¦34-34/0¦one two  there
+one two  there
+
+  '' four, fivex
+   four, fivex¶424700¦swap¦35-35/0¦one two  there
+one two  there
+
+  '' four, fivex
+   four, fivex¶424800¦sel:12-12¦12-12/0¦one two  there
+one two  there
+
+  '' four, fivex
+   four, fivex¶424900¦type:[¦13-13/0¦one two  the[re
+one two  there
+
+  '' four, fivex
+   four, fivex¶425000¦type:x¦14-14/0¦one two  the[xre
+one two  there
+
+  '' four, fivex
+   four, fivex"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶425100¦sel:33-33¦33-33/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶425200¦type:'¦34-34/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two'"
+c: |
+  text here
+  more
+¶426200¦more¦36-36/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two'"
+c: |
+  text here
+  more
+¶427200¦type:}¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two'}"
+c: |
+  text here
+  more
+¶427300¦sel:28-28,28-28¦28-28/0¦a: 1
+b:
+  - x: [1, 2]
+    - y: "two'}"
+c: |
+  text here
+  more
+¶427400¦del¦28-28/0¦a: 1
+b:
+  - x: [1, 2]
+    - : "two'}"
+c: |
+  text here
+  more
+¶427500¦type::¦29-29/0¦a: 1
+b:
+  - x: [1, 2]
+    - :: "two'}"
+c: |
+  text here
+  more
+¶428500¦split¦29-29/0¦a: 1
+b:
+  - x: [1, 2]
+    - :
+: "two'}"
+c: |
+  text here
+  more
+¶428600¦gbs¦28-28/0¦a: 1
+b:
+  - x: [1, 2]
+    - 
+: "two'}"
+c: |
+  text here
+  more
+¶428700¦type: ¦29-29/0¦a: 1
+b:
+  - x: [1, 2]
+    -  
+: "two'}"
+c: |
+  text here
+  more
+¶428800¦type:"¦30-30/0¦a: 1
+b:
+  - x: [1, 2]
+    -  ""
+: "two'}"
+c: |
+  text here
+  more
+¶429800¦sel:22-22¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+    -  ""
+: "two'}"
+c: |
+  text here
+  more
+¶429900¦sel:53-41¦53-41/0¦a: 1
+b:
+  - x: [1, 2]
+    -  ""
+: "two'}"
+c: |
+  text here
+  more
+¶430000¦type:a¦42-42/0¦a: 1
+b:
+  - x: [1, 2]
+    -  ""
+: "two'}"a here
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶430100¦sel:24-24,72-72¦24-24,72-72/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶430200¦simplify¦72-72/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶430300¦up¦61-61/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: tls, port: 443}
+    # note
+¶430400¦swap¦62-62/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: lts, port: 443}
+    # note
+¶431400¦split¦62-62/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: lt
+s, port: 443}
+    # note
+¶431500¦sel:77-77¦77-77/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: lt
+s, port: 443}
+    # note
+¶432500¦sel:42-79¦42-79/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: lt
+s, port: 443}
+    # note
+¶433500¦sel:9-9,15-15¦9-9,15-15/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: lt
+s, port: 443}
+    # note
+¶433600¦undosel¦42-79/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    - {name: lt
+s, port: 443}
+    # note
+¶434600¦type:x¦43-43/0¦spec:
+  ports:
+    - name: http
+      portx  # note
+¶434700¦sel:19-19¦19-19/0¦spec:
+  ports:
+    - name: http
+      portx  # note
+¶434800¦split¦19-19/0¦spec:
+  ports:
+    
+- name: http
+      portx  # note
+¶435800¦type:"¦20-20/0¦spec:
+  ports:
+    ""
+- name: http
+      portx  # note
+¶435900¦swap¦21-21/0¦spec:
+  ports:
+    ""
+- name: http
+      portx  # note
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶436000¦sel:38-14¦38-14/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶436100¦type:b¦15-15/0¦a: 1
+b:
+  - x:b|
+  text here
+  more
+¶436200¦type: ¦16-16/0¦a: 1
+b:
+  - x:b |
+  text here
+  more
+¶437200¦type:'¦17-17/0¦a: 1
+b:
+  - x:b ''|
+  text here
+  more
+¶437300¦up¦14-14/0¦a: 1
+  - x:b ''|
+b:
+  text here
+  more
+¶437400¦bs¦13-13/0¦a: 1
+  - x:b |
+b:
+  text here
+  more
+¶438400¦type:}¦14-14/0¦a: 1
+  - x:b }|
+b:
+  text here
+  more
+¶438500¦type:}¦15-15/0¦a: 1
+  - x:b }}|
+b:
+  text here
+  more
+¶438600¦bs¦14-14/0¦a: 1
+  - x:b }|
+b:
+  text here
+  more
+¶438700¦type:]¦15-15/0¦a: 1
+  - x:b }]|
+b:
+  text here
+  more
+¶438800¦sel:11-11¦11-11/0¦a: 1
+  - x:b }]|
+b:
+  text here
+  more
+¶438900¦type: ¦12-12/0¦a: 1
+  - x: b }]|
+b:
+  text here
+  more
+¶439000¦copyup¦12-12/0¦a: 1
+  - x: b }]|
+  - x: b }]|
+b:
+  text here
+  more
+¶440000¦same¦12-12/0¦a: 1
+  - x: b }]|
+  - x: b }]|
+b:
+  text here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶440100¦sel:31-31,47-47¦31-31,47-47/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶440200¦undo¦31-31,47-47/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶441200¦type:a¦32-32,49-49/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "tawo"
+c: |
+  text ahere
+  more
+¶441300¦type:]¦33-33,51-51/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "ta]wo"
+c: |
+  text a]here
+  more
+¶441400¦more¦35-35,55-55/1¦a: 1
+b:
+  - x: [1, 2]
+    - y: "ta]wo"
+c: |
+    text a]here
+  more
+¶442400¦up¦21-21,50-50/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: [1, 2]
+    text a]here
+c: |
+  more
+¶442500¦sel:32-32,44-44¦32-32,44-44/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: [1, 2]
+    text a]here
+c: |
+  more
+¶442600¦type:"¦33-33,46-46/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+    t"ext a]here
+c: |
+  more
+¶442700¦sel:48-48,50-50¦48-48,50-50/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+    t"ext a]here
+c: |
+  more
+¶442800¦more¦50-50,52-52/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+      t"ext a]here
+c: |
+  more
+¶442900¦type:}¦51-51,54-54/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+      t"ex}t }a]here
+c: |
+  more
+¶443000¦sel:68-72¦68-72/0¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+      t"ex}t }a]here
+c: |
+  more
+¶444000¦sel:66-66,72-72¦66-66,72-72/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+      t"ex}t }a]here
+c: |
+  more
+¶444100¦type:[¦67-67,75-75/1¦a: 1
+b:
+    - y: "ta]wo"
+  - x: "[1, 2]
+      t"ex}t }a]here
+c: |
+[]  more[]
+"#
+    r#"one two  three
+
+   four, five
+six
+¶446500¦type: ¦1-1/0¦ one two  three
+
+   four, five
+six
+¶446600¦sel:16-16,31-31¦16-16,31-31/1¦ one two  three
+
+   four, five
+six
+¶446700¦type:'¦17-17,33-33/1¦ one two  three
+'
+   four, five
+'six
+¶447700¦sel:14-28¦14-28/0¦ one two  three
+'
+   four, five
+'six
+¶448700¦copydown¦46-60/0¦ one two  three
+'
+   four, five
+ one two  three
+'
+   four, five
+'six
+¶449700¦bs¦46-46/0¦ one two  three
+'
+   four, five
+ one two  threive
+'six
+¶449800¦sel:6-6¦6-6/0¦ one two  three
+'
+   four, five
+ one two  threive
+'six
+¶449900¦same¦6-6/0¦ one two  three
+'
+   four, five
+ one two  threive
+'six
+¶450000¦enter¦8-8/0¦ one t
+ wo  three
+'
+   four, five
+ one two  threive
+'six
+¶450100¦type:}¦9-9/0¦ one t
+ }wo  three
+'
+   four, five
+ one two  threive
+'six
+¶451100¦sel:29-29¦29-29/0¦ one t
+ }wo  three
+'
+   four, five
+ one two  threive
+'six
+¶451200¦sel:49-49,49-49¦49-49/0¦ one t
+ }wo  three
+'
+   four, five
+ one two  threive
+'six
+¶452200¦enter¦51-51/0¦ one t
+ }wo  three
+'
+   four, five
+ one two  thre
+ ive
+'six
+¶452300¦blank¦56-56/0¦ one t
+ }wo  three
+'
+   four, five
+ one two  thre
+ ive
+ 
+'six
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶453300¦sel:44-44,68-68¦44-44,68-68/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶453400¦type:]¦45-45,70-70/1¦spec:
+  ports:
+    - name: http
+      port: ]80
+    # note
+    - {nam]e: tls, port: 443}
+¶453500¦del¦45-45,69-69/1¦spec:
+  ports:
+    - name: http
+      port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶453600¦sel:62-30¦62-30/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶453700¦sel:46-46¦46-46/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶453800¦selline¦32-47/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶454800¦copydown¦47-62/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+      port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶455800¦more¦49-64/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+        port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶455900¦comment¦49-66/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+        # port: ]0
+    # note
+    - {nam]: tls, port: 443}
+¶456000¦type:"¦50-67/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+  "      # port: ]0
+"    # note
+    - {nam]: tls, port: 443}
+¶456100¦selline¦47-67/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+  "      # port: ]0
+"    # note
+    - {nam]: tls, port: 443}
+¶456200¦redosel¦47-67/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+  "      # port: ]0
+"    # note
+    - {nam]: tls, port: 443}
+¶457200¦selline¦47-67/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+  "      # port: ]0
+"    # note
+    - {nam]: tls, port: 443}
+¶457300¦down¦59-79/0¦spec:
+  ports:
+    - name: http
+      port: ]0
+"    # note
+  "      # port: ]0
+    - {nam]: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶458300¦type::¦1-1/0¦:a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶459300¦gbs¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶459400¦gdel¦0-0/0¦: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶460400¦less¦0-0/0¦: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶461400¦gdel¦0-0/0¦ 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶462400¦gbs¦0-0/0¦ 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶462500¦gdel¦0-0/0¦
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶463500¦redo¦0-0/0¦
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶463600¦gdel¦0-0/0¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶463700¦sel:37-37¦37-37/0¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶463800¦type:b¦38-38/0¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  btext here
+  more
+¶463900¦same¦38-38/0¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  btext here
+  more
+¶464900¦sel:20-20,28-28¦20-20,28-28/1¦b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  btext here
+  more
+¶465000¦type:a¦21-21,30-30/1¦b:
+  - x: [1, 2]
+  -a y: "twoa"
+c: |
+  btext here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶465100¦bs¦0-0/0¦one two  three
+
+   four, five
+six
+¶466100¦sel:7-13¦7-13/0¦one two  three
+
+   four, five
+six
+¶466200¦type:'¦8-14/0¦one two'  thre'e
+
+   four, five
+six
+¶466300¦type:"¦9-15/0¦one two'"  thre"'e
+
+   four, five
+six
+¶466400¦gbs¦9-9/0¦one two'""'e
+
+   four, five
+six
+¶466500¦type:[¦10-10/0¦one two'"["'e
+
+   four, five
+six
+¶466600¦type:a¦11-11/0¦one two'"[a"'e
+
+   four, five
+six
+¶466700¦sel:26-1¦26-1/0¦one two'"[a"'e
+
+   four, five
+six
+¶467700¦sel:18-18¦18-18/0¦one two'"[a"'e
+
+   four, five
+six
+¶468700¦sel:5-5,7-7¦5-5,7-7/1¦one two'"[a"'e
+
+   four, five
+six
+¶469700¦type:]¦6-6,9-9/1¦one t]wo]'"[a"'e
+
+   four, five
+six
+¶470700¦sel:16-16,31-31¦16-16,31-31/1¦one t]wo]'"[a"'e
+
+   four, five
+six
+¶470800¦sel:20-25¦20-25/0¦one t]wo]'"[a"'e
+
+   four, five
+six
+¶471800¦del¦20-20/0¦one t]wo]'"[a"'e
+
+  , five
+six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶472800¦sel:0-0,24-24¦0-0,24-24/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶472900¦type::¦1-1,26-26/1¦:a: 1
+b:
+  - x: [1, 2]
+  :- y: "two"
+c: |
+  text here
+  more
+¶473000¦comment¦3-3,30-30/1¦# :a: 1
+b:
+  - x: [1, 2]
+  # :- y: "two"
+c: |
+  text here
+  more
+¶473100¦type:}¦4-4,32-32/1¦# :}a: 1
+b:
+  - x: [1, 2]
+  # :}- y: "two"
+c: |
+  text here
+  more
+¶473200¦bs¦3-3,30-30/1¦# :a: 1
+b:
+  - x: [1, 2]
+  # :- y: "two"
+c: |
+  text here
+  more
+¶473300¦undosel¦0-0,24-24/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶473400¦type:'¦1-1,26-26/1¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  text here
+  more
+¶473500¦enter¦2-2,30-30/1¦'
+a: 1
+b:
+  - x: [1, 2]
+  '
+  - y: "two"
+c: |
+  text here
+  more
+¶474500¦undosel¦1-1,26-26/1¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  text here
+  more
+¶474600¦sel:47-47¦47-47/0¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  text here
+  more
+¶475600¦down¦54-54/0¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  more
+  text here
+¶475700¦simplify¦54-54/0¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  more
+  text here
+¶475800¦type:a¦55-55/0¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  more
+  texat here
+¶475900¦type:}¦56-56/0¦'a: 1
+b:
+  - x: [1, 2]
+  '- y: "two"
+c: |
+  more
+  texa}t here
+"#
+    r#"one two  three
+
+   four, five
+six
+¶481900¦sel:2-29¦2-29/0¦one two  three
+
+   four, five
+six
+¶482900¦type:]¦3-3/0¦on]
+six
+¶483900¦del¦3-3/0¦on]six
+¶484900¦type:b¦4-4/0¦on]bsix
+¶485000¦sel:2-7¦2-7/0¦on]bsix
+¶485100¦sel:1-1¦1-1/0¦on]bsix
+¶486100¦type:'¦2-2/0¦o'n]bsix
+¶486200¦type:x¦3-3/0¦o'xn]bsix
+¶486300¦next¦2-4/0¦o'xn]bsix
+¶486400¦type: ¦3-3/0¦o' ]bsix
+¶487400¦type:{¦4-4/0¦o' {}]bsix
+¶487500¦type:}¦5-5/0¦o' {}]bsix
+¶488500¦type:b¦6-6/0¦o' {}b]bsix
+¶489500¦type:'¦7-7/0¦o' {}b']bsix
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶489600¦sel:59-59,79-79¦59-59,79-79/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶489700¦del¦59-59,78-78/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - {name: tls, por: 443}
+¶490700¦type:b¦60-60,80-80/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+ b  - {name: tls, porb: 443}
+¶490800¦bs¦59-59,78-78/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - {name: tls, por: 443}
+¶490900¦sel:62-62,72-72¦62-62,72-72/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - {name: tls, por: 443}
+¶491000¦sel:63-63¦63-63/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - {name: tls, por: 443}
+¶491100¦type::¦64-64/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+¶491200¦copyup¦64-64/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :{name: tls, por: 443}
+¶492200¦simplify¦64-64/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :{name: tls, por: 443}
+¶492300¦copydown¦92-92/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :{name: tls, por: 443}
+   - :{name: tls, por: 443}
+¶492400¦type:'¦93-93/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :''{name: tls, por: 443}
+   - :{name: tls, por: 443}
+¶492500¦copyup¦93-93/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :''{name: tls, por: 443}
+   - :''{name: tls, por: 443}
+   - :{name: tls, por: 443}
+¶493500¦type:}¦94-94/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :'}'{name: tls, por: 443}
+   - :''{name: tls, por: 443}
+   - :{name: tls, por: 443}
+¶493600¦copydown¦125-125/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+   - :{name: tls, por: 443}
+   - :'}'{name: tls, por: 443}
+   - :'}'{name: tls, por: 443}
+   - :''{name: tls, por: 443}
+   - :{name: tls, por: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶493700¦blank¦5-5/0¦a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶494700¦gbs¦4-4/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶494800¦type:'¦5-5/0¦a: 1'
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶494900¦gdel¦5-5/0¦a: 1'b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶495000¦redosel¦5-5/0¦a: 1'b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶496000¦sel:0-0,44-44¦0-0,44-44/1¦a: 1'b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶497000¦comment¦2-2,48-48/1¦# a: 1'b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  # text here
+  more
+¶498000¦del¦2-2,47-47/1¦# : 1'b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  # tet here
+  more
+¶498100¦sel:9-9¦9-9/0¦# : 1'b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  # tet here
+  more
+¶499100¦blank¦27-27/0¦# : 1'b:
+  - x: [1, 2]
+    
+  - y: "two"
+c: |
+  # tet here
+  more
+¶499200¦sel:37-17¦37-17/0¦# : 1'b:
+  - x: [1, 2]
+    
+  - y: "two"
+c: |
+  # tet here
+  more
+¶499300¦sel:26-26,63-63¦26-26,63-63/1¦# : 1'b:
+  - x: [1, 2]
+    
+  - y: "two"
+c: |
+  # tet here
+  more
+¶500300¦copyup¦26-26,68-68/1¦# : 1'b:
+  - x: [1, 2]
+    
+    
+  - y: "two"
+c: |
+  # tet here
+  more
+  more
+¶500400¦sel:71-19¦71-19/0¦# : 1'b:
+  - x: [1, 2]
+    
+    
+  - y: "two"
+c: |
+  # tet here
+  more
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶500500¦undo¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶501500¦type:}¦1-1/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶501600¦less¦1-1/0¦}spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶502600¦type:b¦2-2/0¦}bspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶502700¦type:b¦3-3/0¦}bbspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶503700¦del¦3-3/0¦}bbpec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶503800¦undo¦3-3/0¦}bbspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶504800¦more¦5-5/0¦  }bbspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶505800¦redo¦5-5/0¦  }bbspec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶506800¦del¦5-5/0¦  }bbpec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶507800¦less¦3-3/0¦}bbpec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶507900¦undo¦5-5/0¦  }bbpec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶508000¦type:'¦6-6/0¦  }bb'pec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶508100¦sel:16-16¦16-16/0¦  }bb'pec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶509100¦more¦2-2/0¦  a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶509200¦type::¦3-3/0¦  :a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶509300¦sel:5-5,7-7¦5-5,7-7/1¦  :a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶510300¦sel:22-22,42-42¦22-22,42-42/1¦  :a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶510400¦sel:4-4,56-56¦4-4,56-56/1¦  :a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶511400¦type::¦5-5,58-58/1¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+ : more
+¶511500¦sel:39-39¦39-39/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+ : more
+¶512500¦type:}¦40-40/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+¶512600¦less¦40-40/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+¶512700¦sel:38-38¦38-38/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+¶513700¦undosel¦40-40/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+¶513800¦next¦40-41/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+¶513900¦sel:28-44¦28-44/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+¶514000¦sel:10-40¦10-40/0¦  :a:: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+}c: |
+  text here
+ : more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶514100¦sel:22-22¦22-22/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶514200¦type:x¦23-23/0¦a: 1
+b:
+  - x: [1, 2]
+x  - y: "two"
+c: |
+  text here
+  more
+¶515200¦copydown¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+x  - y: "two"
+x  - y: "two"
+c: |
+  text here
+  more
+¶515300¦simplify¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+x  - y: "two"
+x  - y: "two"
+c: |
+  text here
+  more
+¶515400¦same¦37-37/0¦a: 1
+b:
+  - x: [1, 2]
+x  - y: "two"
+x  - y: "two"
+c: |
+  text here
+  more
+¶516400¦sel:15-41¦15-41/0¦a: 1
+b:
+  - x: [1, 2]
+x  - y: "two"
+x  - y: "two"
+c: |
+  text here
+  more
+¶516500¦more¦17-47/0¦a: 1
+b:
+    - x: [1, 2]
+  x  - y: "two"
+  x  - y: "two"
+c: |
+  text here
+  more
+¶516600¦enter¦26-26/0¦a: 1
+b:
+    - x: 
+        y: "two"
+c: |
+  text here
+  more
+¶517600¦type:b¦27-27/0¦a: 1
+b:
+    - x: 
+        by: "two"
+c: |
+  text here
+  more
+¶518600¦gbs¦26-26/0¦a: 1
+b:
+    - x: 
+        y: "two"
+c: |
+  text here
+  more
+¶518700¦type::¦27-27/0¦a: 1
+b:
+    - x: 
+        :y: "two"
+c: |
+  text here
+  more
+¶519700¦sel:54-34¦54-34/0¦a: 1
+b:
+    - x: 
+        :y: "two"
+c: |
+  text here
+  more
+¶520700¦type:b¦35-35/0¦a: 1
+b:
+    - x: 
+        :y: "twob more
+¶521700¦type:b¦36-36/0¦a: 1
+b:
+    - x: 
+        :y: "twobb more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶521800¦sel:25-25¦25-25/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶521900¦type:"¦26-26/0¦a: 1
+b:
+  - x: [1, 2]
+  -"" y: "two"
+c: |
+  text here
+  more
+¶522900¦type::¦27-27/0¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+c: |
+  text here
+  more
+¶523000¦blank¦40-40/0¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+  
+c: |
+  text here
+  more
+¶523100¦type:a¦41-41/0¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+  a
+c: |
+  text here
+  more
+¶523200¦swap¦42-42/0¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+  
+ac: |
+  text here
+  more
+¶523300¦sel:48-40¦48-40/0¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+  
+ac: |
+  text here
+  more
+¶523400¦sel:23-23,49-49¦23-23,49-49/1¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+  
+ac: |
+  text here
+  more
+¶524400¦sel:16-16,40-40¦16-16,40-40/1¦a: 1
+b:
+  - x: [1, 2]
+  -":" y: "two"
+  
+ac: |
+  text here
+  more
+¶524500¦type:{¦17-17,42-42/1¦a: 1
+b:
+  - x: [{1, 2]
+  -":" y: "two"
+  {
+ac: |
+  text here
+  more
+¶524600¦type:"¦18-18,44-44/1¦a: 1
+b:
+  - x: [{"1, 2]
+  -":" y: "two"
+  {"
+ac: |
+  text here
+  more
+¶524700¦type:a¦19-19,46-46/1¦a: 1
+b:
+  - x: [{"a1, 2]
+  -":" y: "two"
+  {"a
+ac: |
+  text here
+  more
+¶524800¦sel:2-9¦2-9/0¦a: 1
+b:
+  - x: [{"a1, 2]
+  -":" y: "two"
+  {"a
+ac: |
+  text here
+  more
+¶524900¦undosel¦19-19,46-46/1¦a: 1
+b:
+  - x: [{"a1, 2]
+  -":" y: "two"
+  {"a
+ac: |
+  text here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶525900¦type:]¦1-1/0¦]one two  three
+
+   four, five
+six
+¶526900¦gdel¦1-1/0¦] two  three
+
+   four, five
+six
+¶527000¦del¦1-1/0¦]two  three
+
+   four, five
+six
+¶527100¦undo¦1-1/0¦]one two  three
+
+   four, five
+six
+¶527200¦type:{¦2-2/0¦]{one two  three
+
+   four, five
+six
+¶527300¦type:}¦3-3/0¦]{}one two  three
+
+   four, five
+six
+¶527400¦sel:21-21¦21-21/0¦]{}one two  three
+
+   four, five
+six
+¶527500¦sel:22-22,24-24¦22-22,24-24/1¦]{}one two  three
+
+   four, five
+six
+¶527600¦split¦22-22,25-25/1¦]{}one two  three
+
+   
+fo
+ur, five
+six
+¶528600¦undosel¦22-22,24-24/1¦]{}one two  three
+
+   four, five
+six
+¶529600¦type:"¦23-23,26-26/1¦]{}one two  three
+
+   "fo"ur, five
+six
+¶529700¦redosel¦23-23,26-26/1¦]{}one two  three
+
+   "fo"ur, five
+six
+¶530700¦type: ¦24-24,28-28/1¦]{}one two  three
+
+   " fo" ur, five
+six
+¶531700¦sel:31-31¦31-31/0¦]{}one two  three
+
+   " fo" ur, five
+six
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶535000¦sel:0-0,80-80¦0-0,80-80/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶535100¦copydown¦6-6,115-115/1¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - {name: tls, port: 443}
+¶535200¦sel:67-67,82-82¦67-67,82-82/1¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    - {name: tls, port: 443}
+¶535300¦swap¦68-68,83-83/1¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls,p ort: 443}
+    - {name: tls, port: 443}
+¶536300¦simplify¦83-83/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls,p ort: 443}
+    - {name: tls, port: 443}
+¶537300¦type:{¦84-84/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls,p {ort: 443}
+    - {name: tls, port: 443}
+¶537400¦type:'¦85-85/0¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶537500¦sel:35-35,43-43¦35-35,43-43/1¦spec:
+spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶538500¦up¦26-26,34-34/1¦spec:
+spec:
+    - name: http
+      port: 80
+  ports:
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶539500¦type::¦27-27,36-36/1¦spec:
+spec:
+    - name: ht:tp
+     : port: 80
+  ports:
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶539600¦type:{¦28-28,38-38/1¦spec:
+spec:
+    - name: ht:{tp
+     :{ port: 80
+  ports:
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶539700¦redosel¦28-28,38-38/1¦spec:
+spec:
+    - name: ht:{tp
+     :{ port: 80
+  ports:
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶539800¦sel:66-66,126-126¦66-66,126-126/1¦spec:
+spec:
+    - name: ht:{tp
+     :{ port: 80
+  ports:
+    # note
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443}
+¶539900¦type:b¦67-67,128-128/1¦spec:
+spec:
+    - name: ht:{tp
+     :{ port: 80
+  ports:
+    # notbe
+    - {name: tls,p {'ort: 443}
+    - {name: tls, port: 443b}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶540900¦sel:4-4,24-24¦4-4,24-24/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶541000¦del¦4-4,23-23/1¦a: 1b:
+  - x: [1, 2]
+   y: "two"
+c: |
+  text here
+  more
+¶541100¦sel:12-3¦12-3/0¦a: 1b:
+  - x: [1, 2]
+   y: "two"
+c: |
+  text here
+  more
+¶542100¦redo¦12-3/0¦a: 1b:
+  - x: [1, 2]
+   y: "two"
+c: |
+  text here
+  more
+¶543100¦sel:22-29¦22-29/0¦a: 1b:
+  - x: [1, 2]
+   y: "two"
+c: |
+  text here
+  more
+¶544100¦type:"¦23-30/0¦a: 1b:
+  - x: [1, 2]
+ "  y: "t"wo"
+c: |
+  text here
+  more
+¶544200¦selline¦21-35/0¦a: 1b:
+  - x: [1, 2]
+ "  y: "t"wo"
+c: |
+  text here
+  more
+¶544300¦type:]¦22-22/0¦a: 1b:
+  - x: [1, 2]
+]c: |
+  text here
+  more
+¶544400¦type:"¦23-23/0¦a: 1b:
+  - x: [1, 2]
+]"c: |
+  text here
+  more
+¶545400¦type:'¦24-24/0¦a: 1b:
+  - x: [1, 2]
+]"'c: |
+  text here
+  more
+¶545500¦type:{¦25-25/0¦a: 1b:
+  - x: [1, 2]
+]"'{c: |
+  text here
+  more
+¶545600¦split¦25-25/0¦a: 1b:
+  - x: [1, 2]
+]"'{
+c: |
+  text here
+  more
+¶545700¦redo¦25-25/0¦a: 1b:
+  - x: [1, 2]
+]"'{
+c: |
+  text here
+  more
+¶545800¦del¦25-25/0¦a: 1b:
+  - x: [1, 2]
+]"'{c: |
+  text here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶545900¦del¦0-0/0¦: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶546000¦type:b¦1-1/0¦b: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶547000¦more¦3-3/0¦  b: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶547100¦sel:14-53¦14-53/0¦  b: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶547200¦del¦14-14/0¦  b: 1
+b:
+  - 
+  more
+¶548200¦less¦12-12/0¦  b: 1
+b:
+- 
+  more
+¶548300¦split¦12-12/0¦  b: 1
+b:
+- 
+
+  more
+¶548400¦type:a¦13-13/0¦  b: 1
+b:
+- a
+
+  more
+¶548500¦sel:20-20¦20-20/0¦  b: 1
+b:
+- a
+
+  more
+¶549500¦next¦17-21/0¦  b: 1
+b:
+- a
+
+  more
+¶549600¦sel:2-2,7-7¦2-2,7-7/1¦  b: 1
+b:
+- a
+
+  more
+¶550600¦sel:8-8,12-12¦8-8,12-12/1¦  b: 1
+b:
+- a
+
+  more
+¶550700¦comment¦10-10,16-16/1¦  b: 1
+# b:
+# - a
+
+  more
+¶550800¦sel:3-3¦3-3/0¦  b: 1
+# b:
+# - a
+
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶551800¦comment¦2-2/0¦# a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶551900¦copydown¦9-9/0¦# a: 1
+# a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶552000¦type::¦10-10/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶552100¦sel:54-32¦54-32/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶552200¦bs¦32-32/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+¶552300¦sel:14-30¦14-30/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+¶553300¦sel:45-10¦45-10/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+¶553400¦copydown¦85-50/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+¶553500¦copydown¦125-90/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+¶553600¦type:{¦126-91/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :{a: 1
+b:
+  - x: [1, 2]
+xt here
+  mor}e
+¶553700¦type:]¦92-92/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :{]}e
+¶553800¦type::¦93-93/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :{]:}e
+¶554800¦more¦95-95/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+  # :{]:}e
+¶555800¦sel:94-88¦94-88/0¦# a: 1
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+# :a: 1
+b:
+  - x: [1, 2]
+xt here
+  more
+  # :{]:}e
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶555900¦type:]¦1-1/0¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶556000¦sel:43-43,88-88¦43-43,88-88/1¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶557000¦sel:66-66,73-73¦66-66,73-73/1¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶557100¦less¦64-64,71-71/1¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  - {name: tls, port: 443}
+¶558100¦type:}¦65-65,73-73/1¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  - {}name: t}ls, port: 443}
+¶558200¦sel:2-49¦2-49/0¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+  - {}name: t}ls, port: 443}
+¶558300¦type:"¦3-50/0¦]s"pec:
+  ports:
+    - name: http
+      port: 80
+ "   # note
+  - {}name: t}ls, port: 443}
+¶559300¦type: ¦4-4/0¦]s" "   # note
+  - {}name: t}ls, port: 443}
+¶559400¦next¦4-4/0¦]s" "   # note
+  - {}name: t}ls, port: 443}
+¶560400¦type:]¦5-5/0¦]s" ]"   # note
+  - {}name: t}ls, port: 443}
+¶560500¦sel:20-30¦20-30/0¦]s" ]"   # note
+  - {}name: t}ls, port: 443}
+¶560600¦sel:45-38¦45-38/0¦]s" ]"   # note
+  - {}name: t}ls, port: 443}
+¶560700¦up¦29-22/0¦  - {}name: t}ls, port: 443}
+]s" ]"   # note
+¶560800¦type:}¦23-23/0¦  - {}name: t}ls, port}]s" ]"   # note
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶560900¦next¦0-1/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶561900¦simplify¦1-1/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶562000¦sel:26-53¦26-53/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶563000¦up¦12-39/0¦a: 1
+b:
+  - y: "two"
+c: |
+  text here
+  more
+  - x: [1, 2]
+¶563100¦swap¦12-39/0¦a: 1
+b:
+  - y: "two"
+c: |
+  text here
+  more
+  - x: [1, 2]
+¶564100¦del¦12-12/0¦a: 1
+b:
+  -  more
+  - x: [1, 2]
+¶565100¦type: ¦13-13/0¦a: 1
+b:
+  -   more
+  - x: [1, 2]
+¶565200¦type:}¦14-14/0¦a: 1
+b:
+  -  } more
+  - x: [1, 2]
+¶565300¦swap¦15-15/0¦a: 1
+b:
+  -   }more
+  - x: [1, 2]
+¶566300¦blank¦22-22/0¦a: 1
+b:
+  -   }more
+  
+  - x: [1, 2]
+¶566400¦simplify¦22-22/0¦a: 1
+b:
+  -   }more
+  
+  - x: [1, 2]
+¶566500¦type::¦23-23/0¦a: 1
+b:
+  -   }more
+  :
+  - x: [1, 2]
+¶566600¦sel:29-29,32-32¦29-29,32-32/1¦a: 1
+b:
+  -   }more
+  :
+  - x: [1, 2]
+¶566700¦next¦28-29,32-33/1¦a: 1
+b:
+  -   }more
+  :
+  - x: [1, 2]
+"#
+    r#"one two  three
+
+   four, five
+six
+¶566800¦type:]¦1-1/0¦]one two  three
+
+   four, five
+six
+¶566900¦sel:9-9¦9-9/0¦]one two  three
+
+   four, five
+six
+¶567000¦type:{¦10-10/0¦]one two {} three
+
+   four, five
+six
+¶568000¦selline¦0-18/0¦]one two {} three
+
+   four, five
+six
+¶569000¦sel:10-16¦10-16/0¦]one two {} three
+
+   four, five
+six
+¶569100¦same¦10-16/0¦]one two {} three
+
+   four, five
+six
+¶569200¦bs¦10-10/0¦]one two {e
+
+   four, five
+six
+¶569300¦sel:26-5¦26-5/0¦]one two {e
+
+   four, five
+six
+¶570300¦del¦5-5/0¦]one 
+six
+¶570400¦gdel¦5-5/0¦]one six
+¶570500¦more¦7-7/0¦  ]one six
+¶571500¦type:[¦8-8/0¦  ]one [six
+¶572500¦down¦9-9/0¦
+  ]one [six¶572600¦sel:6-6,10-10¦6-6,10-10/1¦
+  ]one [six"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶572700¦blank¦8-8/0¦spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶572800¦sel:43-43¦43-43/0¦spec:
+  
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶572900¦type:}¦44-44/0¦spec:
+  
+  ports:
+    - name: http
+      po}rt: 80
+    # note
+    - {name: tls, port: 443}
+¶573000¦sel:36-36,87-87¦36-36,87-87/1¦spec:
+  
+  ports:
+    - name: http
+      po}rt: 80
+    # note
+    - {name: tls, port: 443}
+¶574000¦sel:86-30¦86-30/0¦spec:
+  
+  ports:
+    - name: http
+      po}rt: 80
+    # note
+    - {name: tls, port: 443}
+¶575000¦less¦78-28/0¦spec:
+  
+  ports:
+  - name: http
+    po}rt: 80
+  # note
+  - {name: tls, port: 443}
+¶575100¦type:}¦29-29/0¦spec:
+  
+  ports:
+  - name: }443}
+¶575200¦type: ¦30-30/0¦spec:
+  
+  ports:
+  - name: } 443}
+¶575300¦type:x¦31-31/0¦spec:
+  
+  ports:
+  - name: } x443}
+¶576300¦sel:9-9¦9-9/0¦spec:
+  
+  ports:
+  - name: } x443}
+¶576400¦sel:5-5,26-26¦5-5,26-26/1¦spec:
+  
+  ports:
+  - name: } x443}
+¶576500¦sel:18-18,23-23¦18-18,23-23/1¦spec:
+  
+  ports:
+  - name: } x443}
+¶577500¦type::¦19-19,25-25/1¦spec:
+  
+  ports:
+:  - n:ame: } x443}
+¶577600¦blank¦43-43,49-49/1¦spec:
+  
+  ports:
+:  - n:ame: } x443}
+     
+     
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶577700¦redo¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶577800¦gdel¦0-0/0¦: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶577900¦del¦0-0/0¦ 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶578900¦sel:3-3¦3-3/0¦ 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶579000¦redosel¦3-3/0¦ 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶579100¦undo¦0-0/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶580100¦del¦0-0/0¦: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶581100¦down¦3-3/0¦b:
+: 1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶582100¦less¦3-3/0¦b:
+: 1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶582200¦swap¦4-4/0¦b::
+ 1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶583200¦less¦4-4/0¦b::
+1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶584200¦sel:52-4¦52-4/0¦b::
+1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶584300¦sel:43-48¦43-48/0¦b::
+1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶584400¦enter¦46-46/0¦b::
+1
+  - x: [1, 2]
+  - y: "two"
+c: |
+  tex
+  e
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶584500¦gbs¦0-0/0¦one two  three
+
+   four, five
+six
+¶584600¦split¦0-0/0¦
+one two  three
+
+   four, five
+six
+¶584700¦sel:6-6¦6-6/0¦
+one two  three
+
+   four, five
+six
+¶585700¦sel:4-4,20-20¦4-4,20-20/1¦
+one two  three
+
+   four, five
+six
+¶585800¦sel:7-7¦7-7/0¦
+one two  three
+
+   four, five
+six
+¶585900¦type:[¦8-8/0¦
+one tw[o  three
+
+   four, five
+six
+¶586000¦sel:2-34¦2-34/0¦
+one tw[o  three
+
+   four, five
+six
+¶586100¦type::¦3-3/0¦
+o:x
+¶587100¦undo¦2-34/0¦
+one tw[o  three
+
+   four, five
+six
+¶588100¦sel:32-8¦32-8/0¦
+one tw[o  three
+
+   four, five
+six
+¶588200¦undosel¦2-34/0¦
+one tw[o  three
+
+   four, five
+six
+¶588300¦type:}¦3-3/0¦
+o}x
+¶589300¦type:b¦4-4/0¦
+o}bx
+¶589400¦type:]¦5-5/0¦
+o}b]x
+"#
+    r#"one two  three
+
+   four, five
+six
+¶590400¦sel:11-11,30-30¦11-11,30-30/1¦one two  three
+
+   four, five
+six
+¶591400¦sel:3-3,24-24¦3-3,24-24/1¦one two  three
+
+   four, five
+six
+¶592400¦sel:1-6¦1-6/0¦one two  three
+
+   four, five
+six
+¶592500¦sel:12-12,16-16¦12-12,16-16/1¦one two  three
+
+   four, five
+six
+¶592600¦sel:31-20¦31-20/0¦one two  three
+
+   four, five
+six
+¶593600¦sel:16-16,23-23¦16-16,23-23/1¦one two  three
+
+   four, five
+six
+¶594600¦type:"¦17-17,25-25/1¦one two  three
+
+"   four", five
+six
+¶594700¦redosel¦17-17,25-25/1¦one two  three
+
+"   four", five
+six
+¶595700¦sel:5-16¦5-16/0¦one two  three
+
+"   four", five
+six
+¶595800¦sel:36-36¦36-36/0¦one two  three
+
+"   four", five
+six
+¶596800¦type:{¦37-37/0¦one two  three
+
+"   four", five
+six
+{}¶597800¦type:]¦38-38/0¦one two  three
+
+"   four", five
+six
+{]}¶597900¦sel:8-8,16-16¦8-8,16-16/1¦one two  three
+
+"   four", five
+six
+{]}¶598900¦sel:31-31¦31-31/0¦one two  three
+
+"   four", five
+six
+{]}"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶599000¦type:]¦1-1/0¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶600000¦sel:25-25,58-58¦25-25,58-58/1¦]spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶600100¦copyup¦25-25,75-75/1¦]spec:
+  ports:
+    - name: http
+    - name: http
+      port: 80
+    # note
+    # note
+    - {name: tls, port: 443}
+¶600200¦split¦25-25,76-76/1¦]spec:
+  ports:
+    - nam
+e: http
+    - name: http
+      port: 80
+    # note
+
+    # note
+    - {name: tls, port: 443}
+¶600300¦next¦22-25,72-76/1¦]spec:
+  ports:
+    - nam
+e: http
+    - name: http
+      port: 80
+    # note
+
+    # note
+    - {name: tls, port: 443}
+¶600400¦redo¦22-25,72-76/1¦]spec:
+  ports:
+    - nam
+e: http
+    - name: http
+      port: 80
+    # note
+
+    # note
+    - {name: tls, port: 443}
+¶601400¦bs¦22-22,69-69/1¦]spec:
+  ports:
+    - 
+e: http
+    - name: http
+      port: 80
+    # 
+
+    # note
+    - {name: tls, port: 443}
+¶602400¦more¦24-24,73-73/1¦]spec:
+  ports:
+      - 
+e: http
+    - name: http
+      port: 80
+      # 
+
+    # note
+    - {name: tls, port: 443}
+¶602500¦sel:15-15,51-51¦15-15,51-51/1¦]spec:
+  ports:
+      - 
+e: http
+    - name: http
+      port: 80
+      # 
+
+    # note
+    - {name: tls, port: 443}
+¶602600¦undosel¦24-24,73-73/1¦]spec:
+  ports:
+      - 
+e: http
+    - name: http
+      port: 80
+      # 
+
+    # note
+    - {name: tls, port: 443}
+¶603600¦next¦24-24,73-73/1¦]spec:
+  ports:
+      - 
+e: http
+    - name: http
+      port: 80
+      # 
+
+    # note
+    - {name: tls, port: 443}
+¶603700¦type:]¦25-25,75-75/1¦]spec:
+  ports:
+      - ]
+e: http
+    - name: http
+      port: 80
+      # ]
+
+    # note
+    - {name: tls, port: 443}
+¶603800¦sel:6-6¦6-6/0¦]spec:
+  ports:
+      - ]
+e: http
+    - name: http
+      port: 80
+      # ]
+
+    # note
+    - {name: tls, port: 443}
+¶603900¦type: ¦7-7/0¦]spec: 
+  ports:
+      - ]
+e: http
+    - name: http
+      port: 80
+      # ]
+
+    # note
+    - {name: tls, port: 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶604000¦gdel¦0-0/0¦:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶604100¦sel:22-46¦22-46/0¦:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶604200¦type:{¦23-47/0¦:
+  ports:
+    - name:{ http
+      port: 80
+   } # note
+    - {name: tls, port: 443}
+¶604300¦sel:0-0,49-49¦0-0,49-49/1¦:
+  ports:
+    - name:{ http
+      port: 80
+   } # note
+    - {name: tls, port: 443}
+¶604400¦sel:55-55¦55-55/0¦:
+  ports:
+    - name:{ http
+      port: 80
+   } # note
+    - {name: tls, port: 443}
+¶604500¦less¦53-53/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note
+    - {name: tls, port: 443}
+¶604600¦type:[¦54-54/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[]
+    - {name: tls, port: 443}
+¶604700¦type:{¦55-55/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{}]
+    - {name: tls, port: 443}
+¶604800¦copydown¦69-69/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{}]
+ } # note[{}]
+    - {name: tls, port: 443}
+¶604900¦type::¦70-70/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{}]
+ } # note[{:}]
+    - {name: tls, port: 443}
+¶605000¦type:"¦71-71/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{}]
+ } # note[{:""}]
+    - {name: tls, port: 443}
+¶605100¦redosel¦71-71/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{}]
+ } # note[{:""}]
+    - {name: tls, port: 443}
+¶605200¦up¦57-57/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{:""}]
+ } # note[{}]
+    - {name: tls, port: 443}
+¶605300¦simplify¦57-57/0¦:
+  ports:
+    - name:{ http
+      port: 80
+ } # note[{:""}]
+ } # note[{}]
+    - {name: tls, port: 443}
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶606300¦sel:10-10¦10-10/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶606400¦sel:48-72¦48-72/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶606500¦copydown¦88-112/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶607500¦sel:15-15,123-123¦15-15,123-123/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶607600¦sel:62-62¦62-62/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶607700¦type:b¦63-63/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b- {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶608700¦gdel¦63-63/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶608800¦type::¦64-64/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b: {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶608900¦type:a¦65-65/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b:a {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶609000¦type:a¦66-66/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b:aa {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶609100¦type:{¦67-67/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b:aa{} {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶609200¦type: ¦68-68/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b:aa{ } {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶609300¦type:a¦69-69/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b:aa{ a} {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+¶609400¦sel:68-68,126-126¦68-68,126-126/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    b:aa{ a} {name: tls, port: 443}
+    # note
+    - {name: tls, port: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶609500¦sel:11-11,19-19¦11-11,19-19/1¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶609600¦down¦24-24,32-32/1¦a: 1
+b:
+  - y: "two"
+  - x: [1, 2]
+c: |
+  text here
+  more
+¶609700¦sel:57-57¦57-57/0¦a: 1
+b:
+  - y: "two"
+  - x: [1, 2]
+c: |
+  text here
+  more
+¶609800¦sel:27-27¦27-27/0¦a: 1
+b:
+  - y: "two"
+  - x: [1, 2]
+c: |
+  text here
+  more
+¶610800¦del¦27-27/0¦a: 1
+b:
+  - y: "two"
+  - x:[1, 2]
+c: |
+  text here
+  more
+¶610900¦sel:50-48¦50-48/0¦a: 1
+b:
+  - y: "two"
+  - x:[1, 2]
+c: |
+  text here
+  more
+¶611000¦sel:46-15¦46-15/0¦a: 1
+b:
+  - y: "two"
+  - x:[1, 2]
+c: |
+  text here
+  more
+¶612000¦same¦15-46/0¦a: 1
+b:
+  - y: "two"
+  - x:[1, 2]
+c: |
+  text here
+  more
+¶613000¦undo¦27-27/0¦a: 1
+b:
+  - y: "two"
+  - x: [1, 2]
+c: |
+  text here
+  more
+¶614000¦comment¦29-29/0¦a: 1
+b:
+  - y: "two"
+  # - x: [1, 2]
+c: |
+  text here
+  more
+¶614100¦gdel¦29-29/0¦a: 1
+b:
+  - y: "two"
+  # - x:1, 2]
+c: |
+  text here
+  more
+¶614200¦bs¦28-28/0¦a: 1
+b:
+  - y: "two"
+  # - x1, 2]
+c: |
+  text here
+  more
+¶615200¦same¦28-28/0¦a: 1
+b:
+  - y: "two"
+  # - x1, 2]
+c: |
+  text here
+  more
+¶616200¦type:{¦29-29/0¦a: 1
+b:
+  - y: "two"
+  # - x{1, 2]
+c: |
+  text here
+  more
+"#
+    r#"spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶617200¦simplify¦0-0/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶618200¦sel:52-84¦52-84/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶619200¦sel:7-7¦7-7/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶619300¦undo¦7-7/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶619400¦sel:78-86¦78-86/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶619500¦sel:84-12¦84-12/0¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶620500¦sel:4-4,20-20¦4-4,20-20/1¦spec:
+  ports:
+    - name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶620600¦type:}¦5-5,22-22/1¦spec}:
+  ports:
+    -} name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶620700¦comment¦7-7,26-26/1¦# spec}:
+  ports:
+    # -} name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶621700¦sel:13-13,65-65¦13-13,65-65/1¦# spec}:
+  ports:
+    # -} name: http
+      port: 80
+    # note
+    - {name: tls, port: 443}
+¶622700¦type:{¦14-14,67-67/1¦# spec}:
+  po{rts:
+    # -} name: http
+      port: 80
+    # note
+ {   - {name: tls, port: 443}
+¶622800¦sel:87-87¦87-87/0¦# spec}:
+  po{rts:
+    # -} name: http
+      port: 80
+    # note
+ {   - {name: tls, port: 443}
+¶622900¦type:b¦88-88/0¦# spec}:
+  po{rts:
+    # -} name: http
+      port: 80
+    # note
+ {   - {name: tls, porbt: 443}
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶632600¦sel:47-47¦47-47/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶632700¦copydown¦59-59/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  text here
+  more
+¶632800¦type:x¦60-60/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  text xhere
+  more
+¶632900¦up¦48-48/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xhere
+  text here
+  more
+¶633900¦copyup¦48-48/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xhere
+  text xhere
+  text here
+  more
+¶634900¦type:b¦49-49/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xbhere
+  text xhere
+  text here
+  more
+¶635000¦undosel¦48-48/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xhere
+  text xhere
+  text here
+  more
+¶635100¦del¦48-48/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+  more
+¶636100¦sel:69-30¦69-30/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+  more
+¶637100¦copydown¦124-85/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+  more
+¶638100¦type:]¦86-86/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+  - y: "]xt here
+  more
+¶639100¦type:"¦87-87/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+  - y: "]"xt here
+  more
+¶640100¦more¦89-89/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+    - y: "]"xt here
+  more
+¶640200¦type:'¦90-90/0¦a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text xere
+  text xhere
+  text here
+    - y: "]"'xt here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶641200¦type::¦1-1/0¦:a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶642200¦blank¦6-6/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶642300¦sel:43-43¦43-43/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶642400¦type:a¦44-44/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+ a text here
+  more
+¶642500¦sel:32-32,41-41¦32-32,41-41/1¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+ a text here
+  more
+¶642600¦type:"¦33-33,43-43/1¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two"
+c: |"
+ a text here
+  more
+¶642700¦sel:36-36¦36-36/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two"
+c: |"
+ a text here
+  more
+¶642800¦type:}¦37-37/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two}"
+c: |"
+ a text here
+  more
+¶642900¦sel:27-12¦27-12/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two}"
+c: |"
+ a text here
+  more
+¶643000¦selline¦10-39/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two}"
+c: |"
+ a text here
+  more
+¶643100¦sel:4-4,22-22¦4-4,22-22/1¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two}"
+c: |"
+ a text here
+  more
+¶644100¦selline¦0-6,10-24/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two}"
+c: |"
+ a text here
+  more
+¶644200¦sel:24-24,24-24¦24-24/0¦:a: 1
+
+b:
+  - x: [1, 2]
+  - y: ""two}"
+c: |"
+ a text here
+  more
+¶644300¦type:a¦25-25/0¦:a: 1
+
+b:
+  - x: [1, 2]
+a  - y: ""two}"
+c: |"
+ a text here
+  more
+"#
+    r#"one two  three
+
+   four, five
+six
+¶644400¦sel:30-30¦30-30/0¦one two  three
+
+   four, five
+six
+¶644500¦type:[¦31-31/0¦one two  three
+
+   four, five
+[six
+¶644600¦type:{¦32-32/0¦one two  three
+
+   four, five
+[{six
+¶644700¦undo¦30-30/0¦one two  three
+
+   four, five
+six
+¶644800¦sel:5-5¦5-5/0¦one two  three
+
+   four, five
+six
+¶645800¦type:]¦6-6/0¦one t]wo  three
+
+   four, five
+six
+¶645900¦sel:5-16¦5-16/0¦one t]wo  three
+
+   four, five
+six
+¶646000¦same¦5-16/0¦one t]wo  three
+
+   four, five
+six
+¶646100¦redosel¦5-16/0¦one t]wo  three
+
+   four, five
+six
+¶646200¦gbs¦5-5/0¦one t
+   four, five
+six
+¶646300¦copydown¦11-11/0¦one t
+one t
+   four, five
+six
+¶646400¦gbs¦10-10/0¦one t
+one 
+   four, five
+six
+¶647400¦split¦10-10/0¦one t
+one 
+
+   four, five
+six
+¶647500¦down¦11-11/0¦one t
+
+one 
+   four, five
+six
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶647600¦type:{¦1-1/0¦{a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶647700¦del¦1-1/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶648700¦simplify¦1-1/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶648800¦sel:30-30¦30-30/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶649800¦simplify¦30-30/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶649900¦sel:36-36,40-40¦36-36,40-40/1¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶650000¦sel:43-43,59-59¦43-43,59-59/1¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶650100¦swap¦44-44,59-59/1¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+  more
+¶650200¦sel:38-26¦38-26/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+  more
+¶650300¦sel:42-6¦42-6/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+  more
+¶650400¦redo¦42-6/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+  more
+¶650500¦copydown¦89-53/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+  more
+¶650600¦swap¦89-53/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+  more
+¶650700¦comment¦99-55/0¦{: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  etxt here
+# b:
+#   - x: [1, 2]
+#   - y: "two"
+# c: |
+#   etxt here
+  more
+"#
+    r#"a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶651700¦type:]¦1-1/0¦]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶652700¦type:a¦2-2/0¦]aa: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶652800¦undo¦1-1/0¦]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶652900¦sel:36-51¦36-51/0¦]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶653000¦redo¦2-2/0¦]aa: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶654000¦type:]¦3-3/0¦]a]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶654100¦next¦3-4/0¦]a]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶654200¦sel:0-0,3-3¦0-0,3-3/1¦]a]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶654300¦sel:5-5,17-17¦5-5,17-17/1¦]a]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶654400¦sel:18-18¦18-18/0¦]a]a: 1
+b:
+  - x: [1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶654500¦gdel¦18-18/0¦]a]a: 1
+b:
+  - x: 1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶655500¦bs¦17-17/0¦]a]a: 1
+b:
+  - x:1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶655600¦type:]¦18-18/0¦]a]a: 1
+b:
+  - x:]1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+¶655700¦copyup¦18-18/0¦]a]a: 1
+b:
+  - x:]1, 2]
+  - x:]1, 2]
+  - y: "two"
+c: |
+  text here
+  more
+"#
+]
+
+fn oracle_edits() -> [str; 110] { ORACLE_EDITS }

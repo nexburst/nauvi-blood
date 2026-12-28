@@ -1,0 +1,409 @@
+/// What an editor remembers, and how a change goes through it: the text, the carets, the folds and the history move together.
+namespace code
+
+/// A caret, or a selection from `anchor` to the caret at `head`.
+@derive(Copy, Eq)
+pub struct Sel {
+    anchor: u64
+    head: u64
+    /// The column up and down keep to.
+    goal: Option<f32> = .None
+}
+
+pub fn Sel.at(pos: u64) -> Sel { Sel { anchor: pos, head: pos } }
+pub fn Sel.from(s: Sel) -> u64 { if s.anchor < s.head { s.anchor } else { s.head } }
+pub fn Sel.to(s: Sel) -> u64 { if s.anchor < s.head { s.head } else { s.anchor } }
+pub fn Sel.empty(s: Sel) -> bool { s.anchor == s.head }
+
+/// Every selection, in order and apart; `main` is the one typed last.
+@derive(Eq)
+pub struct Sels { list: Vec<Sel> = [Sel { anchor: 0, head: 0 }], main: u64 = 0 }
+
+/// One step of the history: what undoes it, and where the carets were.
+struct Past {
+    /// Undone from the last one to the first.
+    steps: Vec<Vec<Change>> = []
+    before: Sels = Sels {}
+    /// The places it changed, in the text after it.
+    at: Vec<(u64, u64)> = []
+    /// Where the carets went after it.
+    moves: Vec<Sels> = []
+}
+
+/// What an edit is for the history: typing and deleting go together while they are quick.
+@derive(Copy, Eq)
+enum Kind { Type, Delete, Other }
+
+/// Where the editor is on screen and how large a character is: every message says it.
+@derive(Copy)
+pub struct Geo { w: f32 = 0.0, h: f32 = 0.0, cw: f32 = 7.225, lh: f32 = 18.0, id: ui.Id = ui.Id { bits: 0 }, find: ui.Id = ui.Id { bits: 0 }, line: ui.Id = ui.Id { bits: 0 } }
+
+pub struct State {
+    text: Text = Text {}
+    lex: Vec<Lex> = [Lex {}, Lex {}]
+    sels: Sels = Sels {}
+    /// What is folded away, in order and apart.
+    folds: Vec<(u64, u64)> = []
+    /// The line each row starts with; empty while nothing is folded.
+    rows: Vec<u64> = []
+    /// Brackets put in for the user, which typing them goes over.
+    closers: Vec<u64> = []
+    done: Vec<Past> = []
+    undone: Vec<Past> = []
+    last_ns: u64 = 0
+    last: Kind = .Other
+    /// Up with every change of the text.
+    rev: u64 = 0
+    /// The tab size and what a step in is, in columns.
+    unit: u64 = 2
+    read_only: bool = false
+    /// Where the line marked as wrong starts.
+    error: Option<u64> = .None
+    /// Text an input method has not finished yet.
+    marked: Option<(u64, u64)> = .None
+    x: f32 = 0.0
+    y: f32 = 0.0
+    geo: Geo = Geo {}
+    focused: bool = false
+    drag: Drag = .No
+    find: Find = Find {}
+    /// The last line copied without a selection: pasted as a line of its own.
+    linewise: str = ""
+}
+
+/// What moving the pointer does since the button went down.
+enum Drag {
+    No
+    /// Selects from here, by character, word or line; `keep` is what was selected before.
+    Text { at: u64, clicks: u32, left: bool, keep: Sels, extend: bool, add: bool }
+    /// A rectangle from a line and column.
+    Rect { line: u64, col: f32, keep: Sels }
+}
+
+/// An editor that shows a text.
+pub fn State.of(s: str) -> State {
+    let text = Text.of(s)
+    let lex = lex_all(text)
+    State { text: move text, lex: move lex }
+}
+
+/// The text in the editor.
+pub fn State.text(s: State) -> str { s.text.s.clone() }
+
+pub fn State.is(s: State, text: str) -> bool { s.text.s == text }
+
+/// Show another text. It can be undone, as in the original.
+pub fn State.set(mut s: State, text: str) {
+    if s.text.s == text { return }
+    let sels: Vec<Sel> = []
+    let n = s.text.s.len()
+    for x in s.sels.list { sels.push(Sel { anchor: if x.anchor == n && n > 0 { text.len() } else { 0 }, head: if x.head == n && n > 0 { text.len() } else { 0 } }) }
+    s.change([Change { from: 0, to: n, text: text.clone() }], Sels { list: sels, main: s.sels.main }, .Other, 0)
+}
+
+pub fn State.set_tab(mut s: State, columns: u64) { if columns > 0 { s.unit = columns } }
+
+/// Mark a line (from 1) as wrong and bring it to the middle, or clear the mark.
+pub fn State.mark_line(mut s: State, line: Option<u64>) {
+    s.error = .None
+    let .Some(n) = line else { return }
+    if n < 1 || n > s.text.lines() { return }
+    s.error = .Some(s.text.from(n - 1))
+    s.y = s.row_of(n - 1).to_f32() * s.geo.lh + 4.0 - (s.geo.h - s.geo.lh) / 2.0
+    s.hold()
+}
+
+/// The line (from 1) the caret is on.
+pub fn State.line(s: State) -> u64 { s.text.line_at(s.head()) + 1 }
+
+fn State.head(s: State) -> u64 { s.sels.list[s.sels.main].head }
+
+/// Make changes, say where the carets are after them, and remember how to go back.
+fn State.change(mut s: State, list: Vec<Change>, move after: Sels, kind: Kind, ns: u64) {
+    let before = s.sels.clone()
+    let back = s.apply(list)
+    s.sels = sels_tidy(move after)
+    s.undone = []
+    let n = s.done.len()
+    let places: Vec<(u64, u64)> = []
+    let near = false
+    if n > 0 {
+        for (a, b) in s.done[n - 1].at {
+            for c in list { near = near || c.to >= a && c.from <= b }
+            places.push((map_pos(list, a, false), map_pos(list, b, true)))
+        }
+    }
+    let fresh: Vec<(u64, u64)> = []
+    for c in back { fresh.push((c.from, c.to)) }
+    if near && !(kind is .Other) && s.done[n - 1].moves.is_empty() && ns >= s.last_ns && ns - s.last_ns < 500_000_000 {
+        s.done[n - 1].steps.push(move back)
+        for p in fresh { places.push(p) }
+        s.done[n - 1].at = places
+    } else {
+        s.done.push(Past { steps: [move back], before: move before, at: fresh })
+        if s.done.len() > 100 { let _ = move (try s.done.remove(0)) }
+    }
+    s.last_ns = ns
+    s.last = kind
+}
+
+/// The text and all that hangs on places in it.
+fn State.apply(mut s: State, list: Vec<Change>) -> Vec<Change> {
+    if list.is_empty() { return [] }
+    let first = s.text.line_at(list[0].from)
+    let tail = s.text.lines() - 1 - s.text.line_at(list[list.len() - 1].to)
+    let back = s.text.apply(list)
+    s.lex = lex_again(s.text, s.lex, first, tail)
+    s.rev += 1
+    let folds: Vec<(u64, u64)> = []
+    for (a, b) in s.folds {
+        let touched = false
+        for c in list { if c.from < b && c.to > a || c.from == c.to && c.from > a && c.from < b { touched = true } }
+        if !touched { folds.push((map_pos(list, a, true), map_pos(list, b, false))) }
+    }
+    s.folds = folds
+    s.lay_rows()
+    let closers: Vec<u64> = []
+    for p in s.closers {
+        let gone = false
+        for c in list { if c.from <= p && c.to > p { gone = true } }
+        if !gone { closers.push(map_pos(list, p, true)) }
+    }
+    s.closers = closers
+    if s.error is .Some(p) { s.error = .Some(map_pos(list, p, false)) }
+    back
+}
+
+/// Put the carets elsewhere. Returns whether they moved.
+fn State.select(mut s: State, move to: Sels, ns: u64) -> bool {
+    let to = sels_tidy(move to)
+    if to == s.sels { return false }
+    if s.done.is_empty() { s.done.push(Past {}) }
+    let n = s.done.len()
+    let quick = s.last is .Other && ns >= s.last_ns && ns - s.last_ns < 500_000_000 && !s.done[n - 1].moves.is_empty() && sels_alike(s.done[n - 1].moves[s.done[n - 1].moves.len() - 1], s.sels)
+    if !quick {
+        past_move(mut s.done, s.sels)
+        s.last_ns = ns
+    }
+    s.last = .Other
+    s.sels = move to
+    s.unfold_at_caret()
+    let line = s.text.line_at(s.head())
+    let kept: Vec<u64> = []
+    for p in s.closers { if p >= s.text.from(line) && p <= s.text.to(line) { kept.push(p) } }
+    s.closers = kept
+    true
+}
+
+fn sels_alike(a: Sels, b: Sels) -> bool {
+    if a.list.len() != b.list.len() { return false }
+    for i in 0..a.list.len() { if a.list[i].empty() != b.list[i].empty() { return false } }
+    true
+}
+
+fn State.unfold_at_caret(mut s: State) {
+    let p = s.head()
+    let n = s.folds.len()
+    let kept: Vec<(u64, u64)> = []
+    for (a, b) in s.folds { if !(a < p && b > p) { kept.push((a, b)) } }
+    if kept.len() != n { s.folds = kept; s.lay_rows() }
+}
+
+/// One step back, or forward again; `moves` also takes back where the caret went.
+fn State.undo(mut s: State, redo: bool, moves: bool) -> bool {
+    let from: Option<Past> = if redo { try s.undone.pop() } else { try s.done.pop() }
+    let .Some(p) = move from else { return false }
+    let Past { steps, before, at, moves: went } = p
+    if moves && !went.is_empty() {
+        let to = went.pop() ?? Sels {}
+        let rest = Past { steps, before, at, moves: went }
+        if redo { s.undone.push(move rest); past_move(mut s.done, s.sels) } else { s.done.push(move rest); past_move(mut s.undone, s.sels) }
+        s.sels = move to
+        s.unfold_at_caret()
+        s.last_ns = 0
+        return true
+    }
+    if steps.is_empty() {
+        let rest = Past { steps, before, at, moves: went }
+        if redo { s.undone.push(move rest) } else { s.done.push(move rest) }
+        return false
+    }
+    let again: Vec<Vec<Change>> = []
+    for k in 0..steps.len() { again.push(s.apply(steps[steps.len() - 1 - k])) }
+    // Going back again puts the carets where this step left them.
+    let left: Sels = if went.is_empty() { before.clone() } else { went[0].clone() }
+    if went.is_empty() { for k in 0..again.len() { for i in 0..left.list.len() { left.list[i] = left.list[i].through(again[again.len() - 1 - k]) } } }
+    s.sels = move before
+    s.unfold_at_caret()
+    let other = Past { steps: move again, before: move left }
+    if redo { s.done.push(move other) } else { s.undone.push(move other) }
+    s.last = .Other
+    s.last_ns = 0
+    true
+}
+
+/// Remember where the carets were, after the last step of this side.
+fn past_move(mut v: Vec<Past>, was: Sels) {
+    if v.is_empty() { v.push(Past {}) }
+    let n = v.len()
+    let m = v[n - 1].moves.len()
+    if m > 0 && v[n - 1].moves[m - 1] == was { return }
+    v[n - 1].moves.push(was.clone())
+    if m >= 200 { let _ = move (try v[n - 1].moves.remove(0)) }
+}
+
+/// The selection after changes elsewhere.
+fn Sel.through(x: Sel, list: Vec<Change>) -> Sel {
+    if x.empty() { return Sel.at(map_pos(list, x.head, true)) }
+    let (a, b) = (map_pos(list, x.from(), true), map_pos(list, x.to(), false))
+    if x.anchor < x.head { Sel { anchor: a, head: if b < a { a } else { b } } } else { Sel { anchor: if b < a { a } else { b }, head: a } }
+}
+
+/// In order, those that touch made one.
+fn sels_tidy(move x: Sels) -> Sels {
+    let Sels { list, main } = x
+    if list.len() == 1 { return Sels { list: move list } }
+    let mark = list[if main < list.len() { main } else { 0 }]
+    list.sort_by({ (a: Sel, b: Sel) -> Ordering => if a.from() == b.from() { a.to().cmp(b.to()) } else { a.from().cmp(b.from()) } })
+    let out: Vec<Sel> = []
+    let at: u64 = 0
+    for s in list {
+        let n = out.len()
+        if n > 0 && (if s.empty() || out[n - 1].empty() { s.from() <= out[n - 1].to() } else { s.from() < out[n - 1].to() }) {
+            let p = out[n - 1]
+            let to = if s.to() > p.to() { s.to() } else { p.to() }
+            out[n - 1] = if s.anchor > s.head { Sel { anchor: to, head: p.from() } } else { Sel { anchor: p.from(), head: to } }
+            if s == mark { at = n - 1 }
+            continue
+        }
+        if s == mark { at = n }
+        out.push(s)
+    }
+    Sels { list: out, main: at }
+}
+
+// Rows: a folded block and the line it starts on are one.
+
+fn State.lay_rows(mut s: State) {
+    s.rows = []
+    if s.folds.is_empty() { return }
+    let rows: Vec<u64> = []
+    let line: u64 = 0
+    let k: u64 = 0
+    let n = s.text.lines()
+    while line < n {
+        rows.push(line)
+        let last = line
+        while k < s.folds.len() && s.text.line_at(s.folds[k].0) == last { last = s.text.line_at(s.folds[k].1); k += 1 }
+        line = last + 1
+    }
+    s.rows = rows
+}
+
+pub fn State.row_count(s: State) -> u64 { if s.rows.is_empty() { s.text.lines() } else { s.rows.len() } }
+
+/// The first line of a row.
+fn State.row_line(s: State, row: u64) -> u64 { if s.rows.is_empty() { row } else { s.rows[row] } }
+
+fn State.row_of(s: State, line: u64) -> u64 {
+    if s.rows.is_empty() { return line }
+    let lo: u64 = 0
+    let hi = s.rows.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.rows[mid] <= line { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The parts of a row that show, with a fold between each two.
+fn State.row_parts(s: State, row: u64) -> Vec<(u64, u64)> {
+    let line = s.row_line(row)
+    let out: Vec<(u64, u64)> = []
+    let at = s.text.from(line)
+    let end = s.text.to(line)
+    for (a, b) in s.folds {
+        if a < at { continue }
+        if a > end { break }
+        out.push((at, a))
+        at = b
+        end = s.text.to(s.text.line_at(b))
+    }
+    out.push((at, end))
+    out
+}
+
+/// How wide the mark of a fold is, in columns.
+const FOLD_MARK: u64 = 2
+
+/// The column of a position in its row.
+fn State.column(s: State, pos: u64) -> u64 {
+    let row = s.row_of(s.text.line_at(pos))
+    if s.folds.is_empty() { return columns(s.text.s, s.text.from(row), pos, 0, s.unit) }
+    let col: u64 = 0
+    for (a, b) in s.row_parts(row) {
+        if pos <= b { return if pos <= a { col } else { columns(s.text.s, a, pos, col, s.unit) } }
+        col = columns(s.text.s, a, b, col, s.unit) + FOLD_MARK
+    }
+    col
+}
+
+/// The position nearest to a column of a row.
+fn State.spot(s: State, row: u64, col: f32) -> u64 {
+    let parts = s.row_parts(row)
+    let at = col
+    for i in 0..parts.len() {
+        let (a, b) = parts[i]
+        let w = columns(s.text.s, a, b, 0, s.unit)
+        if i + 1 == parts.len() || at < w.to_f32() + 1.0 { return at_column(s.text.s, a, b, at, s.unit) }
+        at -= (w + FOLD_MARK).to_f32()
+    }
+    0
+}
+
+/// The widest line, in columns: how far the text scrolls sideways.
+fn State.widest(s: State) -> u64 {
+    let best: u64 = 0
+    let line: u64 = 0
+    for i in 0..s.text.lines() {
+        let n = s.text.to(i) - s.text.from(i)
+        if n > best { best = n; line = i }
+    }
+    // ponytail: the line with the most bytes; a line of tabs or wide signs can be wider than that one.
+    columns(s.text.s, s.text.from(line), s.text.to(line), 0, s.unit)
+}
+
+fn State.gutter(s: State) -> f32 {
+    let digits: u64 = 1
+    let n = s.text.lines()
+    while n >= 10 { digits += 1; n = n / 10 }
+    8.0 + digits.to_f32() * s.geo.cw + 9.2 + 1.0
+}
+
+/// Keep the scroll inside the text.
+fn State.hold(mut s: State) {
+    let most = s.row_count().to_f32() * s.geo.lh + 8.0 - s.geo.h
+    if s.y > most { s.y = most }
+    if s.y < 0.0 { s.y = 0.0 }
+    if s.x > 0.0 {
+        let wide = s.widest().to_f32() * s.geo.cw + 8.0 + s.gutter() - s.geo.w
+        if s.x > wide { s.x = wide }
+        if s.x < 0.0 { s.x = 0.0 }
+    }
+}
+
+/// Scroll just enough to show the caret; back to the left edge when it fits there.
+fn State.reveal(mut s: State) {
+    let g = s.geo
+    if g.h <= 0.0 { return }
+    let p = s.head()
+    let top = s.row_of(s.text.line_at(p)).to_f32() * g.lh + 4.0
+    if top - 5.0 < s.y { s.y = top - 5.0 }
+    if top + g.lh + 5.0 > s.y + g.h { s.y = top + g.lh + 5.0 - g.h }
+    let room = g.w - s.gutter()
+    let x = 6.0 + s.column(p).to_f32() * g.cw
+    if x + g.cw + 5.0 <= room { s.x = 0.0 }
+    else if x - 5.0 < s.x { s.x = x - 5.0 }
+    else if x + 5.0 > s.x + room { s.x = x + 5.0 - room }
+    s.hold()
+}

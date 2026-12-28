@@ -289,8 +289,8 @@ fn nest_between(t: Text, lex: Vec<Lex>, line: u64, lead: Option<u64>) -> u64 {
     let before = t.indent(prev) - t.from(prev)
     let after = t.indent(next) - t.from(next)
     if before >= after { return after }
-    if lead is .Some(k) { if t.s.byte(t.indent(next)) != 45 { return after - k } }
-    before
+    if t.s.byte(t.indent(next)) == 45 { return before }
+    if lead is .Some(k) { after - k } else { t.indent(line) - t.from(line) }
 }
 
 /// The first line of a block text.

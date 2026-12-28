@@ -1,0 +1,195 @@
+/// Search and replace, and the line to go to.
+namespace code
+
+pub struct Find {
+    open: bool = false
+    query: ui.TextField = ui.TextField {}
+    with: ui.TextField = ui.TextField {}
+    case: bool = false
+    regexp: bool = false
+    word: bool = false
+    /// The question which line to go to.
+    line: Option<ui.TextField> = .None
+}
+
+/// A search ready to run: a text or a regular expression.
+pub struct Query { text: str, case: bool, word: bool, re: Option<Pattern> }
+
+pub fn Find.ready(f: Find) -> Option<Query> {
+    if f.query.value.is_empty() { return .None }
+    if f.regexp {
+        let .Some(p) = move Pattern.read(f.query.value, f.case) else { return .None }
+        return .Some(Query { text: "", case: f.case, word: f.word, re: .Some(move p) })
+    }
+    .Some(Query { text: find_plain(f.query.value), case: f.case, word: f.word, re: .None })
+}
+
+/// `\n`, `\t`, `\r` and `\\` as typed in the search field.
+fn find_plain(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == 92 {
+            let c = s.byte(i + 1)
+            let to = if c == 110 { "\n" } else if c == 116 { "\t" } else if c == 114 { "\r" } else if c == 92 { "\\" } else { "" }
+            if !to.is_empty() { out.push(s[from..i]); out.push(to); from = i + 2; i += 1 }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// The next match that starts at `from` or after it and ends by `to`.
+pub fn Query.next(q: Query, t: Text, from: u64, to: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at <= to {
+        let hit: Option<(u64, u64)> = match q.re {
+            .Some(p) => match p.find(t.s, at) { .Some(x) => x.spans[0], .None => .None }
+            .None => if q.case { match try t.s.find_from(q.text, at) { .Ok(i) => .Some((i, i + q.text.len())), .Err(_) => .None } }
+                else { match try t.s.find_fold_from(q.text, at) { .Ok(i) => .Some((i, i + q.text.len())), .Err(_) => .None } }
+        }
+        let (a, b) = hit?
+        if b > to { return .None }
+        if a == b { at = if b < t.s.len() { t.step(b, true) } else { b + 1 }; continue }
+        if !q.word || find_whole(t, a, b) { return .Some((a, b)) }
+        at = t.step(a, true)
+    }
+    .None
+}
+
+fn find_whole(t: Text, a: u64, b: u64) -> bool {
+    (a == 0 || t.kind(t.step(a, false)) != 1 || t.kind(a) != 1) && (b == t.s.len() || t.kind(b) != 1 || t.kind(t.step(b, false)) != 1)
+}
+
+/// Every match between two places, at most `most`.
+pub fn Query.all(q: Query, t: Text, from: u64, to: u64, most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = from
+    while out.len() < most {
+        let .Some((a, b)) = q.next(t, at, to) else { break }
+        out.push((a, b))
+        at = b
+    }
+    out
+}
+
+/// The first match after a place, from the start when there is none.
+fn Query.after(q: Query, t: Text, from: u64, not: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let hit = q.next(t, from, t.s.len())
+    if hit.is_none() { hit = q.next(t, 0, t.s.len()) }
+    if hit == not { .None } else { hit }
+}
+
+/// The last match before a place, from the end when there is none.
+fn Query.before(q: Query, t: Text, to: u64) -> Option<(u64, u64)> {
+    // ponytail: every match from the start each time; keep them by `rev` if a huge text makes this slow.
+    let list = q.all(t, 0, t.s.len(), 1_000_000)
+    let hit: Option<(u64, u64)> = .None
+    for (a, b) in list { if b <= to { hit = .Some((a, b)) } }
+    if hit.is_none() && !list.is_empty() { return .Some(list[list.len() - 1]) }
+    hit
+}
+
+/// What takes the place of a match: `$1`, `$&` and `$$` mean something in a regular expression.
+fn Query.put(q: Query, t: Text, a: u64, b: u64, with: str) -> str {
+    let .Some(p) = q.re else { return find_plain(with) }
+    let caps = p.find(t.s, a)
+    let out = ""
+    let s = find_plain(with)
+    let i: u64 = 0
+    while i < s.len() {
+        let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        if s.byte(i) == 36 && (next == 36 || next == 38 || std.text.is_ascii_digit(next)) {
+            if next == 36 { out.push("$$") }
+            else if next == 38 { out.push(t.s[a..b]) }
+            else if caps is .Some(c) {
+                let n = (next - 48).to_u64()
+                if n < c.spans.len() { if c.spans[n] is .Some((x, y)) { out.push(t.s[x..y]) } } else { out.push(s[i..i + 2]) }
+            }
+            i += 2
+            continue
+        }
+        let to = s.next_grapheme(i)
+        out.push(s[i..to])
+        i = to
+    }
+    out
+}
+
+fn State.find_next(mut s: State, back: bool, ns: u64) -> bool {
+    let .Some(q) = s.find.ready() else { return false }
+    let x = s.sels.list[s.sels.main]
+    let hit = if back { q.before(s.text, x.from()) } else { q.after(s.text, x.to(), .None) }
+    let .Some((a, b)) = hit else { return false }
+    let _ = s.select(Sels { list: [Sel { anchor: a, head: b }] }, ns)
+    s.reveal()
+    true
+}
+
+/// Replace the match that is selected and go to the next one, or only go there.
+fn State.find_replace(mut s: State, ns: u64) {
+    if s.read_only { return }
+    let .Some(q) = s.find.ready() else { return }
+    let x = s.sels.list[s.sels.main]
+    let .Some((a, b)) = q.after(s.text, x.from(), .None) else { return }
+    if a != x.from() || b != x.to() {
+        let _ = s.select(Sels { list: [Sel { anchor: a, head: b }] }, ns)
+        s.reveal()
+        return
+    }
+    let list: Vec<Change> = [Change { from: a, to: b, text: q.put(s.text, a, b, s.find.with.value) }]
+    let next = q.after(s.text, b, .Some((a, b)))
+    let to = match next {
+        .Some((c, d)) => Sel { anchor: map_pos(list, c, true), head: map_pos(list, d, true) }
+        .None => Sel.at(map_pos(list, b, true))
+    }
+    s.change(list, Sels { list: [to] }, .Other, ns)
+    s.reveal()
+}
+
+fn State.find_replace_all(mut s: State, ns: u64) {
+    if s.read_only { return }
+    let .Some(q) = s.find.ready() else { return }
+    let list: Vec<Change> = []
+    for (a, b) in q.all(s.text, 0, s.text.s.len(), 1_000_000_000) { list.push(Change { from: a, to: b, text: q.put(s.text, a, b, s.find.with.value) }) }
+    if list.is_empty() { return }
+    s.change(list, s.sels_after(list, false), .Other, ns)
+}
+
+fn State.sels_after(s: State, list: Vec<Change>, after: bool) -> Sels {
+    let out: Vec<Sel> = []
+    for x in s.sels.list { out.push(Sel { anchor: map_pos(list, x.anchor, after), head: map_pos(list, x.head, after) }) }
+    Sels { list: out, main: s.sels.main }
+}
+
+/// Open the search with the selected text in it.
+fn State.find_open(mut s: State) {
+    let x = s.sels.list[s.sels.main]
+    if !x.empty() && x.to() - x.from() <= 100 { let picked = s.text.s[x.from()..x.to()].clone(); s.find.query.set(picked.replace("\n", "\\n")) }
+    s.find.query.select_all()
+    s.find.open = true
+}
+
+/// `12`, `+3`, `-3`, `50%`, `12:4`: the line to go to, and the column.
+pub fn find_line(typed: str, now: u64, lines: u64) -> Option<(u64, u64)> {
+    let s = typed.clone()
+    let sign: u8 = 0
+    if !s.is_empty() && (s.byte(0) == 43 || s.byte(0) == 45) { sign = s.byte(0); s = s[1..s.len()].clone() }
+    let share = s.ends_with("%")
+    if share { s = s[0..s.len() - 1].clone() }
+    let col: u64 = 0
+    if (try s.find(":")) is .Ok(i) {
+        col = (try std.num.parse_u64(s[i + 1..s.len()])).ok()?
+        s = s[0..i].clone()
+    }
+    let line = now.to_f64()
+    if !s.is_empty() {
+        let n = (try std.num.parse_u64(s)).ok()?.to_f64()
+        let by = if sign == 45 { 0.0 - n } else { n }
+        line = if share { lines.to_f64() * (if sign != 0 { by / 100.0 + now.to_f64() / lines.to_f64() } else { n / 100.0 }) + 0.5 } else if sign != 0 { now.to_f64() + by } else { n }
+    }
+    let at = if line < 1.0 { 1 } else if line > lines.to_f64() { lines } else { line.to_u64() }
+    .Some((at, col))
+}
