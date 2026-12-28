@@ -348,4 +348,4 @@ The desktop app, by part:
 - Tables: the stripe of a row stays at the left when it scrolls sideways; the dialogs for paths are the app's own; a file cannot be dropped into Create.
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
-- Windows and Linux: only macOS on Apple silicon was built and run.
+- Windows and Linux: the app was only built and run on macOS on Apple silicon. The command line also builds for Linux on ARM (`scripts/linux.sh`); a dozen commands gave the same output there. Windows was not tried.
