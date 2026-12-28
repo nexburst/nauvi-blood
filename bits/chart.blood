@@ -122,7 +122,10 @@ pub fn usage_chart<Msg>(c: front.Ctx, mut v: ui.View<Msg>, key: str, title: str,
         let frame = ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), radius: 4.0, clip_children: true, ..ui.Style.plain() }
         v.stack("plot", ui.Box { h: .Fixed { pt: h }, style: v.style(frame) }) { mut v =>
             v.describe_image("$title over time")
-            v.canvas_static("lines", ui.Size { w, h }) { mut g => plot(mut g, t, f, r, lines, refs, w - 2.0, h - 2.0) }
+            // A canvas holds 256 strokes, so each line has its own.
+            v.canvas_static("half", ui.Size { w, h }) { mut g => across(mut g, h / 2.0 - 1.0, 0.0, w - 2.0, t.border) }
+            for i in 0..refs.len() { v.canvas_static("ref$i", ui.Size { w, h }) { mut g => plot_ref(mut g, t, f, refs[i], w - 2.0, h - 2.0) } }
+            for i in 0..lines.len() { v.canvas_static("line$i", ui.Size { w, h }) { mut g => plot_line(mut g, f, r, lines[i], chart_color(t, i), if i == 0 { 2.0 } else { 1.0 }, w - 2.0, h - 2.0) } }
             v.col("top", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 2.0 }, ..ui.Style.plain() }) }) { mut v => v.text("max", r.show(f.max), small) }
         }
         v.row("times", ui.Box { h: .Fixed { pt: 14.0 }, align: .End, justify: .SpaceBetween }) { mut v =>
@@ -150,21 +153,18 @@ pub fn usage_chart<Msg>(c: front.Ctx, mut v: ui.View<Msg>, key: str, title: str,
 
 fn across(mut g: ui.canvas.Ctx, y: f32, x: f32, to: f32, ink: ui.Color) { g.line(ui.canvas.Pt.new(1.0 + x, 1.0 + y), ui.canvas.Pt.new(1.0 + to, 1.0 + y), ui.canvas.StrokeStyle { width: 1.0, ink }) }
 
-/// Inside the plot's border of one point.
-fn plot(mut g: ui.canvas.Ctx, t: look.Theme, f: ChartFrame, r: Resource, lines: Vec<ChartLine>, refs: Vec<RefLine>, w: f32, h: f32) {
-    across(mut g, h / 2.0, 0.0, w, t.border)
-    // A canvas line has no dashes of its own.
-    for l in refs {
-        let y = f.y(l.value.to_f64(), h)
-        let x: f32 = 0.0
-        while x < w { across(mut g, y, x, std.num.min(x + 4.0, w), ref_color(t, l.label)); x += 7.0 }
-    }
-    for i in 0..lines.len() {
-        let p = f.points(lines[i].samples, r, w, h)
-        let st = ui.canvas.StrokeStyle { width: if i == 0 { 2.0 } else { 1.0 }, ink: chart_color(t, i), caps: ui.CAP_ROUND }
-        for k in 1..p.len() { g.line(ui.canvas.Pt.new(1.0 + p[k - 1].0, 1.0 + p[k - 1].1), ui.canvas.Pt.new(1.0 + p[k].0, 1.0 + p[k].1), st) }
-        if p.len() == 1 { g.line(ui.canvas.Pt.new(0.99 + p[0].0, 1.0 + p[0].1), ui.canvas.Pt.new(1.01 + p[0].0, 1.0 + p[0].1), ui.canvas.StrokeStyle { width: 4.0, ink: st.ink, caps: ui.CAP_ROUND }) }
-    }
+/// A reference line, inside the plot's border of one point. A canvas line has no dashes of its own.
+fn plot_ref(mut g: ui.canvas.Ctx, t: look.Theme, f: ChartFrame, l: RefLine, w: f32, h: f32) {
+    let y = f.y(l.value.to_f64(), h)
+    let x: f32 = 0.0
+    while x < w { across(mut g, y, x, std.num.min(x + 4.0, w), ref_color(t, l.label)); x += 7.0 }
+}
+
+fn plot_line(mut g: ui.canvas.Ctx, f: ChartFrame, r: Resource, l: ChartLine, ink: ui.Color, width: f32, w: f32, h: f32) {
+    let p = f.points(l.samples, r, w, h)
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    for k in 1..p.len() { g.line(ui.canvas.Pt.new(1.0 + p[k - 1].0, 1.0 + p[k - 1].1), ui.canvas.Pt.new(1.0 + p[k].0, 1.0 + p[k].1), st) }
+    if p.len() == 1 { g.line(ui.canvas.Pt.new(0.99 + p[0].0, 1.0 + p[0].1), ui.canvas.Pt.new(1.01 + p[0].0, 1.0 + p[0].1), ui.canvas.StrokeStyle { width: 4.0, ink, caps: ui.CAP_ROUND }) }
 }
 
 /// The usage of a pod, a node or a workload's pods as a panel shows it.

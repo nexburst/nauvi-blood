@@ -77,3 +77,17 @@ test "the cluster is sampled for an hour" {
     assert cluster_refs(k, .Memory) == [RefLine { label: "request", value: 3 * g }, RefLine { label: "limit", value: 6 * g }]
     assert cluster_refs(insight.Capacity { memory_limits_bytes: 1, memory_unlimited_containers: 2 }, .Memory)[0].label == "limits set"
 }
+
+test "a range from Prometheus is drawn whole" {
+    let list: Vec<insight.UsageSample> = []
+    for i in 0..121u64 { list.push(smp(i * 30_000, i, i * MI)) }
+    let l = ChartLine { name: "pod", samples: list }
+    let f = chart_frame([l.clone()], [], .Cpu)
+    let g = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 90.0 }, 0)
+    plot_line(mut g, f, .Cpu, l, look.Theme.night().accent, 2.0, 398.0, 88.0)
+    assert g.len() == 120 && g.dropped() == 0
+    // The dashes of the widest window.
+    let g = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 1700.0, h: 90.0 }, 0)
+    plot_ref(mut g, look.Theme.night(), f, RefLine { label: "limit", value: 100 }, 1698.0, 88.0)
+    assert g.dropped() == 0
+}

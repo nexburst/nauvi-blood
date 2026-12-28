@@ -331,12 +331,13 @@ fn usage(s: State, t: front.Target, c: front.Ctx, mut v: ui.View<Msg>, w: f32) {
                     let all: [insight.UsageRange; 4] = [.Live, .Hour, .SixHours, .Day]
                     for r in all {
                         let on = r == s.usage.range
+                        let name = if r == .Live { "Live" } else { r.label() }
                         v.row(r.label(), ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(if on { th.accent } else { th.border }), radius: 4.0, ..ui.Style.plain() }) }) { mut v =>
                             v.on_click(.Range { r })
                             v.describe_switch(on)
-                            v.describe_pane_title(r.label())
-                            look.tip(mut v, "Show the last ${r.label()}")
-                            v.text("t", r.label(), v.style(look.ink(look.XS, look.REGULAR, if on { th.text } else { th.muted })))
+                            v.describe_pane_title(name)
+                            look.tip(mut v, "Show the last $name")
+                            v.text("t", name, v.style(look.ink(look.XS, look.REGULAR, if on { th.text } else { th.muted })))
                         }
                     }
                 }
