@@ -142,7 +142,7 @@ fn draw_ask(s: State, a: Ask, c: front.Ctx, mut v: ui.View<Msg>) {
     let w = std.num.min(ASK_W, c.w - 32.0)
     let inner = w - 42.0
     overlay(mut v, t, "ask", w, .Hug, .None, "Ask AI", ask(.Close)) { mut v =>
-        v.key(.Enter, if front.on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }, ask(.Start))
+        v.key(.Enter, front.MAIN, ask(.Start))
         v.col("all", ui.Box { h: .Hug, max_h: c.h - 50.0, style: v.style(ui.Style { pad: ui.Insets.xy(21.0, 19.0), ..ui.Style.plain() }) }) { mut v =>
             v.col("in", ui.Box { h: .Hug }) { mut v =>
                 v.text("title", look.cut(mut v, "Ask AI about ${a.scope.title()}", inner, ui.Font.sized(look.MD, look.BOLD)), v.style(look.ink(look.MD, look.BOLD, t.text)))

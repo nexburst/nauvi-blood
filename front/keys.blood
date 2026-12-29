@@ -104,6 +104,12 @@ pub const SORT_KEYS: [str; 5] = ["cpu", "memory", "name", "age", "status"]
 
 pub fn on_mac() -> bool { std.os.macos() }
 
+/// The key of most shortcuts: command on a Mac, Ctrl elsewhere, where Blood calls Ctrl `cmd` too.
+pub const MAIN: ui.Mods = ui.Mods { cmd: true }
+
+/// The keys that are held as they are called here: Blood says `cmd` for Ctrl and `ctrl` for the Windows key where there is no command key.
+pub fn held(m: ui.Mods) -> ui.Mods { if on_mac() { m } else { ui.Mods { cmd: m.ctrl, ctrl: m.cmd, ..m } } }
+
 /// Whether a key counts here: its platform and the k9s setting.
 pub fn Key.live(k: Key, mac: bool, k9s: bool) -> bool {
     let here = match k.on { .Both => true, .Mac => mac, .Other => !mac }
@@ -136,9 +142,11 @@ fn first_char(s: str) -> u32 {
     0
 }
 
-/// The key as the window system sends it.
+/// The key as Blood says it ([[held]]).
 pub fn Key.input(k: Key, mac: bool) -> (ui.KeyIn, ui.Mods) {
-    (code(k.key), ui.Mods { cmd: k.cmd && mac, ctrl: k.ctrl || k.cmd && !mac, shift: k.shift, opt: k.alt })
+    // Elsewhere a sign held with Ctrl and Shift arrives as the sign without Shift.
+    let key = if mac || !k.shift { k.key.clone() } else if k.key == "~" { "`" } else if k.key == "+" { "=" } else { k.key.clone() }
+    (code(key), ui.Mods { cmd: k.cmd || k.ctrl && !mac, ctrl: k.ctrl && mac, shift: k.shift, opt: k.alt })
 }
 
 /// Declares every shortcut on the root of the window. Fields and dialogs come first: what a focused field types never gets here.

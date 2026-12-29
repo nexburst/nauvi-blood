@@ -154,7 +154,7 @@ fn Log.pull(mut l: Log, mut out: front.Out<LogMsg, LogJob>) {
 }
 
 fn Log.pointer(mut l: Log, e: ui.InputEvent, mut out: front.Out<LogMsg, LogJob>) {
-    let main = if front.on_mac() { e.mods.cmd } else { e.mods.ctrl }
+    let main = e.mods.cmd
     match e.kind {
         .Wheel { dx, dy, .. } => if e.mods.shift && dx == 0.0 { l.scroll_by(dy, 0.0) } else { l.scroll_by(dx, dy) }
         .Down { button, clicks } => if button is .Left && l.mark_at(e.x, e.y) is .Some(m) {
@@ -201,11 +201,10 @@ fn on_step(mut l: Log, ahead: bool, mut out: front.Out<LogMsg, LogJob>) {
 
 /// The keys the pane takes for itself.
 pub fn Log.takes(l: Log, key: ui.KeyIn, m: ui.Mods) -> bool {
-    let main = if front.on_mac() { m.cmd } else { m.ctrl }
     match key {
         .Down | .Up | .Left | .Right | .PageDown | .PageUp | .Home | .End => !m.cmd && !m.ctrl && !m.opt
         .Space => !m.cmd && !m.ctrl && !m.opt
-        .Char { ch } => if m.cmd || m.ctrl || m.opt { main && !m.shift && (ch == 'c' || ch == 'a') } else { l.searching() && (ch == 'n' || ch == 'N') }
+        .Char { ch } => if m.cmd || m.ctrl || m.opt { m.cmd && !m.shift && (ch == 'c' || ch == 'a') } else { l.searching() && (ch == 'n' || ch == 'N') }
         _ => false
     }
 }

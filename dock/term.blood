@@ -265,7 +265,7 @@ fn vt_key(k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<vt.KeyEvent> {
 /// Whether a key goes to the terminal; the others are shortcuts of the app.
 pub fn Term.takes(t: Term, k: ui.KeyIn, m: ui.Mods, k9s: bool) -> bool {
     if front.command_of(k, m, k9s) is .Some((b, _)) && b.in_terminal { return false }
-    own_key(k, m, front.on_mac(), t.vt.selection().is_some()).is_some() || vt_key(k, m, front.on_mac()).is_some()
+    own_key(k, front.held(m), front.on_mac(), t.vt.selection().is_some()).is_some() || vt_key(k, front.held(m), front.on_mac()).is_some()
 }
 
 /// Typing shows the newest rows and drops the selection.
@@ -286,7 +286,7 @@ fn Term.took(mut t: Term, e: ui.InputEvent, _k9s: bool, mut out: front.Out<TermM
         .Text { text } => { t.marked = ""; t.type_in(std.bytes.of_str(text).view_of(), mut out) }
         .Composing { text, .. } => { t.marked = text.clone(); t.wake(mut out) }
         .Key { key, .. } => {
-            if own_key(key, e.mods, mac, t.vt.selection().is_some()) is .Some(own) {
+            if own_key(key, front.held(e.mods), mac, t.vt.selection().is_some()) is .Some(own) {
                 match own {
                     .Copy => out.want(.Copy { text: t.vt.selected_text(), what: "" })
                     .Paste => out.want(.Paste { to: t.id })
@@ -295,7 +295,7 @@ fn Term.took(mut t: Term, e: ui.InputEvent, _k9s: bool, mut out: front.Out<TermM
                     .Down => { t.vt.scroll(.PageDown); t.look() }
                     .Word { back } => t.type_in(if back { [27, 'b'] } else { [27, 'f'] }, mut out)
                 }
-            } else if vt_key(key, e.mods, mac) is .Some(k) { t.type_in(t.vt.encode_key(k, if mac { .None } else { .Both }).view_of(), mut out) }
+            } else if vt_key(key, front.held(e.mods), mac) is .Some(k) { t.type_in(t.vt.encode_key(k, if mac { .None } else { .Both }).view_of(), mut out) }
         }
         .Down { button, clicks } => {
             t.focused = true
@@ -366,7 +366,7 @@ fn Term.spot(t: Term, x: f32, y: f32) -> (u64, f32) { let (row, col) = t.cell(x,
 fn Term.point(t: Term, b: vt.MouseButton, a: vt.MouseAction, e: ui.InputEvent, mut out: front.Out<TermMsg, TermJob>) {
     let (row, col) = t.cell(e.x, e.y)
     let col = std.num.min(col.to_u64(), t.grid.cols - 1)
-    t.send(t.vt.encode_mouse(vt.MouseEvent { button: b, action: a, mods: vt.KeyMods { shift: e.mods.shift, alt: e.mods.opt, ctrl: e.mods.ctrl }, col, row }).view_of(), mut out)
+    t.send(t.vt.encode_mouse(vt.MouseEvent { button: b, action: a, mods: vt.KeyMods { shift: e.mods.shift, alt: e.mods.opt, ctrl: front.held(e.mods).ctrl }, col, row }).view_of(), mut out)
 }
 
 /// Selects the cells between two edges, the columns counted in halves; nothing between them, nothing selected.

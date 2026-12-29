@@ -1,0 +1,22 @@
+/// Inter for the window on Linux, as the original has it there. Blood asks Fontconfig for `sans-serif` and takes no other font for its own
+/// texts, so the app has a Fontconfig file of its own: the system's, with Inter first. Mac and Windows have the original's font already.
+namespace win
+
+/// Before the window opens and before any other thread starts. What goes wrong leaves the system's font.
+/// ponytail: a program started from the app's terminal gets Inter too.
+fn use_inter(cache: str) needs { SetEnv, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Linux { () } else { return }
+    let font = std.path.join(fonts_dir(), "linux")
+    if cache.is_empty() || !(std.sys.Fs.exists(font) ?? false) || std.sys.Env.var("FONTCONFIG_FILE").is_some() { return }
+    let path = std.path.join(cache, "fonts.conf")
+    let made = try {
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(fonts_conf(std.sys.Fs.resolve(font)?)).view_of())?
+    }
+    if made is .Ok(_) { provide { std.mem.Arena } { put_env("FONTCONFIG_FILE", path) } }
+}
+
+fn fonts_conf(dir: str) -> str {
+    let d = dir.replace("&", "&amp;").replace("<", "&lt;")
+    "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig>\n<include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n<dir>$d</dir>\n<match target=\"pattern\"><test name=\"family\"><string>sans-serif</string></test><edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>Inter Variable</string></edit></match>\n</fontconfig>\n"
+}

@@ -20,15 +20,23 @@ fn read_facts() -> Facts needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let os = if std.os.macos() {
         let v = plist_value(std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist") ?? "", "ProductVersion")
         if v.is_empty() { "macOS" } else { "macOS $v" }
-    } else if std.os.windows() { "Windows" } else {
+    } else if std.os.windows() {
+        // Microsoft Windows [Version 10.0.22631.4460]
+        let cmd = std.sys.command("cmd")
+        for a in ["/d", "/c", "ver"] { std.sys.arg(mut cmd, a) }
+        let said = if (try std.sys.Process.run_status(cmd)) is .Ok(o) { o.stdout.clone() } else { "" }
+        let at = said.find("[Version ") ?? 0
+        if at == 0 { "Windows" } else { "Windows ${said[at + 9..said.find_from("]", at) ?? said.len()]}" }
+    } else {
         let name = os_release_name(std.sys.Fs.read_text("/etc/os-release") ?? "")
         let kernel = (std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "").trim().clone()
         "${if name.is_empty() { "Linux" } else { name }}${if kernel.is_empty() { "" } else { ", Linux $kernel" }}"
     }
     let arch = match std.os.host_arch() { .Some(.Aarch64) => "aarch64", .Some(_) => "x86_64", .None => "unknown" }
-    // Contents/MacOS/nauvi-desktop, so the list lies two up.
+    // Contents/MacOS/nauvi-desktop, so the list lies two up; elsewhere a file beside the program.
     let exe = this_program() ?? ""
-    let bundle = plist_value(std.sys.Fs.read_text("${exe[0..exe.rfind("/MacOS/") ?? 0]}/Info.plist") ?? "", "NauviCommit")
+    let bundle = if std.os.macos() { plist_value(std.sys.Fs.read_text("${exe[0..exe.rfind("/MacOS/") ?? 0]}/Info.plist") ?? "", "NauviCommit") }
+        else { (std.sys.Fs.read_text(std.path.join(std.path.parent(kube.host_path(exe)) ?? "", "commit")) ?? "").trim().clone() }
     Facts { os, arch: arch.clone(), commit: if bundle.is_empty() { "unknown" } else { bundle } }
 }
 

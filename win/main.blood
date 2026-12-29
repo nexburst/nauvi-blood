@@ -61,6 +61,7 @@ pub fn main() -> u8 {
             d.write_log()
             d.close()
         }
+        provide { SetEnv } { use_inter(d.cache_dir()) }
         let launch: Vec<str> = ["nauvi"]
         for a in args { launch.push(a.clone()) }
         // A played app never hands over to one that runs.

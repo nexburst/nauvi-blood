@@ -127,7 +127,7 @@ fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost, std.sys.Fs,
 
 /// In the app's bundle, beside the program, or in the project's folder.
 fn fonts_dir() -> str needs { std.sys.Fs, std.sys.Process } {
-    let at = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    let at = std.path.parent(kube.host_path(std.sys.Process.self_path() ?? "")) ?? ""
     for d in ["$at/../Resources/fonts", "$at/fonts"] { if std.sys.Fs.exists(d) ?? false { return d.clone() } }
     "./fonts"
 }

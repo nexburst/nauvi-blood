@@ -11,4 +11,8 @@ if [ -z "$SDKROOT" ] && [ "$(uname)" = Darwin ]; then
   done
   [ -n "$SDKROOT" ] || { echo "scripts/blood: no macOS 15 or 26 SDK found (Blood's linker cannot read the 27 one): install the Command Line Tools for Xcode 26, or set SDKROOT" >&2; exit 1; }
 fi
+# Linux distributions name it with its version. The app needs 19 or newer.
+if [ -z "$BLOOD_CC" ] && [ "$(uname)" = Linux ] && command -v clang-19 >/dev/null; then export BLOOD_CC=clang-19; fi
+# Another version that the user made the default is not used for this project.
+export BLOOD_TOOLCHAIN=${BLOOD_TOOLCHAIN:-local}
 exec "$blood" "$@"

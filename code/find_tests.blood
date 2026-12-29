@@ -122,7 +122,7 @@ test "the pointer selects, folds and scrolls" {
     // A second caret, then a block over both lines.
     ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, x, y))
     ft_on(mut s, ft_ev(.Up { button: .Left }, x, y))
-    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, x, y + 18.0, if front.on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }))
+    ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, x, y + 18.0, front.MAIN))
     ft_on(mut s, ft_ev(.Up { button: .Left }, x, y + 18.0))
     assert kt_show(s).starts_with("10-10,24-24/1")
     ft_on(mut s, ft_ev(.Down { button: .Left, clicks: 1 }, ft_x(s, 2.1), y, ui.Mods { opt: true }))

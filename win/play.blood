@@ -136,7 +136,7 @@ fn key(host: u64, what: str) needs { WakePost } {
         if m == "cmd" { mods = mods | 1 }
         if m == "shift" { mods = mods | 2 }
         if m == "opt" { mods = mods | 4 }
-        if m == "ctrl" { mods = mods | 8 }
+        if m == "ctrl" { mods = mods | if front.on_mac() { 8 } else { 1 } }
     }
     let name = parts[parts.len() - 1]
     let code: i64 = match name {

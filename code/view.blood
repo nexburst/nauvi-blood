@@ -27,7 +27,7 @@ pub fn draw(s: State, c: front.Ctx, mut v: ui.View<Msg>, key: str, name: str, w:
             .Leave | .KeyUp { .. } | .Mods => .Pass
             // At its end the wheel scrolls what is around.
             .Wheel { dx, dy, .. } => if dx == 0.0 && (dy < 0.0 && top || dy > 0.0 && end) { .Pass } else { .Send(.In { e: move e, geo }) }
-            .Key { key, .. } => if key is .Space || s.command(key, e.mods, front.on_mac()) is .Some(_) { .Send(.In { e: move e, geo }) } else { .Pass }
+            .Key { key, .. } => if key is .Space || s.command(key, front.held(e.mods), front.on_mac()) is .Some(_) { .Send(.In { e: move e, geo }) } else { .Pass }
             .Down { button, .. } => if button is .Left { .Send(.In { e: move e, geo }) } else { .Pass }
             _ => .Send(.In { e: move e, geo })
         } })
@@ -314,7 +314,7 @@ fn State.draw_foot(s: State, t: look.Theme, mut v: ui.View<Msg>, w: f32, h: f32)
 /// The keys of the editor that also work in the fields of its search.
 fn foot_keys(mut v: ui.View<Msg>) {
     v.on_key(.Escape, ui.Mods {}, .Shut)
-    let main = if front.on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    let main = front.MAIN
     v.on_key(.Char { ch: 102 }, main, .Do { cmd: .FindOpen })
     v.on_key(.Char { ch: 103 }, main, .Do { cmd: .FindNext { back: false } })
     v.on_key(.Char { ch: 103 }, ui.Mods { shift: true, ..main }, .Do { cmd: .FindNext { back: true } })

@@ -14,7 +14,7 @@ cp target/app/nauvi "$app/Contents/Resources/"
 # The same two files, so that each finds the commit it was built from in Info.plist.
 ln -sf nauvi.app/Contents/MacOS/nauvi-desktop target/nauvi-desktop
 ln -sf nauvi.app/Contents/Resources/nauvi target/nauvi
-cp -R fonts "$app/Contents/Resources/"
+cp -R fonts "$app/Contents/Resources/"; rm -r "$app/Contents/Resources/fonts/linux"
 cp packaging/Info.plist "$app/Contents/"
 plutil -insert NauviCommit -string "$(git describe --always --dirty 2>/dev/null || echo unknown)" "$app/Contents/Info.plist"
 set=$(mktemp -d)/icon.iconset; mkdir "$set"

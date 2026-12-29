@@ -37,11 +37,13 @@ fn run() -> u8 needs { Here } {
     }
 }
 
-/// The commit this was built from: scripts/app.sh writes it in the app's Info.plist, one folder up.
+/// The commit this was built from: scripts/app.sh writes it in the app's Info.plist, one folder up; the other packages have a file beside it.
 priv fn commit() -> str needs { std.sys.Fs, std.sys.Process } {
     let exe = std.sys.Process.self_path() ?? ""
-    let real = std.sys.Fs.resolve(exe) ?? exe
-    let list = std.sys.Fs.read_text(std.path.join(std.path.parent(std.path.parent(real) ?? "") ?? "", "Info.plist")) ?? ""
+    let dir = std.path.parent(kube.host_path(std.sys.Fs.resolve(exe) ?? exe)) ?? ""
+    let own = std.sys.Fs.read_text(std.path.join(dir, "commit")) ?? ""
+    if !own.is_empty() { return own.trim().clone() }
+    let list = std.sys.Fs.read_text(std.path.join(std.path.parent(dir) ?? "", "Info.plist")) ?? ""
     let at = list.find("<key>NauviCommit</key>") ?? return "unknown"
     let from = list.find_from("<string>", at) ?? return "unknown"
     list[from + 8..list.find_from("</string>", from) ?? list.len()].clone()
