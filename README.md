@@ -1,6 +1,6 @@
 # nauvi in Blood
 
-A port of [nauvi](https://github.com/nexburst/nauvi) v0.5.0 to [Blood](https://blood-lang.org) 0.0.25: the Kubernetes command line,
+A port of [nauvi](https://github.com/nexburst/nauvi) v0.5.0 to [Blood](https://blood-lang.org) 0.0.26, for macOS, Linux and Windows: the Kubernetes command line,
 the MCP server for AI assistants and the desktop app, written again from the Rust and Svelte original, with a benchmark of the two.
 
 > **Not for production clusters.** Blood is pre-alpha, and its TLS and cryptography are not audited. This is an experiment to compare
@@ -15,18 +15,32 @@ The same question to the same cluster, asked by both, with a clock: `scripts/rac
 
 The original is on the left, the port on the right, each with its own data: the original draws the test cluster of its repository. All 18 views in both themes: [docs/compare](docs/compare/README.md). A tour of the app in two minutes, in Spanish, with sound: [docs/tour.mp4](docs/tour.mp4), filmed by `scripts/tour/run.sh`.
 
-## Build and run
-
-You need macOS on Apple silicon, the Xcode command line tools with a macOS 15 or 26 SDK, and [Blood 0.0.25](https://blood-lang.org).
+## Install
 
 ```sh
-scripts/app.sh                                              # target/nauvi.app, with the command line in it as target/nauvi
-target/nauvi --kubeconfig PATH get pods -A                  # the command line
-target/nauvi-desktop --kubeconfig PATH                      # the app
+./install.sh                                                # macOS (Apple silicon) and Linux: the newest release
+powershell -ExecutionPolicy Bypass -File install.ps1        # Windows
 ```
 
+`--build` (`-Build`) builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
+
+## Build and run
+
+`scripts/setup-linux.sh` or `scripts\setup-windows.ps1` installs what a build needs; a Mac needs the Command Line Tools for Xcode 26 and
+[Blood 0.0.26](AGENTS.md#what-it-needs). Then, on macOS and Linux:
+
+```sh
+scripts/blood build cli --release -o target/nauvi           # the command line
+scripts/app.sh                                              # macOS: target/nauvi.app, with the command line in it as target/nauvi
+scripts/blood build win --release -o target/nauvi-desktop   # Linux: the app
+target/nauvi --kubeconfig PATH get pods -A
+target/nauvi-desktop --kubeconfig PATH
+```
+
+[AGENTS.md](AGENTS.md) has the same for Windows, the tests, and what is different on each system.
+
 `nauvi --help` lists every command; they are the original's, with the same arguments. Without `--kubeconfig` both read `KUBECONFIG` and then
-`~/.kube/config`, as the original does. The app has a settings folder of its own (`~/Library/Application Support/com.nauvi.blood`),
+`~/.kube/config`, as the original does. The app has a settings folder of its own (`com.nauvi.blood`, where the system keeps them),
 so an installed nauvi keeps its settings; `--config-dir DIR` takes another. `nauvi mcp` changes no cluster that either app marks read-only.
 Both programs call themselves `nauvi 0.5.0`; `nauvi --build` tells them apart, only this one knows it, with the commit it was built from.
 
@@ -49,12 +63,11 @@ The API server must speak TLS 1.3, which every Kubernetes since 1.19 does. Blood
 |---|---|---|
 | Command line | `scripts/parity.sh`: the official binary and this one, same arguments, same cluster; stdout, stderr and exit code | 746 cases, the same but for four, on purpose (bugs 2 and 27 in [BUGS.md](BUGS.md)) |
 | MCP server | `scripts/mcp.sh`: raw protocol lines, every tool, 30 calls at once, write tools under each mode | 609 comparisons and a burst of 30 calls, no difference |
-| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,088 pass |
+| Core library | the original's unit tests, ported with it, and the bytes checked before each benchmark | `scripts/blood test`: 1,092 pass |
 | Desktop app | every one of the original's 145 backend commands has its place here ([PARITY.md](PARITY.md)); its views next to the original's | [docs/compare](docs/compare/README.md) |
 
 [PARITY.md](PARITY.md) says where every module went and **lists what still differs**. The most visible: the app is a native window instead of a
-web view, it does not install updates by itself, and only macOS has the app. The command line also builds for Linux on ARM
-(`scripts/linux.sh`), where a dozen commands gave the same output as on the Mac.
+web view, and it does not install updates by itself.
 
 [BUGS.md](BUGS.md) lists the 37 bugs of the original that turned up on the way. They are fixed here. 12 were seen in the original as it runs, the
 other 25 were read in its source. Two of the 12 show Kubernetes Secrets in clear (1 and 27), so they are worth a look if you use the
@@ -95,7 +108,7 @@ The last one is even only because it is measured over 3 seconds and this app dra
 original's, the one that catches a drawing is above. Rust against itself is within 7% of 1 in most rows; the port-forwards, the connecting
 and one row of the app are noisier, and the results say by how much.
 
-All numbers, with how they were taken: [bench/results](bench/results/README.md). To run them again: [bench](bench/README.md).
+These were measured with Blood 0.0.25, on macOS. All numbers, with how they were taken: [bench/results](bench/results/README.md). To run them again: [bench](bench/README.md).
 
 Two things to know before you quote a number. The port reads JSON into one flat buffer while the original builds a tree of objects, and a good
 part of the lead comes from that choice, not from the language. And the original's backend also writes every row as JSON for its web view,
@@ -119,4 +132,5 @@ target/nauvi-desktop --kubeconfig KIND --config-dir SCRATCH --play play/sheet.tx
 MIT, as the original: [LICENSE](LICENSE), copyright the nauvi contributors. `vendor/` holds parts of Blood's own packages (`tls` with client
 certificates added, `vt`, and `pty`, with the only code here that is not Blood: 1,006 lines of C
 from that package, which start and end the programs of a terminal) under [its MIT licence](vendor/BLOOD-LICENSE) and
-[notices](vendor/BLOOD-THIRD-PARTY-NOTICES.md). The font is IBM Plex Mono, under the [SIL Open Font License](fonts/OFL.txt).
+[notices](vendor/BLOOD-THIRD-PARTY-NOTICES.md). The fonts are IBM Plex Mono and, on Linux, Inter, both under the SIL Open Font License
+([one](fonts/OFL.txt), [the other](fonts/linux/OFL-Inter.txt)).

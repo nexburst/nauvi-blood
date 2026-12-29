@@ -1,6 +1,6 @@
 # Porting nauvi to Blood
 
-Source: nauvi v0.5.0 (Rust). Here: the same program in Blood 0.0.25. The bar is **1 to 1**: same
+Source: nauvi v0.5.0 (Rust). Here: the same program in Blood 0.0.26. The bar is **1 to 1**: same
 commands, same output byte for byte (times aside), same exit codes, same error texts, same rules
 and edge cases. Doc comments in the Rust code explain why something is done: keep the behaviour,
 shorten the comment.

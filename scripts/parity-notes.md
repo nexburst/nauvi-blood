@@ -1,6 +1,6 @@
 ## Known differences
 
-What still differs from the original on purpose or because Blood 0.0.25 cannot do it. Bugs of the original that are fixed here are in `BUGS.md`.
+What still differs from the original on purpose or because Blood 0.0.26 cannot do it. Bugs of the original that are fixed here are in `BUGS.md`.
 
 - TLS 1.3 only: Blood has no TLS 1.2. A server or proxy that only speaks 1.2 is refused with an error that says so.
 - YAML syntax errors in a kubeconfig have other words, at the same place.
@@ -45,4 +45,4 @@ The desktop app, by part:
 - Small windows: the window does not get smaller than 760 x 480, and under 1,000 points an open panel covers the table until it is closed (bug 29 in `BUGS.md`). In a window under 640 points high the dock opens at most 40% high. A zoom that would leave the layout less than 760 x 480 waits until the window grows. The header gives up words, never a button: "Also connected", the name of the app, part of the cluster's name, the words of the problem pill, those of the connection.
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
-- Windows and Linux: the app was only built and run on macOS on Apple silicon. The command line also builds for Linux on ARM (`scripts/linux.sh`); a dozen commands gave the same output there. Windows was not tried.
+- Linux and Windows: the packages are an archive that `install.sh` or `install.ps1` unpacks for one user; there is no .deb, .rpm, AppImage or .msi, and no apt repository. A Mac with an Intel processor and Windows on ARM have no build.
