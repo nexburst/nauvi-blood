@@ -62,7 +62,7 @@ original. `scripts/bugs.py target/kind.kubeconfig` shows six in both programs, i
 
 ## Which one is faster?
 
-This port, in nearly everything measured, on one Apple M2 Pro. In no row is the original ahead; a few are even. Medians.
+This port, in nearly everything measured, on one Apple M2 Pro. In no row is the original ahead; a few are even. Medians. "MB" is 1,048,576 bytes of memory, or 1,000,000 bytes of a file.
 
 | | Rust | Blood | |
 |---|--:|--:|---|
