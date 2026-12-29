@@ -1,4 +1,4 @@
-/// `pkg/pty` of Blood v0.0.25 (MIT, see ../BLOOD-LICENSE), unchanged, without its tests.
+/// `pkg/pty` of Blood v0.0.26 (MIT, see ../BLOOD-LICENSE), unchanged, without its tests.
 ///
 /// `pty`: native cross-platform pseudo-terminal support (`namespace pty`).
 /// On macOS and Linux, `pty.c` handles async-signal-safe PTY allocation, `fork`/`exec`,

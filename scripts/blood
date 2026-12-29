@@ -1,10 +1,10 @@
 #!/bin/bash
-# blood 0.0.25 from the project root, with a macOS SDK its linker accepts: ld 1230 cannot read
+# blood 0.0.26 from the project root, with a macOS SDK its linker accepts: ld 1230 cannot read
 # the 27.x SDK stubs.
 cd "$(dirname "$0")/.." || exit 1
 blood=${BLOOD:-$HOME/.blood/bin/blood}
-have=$("$blood" --version 2>/dev/null) || { echo "scripts/blood: no Blood at $blood; get 0.0.25 from https://blood-lang.org, or set BLOOD" >&2; exit 1; }
-case $have in "blood 0.0.25 "*) ;; *) echo "scripts/blood: this project needs Blood 0.0.25 and $blood is \"$have\"" >&2; exit 1 ;; esac
+have=$("$blood" --version 2>/dev/null) || { echo "scripts/blood: no Blood at $blood; get 0.0.26 from https://blood-lang.org, or set BLOOD" >&2; exit 1; }
+case $have in "blood 0.0.26 "*) ;; *) echo "scripts/blood: this project needs Blood 0.0.26 and $blood is \"$have\"" >&2; exit 1 ;; esac
 if [ -z "$SDKROOT" ] && [ "$(uname)" = Darwin ]; then
   for s in /Library/Developer/CommandLineTools/SDKs/MacOSX{26,15}*.sdk "$(xcode-select -p 2>/dev/null)"/Platforms/MacOSX.platform/Developer/SDKs/MacOSX{26,15}*.sdk; do
     [ -d "$s" ] && export SDKROOT=$s && break
