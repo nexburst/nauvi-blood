@@ -143,7 +143,7 @@ struct Pool {
 }
 
 /// `script`: play it ([[Player]]), without a window on screen unless `shown`.
-pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, door: Option<desk.Door>) -> u8 needs { ui.WindowHost, kube.Online, std.sys.Unix, std.tasks.Tasks, WakePost, std.sys.Stdio, pty.PtySys, std.os.Libc, mac.Cocoa } {
+pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, door: Option<desk.Door>) -> u8 needs { ui.WindowHost, kube.Online, std.sys.Unix, std.tasks.Tasks, WakePost, std.sys.Stdio, pty.PtySys, std.os.Libc, host.Sys } {
     let rc: u8 = 0
     let player = Player.new(script ?? "")
     let hidden = script.is_some() && !shown
@@ -151,7 +151,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
     defer r.close()
     if script.is_some() { r.set_idle_wait_ms(4) }
     // The app stays in the Dock without a window, until Quit. Without one on screen it hears what the script says instead ([[Player.said]]).
-    let stays = hidden || mac.hook()
+    let stays = hidden || host.hook()
     if stays { r.set_quit_policy(.Explicit) }
     app.settle(hidden)
     set_fonts(mut r)
@@ -235,7 +235,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
                 }
                 hover(mut r, mut app, w, d)
             }
-            for word in if hidden { std.mem.replace<Vec<str>>(mut player.said, []) } else { mac.heard() } {
+            for word in if hidden { std.mem.replace<Vec<str>>(mut player.said, []) } else { host.heard() } {
                 if word == mac.QUIT { app.quitting = true } else if word == mac.DOCK { if app.wins.is_empty() { app.reopen(d) } } else if app.open_link(d, word) is .Some(win) { raise(r, win) }
                 r.wake_now()
             }
@@ -505,7 +505,7 @@ fn Pool.take(p: Pool, task: u64) -> Option<Work> {
 }
 
 /// A job runs in a scope of its own, which its source ends.
-fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc, host.Win32 } {
     if move p.stop_of(task) is .Some(stop) {
         race { work_in(p, d, task), stop.token().wait() }
         stop.close()
@@ -515,7 +515,7 @@ fn work_one(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std
 
 fn Pool.stop_of(p: Pool, task: u64) -> Option<std.tasks.CancelSource> { p.work.with({ mut l => { for w in l { if w.task == task { return .Some(w.stop.share()) } }; .None } }) }
 
-fn work_in(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+fn work_in(p: Pool, d: desk.Desk, task: u64) needs { kube.Online, WakePost, std.tasks.Tasks, pty.PtySys, std.os.Libc, host.Win32 } {
     let .Some(w) = move p.take(task) else { return }
     let Work { task, at, all, job, stop } = w
     stop.close()

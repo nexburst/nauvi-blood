@@ -1,7 +1,7 @@
 /// The window's own work, off the UI thread.
 namespace win
 
-fn run_job(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+fn run_job(move job: Job, d: desk.Desk, at: front.At, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc, host.Win32 } {
     let id = at.place.cluster.clone()
     match move job {
         .Part { j } => run_part(move j, d, at, { move m => say(.Part { m: move m }) })
@@ -106,7 +106,7 @@ fn browse(url: str) needs { std.sys.Process } {
 const KEEP_EVERY_MS: i64 = 3_000
 
 /// Looks after the app until it closes.
-fn keep(d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks } {
+fn keep(d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Tasks, host.Win32 } {
     let mark = d.sources_mark()
     let last = std.sys.Clock.wall().ns
     let look = Dark {}
@@ -129,12 +129,17 @@ fn keep(d: desk.Desk, say: (move Msg) -> ()) needs { kube.Online, std.tasks.Task
     }
 }
 
-/// Whether the system is dark. ponytail: macOS only, read from the preferences file, which follows a switch within seconds;
-/// elsewhere the app is dark unless the settings say light.
+/// Whether the system is dark: on macOS from its preferences file, which follows a switch within seconds, on Linux from GNOME's setting,
+/// asked for again when its file changed. Where nothing says it the app is dark unless its settings say light.
 struct Dark { mark: i64 = -1, on: Option<bool> = .None }
 
-fn Dark.changed(mut l: Dark) -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
-    if !std.os.macos() { return .None }
+fn Dark.changed(mut l: Dark) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Process, host.Win32 } {
+    if std.os.windows() || std.os.linux() {
+        let on: Option<bool> = if std.os.windows() { host.dark() } else if desktop_said(mut l.mark, "color-scheme") is .Some(s) { .Some(s.contains("prefer-dark")) } else { l.on }
+        if on.is_none() || on == l.on { return .None }
+        l.on = on
+        return on
+    }
     let path = "${std.sys.Env.var("HOME") ?? ""}/Library/Preferences/.GlobalPreferences.plist"
     let mark = match try std.sys.Fs.stat(path) { .Ok(s) => s.modified.ns, .Err(_) => 0 }
     if mark == l.mark { return .None }
@@ -146,11 +151,28 @@ fn Dark.changed(mut l: Dark) -> Option<bool> needs { std.sys.Fs, std.sys.Env } {
     .Some(on)
 }
 
-/// Whether the system asks for less motion. ponytail: macOS only, as `Dark`; asked again only when its file changed.
+/// What GNOME's `key` is, when it was not asked before or the file of its settings changed; `None` too where there is no GNOME.
+fn desktop_said(mut mark: i64, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"
+    let now = match try std.sys.Fs.stat("$dir/dconf/user") { .Ok(s) => s.modified.ns, .Err(_) => 0 }
+    if now == mark { return .None }
+    mark = now
+    let cmd = std.sys.command("gsettings")
+    for a in ["get", "org.gnome.desktop.interface", key.clone()] { std.sys.arg(mut cmd, a) }
+    let got: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if got is .Some(o) && o.stdout.trim().len() > 0 { .Some(o.stdout.trim().clone()) } else { .None }
+}
+
+/// Whether the system asks for less motion, as `Dark`.
 struct Still { mark: i64 = -1, on: bool = false }
 
-fn Still.changed(mut l: Still) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if !std.os.macos() { return .None }
+fn Still.changed(mut l: Still) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Process, host.Win32 } {
+    if std.os.windows() || std.os.linux() {
+        let on = if std.os.windows() { host.still() } else if desktop_said(mut l.mark, "enable-animations") is .Some(s) { s == "false" } else { l.on }
+        if on == l.on { return .None }
+        l.on = on
+        return .Some(on)
+    }
     let mark = match try std.sys.Fs.stat("${std.sys.Env.var("HOME") ?? ""}/Library/Preferences/com.apple.Accessibility.plist") { .Ok(s) => s.modified.ns, .Err(_) => 0 }
     if mark == l.mark { return .None }
     l.mark = mark

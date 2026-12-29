@@ -1,5 +1,5 @@
 /// Where the windows stand: where they were, or a step from the window they were opened from, and never where nobody can grab them.
-/// The same rules as the original's `window_state.rs`. `y` counts down from the top of the first screen ([[mac.screens]]).
+/// The same rules as the original's `window_state.rs`. `y` counts down from the top of the first screen ([[host.screens]]).
 namespace win
 
 /// How far a new window is moved down and right from the one it was opened from.
@@ -49,7 +49,7 @@ fn read_place(text: str) -> (ui.app.Size, Option<(f64, f64)>) {
 }
 
 /// Finds a place for the windows that are about to open.
-fn App.settle(mut a: App, played: bool) needs { mac.Cocoa } {
+fn App.settle(mut a: App, played: bool) needs { host.Sys } {
     for i in 0..a.wins.len() {
         if a.wins[i].settled { continue }
         a.wins[i].settled = true
@@ -59,32 +59,32 @@ fn App.settle(mut a: App, played: bool) needs { mac.Cocoa } {
         if played { continue }
         let near = a.wins[i].near
         let from = a.wins.find_index({ w => w.id == near && w.at.is_some() })
-        let screens = mac.screens()
+        let screens = host.screens()
         let to = if at is .Some((x, y)) { on_screen(mac.Box { x, y, w: size.w.to_f64(), h: size.h.to_f64() }, screens) } else if from is .Some(f) && a.wins[f].at is .Some(b) { cascade(b, screens) } else { continue }
         a.wins[i].at = .Some(to)
         a.wins[i].size = ui.app.Size { w: to.w.to_f32(), h: to.h.to_f32() }
-        a.wins[i].corner = .Some(mac.corner(to))
+        a.wins[i].corner = .Some(host.corner(to))
     }
 }
 
 /// Remembers where the windows stand; `now`: also what moved just before.
-fn App.keep_places(mut a: App, d: desk.Desk, r: ui.app.Runner<u64, Root>, now: bool) needs { ui.WindowHost, mac.Cocoa, std.sys.Clock } {
+fn App.keep_places(mut a: App, d: desk.Desk, r: ui.app.Runner<u64, Root>, now: bool) needs { ui.WindowHost, host.Sys, std.sys.Clock } {
     let ms = wall_ms()
     let changed = false
     for i in 0..a.wins.len() {
-        let host = r.window_handle(a.wins[i].id)
-        if host == 0 { continue }
+        let handle = r.window_handle(a.wins[i].id)
+        if handle == 0 { continue }
         let info = r.window(a.wins[i].id) ?? continue
         let xy: [f32; 2] = [0.0f32; 2]
-        let _ = ui.WindowHost.panel_origin(host, mut xy)
+        let known = ui.WindowHost.panel_origin(handle, mut xy) != 0
         let shown = ui.Rect { x: xy[0], y: xy[1], w: info.w, h: info.h }
         if shown != a.wins[i].stand.shown { a.wins[i].stand = Stand { shown, since: ms, kept: false } }
         if a.wins[i].stand.kept || !now && ms - a.wins[i].stand.since < STOOD_MS { continue }
         a.wins[i].stand.kept = true
         // As large as it is on the screen, whatever the zoom: what fits in it is not what it is.
-        let scale = ui.WindowHost.ui_scale(host)
+        let scale = ui.WindowHost.ui_scale(handle)
         let size = "${(info.w * scale).round().to_u64()} ${(info.h * scale).round().to_u64()}"
-        if mac.place(xy[0], xy[1]) is .Some(at) {
+        if host.place(known, xy[0], xy[1], info.w * scale, info.h * scale) is .Some(at) {
             a.wins[i].at = .Some(at)
             a.wins[i].spot = "$size ${at.x.round().to_i64()} ${at.y.round().to_i64()}"
         } else if a.wins[i].at.is_none() { a.wins[i].spot = size } else { continue }

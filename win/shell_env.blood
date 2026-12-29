@@ -7,7 +7,7 @@
 namespace win
 
 priv shareable extern service SetEnv {
-    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+    @target(os: "linux", os: "macos") fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
 }
 
 /// Printed around the environment: what the rc files print does not count.
@@ -29,6 +29,7 @@ fn import_shell_env() needs { SetEnv, std.sys.Env, std.sys.Process, std.sys.Fs, 
 }
 
 fn put_env(k: str, x: str) needs { SetEnv, std.mem.Arena } {
+    if std.os.target() is .Windows { return }
     if (try std.ffi.CStr.from_str(k)) is .Ok(a) && (try std.ffi.CStr.from_str(x)) is .Ok(b) { let _ = SetEnv.setenv(a, b, 1) }
 }
 

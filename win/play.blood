@@ -25,7 +25,7 @@ struct Player {
     give_up: u64 = 0
     /// The window the steps act on.
     win: u64 = 0
-    /// What [[mac.heard]] would give.
+    /// What [[host.heard]] would give.
     said: Vec<str> = []
 }
 

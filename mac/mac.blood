@@ -13,37 +13,37 @@ namespace mac
 @repr(C) pub struct Box { x: f64, y: f64, w: f64, h: f64 }
 
 pub extern service Cocoa {
-    fn class_named(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
-    fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName"
-    fn replace(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
-    fn replace_links(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Obj) -> u64>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
-    fn tie(to: Obj, key: Obj, what: Obj, policy: u64) = "objc_setAssociatedObject"
-    fn tied(to: Obj, key: Obj) -> Option<Obj> = "objc_getAssociatedObject"
-    fn pool() -> u64 = "objc_autoreleasePoolPush"
-    fn drain(pool: u64) = "objc_autoreleasePoolPop"
-    @objc_class("NSMutableArray") fn array_class() -> Obj
-    @objc_class("NSString") fn string_class() -> Obj
-    @objc_class("NSScreen") fn screen_class() -> Obj
-    @objc_class("NSApplication") fn app_class() -> Obj
-    @objc("new") fn make(cls: Obj) -> Obj
-    @objc("count") fn count(list: Obj) -> u64
-    @objc("objectAtIndex:") fn item(list: Obj, i: u64) -> Obj
-    @objc("addObject:") fn add(list: Obj, what: Obj)
-    @objc("removeObjectAtIndex:") fn drop_at(list: Obj, i: u64)
-    @objc("stringWithUTF8String:") fn string(cls: Obj, text: std.ffi.CStr) -> Option<Obj>
-    @objc("UTF8String") fn text(s: Obj) -> Option<std.ffi.CStr>
-    @objc("absoluteString") fn address(url: Obj) -> Option<Obj>
-    @objc("screens") fn screens(cls: Obj) -> Obj
-    @objc("visibleFrame") fn free_area(screen: Obj) -> Box
-    @objc("frame") fn frame(what: Obj) -> Box
-    @objc("sharedApplication") fn app(cls: Obj) -> Obj
-    @objc("windows") fn windows(app: Obj) -> Obj
-    @objc("styleMask") fn style(window: Obj) -> u64
-    @objc("isZoomed") fn zoomed(window: Obj) -> bool
-    @objc("isMiniaturized") fn small(window: Obj) -> bool
-    @c_symbol("nauvi_mac_links") fn links_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Obj) -> u64>
-    @c_symbol("nauvi_mac_quit") fn quit_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>
-    @c_symbol("nauvi_mac_dock") fn dock_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>
+    @target(os: "macos") fn class_named(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
+    @target(os: "macos") fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    @target(os: "macos") fn replace(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
+    @target(os: "macos") fn replace_links(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Obj) -> u64>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
+    @target(os: "macos") fn tie(to: Obj, key: Obj, what: Obj, policy: u64) = "objc_setAssociatedObject"
+    @target(os: "macos") fn tied(to: Obj, key: Obj) -> Option<Obj> = "objc_getAssociatedObject"
+    @target(os: "macos") fn pool() -> u64 = "objc_autoreleasePoolPush"
+    @target(os: "macos") fn drain(pool: u64) = "objc_autoreleasePoolPop"
+    @target(os: "macos") @objc_class("NSMutableArray") fn array_class() -> Obj
+    @target(os: "macos") @objc_class("NSString") fn string_class() -> Obj
+    @target(os: "macos") @objc_class("NSScreen") fn screen_class() -> Obj
+    @target(os: "macos") @objc_class("NSApplication") fn app_class() -> Obj
+    @target(os: "macos") @objc("new") fn make(cls: Obj) -> Obj
+    @target(os: "macos") @objc("count") fn count(list: Obj) -> u64
+    @target(os: "macos") @objc("objectAtIndex:") fn item(list: Obj, i: u64) -> Obj
+    @target(os: "macos") @objc("addObject:") fn add(list: Obj, what: Obj)
+    @target(os: "macos") @objc("removeObjectAtIndex:") fn drop_at(list: Obj, i: u64)
+    @target(os: "macos") @objc("stringWithUTF8String:") fn string(cls: Obj, text: std.ffi.CStr) -> Option<Obj>
+    @target(os: "macos") @objc("UTF8String") fn text(s: Obj) -> Option<std.ffi.CStr>
+    @target(os: "macos") @objc("absoluteString") fn address(url: Obj) -> Option<Obj>
+    @target(os: "macos") @objc("screens") fn screens(cls: Obj) -> Obj
+    @target(os: "macos") @objc("visibleFrame") fn free_area(screen: Obj) -> Box
+    @target(os: "macos") @objc("frame") fn frame(what: Obj) -> Box
+    @target(os: "macos") @objc("sharedApplication") fn app(cls: Obj) -> Obj
+    @target(os: "macos") @objc("windows") fn windows(app: Obj) -> Obj
+    @target(os: "macos") @objc("styleMask") fn style(window: Obj) -> u64
+    @target(os: "macos") @objc("isZoomed") fn zoomed(window: Obj) -> bool
+    @target(os: "macos") @objc("isMiniaturized") fn small(window: Obj) -> bool
+    @target(os: "macos") @c_symbol("nauvi_mac_links") fn links_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Obj) -> u64>
+    @target(os: "macos") @c_symbol("nauvi_mac_quit") fn quit_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>
+    @target(os: "macos") @c_symbol("nauvi_mac_dock") fn dock_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, u64) -> u64>
 }
 
 /// The words besides links.
@@ -61,6 +61,7 @@ fn put(word: std.ffi.CStr) needs { Cocoa } {
 
 /// `application:openURLs:`
 @c_fn("nauvi_mac_links")
+@target(os: "macos")
 pub fn on_links(_me: Obj, _sel: Obj, _app: Option<Obj>, urls: Obj) -> u64 needs { Cocoa } {
     if queue() is .Some(q) { for i in 0..Cocoa.count(urls) { if Cocoa.address(Cocoa.item(urls, i)) is .Some(s) { Cocoa.add(q, s) } } }
     0
@@ -68,6 +69,7 @@ pub fn on_links(_me: Obj, _sel: Obj, _app: Option<Obj>, urls: Obj) -> u64 needs 
 
 /// `cmdQuit:`, `handleQuitAppleEvent:withReplyEvent:`, `applicationShouldTerminate:`: not now, the app ends by itself.
 @c_fn("nauvi_mac_quit")
+@target(os: "macos")
 pub fn on_quit(_me: Obj, _sel: Obj, _from: Option<Obj>, _more: u64) -> u64 needs { Cocoa } {
     put(c"quit")
     0
@@ -75,6 +77,7 @@ pub fn on_quit(_me: Obj, _sel: Obj, _from: Option<Obj>, _more: u64) -> u64 needs
 
 /// `applicationShouldHandleReopen:hasVisibleWindows:`: yes, macOS brings back a window in the Dock by itself.
 @c_fn("nauvi_mac_dock")
+@target(os: "macos")
 pub fn on_dock(_me: Obj, _sel: Obj, _app: Option<Obj>, _visible: u64) -> u64 needs { Cocoa } {
     put(c"dock")
     1

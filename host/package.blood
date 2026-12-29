@@ -1,0 +1,9 @@
+/// What the window library does not say about the system the app runs on: its screens, its look, and on macOS its Dock and links.
+Package {
+    name: "host"
+    deps: [Dep { name: "mac", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["GetSystemMetrics", "GetDpiForSystem", "SystemParametersInfoW", "RegGetValueW"]
+        windows: Link { libs: ["user32", "advapi32"] }
+    }
+}
