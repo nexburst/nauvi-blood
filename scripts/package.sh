@@ -6,7 +6,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' desk/instance.blood) root=$PWD
-case $(uname -m) in arm64 | aarch64) arch=arm64 ;; *) arch=x86_64 ;; esac
+case $(uname -m) in
+    arm64 | aarch64) arch=arm64 ;;
+    # For every 64-bit processor, not only those with AVX2.
+    *) arch=x86_64; export BLOOD_CPU=${BLOOD_CPU:-x86-64} ;;
+esac
 if [ "$(uname)" = Darwin ]; then
     name=nauvi-blood-v$version-macos-$arch dir=target/dist/$name
     rm -rf "$dir"; mkdir -p "$dir"
