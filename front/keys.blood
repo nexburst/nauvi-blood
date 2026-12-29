@@ -31,6 +31,8 @@ pub struct Key {
     k9s: Option<bool> = .None
     /// How the help names it, when not by `key`.
     name: str = ""
+    /// Where a terminal keeps it although its command works from there: Ctrl+R searches a shell's history, F5 is a key of programs such as htop.
+    to_shell: Option<On> = .None
 }
 
 pub struct Binding {
@@ -87,9 +89,9 @@ pub fn keymap() -> Vec<Binding> {
         Binding { command: .SortBy, group: .Table, label: "Sort by CPU, memory, name, age or status (again: the other way)", display: "Shift+C M N A S", keys: [Key { key: "C", shift: true }, Key { key: "M", shift: true }, Key { key: "N", shift: true }, Key { key: "A", shift: true }, Key { key: "S", shift: true }] }
         Binding { command: .CommandMode, group: .General, label: "Go to a kind, as k9s's command mode (:pods, :deploy)", keys: [Key { key: ":" }] }
         Binding { command: .DetailTab, group: .Panel, label: "Switch detail panel tab", keys: digits(true, false), display: "Mod+1…9" }
-        Binding { command: .ToggleDock, group: .General, label: "Show or hide the dock (logs and terminals)", keys: [Key { key: "`", ctrl: true }, Key { key: "j", cmd: true }], in_terminal: true }
-        Binding { command: .NewLocalShell, group: .General, label: "New local terminal, at the app's context and namespace", keys: [Key { key: "~", ctrl: true, shift: true, name: "`" }, Key { key: "j", cmd: true, shift: true }, Key { key: "t", cmd: true }], in_terminal: true }
-        Binding { command: .Refresh, group: .General, label: "Refresh", display: "F5|Mod+R", keys: [Key { key: "F5" }, Key { key: "F5", cmd: true }, Key { key: "F5", shift: true }, Key { key: "r", cmd: true }, Key { key: "r", cmd: true, shift: true }], in_terminal: true }
+        Binding { command: .ToggleDock, group: .General, label: "Show or hide the dock (logs and terminals)", keys: [Key { key: "`", ctrl: true }, Key { key: "j", cmd: true, to_shell: .Some(.Other) }], in_terminal: true }
+        Binding { command: .NewLocalShell, group: .General, label: "New local terminal, at the app's context and namespace", keys: [Key { key: "~", ctrl: true, shift: true, name: "`" }, Key { key: "j", cmd: true, shift: true, to_shell: .Some(.Other) }, Key { key: "t", cmd: true, to_shell: .Some(.Other) }], in_terminal: true }
+        Binding { command: .Refresh, group: .General, label: "Refresh", display: "F5|Mod+R", keys: [Key { key: "F5", to_shell: .Some(.Both) }, Key { key: "F5", cmd: true, to_shell: .Some(.Both) }, Key { key: "F5", shift: true, to_shell: .Some(.Both) }, Key { key: "r", cmd: true, to_shell: .Some(.Other) }, Key { key: "r", cmd: true, shift: true }], in_terminal: true }
         Binding { command: .ZoomIn, group: .General, label: "Zoom in", display: "Mod+=", keys: [Key { key: "=", cmd: true }, Key { key: "+", cmd: true }, Key { key: "+", cmd: true, shift: true }], in_terminal: true }
         Binding { command: .ZoomOut, group: .General, label: "Zoom out", keys: [Key { key: "-", cmd: true }], in_terminal: true }
         Binding { command: .ZoomReset, group: .General, label: "Reset the zoom", keys: [Key { key: "0", cmd: true }], in_terminal: true }
@@ -115,6 +117,11 @@ pub fn Key.live(k: Key, mac: bool, k9s: bool) -> bool {
     let here = match k.on { .Both => true, .Mac => mac, .Other => !mac }
     let keys = if k.k9s is .Some(want) { want == k9s } else { true }
     here && keys
+}
+
+/// Whether a terminal gives the key up to the app.
+pub fn Binding.over_terminal(b: Binding, ix: u64, mac: bool) -> bool {
+    b.in_terminal && match b.keys[ix].to_shell { .None | .Some(.Mac) => true, .Some(.Both) => false, .Some(.Other) => mac }
 }
 
 fn code(key: str) -> ui.KeyIn {

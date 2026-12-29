@@ -113,3 +113,15 @@ test "a refused login is not tried again by itself" {
     assert cluster_error("Login to `prod` failed: the cluster rejected the credentials (expired token?).").retry(1).is_none()
     assert cluster_error("Cannot reach the cluster for `prod`").retry(1) == .Some(5000)
 }
+
+/// The keys of three commands that a terminal gives up.
+fn given_up(mac: bool) -> str {
+    let out: Vec<str> = []
+    for b in keymap() {
+        if b.command != .NewLocalShell && b.command != .Refresh && b.command != .Settings { continue }
+        for i in 0..b.keys.len() { if b.over_terminal(i, mac) { out.push(b.keys[i].key.clone()) } }
+    }
+    base.join(out, " ")
+}
+
+test "a terminal keeps the keys a shell needs" { assert given_up(false) == "~ r" && given_up(true) == "~ j t r r" }

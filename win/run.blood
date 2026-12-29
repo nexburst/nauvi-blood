@@ -327,6 +327,10 @@ fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_00
 
 fn first_open(a: App) -> u64 { if a.wins.is_empty() { 0 } else { a.wins[0].id } }
 
+fn sized(host: u64, w: f32, h: f32, by: f32) needs { ui.WindowHost } {
+    ui.WindowHost.set_logical_size(host, (w * by).round().to_u32(), (h * by).round().to_u32())
+}
+
 /// What only the window system can do for a window.
 fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui.WindowHost, std.sys.Stdio } {
     let host = r.window_handle(w.id)
@@ -338,7 +342,14 @@ fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui
     }
     if w.zoom != zoom {
         w.zoom = zoom
-        let _ = ui.WindowHost.set_ui_scale(host, w.zoom.to_u64() * 10)
+        let before = ui.WindowHost.ui_scale(host) * 100.0
+        let size = r.window(w.id)
+        let grows = !std.os.macos()
+        // Off the Mac the window itself grows with its zoom: this keeps its size. The smaller step goes first, so it is never larger than it was
+        // and stays where it is.
+        if grows && size is .Some(i) && zoom.to_f32() > before { sized(host, i.w, i.h, before / zoom.to_f32()) }
+        let _ = ui.WindowHost.set_ui_scale(host, zoom.to_u64() * 10)
+        if grows && size is .Some(i) && zoom.to_f32() < before { sized(host, i.w, i.h, before / zoom.to_f32()) }
         r.invalidate(w.id)
     }
     if w.copy is .Some(text) {

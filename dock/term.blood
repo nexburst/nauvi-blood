@@ -264,7 +264,7 @@ fn vt_key(k: ui.KeyIn, m: ui.Mods, mac: bool) -> Option<vt.KeyEvent> {
 
 /// Whether a key goes to the terminal; the others are shortcuts of the app.
 pub fn Term.takes(t: Term, k: ui.KeyIn, m: ui.Mods, k9s: bool) -> bool {
-    if front.command_of(k, m, k9s) is .Some((b, _)) && b.in_terminal { return false }
+    if front.command_of(k, m, k9s) is .Some((b, ix)) && b.over_terminal(ix, front.on_mac()) { return false }
     own_key(k, front.held(m), front.on_mac(), t.vt.selection().is_some()).is_some() || vt_key(k, front.held(m), front.on_mac()).is_some()
 }
 
