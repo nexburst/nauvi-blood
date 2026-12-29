@@ -119,10 +119,11 @@ fn set_fonts(mut r: ui.app.Runner<u64, Root>) needs { ui.WindowHost, std.sys.Fs,
     // The comments of the YAML editor.
     r.font(look.CODE_ITALIC, if std.os.macos() { "/System/Library/Fonts/SFNSMonoItalic.ttf" } else { "$dir/IBMPlexMono-Regular.ttf" })
     let mac = std.os.macos()
-    r.font(look.TERM, if mac { "Menlo-Regular" } else { "monospace" })
-    r.font(look.TERM_BOLD, if mac { "Menlo-Bold" } else { "monospace" }, 3)
-    r.font(look.TERM_ITALIC, if mac { "Menlo-Italic" } else { "monospace" })
-    r.font(look.TERM_BOLD_ITALIC, if mac { "Menlo-BoldItalic" } else { "monospace" }, 3)
+    let term = if std.os.target() is .Windows { "Consolas" } else { "monospace" }
+    r.font(look.TERM, if mac { "Menlo-Regular" } else { term })
+    r.font(look.TERM_BOLD, if mac { "Menlo-Bold" } else { term }, 3)
+    r.font(look.TERM_ITALIC, if mac { "Menlo-Italic" } else { term })
+    r.font(look.TERM_BOLD_ITALIC, if mac { "Menlo-BoldItalic" } else { term }, 3)
 }
 
 /// In the app's bundle, beside the program, or in the project's folder.

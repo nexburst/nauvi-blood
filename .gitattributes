@@ -1,0 +1,3 @@
+# Blood reads LF, and a checkout on Windows would write CRLF without this.
+* text=auto eol=lf
+fonts/OFL.txt -text
