@@ -38,7 +38,7 @@ struct Said { task: u64, msg: Option<Root> }
 struct Work { task: u64, at: front.At, all: bool, job: Job, stop: std.tasks.CancelSource }
 
 /// `shown`: it works on the cluster the window shows, and ends when another one is.
-struct Running { task: u64, win: u64, cluster: str, shown: bool, stream: str, stop: std.tasks.CancelSource, stopped: bool = false, handle: std.tasks.Task<(), std.tasks.NoError> }
+struct Running { task: u64, win: u64, cluster: str, shown: bool, stream: str, stop: std.tasks.CancelSource, stopped: bool = false, over: bool = false, handle: std.tasks.Task<(), std.tasks.NoError> }
 
 /// Messages of jobs handled per turn, so a flood of log lines cannot freeze the window.
 const PER_TURN: u64 = 256
@@ -213,7 +213,7 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
                 let Some_at = tasks.find_index({ t => t.task == task })
                 if Some_at is .Some(at) {
                     match move msg {
-                        .None => end_at(mut tasks, at)
+                        .None => tasks[at].over = true
                         .Some(m) => if !tasks[at].stopped {
                             let win = match m { .At { win, .. } => win, _ => first_open(app) }
                             let _ = r.send(mut app, win, move m, { mut a, move m, mut c => on(mut a, d, move m, mut c, wall_ms()) })
@@ -221,6 +221,8 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
                     }
                 }
             }
+            // Only those that have ended: a join that waits can lose its wake on Linux (see `shell.ForwardServer.run`), and the app would stand still.
+            while tasks.find_index({ t => t.over && t.handle.is_finished() }) is .Some(at) { end_at(mut tasks, at) }
             if pool.news.len() > 0 { r.wake_now() }
             if script is .Some(_) {
                 if player.turn(mut r, said) is .Some(end) { rc = end; break }
@@ -499,7 +501,7 @@ fn Running.end(move t: Running) needs { std.tasks.Tasks } {
     stop.close()
 }
 
-/// Takes a job off the list that has said its last word.
+/// Takes a job off the list that has ended.
 fn end_at(mut tasks: Vec<Running>, i: u64) needs { std.tasks.Tasks } {
     match move (try tasks.swap_remove(i)) { .Ok(t) => t.end(), .Err(_) => () }
 }

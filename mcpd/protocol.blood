@@ -246,8 +246,8 @@ priv fn serve_with(server: NauviMcp, work: Shared) -> Option<str> needs { kube.O
                 .Request { id, method } => match answer(mut life, j, id, method, server.opts.allow_writes) {
                     .Send { line } => work.send(line)
                     call => {
-                        // Nothing runs: the finished tasks can go.
-                        if work.running.load(.Acquire) == 0 { while (try tasks.pop()) is .Ok(t) { t.join_ok() } }
+                        // Only those that have ended: see `shell.ForwardServer.run`.
+                        while tasks.find_index({ t => t.is_finished() }) is .Some(i) { match move (try tasks.swap_remove(i)) { .Ok(t) => t.join_ok(), .Err(_) => () } }
                         work.waiting.with({ mut w => if !w.contains(id) { w.push(id.clone()) } })
                         let _ = work.running.fetch_add(1, .AcqRel)
                         let _ = work.calls.try_send(call.clone())

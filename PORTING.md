@@ -61,6 +61,9 @@ write what you need privately, or say so in your report.
 - A char from `s.chars()` is a `u32`-like number. `s.byte(i)`, `s.len()` count bytes. `"$name ${a.b}"` interpolates; `$$` is a dollar.
 - Services: `needs { kube.Online, std.sys.Stdio }`. Tests use `provide { std.sys.Clock.Fixed } { .. }`.
 - `for`/`while`/`loop (a: T = x) { continue(..) / break v }`. `Vec` literals `[a, b]`, sort: `v.sort_by({ (a: T, b: T) -> std.Ordering => .. })`.
+- **Join a task only when `is_finished()`** while others of its scope go on. On Linux a join that starts as its task ends can wait for ever (Blood
+  0.0.25 and 0.0.26; seen in 1 of 10 runs on a busy machine): the task writes that it is done, and nobody wakes the one that waits. At the end
+  of a scope, when all end, joining is safe. `shell.ForwardServer.run` and `win.run_app` show how.
 
 ## Definition of done for a module
 
