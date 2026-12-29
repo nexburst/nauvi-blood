@@ -376,7 +376,7 @@ fn kinds(s: State, c: front.Ctx, filter: str, w: f32, mut v: ui.View<Msg>) {
                 let key = "${sec.id}/${g.0}"
                 let starts = !filter.is_empty() || g.1.any({ l => l.view == c.view })
                 let unfolded = starts != s.turned.contains(key)
-                v.col(key, ui.Box { h: .Hug }) { mut v =>
+                v.col("${sec.id}/${g.0}", ui.Box { h: .Hug }) { mut v =>
                     v.row("head", ui.Box { h: .Fixed { pt: 25.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(t.bg_hover), radius: 6.0, pad: ui.Insets { left: 10.0, right: 8.0 }, ..ui.Style.plain() }) }) { mut v =>
                         v.on_click(.Turn { key })
                         look.tip(mut v, g.0)

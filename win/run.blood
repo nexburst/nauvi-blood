@@ -103,7 +103,7 @@ fn shell(a: App, mut sh: ui.app.Shell<u64, Root>) {
     for w in a.wins {
         if w.closed { continue }
         let id = w.id
-        sh.window_with(id, w.title, ui.app.WindowSpec { kind: .Standard { initial_size: w.size, initial_origin: w.corner.map({ move c => ui.app.Point { x: c.0, y: c.1 } }), min: .Some(ui.app.Size { w: 760.0, h: 480.0 }) }, theme: if w.c.theme.dark { .Dark } else { .Light }, motion: if w.still { .Reduced } else { .Full } })
+        sh.window_with(id, w.title, ui.app.WindowSpec { kind: .Standard { initial_size: w.size, initial_origin: w.corner.map({ move c => ui.app.Point { x: c.0, y: c.1 } }), min: .Some(ui.Size { w: 760.0, h: 480.0 }) }, theme: if w.c.theme.dark { .Dark } else { .Light }, motion: if w.still { .Reduced } else { .Full } })
         sh.on_close(.At { win: id, m: .CloseAsked })
         sh.on_change({ info => .At { win: id, m: .Resized { info } } })
     }

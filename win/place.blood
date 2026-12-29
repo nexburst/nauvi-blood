@@ -39,13 +39,13 @@ fn cascade(from: mac.Box, screens: Vec<mac.Box>) -> mac.Box {
 }
 
 /// `width height`, and `x y` when they are known; a size no window has counts as none.
-fn read_place(text: str) -> (ui.app.Size, Option<(f64, f64)>) {
+fn read_place(text: str) -> (ui.Size, Option<(f64, f64)>) {
     let p = words(text, " ")
     let (w, h) = (num(p, 0), num(p, 1))
-    if w < 320.0 || h < 240.0 || w > 10_000.0 || h > 10_000.0 { return (ui.app.Size { w: 1280.0, h: 800.0 }, .None) }
+    if w < 320.0 || h < 240.0 || w > 10_000.0 || h > 10_000.0 { return (ui.Size { w: 1280.0, h: 800.0 }, .None) }
     let far: f32 = 1_000_000.0
     let (x, y) = if p.len() < 4 { (far, far) } else { (std.num.parse_f32(p[2]) ?? far, std.num.parse_f32(p[3]) ?? far) }
-    (ui.app.Size { w, h }, if x.abs() < 100_000.0 && y.abs() < 100_000.0 { .Some((x.to_f64(), y.to_f64())) } else { .None })
+    (ui.Size { w, h }, if x.abs() < 100_000.0 && y.abs() < 100_000.0 { .Some((x.to_f64(), y.to_f64())) } else { .None })
 }
 
 /// Finds a place for the windows that are about to open.
@@ -62,7 +62,7 @@ fn App.settle(mut a: App, played: bool) needs { host.Sys } {
         let screens = host.screens()
         let to = if at is .Some((x, y)) { on_screen(mac.Box { x, y, w: size.w.to_f64(), h: size.h.to_f64() }, screens) } else if from is .Some(f) && a.wins[f].at is .Some(b) { cascade(b, screens) } else { continue }
         a.wins[i].at = .Some(to)
-        a.wins[i].size = ui.app.Size { w: to.w.to_f32(), h: to.h.to_f32() }
+        a.wins[i].size = ui.Size { w: to.w.to_f32(), h: to.h.to_f32() }
         a.wins[i].corner = .Some(host.corner(to))
     }
 }
