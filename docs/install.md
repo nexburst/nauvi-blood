@@ -8,9 +8,9 @@ It installs for your user only, beside an original nauvi and without touching it
 |---|---|
 | Mac with Apple silicon | macOS 15 or newer |
 | Linux, x86-64 or ARM | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), and a Vulkan driver for the window |
-| Windows, x86-64 | 64-bit Windows 10 or 11 |
 
-A Mac with an Intel processor cannot run it: Blood has no build for one.
+A Mac with an Intel processor cannot run it: Blood has no build for one. Windows is not ready:
+[AGENTS.md](../AGENTS.md#windows-not-tried-yet) says what there is.
 
 ## From a release
 
@@ -19,8 +19,7 @@ the one script, and run it:
 
 ```sh
 gh repo clone Arturou/nauvi-blood && cd nauvi-blood
-./install.sh                                                      # macOS and Linux
-powershell -ExecutionPolicy Bypass -File install.ps1              # Windows
+./install.sh
 ```
 
 It downloads the package for your computer, checks it against the release's `SHA256SUMS`, and installs it. Run it again to update.
@@ -29,12 +28,7 @@ It downloads the package for your computer, checks it against the release's `SHA
 
 ```sh
 scripts/setup-linux.sh                                                   # Linux, once: what the build needs (uses sudo)
-./install.sh --build                                                     # macOS and Linux
-```
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1       # Windows, once, as administrator: about 10 GB
-powershell -ExecutionPolicy Bypass -File install.ps1 -Build
+./install.sh --build
 ```
 
 On macOS you need the Command Line Tools for Xcode 26 and Blood 0.0.26: [AGENTS.md](../AGENTS.md#what-it-needs) has the command.
@@ -45,18 +39,17 @@ On macOS you need the Command Line Tools for Xcode 26 and Blood 0.0.26: [AGENTS.
 |---|---|---|---|
 | macOS | `/Applications/nauvi-blood.app`, or `~/Applications` | `~/.local/bin/nauvi-blood` | `~/Library/Application Support/com.nauvi.blood` |
 | Linux | "nauvi (Blood)" in the menu, and `nauvi-blood-desktop` | `~/.local/bin/nauvi-blood` | `~/.config/com.nauvi.blood` |
-| Windows | "nauvi (Blood)" in the Start menu | `nauvi-blood`, in a new terminal | `%APPDATA%\com.nauvi.blood` |
 
-The app also opens `nauvi://` links. With both programs installed, the system decides which one gets them; on Windows it is the one installed last.
+The app also opens `nauvi://` links. With both programs installed, the system decides which one gets them.
 
 ## Options
 
-| `install.sh` | `install.ps1` | |
-|---|---|---|
-| `--cli` | `-Cli` | only the command line |
-| `--build` | `-Build` | build it here instead of downloading it |
-| `--package FILE` | `-Package FILE` | a package you already have |
-| `--uninstall` | `-Uninstall` | take it away; your settings stay |
+| `install.sh` | |
+|---|---|
+| `--cli` | only the command line |
+| `--build` | build it here instead of downloading it |
+| `--package FILE` | a package you already have |
+| `--uninstall` | take it away; your settings stay |
 
 `NAUVI_VERSION=v0.5.0` takes that release, `NAUVI_INSTALL_DIR` another folder.
 
@@ -64,6 +57,4 @@ The app also opens `nauvi://` links. With both programs installed, the system de
 
 - **Linux: the app does not open, or says something about a GPU.** Install a Vulkan driver. `sudo apt install mesa-vulkan-drivers` draws without a graphics card.
 - **Linux: `GLIBC_2.35 not found`.** Your system is older than the package: use `./install.sh --build`.
-- **Windows: "running scripts is disabled".** Start it as written above, with `-ExecutionPolicy Bypass`.
-- **Windows: SmartScreen warns.** The program is not signed. "More info", then "Run anyway".
-- **`nauvi-blood: command not found`.** Open a new terminal; on macOS and Linux put `~/.local/bin` on your PATH.
+- **`nauvi-blood: command not found`.** Put `~/.local/bin` on your PATH.

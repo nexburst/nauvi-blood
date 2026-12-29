@@ -359,4 +359,5 @@ The desktop app, by part:
 - Small windows: the window does not get smaller than 760 x 480, and under 1,000 points an open panel covers the table until it is closed (bug 29 in `BUGS.md`). In a window under 640 points high the dock opens at most 40% high. A zoom that would leave the layout less than 760 x 480 waits until the window grows. The header gives up words, never a button: "Also connected", the name of the app, part of the cluster's name, the words of the problem pill, those of the connection.
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
-- Linux and Windows: the packages are an archive that `install.sh` or `install.ps1` unpacks for one user; there is no .deb, .rpm, AppImage or .msi, and no apt repository. A Mac with an Intel processor and Windows on ARM have no build.
+- Linux: the package is an archive that `install.sh` unpacks for one user; there is no .deb, .rpm or AppImage, and no apt repository. A Mac with an Intel processor has no build.
+- Windows: not finished. The code compiles for it and its scripts are written, and nothing of it has run there yet.

@@ -1,6 +1,6 @@
 # nauvi in Blood
 
-A port of [nauvi](https://github.com/nexburst/nauvi) v0.5.0 to [Blood](https://blood-lang.org) 0.0.26, for macOS, Linux and Windows: the Kubernetes command line,
+A port of [nauvi](https://github.com/nexburst/nauvi) v0.5.0 to [Blood](https://blood-lang.org) 0.0.26, for macOS and Linux: the Kubernetes command line,
 the MCP server for AI assistants and the desktop app, written again from the Rust and Svelte original, with a benchmark of the two.
 
 > **Not for production clusters.** Blood is pre-alpha, and its TLS and cryptography are not audited. This is an experiment to compare
@@ -19,14 +19,16 @@ The original is on the left, the port on the right, each with its own data: the 
 
 ```sh
 ./install.sh                                                # macOS (Apple silicon) and Linux: the newest release
-powershell -ExecutionPolicy Bypass -File install.ps1        # Windows
 ```
 
-`--build` (`-Build`) builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
+`--build` builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
+
+**Windows is not finished.** The code compiles for it and the scripts are written, but nothing of it has run on Windows yet
+([what there is](AGENTS.md#windows-not-tried-yet)).
 
 ## Build and run
 
-`scripts/setup-linux.sh` or `scripts\setup-windows.ps1` installs what a build needs; a Mac needs the Command Line Tools for Xcode 26 and
+On Linux `scripts/setup-linux.sh` installs what a build needs; a Mac needs the Command Line Tools for Xcode 26 and
 [Blood 0.0.26](AGENTS.md#what-it-needs). Then, on macOS and Linux:
 
 ```sh
@@ -37,7 +39,7 @@ target/nauvi --kubeconfig PATH get pods -A
 target/nauvi-desktop --kubeconfig PATH
 ```
 
-[AGENTS.md](AGENTS.md) has the same for Windows, the tests, and what is different on each system.
+[AGENTS.md](AGENTS.md) has the tests, the packages, and what is different on each system.
 
 `nauvi --help` lists every command; they are the original's, with the same arguments. Without `--kubeconfig` both read `KUBECONFIG` and then
 `~/.kube/config`, as the original does. The app has a settings folder of its own (`com.nauvi.blood`, where the system keeps them),

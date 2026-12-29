@@ -156,6 +156,8 @@ fn key(host: u64, what: str) needs { WakePost } {
         "end" => 63275
         "pageup" => 63276
         "pagedown" => 63277
+        // The key as Blood says it with Ctrl and Shift there.
+        "~" => if front.on_mac() { 126 } else { 96 }
         _ => if name.is_empty() { 43 } else { name.byte(0).to_i64() }
     }
     let _ = WakePost.post(host, ui.engine.EV_KEY.to_u64(), mods, code, 0)

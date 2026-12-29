@@ -55,7 +55,7 @@ wait 300
 shot target/play/dock-terms-04-ctrl-c.png
 
 # This computer's shell, with the kubeconfig of this cluster only.
-key cmd+t
+key ctrl+shift+~
 wait 1500
 text echo $KUBECONFIG
 key enter
@@ -63,15 +63,15 @@ wait 300
 shot target/play/dock-terms-05-local.png
 
 # More tabs than fit, the dock hidden and back, and a shell that ended.
-key cmd+t
+key ctrl+shift+~
 wait 500
-key cmd+t
+key ctrl+shift+~
 wait 500
-key cmd+t
+key ctrl+shift+~
 wait 500
-key cmd+t
+key ctrl+shift+~
 wait 500
-key cmd+t
+key ctrl+shift+~
 wait 700
 text exit 3
 key enter

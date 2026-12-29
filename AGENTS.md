@@ -6,7 +6,7 @@ For people and coding agents. `CLAUDE.md` points here. What the program is: [REA
 
 ## From nothing to a running program
 
-| | macOS (Apple silicon) | Linux (x86-64, ARM) | Windows (x86-64) |
+| | macOS (Apple silicon) | Linux (x86-64, ARM) | Windows (x86-64), [not tried yet](#windows-not-tried-yet) |
 |---|---|---|---|
 | Get what it needs | Command Line Tools for Xcode 26, and [Blood 0.0.26](#what-it-needs) | `scripts/setup-linux.sh` | `scripts\setup-windows.ps1`, as administrator |
 | Check | `scripts/blood check` | the same | `scripts\blood.ps1 check` |
@@ -16,7 +16,7 @@ For people and coding agents. `CLAUDE.md` points here. What the program is: [REA
 | Build and install | `./install.sh --build` | the same | `install.ps1 -Build` |
 | A package for others | `scripts/package.sh` | the same, on Ubuntu 22.04 | `scripts\package.ps1` |
 
-On Windows start every script as `powershell -ExecutionPolicy Bypass -File SCRIPT`. A first check takes about a minute, a build of the app 15 s
+A first check takes about a minute, a build of the app 15 s
 to 3 minutes. Each needs up to 4 GB of memory: run one at a time on a machine with 16 GB.
 
 **Always go through `scripts/blood` (`scripts\blood.ps1`)**, never a `blood` from the PATH: it checks the version, keeps Blood from switching to
@@ -36,6 +36,14 @@ another one, and picks the macOS SDK or the Clang.
 - **Windows**: Visual Studio Build Tools with the C++ workload and a Windows SDK, and LLVM 19 or newer (`clang.exe`, `lld-link.exe`).
   A processor without AVX2 needs `$env:BLOOD_CPU = 'x86-64'`; `scripts\package.ps1` always sets it.
 - Nothing else: no Node, no Rust, no Python for the program itself. `scripts/*.py` need Python 3, the comparisons docker and kubectl.
+
+## Windows: not tried yet
+
+**Windows is not finished.** The code compiles for it and the scripts are written, but nothing of it has run on Windows yet. It is paused, not dropped. There are
+`scripts\setup-windows.ps1`, `scripts\blood.ps1`, `scripts\package.ps1` and `install.ps1`; their syntax was checked and nothing more. Start each as
+`powershell -ExecutionPolicy Bypass -File SCRIPT`. Whoever goes on with it looks first at: `scripts\blood.ps1 test`, a terminal (ConPTY), a second launch
+handing over its `nauvi://` link, the font of the terminal (Consolas), the zoom of a maximized window, that no console opens beside the app, a login
+command of a kubeconfig that is stopped with its children, and whether the programs need the Visual C++ runtime. Take this section away when it runs.
 
 ## Rules
 
