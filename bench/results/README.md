@@ -2,7 +2,7 @@
 
 nauvi v0.5.0 in Rust against this port in Blood 0.0.25, on one Apple M2 Pro with macOS 27.3.1. Written by `bench/report.py`; [../README.md](../README.md) says how to run it again.
 
-Each number is a median. Both programs run in turns, in random order, and do the same work on the same input. In brackets: the 95% interval of the ratio. "Better" is "even" when the interval comes within 3% of 1. The last column is Rust against itself: it shows how far chance alone moves a ratio.
+Each number is a median. Both programs run in turns, in random order, and do the same work on the same input. In brackets: the 95% interval of the ratio. "Better" is "even" when the interval comes within 3% of 1. The last column is Rust against itself: it shows how far chance alone moves a ratio. "MB" is 1,048,576 bytes where it is memory and 1,000,000 where it is the size of a file.
 
 ## 1. Core library
 
