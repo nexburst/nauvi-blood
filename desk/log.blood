@@ -22,12 +22,16 @@ struct LogState { full: bool = false }
 /// The folder of the log; `""`: none. An app with a config directory of its own keeps it there.
 pub fn Desk.log_dir(d: Desk) -> str needs { std.sys.Env } {
     if d.dir.is_empty() { return "" }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = kube.home()
     if home.is_empty() || std.path.join(d.dir, "settings.json") != (shell.app_settings_path() ?? "") { return std.path.join(d.dir, "logs") }
     if std.os.macos() { return "$home/Library/Logs/$APP_ID" }
+    if std.os.windows() { return "${local_app_data()}/$APP_ID/logs" }
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
     "${if data.starts_with("/") { data } else { "$home/.local/share" }}/$APP_ID/logs"
 }
+
+/// Where Windows keeps what belongs to this computer only.
+fn local_app_data() -> str needs { std.sys.Env } { kube.host_path(std.sys.Env.var("LOCALAPPDATA") ?? "${kube.home()}/AppData/Local") }
 
 /// Path of the log `n` starts ago; 0 is the one written now.
 pub fn log_path(dir: str, n: u64) -> str { std.path.join(dir, if n == 0 { LOG_FILE.clone() } else { "nauvi.$n.log" }) }

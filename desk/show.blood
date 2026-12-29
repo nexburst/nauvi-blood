@@ -20,11 +20,16 @@ pub enum Shown {
     Show { win: u64, link: contexts.ObjectLink }
 }
 
+/// 64 hex digits nobody can guess.
+fn random_token() -> Option<str> needs { std.sys.Random } {
+    let out = ""
+    for b in std.sys.Random.bytes(32) ?? return .None { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    .Some(out)
+}
+
 /// A token for an Ask AI terminal at `at`. Revoke it when its process ends.
 pub fn Desk.grant_show(d: Desk, at: Place) -> str needs { std.sys.Random } fails { kube.Error } {
-    let bytes = std.sys.Random.bytes(32) ?? fail kube.said("cannot make a session token")
-    let token = ""
-    for b in bytes { token.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    let token = random_token() ?? fail kube.said("cannot make a session token")
     d.grants.with { mut all => all.push(Grant { token: token.clone(), at: at.clone() }) }
     token
 }

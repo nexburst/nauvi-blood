@@ -96,7 +96,7 @@ fn health(d: desk.Desk, at: desk.Place) -> str needs { kube.Online, std.tasks.Ta
 
 /// Opens a page or a file with the system's app. Only these forms, so that nothing here is an option or another program.
 fn browse(url: str) needs { std.sys.Process } {
-    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("/")) { return }
+    if !(url.starts_with("https://") || url.starts_with("http://") || kube.is_abs(url)) { return }
     let cmd = std.sys.command(if std.os.macos() { "/usr/bin/open" } else if std.os.windows() { "rundll32" } else { "xdg-open" })
     if std.os.windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
     std.sys.arg(mut cmd, url)

@@ -9,6 +9,8 @@ pub fn create_private_dir(dir: str) needs { std.sys.Fs, std.sys.Process } fails 
         if (try std.path.parent(dir)) is .Ok(parent) { if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? } }
         if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) { if e.kind != .Exists { fail e.clone() } }
     }
+    // Windows: the folders of a user are only that user's already.
+    if std.os.windows() { return }
     let real = std.sys.Fs.resolve(dir)?
     if exact_mode(real, 0o700) { return }
     // Blood's std has no chmod: the system's own does it for a folder that was there before.

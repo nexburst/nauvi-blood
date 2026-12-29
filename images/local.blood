@@ -47,11 +47,10 @@ pub fn find_scanner(k: ScannerKind) -> str needs { std.sys.Fs, std.sys.Env } fai
 /// [[find_scanner]] with the variables given (empty: not set).
 pub fn find_scanner_in(k: ScannerKind, explicit: str, path: str) -> str needs { std.sys.Fs } fails { kube.Error } {
     if explicit.is_empty() { return tags.find_on_path(k.binary(), path) ?? fail kube.said(not_installed(k)) }
-    if !explicit.starts_with("/") { fail kube.said("${k.env_var()} must be an absolute path, not $explicit.") }
+    if !kube.is_abs(explicit) { fail kube.said("${k.env_var()} must be an absolute path, not $explicit.") }
     let real = std.sys.Fs.resolve(explicit) ?? ""
-    let runs = (try { let st = std.sys.Fs.stat(real)?; st.kind == .File && (st.mode & 0o111) != 0 } catch { _ => false })
-    if real.is_empty() || !runs { fail kube.said("${k.env_var()} names $explicit, which is not an executable file.") }
-    real
+    if real.is_empty() || !kube.runs(real) { fail kube.said("${k.env_var()} names $explicit, which is not an executable file.") }
+    kube.host_path(real)
 }
 
 /// What identifies one binary: the user approves this, and a binary that changed (another path,

@@ -68,9 +68,9 @@ pub fn app_settings_path() -> Option<str> needs { std.sys.Env } { settings_path_
 pub fn original_settings_path() -> Option<str> needs { std.sys.Env } { settings_path_of("com.nauvi.app") }
 
 priv fn settings_path_of(app: str) -> Option<str> needs { std.sys.Env } {
-    let home = env_or_empty("HOME")
+    let home = kube.home()
     let dir = if std.os.macos() { if home.is_empty() { "" } else { "$home/Library/Application Support" } }
-        else if std.os.windows() { env_or_empty("APPDATA") }
+        else if std.os.windows() { kube.host_path(env_or_empty("APPDATA")) }
         else if !env_or_empty("XDG_CONFIG_HOME").is_empty() { env_or_empty("XDG_CONFIG_HOME") }
         else if home.is_empty() { "" } else { "$home/.config" }
     if dir.is_empty() { .None } else { .Some(std.path.join(std.path.join(dir, app), "settings.json")) }
@@ -150,7 +150,7 @@ priv fn cli_files(kubeconfig: Option<str>) -> Vec<str> needs { std.sys.Fs, std.s
 priv fn app_has(sources: Vec<str>, pasted_dir: str, files: Vec<str>, context: str, catalog: (CatalogFiles) -> Vec<CatalogEntry>) -> bool
     needs { std.sys.Fs, std.sys.Env } {
     let defaults: Vec<Vec<str>> = [kube.default_paths(), []]
-    let home = env_or_empty("HOME")
+    let home = kube.home()
     if !home.is_empty() { defaults.push(["$home/.kube/config"]) }
     for paths in defaults {
         let found = catalog(CatalogFiles { default_paths: paths.clone(), extra: sources.clone(), pasted_dir: pasted_dir.clone() })
@@ -255,10 +255,10 @@ priv fn mode_for_files(settings_path: str, files: Vec<str>, kubeconfig: Option<s
 
 /// `~` or `~/…` at the start of `path` is the home directory.
 priv fn expand_home(path: str) -> str needs { std.sys.Env } {
-    let path = path.trim()
-    let home = env_or_empty("HOME")
+    let path = kube.host_path(path.trim())
+    let home = kube.home()
     if home.is_empty() { return path.clone() }
     if path == "~" { return home }
-    if path.starts_with("~/") || path.starts_with("~\\") { return "$home/${path[2..path.len()]}" }
+    if path.starts_with("~/") { return "$home/${path[2..path.len()]}" }
     path.clone()
 }

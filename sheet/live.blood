@@ -162,7 +162,7 @@ fn matches(text: str, case: bool, rows: Vec<(str, str)>) -> (std.Set<str>, bool)
 
 /// The Downloads folder, or home without one.
 fn downloads() -> str needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? "."
+    let home = kube.home()
     let dir = std.path.join(home, "Downloads")
     if (try std.sys.Fs.exists(dir)).ok() ?? false { dir } else { home }
 }
@@ -170,9 +170,9 @@ fn downloads() -> str needs { std.sys.Env, std.sys.Fs } {
 /// Writes the file and returns its path, with `.csv` added to a name without an ending. `None`: there is one already and `replace` was
 /// not said.
 fn save_csv(path: str, text: str, replace: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
-    let p = path.trim().clone()
+    let p = kube.host_path(path.trim())
     if p.is_empty() { fail kube.said("Type where to save the file.") }
-    if p.starts_with("~/") { p = std.path.join(std.sys.Env.var("HOME") ?? ".", p[2..].clone()) }
+    if p.starts_with("~/") { p = std.path.join(kube.home(), p[2..].clone()) }
     if !((try std.path.file_name(p)).ok() ?? "").contains(".") { p = "$p.csv" }
     if !replace && ((try std.sys.Fs.exists(p)).ok() ?? false) { return .None }
     if (try std.sys.Fs.write_atomic(p, std.bytes.of_str(text).view_of())) is .Err(e) { fail kube.said("Could not write $p: ${e.kind.message()}") }

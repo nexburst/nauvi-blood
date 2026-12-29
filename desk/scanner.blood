@@ -57,9 +57,10 @@ fn set_scanner_approval(path: str, k: images.ScannerKind, binary: Option<images.
 /// Where the app keeps what it can make again; `""`: nowhere. An app with a config folder of its own keeps it there.
 pub fn Desk.cache_dir(d: Desk) -> str needs { std.sys.Env } {
     if d.dir.is_empty() { return "" }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = kube.home()
     if home.is_empty() || std.path.join(d.dir, "settings.json") != (shell.app_settings_path() ?? "") { return std.path.join(d.dir, "cache") }
     if std.os.macos() { return "$home/Library/Caches/$APP_ID" }
+    if std.os.windows() { return "${local_app_data()}/$APP_ID/cache" }
     let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     "${if cache.starts_with("/") { cache } else { "$home/.cache" }}/$APP_ID"
 }
@@ -163,7 +164,7 @@ pub fn Desk.forget_scanner(d: Desk, k: images.ScannerKind) -> ScannerStatus need
 
 /// The user's `.trivyignore`.
 pub fn read_ignore_file(path: str) -> images.IgnoreFile needs { std.sys.Fs } fails { kube.Error } {
-    if !std.path.is_abs(path) { fail kube.said("The ignore file $path is not a full path; choose it again.") }
+    if !kube.is_abs(path) { fail kube.said("The ignore file $path is not a full path; choose it again.") }
     let st = try { std.sys.Fs.stat(path)? } catch { e => fail kube.said("Cannot read the ignore file $path: $e.") }
     if st.kind != .File { fail kube.said("The ignore file $path is not a file.") }
     if st.len > images.MAX_IGNORE_FILE { fail kube.said("The ignore file $path is larger than 1 MB; it was not read.") }

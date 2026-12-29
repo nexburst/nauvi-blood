@@ -227,7 +227,7 @@ pub fn list_contexts() -> Vec<ContextInfo> needs { std.sys.Fs, std.sys.Env } fai
     if catalog.contexts.is_empty() {
         // No kubeconfig at all is an error.
         let _ = try { kube.Kubeconfig.read_default()? } catch {
-            e => fail kube.said(kube.kubeconfig_read_message(e, std.sys.Env.var("KUBECONFIG"), std.sys.Env.var("HOME")))
+            e => fail kube.said(kube.kubeconfig_read_message(e, std.sys.Env.var("KUBECONFIG"), .Some(kube.home())))
         }
     }
     catalog.contexts

@@ -273,8 +273,8 @@ fn find_ai(s: desk.Settings) -> AiSetup needs { std.sys.Fs, std.sys.Env } {
     out.chosen = if out.found.any({ x => x.id == s.ask_ai_cli }) { s.ask_ai_cli.clone() } else if out.found.is_empty() { "" } else { out.found[0].id.clone() }
     let mine = std.os.args()
     out.nauvi = contexts.find_program("nauvi", path) is .Some(p) && !(mine.len() > 0 && same_file(p, mine[0]))
-    let home = std.sys.Env.var("HOME") ?? ""
-    if std.path.is_abs(home) {
+    let home = kube.home()
+    if kube.is_abs(home) {
         for h in contexts.skill_homes() {
             let dir = std.path.join(contexts.skills_root(h, home, std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""), contexts.SKILL_NAME)
             out.skills.push(AiSkill { id: h.id.clone(), label: h.label.clone(), state: contexts.skill_state(dir, desk.VERSION), path: dir })
@@ -298,7 +298,7 @@ fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
 /// Takes the skill nauvi wrote out of a place.
 fn remove_ai_skill(id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kube.Error } {
     let h = contexts.skill_homes().find({ x => x.id == id }) ?? fail kube.said("Ask AI has no skill place $id")
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !std.path.is_abs(home) { fail kube.said("Cannot find your home folder, so there is no skill to remove") }
+    let home = kube.home()
+    if !kube.is_abs(home) { fail kube.said("Cannot find your home folder, so there is no skill to remove") }
     contexts.remove_skill(contexts.skills_root(h, home, std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""))?
 }

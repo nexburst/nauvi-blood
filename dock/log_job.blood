@@ -154,7 +154,7 @@ pub fn log_file_name(name: str) -> str {
 
 /// Writes it to Downloads, never over another file.
 fn save_log(name: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
-    let home = std.sys.Env.var(if std.os.windows() { "USERPROFILE" } else { "HOME" }) ?? ""
+    let home = kube.home()
     if home.is_empty() { fail kube.said("could not find the home folder to save the logs in") }
     let dir = std.path.join(home, "Downloads")
     let file = log_file_name(name)

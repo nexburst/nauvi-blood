@@ -1,0 +1,55 @@
+/// The way to the running app where there are no Unix sockets with an owner to ask for (Windows): a port of
+/// this computer, and a file only this user can read with the port and a token. Who sends the token has read
+/// the file, so it is this user; who answers it has the token too, so no other program that took the port
+/// after a crash is believed.
+namespace desk
+
+/// How long the running app may take to answer. Its window's loop does it.
+const ANSWER_WAIT_MS: u64 = 3_000
+
+/// ponytail: two launches in the same millisecond both start; a lock file if that ever happens.
+fn knock_port(dir: str, cwd: str, args: Vec<str>) -> Instance needs { Doors, std.sys.Random } {
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists { return .Alone { why: "$dir cannot be created" } }
+    let path = std.path.join(dir, "port")
+    let said = std.sys.Fs.read_text(path) ?? ""
+    let i = said.find(" ") ?? 0
+    let port = std.text.parse_u64(said[..i]) ?? 0
+    if port > 0 && port < 65_536 {
+        if (try hand_over(port.to_u16(), said[i + 1..].clone(), launch_text(cwd, args))) is .Ok(true) { return .HandedOver }
+    }
+    let token = random_token() ?? return .Alone { why: "no secure random numbers" }
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) {
+        .Err(e) => .Alone { why: "cannot listen: ${kube.io_text(e)}" }
+        .Ok(fd) => {
+            let kept = try { write_private(path, "${std.sys.Net.local_port(fd)?} $token")? }
+            if kept is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Alone { why: "cannot write $path: ${kube.io_text(e)}" }
+            }
+            .First { door: Door { fd: move fd, path, token } }
+        }
+    }
+}
+
+/// Whether the app at `port` took `text`.
+fn hand_over(port: u16, token: str, text: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    let got = try {
+        std.sys.Net.send(fd, std.bytes.of_str("$token\n$text").view_of())?
+        std.sys.Net.shutdown_write(fd)?
+        hear(fd, ANSWER_WAIT_MS)?
+    }
+    std.sys.Net.close_quiet(move fd)
+    got? == proof(token)
+}
+
+/// What only someone with the token can answer, and is not the token.
+fn proof(token: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("nauvi $token").view_of())) }
+
+/// The launch that `fd` says, `""` when it does not know `token`.
+fn hear_port(fd: std.os.Fd, token: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let said = hear(fd, LAUNCH_WAIT_MS)?
+    if !said.starts_with("$token\n") { return "" }
+    std.sys.Net.send(fd, std.bytes.of_str(proof(token)).view_of())?
+    said[token.len() + 1..].clone()
+}

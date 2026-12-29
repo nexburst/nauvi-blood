@@ -21,7 +21,7 @@ pub fn ProxyTrust.extra_roots(t: ProxyTrust) -> u64 { t.extra.len() }
 
 /// The system's trust store and the certificates of the PEM file at `path` (at least one).
 pub fn ProxyTrust.from_ca_file(path: str) -> ProxyTrust needs { std.sys.Fs } fails { Error } {
-    if !path.starts_with("/") { fail said("Give the full path of the proxy's CA file, not $path.") }
+    if !is_abs(path) { fail said("Give the full path of the proxy's CA file, not $path.") }
     let meta = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } catch { e => fail said("Cannot read the proxy's CA file $path: ${io_text(e)}.") }
     if meta.kind != .File { fail said("The proxy's CA file $path is not a file.") }
     if meta.len > MAX_CA_FILE { fail said("The proxy's CA file $path is too big for a certificate file.") }

@@ -27,7 +27,7 @@ pub fn connect(o: ConnectOptions, logins: Logins) -> Client needs { Online } fai
         .Err(e) => {
             // No kubeconfig inside a pod: in-cluster config. A named context needs a kubeconfig.
             if o.context.is_some() || !in_cluster() {
-                fail said(kubeconfig_read_message(e, std.sys.Env.var("KUBECONFIG"), std.sys.Env.var("HOME")))
+                fail said(kubeconfig_read_message(e, std.sys.Env.var("KUBECONFIG"), .Some(home())))
             }
             let target = try { in_cluster_target()? } catch { bad => fail said("Cannot use the in-cluster config: $bad") }
             let route = apply_proxy(mut target, o.proxy)

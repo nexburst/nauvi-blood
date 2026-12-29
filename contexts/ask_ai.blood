@@ -49,8 +49,8 @@ pub fn AiCli.known(id: str) -> Option<AiCli> { match id { "claude" => .Some(.Cla
 pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
     if name.is_empty() || name.contains("/") || name.contains("\\") { return .None }
     for dir in std.path.split_paths(path) {
-        let p = under(dir, if std.os.windows() { "$name.exe" } else { name.clone() })
-        if std.path.is_abs(dir) && is_executable(p) { return .Some(p) }
+        let p = under(kube.host_path(dir), kube.exe_name(name))
+        if kube.is_abs(dir) && is_executable(p) { return .Some(p) }
     }
     .None
 }
@@ -64,7 +64,7 @@ pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
 pub fn custom_program(word: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
     if !word.contains("/") && !word.contains("\\") { return find_program(word, path) ?? fail kube.said("The AI command $word is not on PATH") }
     let p = expand_home(word)
-    if !std.path.is_abs(p) { fail kube.said("The AI command $word is a relative path: use a full path or a name on PATH") }
+    if !kube.is_abs(p) { fail kube.said("The AI command $word is a relative path: use a full path or a name on PATH") }
     if !is_executable(p) { fail kube.said("The AI command $word is not a program that can be run") }
     p
 }

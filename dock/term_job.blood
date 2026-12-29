@@ -300,7 +300,7 @@ fn ai_folder(d: desk.Desk) -> str needs { std.sys.Fs } fails { kube.Error } {
 fn give_skill(d: desk.Desk, cli: str, prompt: str, mut a: AiStart) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let home = contexts.expand_home("~")
     let place = contexts.home_for_cli(cli) ?? return contexts.with_guidance(prompt)
-    if !std.path.is_abs(home) { a.skill_error = "Cannot find your home folder for the nauvi skill"; return contexts.with_guidance(prompt) }
+    if !kube.is_abs(home) { a.skill_error = "Cannot find your home folder for the nauvi skill"; return contexts.with_guidance(prompt) }
     let root = contexts.skills_root(place, home, std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "")
     match try contexts.install_skill(root, desk.VERSION) {
         .Ok(done) => {

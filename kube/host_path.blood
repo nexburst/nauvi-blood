@@ -1,0 +1,37 @@
+/// Paths of the system. Everything here writes them with `/`, which Windows takes too: `std.path` cuts and joins at `/` only.
+namespace kube
+
+/// `p` as the rest of the code reads it.
+pub fn host_path(p: str) -> str { if std.os.windows() { slashed(p) } else { p.clone() } }
+
+/// `\\?\C:\a` (what Windows answers for a resolved path) is `C:/a`.
+fn slashed(p: str) -> str {
+    let s = p.replace("\\", "/")
+    if s.starts_with("//?/UNC/") { "//${s[8..]}" } else if s.starts_with("//?/") { s[4..].clone() } else { s }
+}
+
+/// Whether `p` is a full path: `/a`, and on Windows `C:/a` or `//server/share`.
+pub fn is_abs(p: str) -> bool { if std.os.windows() { has_drive(slashed(p)) } else { std.path.is_abs(p) } }
+
+fn has_drive(p: str) -> bool {
+    let b: [u8] = p
+    p.starts_with("//") || b.len > 2 && (b[0] >= 'a' && b[0] <= 'z' || b[0] >= 'A' && b[0] <= 'Z') && b[1] == ':' && b[2] == '/'
+}
+
+/// The user's home folder, `""` when it is not known.
+pub fn home() -> str needs { std.sys.Env } { host_path(std.sys.home_dir() ?? "") }
+
+/// `program` as a file name: Windows runs `.exe` files.
+pub fn exe_name(program: str) -> str { if std.os.windows() && !program.lower().ends_with(".exe") { "$program.exe" } else { program.clone() } }
+
+/// Whether `path` is, or leads to, a file that can be run. Windows has no mark for that.
+pub fn runs(path: str) -> bool needs { std.sys.Fs } {
+    try { let st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?; st.kind == .File && (std.os.windows() || st.mode & 0o111 != 0) } catch { _ => false }
+}
+
+test "paths of Windows" {
+    std.test.assert_eq("plain", slashed("C:\\Users\\a b\\.kube\\config"), "C:/Users/a b/.kube/config")
+    std.test.assert_eq("resolved", slashed("\\\\?\\C:\\a"), "C:/a")
+    std.test.assert_eq("share", slashed("\\\\?\\UNC\\srv\\share\\a"), "//srv/share/a")
+    assert has_drive("C:/a") && has_drive("//srv/share") && !has_drive("/a") && !has_drive("C:a") && !has_drive("a/b") && !has_drive("")
+}

@@ -7,17 +7,17 @@ priv const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024
 
 /// `~` or `~/…` at the start of `path` is the home directory.
 pub fn expand_home(path: str) -> str needs { std.sys.Env } {
-    let path = path.trim()
-    let home = std.sys.Env.var("HOME") ?? ""
+    let path = kube.host_path(path.trim())
+    let home = kube.home()
     if home.is_empty() { return path }
-    if path == "~" || path == "~/" || path == "~\\" { return home }
-    if path.starts_with("~/") || path.starts_with("~\\") { return under(home, path[2..].clone()) }
+    if path == "~" || path == "~/" { return home }
+    if path.starts_with("~/") { return under(home, path[2..].clone()) }
     path
 }
 
 /// `rel` in the folder `dir`; an absolute `rel` as it is.
 fn under(dir: str, rel: str) -> str {
-    if rel.starts_with("/") || dir.is_empty() { rel.clone() } else if dir.ends_with("/") { "$dir$rel" } else { "$dir/$rel" }
+    if kube.is_abs(rel) || dir.is_empty() { rel.clone() } else if dir.ends_with("/") { "$dir$rel" } else { "$dir/$rel" }
 }
 
 /// The folder of the file `path`, `""` when it names none.
@@ -39,7 +39,7 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 /// `path` with links resolved, or `None` when there is nothing there.
 fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
     let real = std.sys.Fs.resolve(path) ?? return .None
-    if std.sys.Fs.exists(real) ?? false { .Some(real) } else { .None }
+    if std.sys.Fs.exists(real) ?? false { .Some(kube.host_path(real)) } else { .None }
 }
 
 fn canonical_path(path: str) -> str needs { std.sys.Fs } { real_path(path) ?? path.clone() }

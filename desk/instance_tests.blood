@@ -43,6 +43,40 @@ test "instance: a second launch hands over its arguments, a left socket is taken
     std.sys.Fs.remove_tree(dir)?
 } } }
 
+fn sent(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let ok = try { std.sys.Net.send(fd, std.bytes.of_str(text).view_of())?; std.sys.Net.shutdown_write(fd)? }
+    if ok is .Err(e) { std.sys.Net.close_quiet(move fd); fail e }
+    fd
+}
+
+test "instance: a port with a token hands over too, and only to who knows the token" { provide { std.sys.Host } {
+    let dir = "${std.sys.temp_dir()}/nb-inst-port-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let at = "$dir/app.si"
+    match move (knock_port(at, "/tmp", ["nauvi"])) {
+        .First { door } => {
+            defer door.close()
+            let port = std.sys.Net.local_port(door.fd)?
+            // Another program that asks without the token: no answer, and no launch.
+            std.sys.Net.close_quiet(sent(port, launch_text("/", ["nauvi", "bad"]))?)
+            assert door.answer() is .None
+            let ask = sent(port, "${door.token}\n${launch_text("/", ["nauvi", "nauvi://a b", ""])}")?
+            defer std.sys.Net.close_quiet(move ask)
+            std.test.assert_eq("args", base.join(door.answer() ?? [], "|"), "nauvi|nauvi://a b|")
+            std.test.assert_eq("answer", hear(ask, 1_000)?, proof(door.token))
+        }
+        .HandedOver => assert false
+        .Alone { why } => std.test.assert_eq("first", why, "")
+    }
+    // A copy that crashed leaves its file, and nobody at that port.
+    let _ = try std.sys.Fs.create_dir_mode(at, 0o700)
+    std.sys.Fs.write("$at/port", std.bytes.of_str("1 x"))?
+    std.test.assert_eq("after a crash", why(knock_port(at, "/", ["nauvi"])), "first")
+    std.sys.Fs.remove_tree(dir)?
+} }
+
 fn shown(s: Shown) -> str { match s { .Ignored => "ignored", .Dropped { line, .. } => line.clone(), .Show { win, link } => "$win ${link.kind} ${link.name}" } }
 
 test "show: only a live token, its own context, with the setting on, and not twice in 3 seconds" { provide { std.sys.Host } {

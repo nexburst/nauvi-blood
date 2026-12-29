@@ -49,8 +49,8 @@ pub struct SaveBox {
 
 /// The file it writes.
 fn SaveBox.full(b: SaveBox) -> str {
-    let s = b.path.value.trim()
-    if s.starts_with("/") || s == "~" || s.starts_with("~/") { s.clone() } else { std.path.join(b.dir, s.clone()) }
+    let s = kube.host_path(b.path.value.trim())
+    if kube.is_abs(s) || s == "~" || s.starts_with("~/") { s.clone() } else { std.path.join(b.dir, s.clone()) }
 }
 
 pub enum BarMsg {

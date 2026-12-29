@@ -6,15 +6,8 @@ namespace tags
 /// holds.
 pub fn find_on_path(program: str, path: str) -> Option<str> needs { std.sys.Fs } {
     for dir in std.path.split_paths(path) {
-        if !dir.starts_with("/") { continue }
-        if is_executable_file(std.path.join(dir, program)) is .Some(real) { return .Some(real.clone()) }
+        let at = std.path.join(kube.host_path(dir), kube.exe_name(program))
+        if kube.is_abs(dir) && kube.runs(at) { return .Some(kube.host_path(std.sys.Fs.resolve(at) ?? at)) }
     }
     .None
-}
-
-/// `p` with its links resolved, when that is a file that can be run.
-fn is_executable_file(p: str) -> Option<str> needs { std.sys.Fs } {
-    let real = try { std.sys.Fs.resolve(p)? } catch { _ => return .None }
-    let st = try { std.sys.Fs.stat(real)? } catch { _ => return .None }
-    if st.kind == .File && (st.mode & 0o111) != 0 { .Some(real) } else { .None }
 }

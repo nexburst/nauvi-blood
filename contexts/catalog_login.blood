@@ -167,8 +167,8 @@ pub fn flatten_context(kc: kube.Kubeconfig, context: str, file: str) -> kube.Kub
 fn with_absolute_command(user: kube.Entry, dir: str) -> kube.Entry {
     let out = user.clone()
     if user.body.get_view("exec") is .Some(exec) {
-        let command = kube.text_at(exec, "command")
-        if command.contains("/") && !command.starts_with("/") {
+        let command = kube.host_path(kube.text_at(exec, "command"))
+        if command.contains("/") && !kube.is_abs(command) {
             out.body = with_field(user.body, "exec", with_field(exec.to_owned(), "command", .Str(under(dir, command))))
         }
     }
