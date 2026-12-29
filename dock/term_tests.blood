@@ -59,7 +59,7 @@ test "keys, as the program gets them" {
         (.Enter, NO, "\r"), (.Backspace, NO, "\x7f"), (.Tab, NO, "\t"), (.Escape, NO, "\x1b"), (.Up, NO, "\x1b[A"), (.Space, NO, " ")
         (.Char { ch: 'c' }, CTRL, "\x03"), (.Char { ch: 'f' }, CTRL, "\x06"), (.Char { ch: 't' }, CTRL, "\x14")
     ]
-    for (k, m, want) in table { std.test.assert_eq(want, typed(press(mut t, k, m)), want) }
+    for (k, m, want) in table { std.test.assert_eq(want, typed(press(mut t, k, front.held(m))), want) }
     let _ = hear(mut t, "\x1b[?1h")
     assert typed(press(mut t, .Up, NO)) == "\x1bOA"
     assert typed(send(mut t, event(.Text { text: "é日" }, 0.0, 0.0, NO))) == "é日"
