@@ -140,7 +140,15 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
                 let Done { task, client, found } = d
                 if move client is .Some(c) { f.give_back(c) }
                 f.done(found)
-                if tasks.find_index({ t => t.task == task }) is .Some(i) { match move (try tasks.swap_remove(i)) { .Ok(t) => t.join(), .Err(_) => () } }
+                if tasks.find_index({ t => t.task == task }) is .Some(i) {
+                    tasks[i].slow_at = 0
+                    tasks[i].over_at = std.sys.Clock.now()
+                }
+            }
+            // Not joined at once: on Linux, Blood 0.0.25 can lose the wake of a join that starts while
+            // its task ends and another of the scope goes on, and all forwards would stop.
+            while tasks.find_index({ t => t.over_at != 0 && std.sys.Clock.now() > t.over_at + SETTLE_MS * 1_000_000 }) is .Some(i) {
+                match move (try tasks.swap_remove(i)) { .Ok(t) => t.join(), .Err(_) => () }
             }
             if !f.accept() { break }
             let more = f.pass()
@@ -152,7 +160,7 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
                     .Ok(_) => ()
                     .Err(.Closed { item }) | .Err(.Full { item }) => item.close()
                 }
-                tasks.push(Running { task: count, slow_at, job: fork {
+                tasks.push(Running { task: count, slow_at, over_at: 0, job: fork {
                     match move work.try_recv() {
                         .Ok(w) => {
                             let Work { task, client: c, job } = w
@@ -181,8 +189,12 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
     f.close()
 }
 
+/// How long after its last word a task is joined.
+const SETTLE_MS: u64 = 50
+
 /// `slow_at`: from when a dial does not count for [[DIALS]] any more; 0 for other jobs.
-priv linear struct Running { task: u64, slow_at: u64, job: std.tasks.Task<(), std.tasks.NoError> }
+/// `over_at`: when it said it was done; 0 before.
+priv linear struct Running { task: u64, slow_at: u64, over_at: u64, job: std.tasks.Task<(), std.tasks.NoError> }
 
 priv fn Running.join(move r: Running) needs { std.tasks.Tasks } {
     let Running { job, .. } = r
