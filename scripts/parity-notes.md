@@ -46,4 +46,4 @@ The desktop app, by part:
 - Clusters: under about 860 points the catalog narrows its columns instead of scrolling.
 - Settings: a change of a Helm repository shows on the Charts page after the next visit or Refresh. Diagnostics have no line about the web view.
 - Linux: the package is an archive that `install.sh` unpacks for one user; there is no .deb, .rpm or AppImage, and no apt repository. A Mac with an Intel processor has no build.
-- Windows: not finished. The code compiles for it and its scripts are written, and nothing of it has run there yet.
+- Windows: all tests and the played scripts pass there, in a real window too. Five of the tests end at once: what they check only a Unix has. Not tried: a scaled screen (125% and more), several screens, and the comparison scripts with the original.
