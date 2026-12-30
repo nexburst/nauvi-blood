@@ -78,7 +78,8 @@ test "kubectl: the published SHA-256" {
 }
 
 test "kubectl: the folder comes first on PATH" {
-    std.test.assert_eq("path", path_with_first("/data/kubectl/v1.31.2", "/usr/bin:/bin"), "/data/kubectl/v1.31.2:/usr/bin:/bin")
+    let sep = if std.os.windows() { ";" } else { ":" }
+    std.test.assert_eq("path", path_with_first("/data/kubectl/v1.31.2", "/usr/bin$sep/bin"), "/data/kubectl/v1.31.2$sep/usr/bin$sep/bin")
     std.test.assert_eq("alone", path_with_first("/d", ""), "/d")
 }
 
@@ -102,15 +103,15 @@ test "kubectl: downloads, verifies and saves privately" { provide { std.sys.Host
         std.test.assert_eq("path", path, "$data/kubectl/v1.31.2/kubectl")
         std.test.assert_eq("text", text_of(path), SCRIPT)
         assert installed_kubectl(data, v, linux_amd64()) == .Some(path.clone())
-        assert mode_of(path) == 0o500 && mode_of("$path.sha256") == 0o400 && mode_of("$data/kubectl") == 0o700 && mode_of("$data/kubectl/v1.31.2") == 0o700
+        assert std.os.windows() || (mode_of(path) == 0o500 && mode_of("$path.sha256") == 0o400 && mode_of("$data/kubectl") == 0o700 && mode_of("$data/kubectl/v1.31.2") == 0o700)
         assert std.sys.Fs.list("$data/kubectl/v1.31.2")?.len() == 2
         // A second download replaces the read-only files, and a folder others could open is closed.
-        assert edit_tool("chmod", ["755", "$data/kubectl"]).0 == 0
+        if !std.os.windows() { assert edit_tool("chmod", ["755", "$data/kubectl"]).0 == 0 }
         std.test.assert_eq("again", downloaded(data, "v1.31.2", SCRIPT, sum), path)
-        assert installed_kubectl(data, v, linux_amd64()) == .Some(path.clone()) && mode_of("$data/kubectl") == 0o700
+        assert installed_kubectl(data, v, linux_amd64()) == .Some(path.clone()) && (std.os.windows() || mode_of("$data/kubectl") == 0o700)
 
         // A binary changed since is deleted and offered again.
-        assert edit_tool("chmod", ["700", path.clone()]).0 == 0
+        if !std.os.windows() { assert edit_tool("chmod", ["700", path.clone()]).0 == 0 }
         let _ = put(d, "data/kubectl/v1.31.2/kubectl", "#!/bin/sh\necho changed\n")
         assert installed_kubectl(data, v, linux_amd64()) == .None && !std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.sha256")?
         // Without its saved checksum it is not used either.
@@ -118,8 +119,9 @@ test "kubectl: downloads, verifies and saves privately" { provide { std.sys.Host
         std.sys.Fs.remove("$path.sha256")?
         assert installed_kubectl(data, v, linux_amd64()) == .None && !std.sys.Fs.exists(path)?
         // Nor a link in its place.
-        std.sys.Fs.symlink("/bin/sh", path)?
-        assert installed_kubectl(data, v, linux_amd64()) == .None
+        if (try std.sys.Fs.symlink("/bin/sh", path)) is .Ok(_) {
+            assert installed_kubectl(data, v, linux_amd64()) == .None
+        } else { assert std.os.windows() }
     }?
 } }
 

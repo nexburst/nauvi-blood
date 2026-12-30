@@ -42,7 +42,7 @@ test "kept by scanner and digest and fresh by versions" { provide { std.sys.Host
     assert cache.get(.Grype, digest_of("a")).is_none()
     for d in [digest_of("b"), "../../etc/passwd", "sha256:../x"] { assert cache.get(.Trivy, d).is_none() }
     let file = std.path.join(cache.dir, "trivy-${"a".repeat(64)}.json")
-    assert mode_of(cache.dir) == 0o700 && mode_of(file) == 0o600
+    assert std.os.windows() || (mode_of(cache.dir) == 0o700 && mode_of(file) == 0o600)
 } }
 
 test "a file of another digest is not taken" { provide { std.sys.Host } {

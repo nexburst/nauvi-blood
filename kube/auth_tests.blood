@@ -3,7 +3,7 @@ namespace kube
 fn aws_target() -> AuthTarget { AuthTarget { context: "prod", server: "https://k.example", exec_command: .Some("aws") } }
 
 fn described(e: Error) -> str { provide { std.sys.Env.Test } {
-    std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+    std.sys.Env.Test.set("PATH", if std.os.windows() { "/usr/bin;/bin" } else { "/usr/bin:/bin" })
     describe_client_error(e, aws_target())
 } }
 

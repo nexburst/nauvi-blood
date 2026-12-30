@@ -37,7 +37,7 @@ test "liveness: health says whether the server answers" { provide { std.sys.Host
     let p = quick_prober(dead_port)
     std.test.assert_eq("dead", health(p), "$DEAD; retrying.")
     p.release()
-    let closed = quick_prober(1)
+    let closed = Prober.with_timeout(local_client(1), "https://u:p@k.example/", if std.os.windows() { 3_000 } else { 300 })
     std.test.assert_eq("refused", health(closed), "Lost the connection to the cluster (https://k.example); retrying.")
     closed.release()
 } }
@@ -130,13 +130,20 @@ test "liveness: a slow login is not a lost server" { provide { std.sys.Host, std
         let server = fork { serve_ready(listener) }
         // Past the probe's timeout; it finishes anyway and the next probe finds the token.
         let target = local_target(port)
-        target.login = .Exec { exec: ExecConfig {
-            command: .Some("/bin/sh"), interactive_mode: .Some(.Never)
-            args: ["-c", "sleep 0.5; echo '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\"}}'"]
+        target.login = .Exec { exec: if std.os.windows() {
+            ExecConfig {
+                command: .Some("powershell.exe"), interactive_mode: .Some(.Never)
+                args: ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 600; Write-Output '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\"}}'"]
+            }
+        } else {
+            ExecConfig {
+                command: .Some("/bin/sh"), interactive_mode: .Some(.Never)
+                args: ["-c", "sleep 0.5; echo '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\"}}'"]
+            }
         } }
         let first = Client.sharing(target, Logins.new())
-        let p = Prober.with_timeout(first.twin(), "", 300)
-        let c = first.guarded(p, quick())
+        let p = Prober.with_timeout(first.twin(), "", if std.os.windows() { 400 } else { 300 })
+        let c = first.guarded(p, if std.os.windows() { Liveness { quiet_ms: 300, timeout_ms: 400, failures: 4, retry_ms: 200 } } else { quick() })
         let got = try c.send(Request { path: "/x" })
         std.test.assert_eq("answer", net_text(got), "")
         std.test.assert_eq("runs", c.logins.plugin_runs(), 1)

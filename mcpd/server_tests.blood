@@ -54,6 +54,7 @@ test "mode: the settings of both apps count" { provide { std.sys.Host } { provid
         put_kubeconfigs(dir)?
         std.sys.Env.Test.set("HOME", dir)
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        std.sys.Env.Test.set("APPDATA", dir)
         let ours = shell.app_settings_path() ?? ""
         let original = shell.original_settings_path() ?? ""
         let known = "{\"kubeconfig_sources\":[${std.json.encode("$dir/prod.yaml")}],\"contexts\":{}}"

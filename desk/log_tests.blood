@@ -54,9 +54,9 @@ test "the log is rotated at its size, keeps two and is private" { provide { std.
     assert std.sys.Fs.list(dir)?.len() == LOG_KEEP + 1
     for n in 0..LOG_KEEP + 1 {
         assert std.sys.Fs.stat(log_path(dir, n))?.len <= LOG_MAX
-        assert mode_of(log_path(dir, n)) == 0o600
+        assert std.os.windows() || mode_of(log_path(dir, n)) == 0o600
     }
-    assert mode_of(dir) == 0o700
+    assert std.os.windows() || mode_of(dir) == 0o700
     append_log(dir, ["y".repeat(LOG_MAX + 10)], mut st)?
     assert std.sys.Fs.stat(log_path(dir, 0))?.len == LOG_MAX
 } }

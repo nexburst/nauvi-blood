@@ -48,8 +48,9 @@ test "login: local files outside the kubeconfig's folder are listed in order" { 
         std.test.assert_eq("inline", local_files_of(dir, "{token: abc}")?, "")
         assert context_local_files(kube.Kubeconfig.parse("apiVersion: v1\nkind: Config\n", "")?, "missing", "/x/kc").is_empty()
         // A link out of the folder is outside.
-        std.sys.Fs.symlink("$dir/elsewhere/token", "$dir/team/token")?
-        std.test.assert_eq("link", local_files_of(dir, "{tokenFile: token}")?, "$dir/team/token")
+        if (try std.sys.Fs.symlink("$dir/elsewhere/token", "$dir/team/token")) is .Ok(_) {
+            std.test.assert_eq("link", local_files_of(dir, "{tokenFile: token}")?, "$dir/team/token")
+        } else { assert std.os.windows() }
     }?
 } }
 

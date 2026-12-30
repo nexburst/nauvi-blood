@@ -91,9 +91,10 @@ test "catalog: folders read every kubeconfig and skip the rest" { provide { std.
         let folder = c.sources[1].clone()
         assert folder.kind == .Folder && folder.files == 2 && folder.contexts == 3 && folder.error == ""
         // A link to the folder, or to a file in one, counts as what it links to.
-        std.sys.Fs.symlink(under(dir, "kc"), under(dir, "linked"))?
-        std.sys.Fs.symlink(under(dir, "kc/sub/c.yaml"), under(dir, "kc/link.yaml"))?
-        std.test.assert_eq("linked", ids(load_catalog(CatalogInput { extra: [under(dir, "linked")] })), "a1|a2|b|c")
+        if (try std.sys.Fs.symlink(under(dir, "kc"), under(dir, "linked"))) is .Ok(_) {
+            std.sys.Fs.symlink(under(dir, "kc/sub/c.yaml"), under(dir, "kc/link.yaml"))?
+            std.test.assert_eq("linked", ids(load_catalog(CatalogInput { extra: [under(dir, "linked")] })), "a1|a2|b|c")
+        } else { assert std.os.windows() }
         // The missing default file is reported, not fatal.
         std.test.assert_eq("missing", c.sources[0].error, "the file does not exist")
         std.test.assert_eq("no current", error_of(try c.resolve("")), "the kubeconfig has no current context")
@@ -134,7 +135,7 @@ test "catalog: pasted kubeconfigs are private files of the app" { provide { std.
         std.test.assert_eq("second", second, "$pasted/My-cluster-1.yaml")
         std.test.assert_eq("third", pasted_as(pasted, yaml, ""), "$pasted/pasted-2.yaml")
         std.test.assert_eq("text", text_of(first), yaml)
-        assert mode_of(first) == 0o600 && mode_of(pasted) == 0o700
+        assert std.os.windows() || (mode_of(first) == 0o600 && mode_of(pasted) == 0o700)
         let c = load_catalog(CatalogInput { extra: [first, second], pasted_dir: .Some(pasted.clone()) })
         std.test.assert_eq("ids", ids(c), "pasted|pasted (My-cluster-1.yaml)")
         assert c.sources.all({ s => s.kind == .Pasted })
@@ -290,7 +291,8 @@ test "catalog: slugs are file names" {
 }
 
 test "catalog: home is expanded" { provide { std.sys.Host } {
-    let home = std.sys.Env.var("HOME") ?? "/"
+    let home = kube.home()
+    if home.is_empty() { home = "/" }
     for (path, want) in [("~", home.clone()), ("~/k/a.yaml", "$home/k/a.yaml"), (" /etc/kc ", "/etc/kc"), ("~other/x", "~other/x")] { std.test.assert_eq(path, expand_home(path), want) }
 } }
 
@@ -304,7 +306,12 @@ test "catalog: messages are classified by how they start" {
 test "catalog: a context that does not answer is unreachable" { provide { std.sys.Host, std.tasks.PoolTasks } {
     let kc = kube.Kubeconfig.parse("current-context: c\ncontexts: [{name: c, context: {cluster: k, user: u}}]\nclusters: [{name: k, cluster: {server: 'http://127.0.0.1:1'}}]\nusers: [{name: u, user: {}}]\n", "")?
     // A plugin that hangs does not outlast the wait.
-    let slow = kube.Kubeconfig.parse("current-context: c\ncontexts: [{name: c, context: {cluster: k, user: u}}]\nclusters: [{name: k, cluster: {server: 'https://127.0.0.1:1'}}]\nusers: [{name: u, user: {exec: {apiVersion: client.authentication.k8s.io/v1, command: /bin/sleep, args: ['20'], interactiveMode: Never}}}]\n", "")?
+    let slow_exec = if std.os.windows() {
+        "{apiVersion: client.authentication.k8s.io/v1, command: powershell.exe, args: ['-NoProfile', '-Command', 'Start-Sleep 20'], interactiveMode: Never}"
+    } else {
+        "{apiVersion: client.authentication.k8s.io/v1, command: /bin/sleep, args: ['20'], interactiveMode: Never}"
+    }
+    let slow = kube.Kubeconfig.parse("current-context: c\ncontexts: [{name: c, context: {cluster: k, user: u}}]\nclusters: [{name: k, cluster: {server: 'https://127.0.0.1:1'}}]\nusers: [{name: u, user: {exec: $slow_exec}}]\n", "")?
     let logins = kube.Logins.new()
     let got = check_with("c", .Some(kc), kube.ConnectOptions { context: .Some("c") }, logins, 5_000)
     ok(got.state == .Unreachable && got.version.is_empty() && got.message.starts_with("Cannot reach the cluster for `c`"), got.message)

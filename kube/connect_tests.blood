@@ -23,7 +23,7 @@ test "connect: no kubeconfig says where it looked" { provide { std.sys.Host } {
     let home: Option<str> = .Some("/nonexistent-131/home")
     let cases: Vec<(Option<str>, Option<str>, str)> = [
         (.None, home.clone(), "No kubeconfig found (looked at /nonexistent-131/home/.kube/config; KUBECONFIG is not set).")
-        (.Some("/nonexistent-131/a:/nonexistent-131/b"), home.clone(), "No kubeconfig found (looked at /nonexistent-131/a, /nonexistent-131/b; from KUBECONFIG).")
+        (.Some(if std.os.windows() { "/nonexistent-131/a;/nonexistent-131/b" } else { "/nonexistent-131/a:/nonexistent-131/b" }), home.clone(), "No kubeconfig found (looked at /nonexistent-131/a, /nonexistent-131/b; from KUBECONFIG).")
         (.Some(""), home.clone(), "No kubeconfig found (looked at /nonexistent-131/home/.kube/config; KUBECONFIG is empty).")
         (.None, .None, "No kubeconfig found (looked at no home directory; KUBECONFIG is not set).")
     ]

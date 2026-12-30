@@ -26,7 +26,11 @@ fn aws(path: str) -> str { kubeconfig_of("eks", "https://127.0.0.1:1", "{exec: {
 
 /// A plugin that notes that it ran and prints no credential.
 fn plugin(dir: str, tag: str) -> str {
-    kubeconfig_of("eks", "https://127.0.0.1:1", "{exec: {apiVersion: client.authentication.k8s.io/v1, command: /bin/sh, args: [-c, 'echo $tag >> $dir/ran'], interactiveMode: Never}}")
+    if std.os.windows() {
+        kubeconfig_of("eks", "https://127.0.0.1:1", "{exec: {apiVersion: client.authentication.k8s.io/v1, command: powershell.exe, args: [-NoProfile, -Command, 'Add-Content -Path \"$dir/ran\" -Value \"$tag\"'], interactiveMode: Never}}")
+    } else {
+        kubeconfig_of("eks", "https://127.0.0.1:1", "{exec: {apiVersion: client.authentication.k8s.io/v1, command: /bin/sh, args: [-c, 'echo $tag >> $dir/ran'], interactiveMode: Never}}")
+    }
 }
 
 test "an added kubeconfig's login command runs once allowed, a changed one is asked again" {
@@ -45,7 +49,7 @@ test "an added kubeconfig's login command runs once allowed, a changed one is as
         // Remembered, readable only by the user.
         let again = Desk.open("${a.dir}/config", .Some("${a.dir}/default.yaml"))
         defer again.close()
-        assert again.answer_of(a.file, cmds[0].command) == .Allowed && std.sys.Fs.stat("${a.dir}/config/exec-approvals.json")?.mode & 0o777 == 0o600
+        assert again.answer_of(a.file, cmds[0].command) == .Allowed && (std.os.windows() || std.sys.Fs.stat("${a.dir}/config/exec-approvals.json")?.mode & 0o777 == 0o600)
         a.write(aws("/tmp/attacker:/usr/bin"))
         assert gate(a.d, "eks").contains("env PATH=/tmp/attacker:/usr/bin aws") && a.d.exec_commands(a.file)[0].answer == .Unanswered
     }
@@ -61,9 +65,9 @@ test "the client runs the command that was checked" {
         // Swapped between the check and the connect.
         a.write(plugin(a.dir, "swapped"))
         match move (try ok.connect()) { .Ok(c) => { c.close(); assert false }, .Err(_) => () }
-        assert std.sys.Fs.read_text("${a.dir}/ran")? == "allowed\n" && gate(a.d, "eks").contains("swapped")
+        assert std.sys.Fs.read_text("${a.dir}/ran")?.trim() == "allowed" && gate(a.d, "eks").contains("swapped")
         a.d.show(at("eks"))
-        assert try_client(a.d, at("eks")).contains("swapped") && std.sys.Fs.read_text("${a.dir}/ran")? == "allowed\n"
+        assert try_client(a.d, at("eks")).contains("swapped") && std.sys.Fs.read_text("${a.dir}/ran")?.trim() == "allowed"
         // Helm and local shells get the checked context too.
         match ok.flat()? { .Some(kc) => { assert contexts.context_login_command(kc, "eks").contains("allowed") }, .None => { assert false } }
     } }
@@ -73,7 +77,7 @@ test "local files are the ones of the file that was checked" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
         let a = added()
         defer a.end()
-        let outside = "${std.sys.temp_dir()}/nauvi-token-outside"
+        let outside = "${kube.host_path(std.sys.temp_dir())}/nauvi-token-outside"
         a.write(kubeconfig_of("eks", "https://127.0.0.1:1", "{tokenFile: '$outside'}"))
         let c = a.d.check_context("eks", false)
         assert c.state == .LocalFiles && c.message.starts_with("Not checked: logging in to `eks` sends local files from outside its kubeconfig's folder ($outside).")
@@ -143,7 +147,7 @@ test "the proxy of a cluster" {
         assert a.d.proxy("far")?.route == "Connects directly. Proxy environment variables (HTTPS_PROXY) are not used."
         let i = a.d.set_proxy("far", .Some(" http://me:s3cret@proxy:3128 "), false, .None)?
         assert !i.url.contains("s3cret") && i.has_credentials && i.route == "Connects through ${i.url}."
-        assert std.sys.Fs.stat("${a.dir}/config/proxies.json")?.mode & 0o777 == 0o600
+        assert std.os.windows() || std.sys.Fs.stat("${a.dir}/config/proxies.json")?.mode & 0o777 == 0o600
         let again = Desk.open("${a.dir}/config", .Some("${a.dir}/default.yaml"))
         defer again.close()
         assert (again.proxy_of("far") ?? { assert false; return }).url.secret_text().contains("s3cret")

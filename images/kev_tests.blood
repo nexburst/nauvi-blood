@@ -34,7 +34,7 @@ test "a download is kept and read back" { provide { std.sys.Host } {
     let c = keep_kev(std.bytes.of_str(KEV_SAMPLE).view_of(), dir, 7)?
     assert load_kev(dir) == .Some(c.clone())
     // Only the user can read it.
-    assert mode_of(kev_path(dir)) == 0o600 && mode_of(dir) == 0o700
+    assert std.os.windows() || (mode_of(kev_path(dir)) == 0o600 && mode_of(dir) == 0o700)
     // A failed download keeps the old copy.
     assert error_of(try keep_kev(b"oops", dir, 8)) != ""
     assert (load_kev(dir) ?? KevCatalog { version: "", released: "", fetched_at: 0, entries: [] }).fetched_at == 7
@@ -48,5 +48,5 @@ test "a folder that was there before is closed to others" { provide { std.sys.Ho
     let dir = t.join("open")?
     std.sys.Fs.create_dir_mode(dir, 0o755)?
     create_private_dir(dir)?
-    assert mode_of(dir) == 0o700
+    assert std.os.windows() || mode_of(dir) == 0o700
 } }

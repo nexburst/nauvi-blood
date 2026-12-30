@@ -16,22 +16,25 @@ fn run_error(r: Result<RunOutput, RunError>) -> str { match r { .Ok(_) => "", .E
 test "the binary comes from the variable or an absolute path entry" { provide { std.sys.Host } {
     let t = std.r#test.TempDir.with_prefix("nauvi-find")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let bin = t.join("bin")?
+    let bin = kube.host_path(t.join("bin")?)
     std.sys.Fs.create_dir_mode(bin, 0o755)?
-    let trivy = script(bin, "trivy", "exit 0")?
-    let path = "relative:$bin"
-    assert find_scanner_in(.Trivy, "", path)? == std.sys.Fs.resolve(trivy)?
+    let trivy = script(bin, kube.exe_name("trivy"), "exit 0")?
+    let sep = if std.os.windows() { ";" } else { ":" }
+    let path = "relative$sep$bin"
+    assert find_scanner_in(.Trivy, "", path)? == kube.host_path(std.sys.Fs.resolve(trivy)?)
     // Not on PATH: a plain message, and nothing is fetched.
     let err = error_of(try find_scanner_in(.Grype, "", path))
     assert err == not_installed(.Grype) && err.contains("grype is not installed or not on PATH") && err.contains("never downloads") && err.contains("NAUVI_GRYPE")
     // A relative PATH entry is never searched.
     assert error_of(try find_scanner_in(.Trivy, "", ".")) != ""
     // The variable wins, and must be absolute and executable.
-    let other = script(t.path(), "my-trivy", "exit 0")?
-    assert find_scanner_in(.Trivy, other, "")? == std.sys.Fs.resolve(other)? && error_of(try find_scanner_in(.Trivy, "trivy", "")) != ""
-    let plain = t.join("plain")?
-    std.sys.Fs.write(plain, b"x".to_vec())?
-    assert error_of(try find_scanner_in(.Trivy, plain, "")).contains("not an executable file")
+    let other = script(kube.host_path(t.path()), kube.exe_name("my-trivy"), "exit 0")?
+    assert find_scanner_in(.Trivy, other, "")? == kube.host_path(std.sys.Fs.resolve(other)?) && error_of(try find_scanner_in(.Trivy, "trivy", "")) != ""
+    if !std.os.windows() {
+        let plain = t.join("plain")?
+        std.sys.Fs.write(plain, b"x".to_vec())?
+        assert error_of(try find_scanner_in(.Trivy, plain, "")).contains("not an executable file")
+    }
 } }
 
 test "a scan runs the binary without a shell in its own folder" { provide { std.sys.Host } {

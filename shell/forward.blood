@@ -103,8 +103,8 @@ fn bind_local(local: LocalPort, remote: u16) -> std.os.Fd needs { std.sys.Net } 
 
 priv fn bind_error(port: u16, e: std.sys.IoError) -> str {
     match e.kind {
-        // EADDRINUSE on macOS, Linux and Windows.
-        .Exists | .Other { code: 48 } | .Other { code: 98 } | .Other { code: 10048 } => "local port $port is already in use: pick another one, or leave it empty for a free one"
+        // EADDRINUSE on macOS, Linux and Windows (CRT 100, Winsock 10048).
+        .Exists | .Other { code: 48 } | .Other { code: 98 } | .Other { code: 100 } | .Other { code: 10048 } => "local port $port is already in use: pick another one, or leave it empty for a free one"
         .Denied | .NotPermitted => "not allowed to listen on local port $port: ports below 1024 need extra privileges"
         _ => "cannot listen on local port $port: ${kube.io_text(e)}"
     }

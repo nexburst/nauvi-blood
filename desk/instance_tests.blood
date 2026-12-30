@@ -11,16 +11,29 @@ fn why(move i: Instance) -> str needs { Doors } {
     }
 }
 
-test "instance: a second launch hands over its arguments, a left socket is taken over" { provide { std.sys.Host } { provide { std.sys.Env.Snapshot } {
-    let dir = "${std.sys.temp_dir()}/nb-inst-${std.sys.Process.pid()}"
+test "instance: a second launch hands over its arguments, a left socket is taken over" { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } {
+    let dir = "${kube.host_path(std.sys.temp_dir())}/nb-inst-${std.sys.Process.pid()}"
     let _ = try std.sys.Fs.remove_tree(dir)
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     let at = "$dir/app.si"
     assert instance_dir("/a/b") != instance_dir("") && instance_dir("/a/b") != instance_dir("/a/c")
     match move (knock(at, "/tmp", ["nauvi"])) {
         .First { door } => {
-            std.test.assert_eq("second", why(knock(at, "/tmp", ["nauvi", "nauvi://a b", ""])), "handed over")
-            std.test.assert_eq("args", base.join(door.answer() ?? [], "|"), "nauvi|nauvi://a b|")
+            if std.os.windows() {
+                // On Windows `knock_port` waits for the running app's proof reply, so answer concurrently.
+                let got = ""
+                let second = ""
+                scope {
+                    let caller = fork { why(knock(at, "/tmp", ["nauvi", "nauvi://a b", ""])) }
+                    got = base.join(door.answer() ?? [], "|")
+                    second = std.tasks.Task.join_ok(move caller)
+                }
+                std.test.assert_eq("second", second, "handed over")
+                std.test.assert_eq("args", got, "nauvi|nauvi://a b|")
+            } else {
+                std.test.assert_eq("second", why(knock(at, "/tmp", ["nauvi", "nauvi://a b", ""])), "handed over")
+                std.test.assert_eq("args", base.join(door.answer() ?? [], "|"), "nauvi|nauvi://a b|")
+            }
             door.close()
         }
         .HandedOver => assert false
@@ -32,14 +45,16 @@ test "instance: a second launch hands over its arguments, a left socket is taken
         std.sys.Net.close_quiet(move fd)
     }
     std.test.assert_eq("after a crash", why(knock(at, "/", ["nauvi"])), "first")
-    // Never in a directory others can use, never through a link or a plain file.
-    std.sys.Fs.create_dir_mode("$dir/open", 0o755)?
-    std.test.assert_eq("open", why(knock("$dir/open", "/", [])), "$dir/open is open to other users")
-    std.sys.Fs.symlink(at, "$dir/link")?
-    std.test.assert_eq("link", why(knock("$dir/link", "/", [])), "$dir/link is not a directory")
-    let _ = try std.sys.Fs.create_dir_mode(at, 0o700) // the last door took it along
-    std.sys.Fs.write("$at/sock", std.bytes.of_str("x"))?
-    std.test.assert_eq("file", why(knock(at, "/", [])), "$at/sock is not a socket")
+    if !std.os.windows() {
+        // Never in a directory others can use, never through a link or a plain file.
+        std.sys.Fs.create_dir_mode("$dir/open", 0o755)?
+        std.test.assert_eq("open", why(knock("$dir/open", "/", [])), "$dir/open is open to other users")
+        std.sys.Fs.symlink(at, "$dir/link")?
+        std.test.assert_eq("link", why(knock("$dir/link", "/", [])), "$dir/link is not a directory")
+        let _ = try std.sys.Fs.create_dir_mode(at, 0o700) // the last door took it along
+        std.sys.Fs.write("$at/sock", std.bytes.of_str("x"))?
+        std.test.assert_eq("file", why(knock(at, "/", [])), "$at/sock is not a socket")
+    }
     std.sys.Fs.remove_tree(dir)?
 } } }
 

@@ -96,11 +96,14 @@ fn ProxyTrust.store(t: ProxyTrust) -> tls.TrustStore needs { std.sys.TlsRoots } 
 }
 
 test "a CA file and a plugin are found through a link" { provide { std.sys.Host } {
-    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "nauvi-link-${std.sys.Clock.now()}")
+    let dir = std.path.join(host_path(std.sys.temp_dir()), "nauvi-link-${std.sys.Clock.now()}")
     std.sys.Fs.make_dir_all(dir)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     std.sys.Fs.write("$dir/real", std.bytes.of_str("not a certificate"))?
-    std.sys.Fs.symlink("$dir/real", "$dir/ca")?
+    if (try std.sys.Fs.symlink("$dir/real", "$dir/ca")) is .Err(_) {
+        assert std.os.windows()
+        return
+    }
     match move (try ProxyTrust.from_ca_file("$dir/ca")) {
         .Err(e) => assert e.message().contains("no PEM certificate")
         .Ok(_) => assert false

@@ -116,12 +116,13 @@ test "context mode: a linked kubeconfig matches its target" { provide { std.sys.
     in_dir { dir =>
         touch("$dir/cfg.yaml")
         let _ = try std.sys.Fs.make_dir_all("$dir/kc")
-        let _ = try std.sys.Fs.symlink("$dir/cfg.yaml", "$dir/kc/work.yaml")
-        let text = settings([("prod (work.yaml)", "protected", "$dir/kc/work.yaml", "prod")])
-        std.test.assert_eq("link", modes(text, "prod", "$dir/kc/work.yaml"), "protected")
-        std.test.assert_eq("target", modes(text, "prod", "$dir/cfg.yaml"), "protected")
-        let text = settings([("prod", "readOnly", "$dir/cfg.yaml", "prod")])
-        std.test.assert_eq("saved with the target", modes(text, "prod", "$dir/kc/work.yaml"), "read-only")
+        if (try std.sys.Fs.symlink("$dir/cfg.yaml", "$dir/kc/work.yaml")) is .Ok(_) {
+            let text = settings([("prod (work.yaml)", "protected", "$dir/kc/work.yaml", "prod")])
+            std.test.assert_eq("link", modes(text, "prod", "$dir/kc/work.yaml"), "protected")
+            std.test.assert_eq("target", modes(text, "prod", "$dir/cfg.yaml"), "protected")
+            let text = settings([("prod", "readOnly", "$dir/cfg.yaml", "prod")])
+            std.test.assert_eq("saved with the target", modes(text, "prod", "$dir/kc/work.yaml"), "read-only")
+        } else { assert std.os.windows() }
     }?
 } }
 

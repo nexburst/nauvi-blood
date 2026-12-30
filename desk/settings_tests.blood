@@ -4,7 +4,7 @@ fn parsed(text: str) -> Settings { parse_settings(text) ?? { assert false; Setti
 
 /// A folder of the test's own.
 pub fn scratch_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let dir = std.path.join(std.sys.temp_dir(), "nauvi-desk-${std.enc.hex_32(std.crypto.sha256((std.sys.Random.bytes(16) ?? [1u8]).view_of()))}")
+    let dir = std.path.join(kube.host_path(std.sys.temp_dir()), "nauvi-desk-${std.enc.hex_32(std.crypto.sha256((std.sys.Random.bytes(16) ?? [1u8]).view_of()))}")
     let _ = try std.sys.Fs.make_dir_all(dir)
     dir
 }

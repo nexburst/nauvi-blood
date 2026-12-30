@@ -93,7 +93,8 @@ test "cells of the built-in kinds" { provide { std.sys.Clock.Live } {
         for want in r.4 { std.test.assert_eq("${r.1} ${want.0}", test_cell(cells, want.0), want.1) }
     }
     let lease = test_cells("coordination.k8s.io", "Lease", true, r#"{"metadata": {"name": "l"}, "spec": {"renewTime": "2020-01-01T00:00:00.000000Z"}}"#)
-    assert test_cell(lease, "renewed").ends_with("d")
+    let renewed = test_cell(lease, "renewed")
+    assert renewed.ends_with("d") || renewed.ends_with("y")
 } }
 
 test "registry columns and namespace scope" {
@@ -143,7 +144,7 @@ test "a custom resource uses its printer columns" { provide { std.sys.Clock.Live
     let row = make_row(r, cols, j, j.root())
     assert row.key == "n/w"
     assert_texts("cells", row.cells[0..3], ["w", "n", "3"])
-    assert row.cells[3].ends_with("d") && row.cells[4] == ""
+    assert (row.cells[3].ends_with("d") || row.cells[3].ends_with("y")) && row.cells[4] == ""
     assert columns_for(r, []).len() == 3
 } }
 

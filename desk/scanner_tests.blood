@@ -14,7 +14,7 @@ test "one approval per scanner, private, and forgotten" {
         assert approved_scanner(p, .Grype) == .Some(print_of("/a/grype", "2"))
         set_scanner_approval(p, .Trivy, .None)?
         assert approved_scanner(p, .Trivy) is .None && approved_scanner(p, .Grype).is_some()
-        assert std.sys.Fs.stat(p)?.mode & 0o777 == 0o600
+        assert std.os.windows() || std.sys.Fs.stat(p)?.mode & 0o777 == 0o600
         // A broken file is no approval.
         std.sys.Fs.write(p, std.bytes.of_str("{"))?
         assert approved_scanner(p, .Grype) is .None

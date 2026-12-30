@@ -61,18 +61,22 @@ test "ask ai: the note and the guidance around a prompt" {
 
 test "ask ai: programs are found in absolute PATH entries only" { provide { std.sys.Host } {
     std.test.with_temp_dir("nauvi-ask") { d =>
-        let exe = under(d, "my-ai")
+        let dir = kube.host_path(d)
+        let sep = if std.os.windows() { ";" } else { ":" }
+        let exe = under(dir, kube.exe_name("my-ai"))
         write_new_file(exe, std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755)?
-        let plain = put(d, "not-exec", "x")
-        assert find_program("my-ai", ".:$d") == .Some(exe.clone()) && find_program("not-exec", ".:$d") == .None && find_program("../my-ai", ".:$d") == .None
-        assert custom_program(exe, "")? == exe && custom_program("my-ai", d)? == exe
+        let plain = put(dir, "not-exec", "x")
+        assert find_program("my-ai", ".$sep$dir") == .Some(exe.clone()) && find_program("../my-ai", ".$sep$dir") == .None
+        if !std.os.windows() { assert find_program("not-exec", ".$sep$dir") == .None }
+        assert custom_program(exe, "")? == exe && custom_program("my-ai", dir)? == exe
         // A CLI is often a link into its package.
-        std.sys.Fs.make_dir_all(under(d, "bin"))?
-        std.sys.Fs.symlink(exe, under(d, "bin/linked-ai"))?
-        assert find_program("linked-ai", under(d, "bin")) == .Some(under(d, "bin/linked-ai"))
-        std.test.assert_eq("relative", error_of(try custom_program("./my-ai", d)), "The AI command ./my-ai is a relative path: use a full path or a name on PATH")
-        std.test.assert_eq("plain", error_of(try custom_program(plain, "")), "The AI command $plain is not a program that can be run")
-        std.test.assert_eq("missing", error_of(try custom_program("nope", d)), "The AI command nope is not on PATH")
+        std.sys.Fs.make_dir_all(under(dir, "bin"))?
+        if (try std.sys.Fs.symlink(exe, under(dir, "bin/${kube.exe_name("linked-ai")}"))) is .Ok(_) {
+            assert find_program("linked-ai", under(dir, "bin")) == .Some(under(dir, "bin/${kube.exe_name("linked-ai")}"))
+        } else { assert std.os.windows() }
+        std.test.assert_eq("relative", error_of(try custom_program("./my-ai", dir)), "The AI command ./my-ai is a relative path: use a full path or a name on PATH")
+        if !std.os.windows() { std.test.assert_eq("plain", error_of(try custom_program(plain, "")), "The AI command $plain is not a program that can be run") }
+        std.test.assert_eq("missing", error_of(try custom_program("nope", dir)), "The AI command nope is not on PATH")
     }?
 } }
 
@@ -100,7 +104,8 @@ test "skill: homes and roots" {
     std.test.assert_eq("homes", "${home_id("claude")} ${home_id("codex")} ${home_id("gemini")} [${home_id("custom")}]", "claude agents agents []")
     let homes = skill_homes()
     // A relative CLAUDE_CONFIG_DIR is not used.
-    for (config, want) in [("", "/home/me/.claude/skills"), ("/cfg", "/cfg/skills"), ("rel", "/home/me/.claude/skills")] { std.test.assert_eq(config, skills_root(homes[0], "/home/me", config), want) }
+    let abs_cfg = if std.os.windows() { "C:/cfg" } else { "/cfg" }
+    for (config, want) in [("", "/home/me/.claude/skills"), (abs_cfg.clone(), "$abs_cfg/skills"), ("rel", "/home/me/.claude/skills")] { std.test.assert_eq(config, skills_root(homes[0], "/home/me", config), want) }
     std.test.assert_eq("agents", skills_root(homes[1], "/home/me", ""), "/home/me/.agents/skills")
 }
 
@@ -111,7 +116,7 @@ test "skill: install, update and remove" { provide { std.sys.Host } {
         assert skill_state(dir, "1") == .Missing && install_skill(root, "1")? == .New && skill_state(dir, "1") == .Current && install_skill(root, "1")? == .Unchanged
         assert skill_state(dir, "2") == .Outdated && install_skill(root, "2")? == .Updated
         std.test.assert_eq("text", text_of(under(dir, SKILL_FILE)), skill_text("2"))
-        assert std.sys.Fs.list(dir)?.len() == 1 && mode_of(under(dir, SKILL_FILE)) == 0o600 && mode_of(dir) == 0o700 && mode_of(root) == 0o700
+        assert std.sys.Fs.list(dir)?.len() == 1 && (std.os.windows() || (mode_of(under(dir, SKILL_FILE)) == 0o600 && mode_of(dir) == 0o700 && mode_of(root) == 0o700))
         // A leftover temporary file goes with it; the skills folder stays.
         let _ = put(dir, "${TEMP_PREFIX}1-1.tmp", "x")
         remove_skill(root)?
@@ -141,7 +146,10 @@ test "skill: links are never followed" { provide { std.sys.Host } {
         let victim = put(d, "outside/victim", "keep")
         std.sys.Fs.make_dir_all(root)?
         // The nauvi folder is a link out of the skills folder.
-        std.sys.Fs.symlink(under(d, "outside"), under(root, "nauvi"))?
+        if (try std.sys.Fs.symlink(under(d, "outside"), under(root, "nauvi"))) is .Err(_) {
+            assert std.os.windows()
+            return
+        }
         assert error_of(try install_skill(root, "1")).contains("is a link") && error_of(try remove_skill(root)).contains("is a link")
         assert std.sys.Fs.list(under(d, "outside"))?.len() == 1
         std.sys.Fs.remove(under(root, "nauvi"))?

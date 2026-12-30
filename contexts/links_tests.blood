@@ -95,7 +95,7 @@ test "show request: carries the token and the answer" { provide { std.sys.Host }
     if open_token_file(path) is .Some(file) { let _ = try file.answer(.Opened) }
     let opened = request.reply()
     request.remove()
-    std.test.assert_eq("modes", modes, "${0o600u32} ${0o700u32}")
+    if !std.os.windows() { std.test.assert_eq("modes", modes, "${0o600u32} ${0o700u32}") }
     assert token == "abc123" && before == .None && dropped == .Some(.Dropped { why: "too soon really" }) && opened == .Some(.Opened)
     assert !is_dir(parent_dir(path))
 } }
@@ -117,16 +117,18 @@ test "show request: reads only a short regular file, and answers only the file i
         let long = put(d, "long", std.text.repeat("a", 200))
         assert token_at(long) == .None && token_at(d) == .None && token_at(under(d, "missing")) == .None
         let real = put(d, "dir/request", "tok")
-        std.sys.Fs.symlink(real, under(d, "link"))?
-        assert token_at(real) == .Some("tok") && token_at(under(d, "link")) == .None
-        // The path's folder is swapped for a link to another folder after the read.
-        let victim = put(d, "other/request", "keep me")
-        if open_token_file(real) is .Some(file) {
-            let _ = try std.sys.Fs.rename(under(d, "dir"), under(d, "moved"))
-            let _ = try std.sys.Fs.symlink(under(d, "other"), under(d, "dir"))
-            let _ = try file.answer(.Opened)
-        }
-        std.test.assert_eq("victim", text_of(victim), "keep me")
-        std.test.assert_eq("answer", text_of(under(d, "moved/request")), "opened\n")
+        assert token_at(real) == .Some("tok")
+        if (try std.sys.Fs.symlink(real, under(d, "link"))) is .Ok(_) {
+            assert token_at(under(d, "link")) == .None
+            // The path's folder is swapped for a link to another folder after the read.
+            let victim = put(d, "other/request", "keep me")
+            if open_token_file(real) is .Some(file) {
+                let _ = try std.sys.Fs.rename(under(d, "dir"), under(d, "moved"))
+                let _ = try std.sys.Fs.symlink(under(d, "other"), under(d, "dir"))
+                let _ = try file.answer(.Opened)
+            }
+            std.test.assert_eq("victim", text_of(victim), "keep me")
+            std.test.assert_eq("answer", text_of(under(d, "moved/request")), "opened\n")
+        } else { assert std.os.windows() }
     }?
 } }

@@ -112,7 +112,7 @@ test "edit: removes it from a file, whose mode stays" { provide { std.sys.Host }
         std.test.assert_eq("planned", text_of(file), MINE)
         assert remove_context(file, "third", OtherFiles {}, plan.fingerprint)? == plan
         assert !text_of(file).contains("carol") && text_of(file).contains("# My clusters")
-        assert mode_of(file) == 0o640
+        assert std.os.windows() || mode_of(file) == 0o640
         // No temporary file or lock is left.
         assert std.sys.Fs.list(dir)?.len() == 1
     }?
@@ -152,11 +152,12 @@ test "edit: a symlinked kubeconfig keeps its link" { provide { std.sys.Host } {
         let dir = canonical_path(d)
         let real = put(dir, "dotfiles-config", MINE)
         let link = under(dir, "config")
-        std.sys.Fs.symlink(real, link)?
-        let plan = plan_context_removal(link, "third", OtherFiles {})?
-        assert plan.file == link && plan.written == real
-        let _ = remove_context(link, "third", OtherFiles {}, plan.fingerprint)?
-        assert std.sys.Fs.lstat(link)?.kind == .Symlink && !text_of(real).contains("carol")
+        if (try std.sys.Fs.symlink(real, link)) is .Ok(_) {
+            let plan = plan_context_removal(link, "third", OtherFiles {})?
+            assert plan.file == link && plan.written == real
+            let _ = remove_context(link, "third", OtherFiles {}, plan.fingerprint)?
+            assert std.sys.Fs.lstat(link)?.kind == .Symlink && !text_of(real).contains("carol")
+        } else { assert std.os.windows() }
         std.test.assert_eq("a folder", error_of(try plan_context_removal(dir, "x", OtherFiles {})), "$dir is not a regular file")
     }?
 } }

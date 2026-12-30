@@ -700,8 +700,8 @@ fn outcome(message: Option<str>, fault: Option<std.sys.IoError>, received: u64) 
 priv fn is_connection_closed(kind: std.sys.IoKind) -> bool {
     match kind {
         .BrokenPipe => true
-        // ECONNABORTED and ECONNRESET on macOS, Linux and Windows.
-        .Other { code } => [53i32, 54, 103, 104, 10053, 10054].any({ c => c == code })
+        // ECONNABORTED and ECONNRESET on macOS, Linux and Windows (CRT 106/108, Winsock 10053/10054).
+        .Other { code } => [53i32, 54, 103, 104, 106, 108, 10053, 10054].any({ c => c == code })
         _ => false
     }
 }
