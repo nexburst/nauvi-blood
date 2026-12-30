@@ -147,6 +147,7 @@ pub fn run_capped(program: str, args: Vec<str>, work_dir: str, env: Vec<str>, li
     cmd.env = .Some(env.clone())
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
+    options.own_group = true
     let child = match move (try std.sys.spawn_io(cmd, options)) {
         .Ok(c) => c
         .Err(e) => fail if e.kind == .NotFound { RunError.NotFound } else { RunError.Io { why: kube.io_text(e) } }

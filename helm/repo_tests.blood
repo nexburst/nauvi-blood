@@ -44,10 +44,26 @@ fn fake_helm(dir: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.Io
     p
 }
 
+fn fake_helm_win(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let p = "${kube.host_path(dir)}/helm.exe"
+    let cs = "$p.cs"
+    let src = "using System;\nusing System.IO;\nclass P {\n  static int Main(string[] args) {\n$body\n    return 0;\n  }\n}\n"
+    std.sys.Fs.write(cs, std.bytes.of_str(src))?
+    let cmd = std.sys.command("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe")
+    std.sys.arg(mut cmd, "/nologo"); std.sys.arg(mut cmd, "/out:${std.text.replace(p, "/", "\\")}"); std.sys.arg(mut cmd, std.text.replace(cs, "/", "\\"))
+    let _ = std.sys.Process.run(cmd)?
+    let _ = try std.sys.Fs.remove(cs)
+    p
+}
+
 test "charts and repositories through helm" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
     let t = std.r#test.TempDir.with_prefix("nauvi-helm")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let helm = fake_helm(t.path(), "case \"$$1 $$2\" in\n'show chart') printf 'name: demo\\nversion: 0.10\\nappVersion: 1.36\\ndescription: a chart\\n';;\n'show values') printf 'a: 1\\n';;\n'show readme') echo '# Demo';;\n'repo list') echo '[{\"name\":\"local\",\"url\":\"http://x\"}]';;\n'search repo') echo '[{\"name\":\"local/demo\",\"version\":\"2\"},{\"name\":\"local/demo-x\",\"version\":\"1\"}]';;\n*) echo \"Error: no repositories found\" >&2; exit 1;;\nesac")?
+    let helm = if std.os.windows() {
+        fake_helm_win(t.path(), "var k = args.Length >= 2 ? args[0] + \" \" + args[1] : \"\";\nif (k == \"show chart\") Console.Write(\"name: demo\\nversion: 0.10\\nappVersion: 1.36\\ndescription: a chart\\n\");\nelse if (k == \"show values\") Console.Write(\"a: 1\\n\");\nelse if (k == \"show readme\") Console.Write(\"# Demo\\n\");\nelse if (k == \"repo list\") Console.Write(\"[{\\\"name\\\":\\\"local\\\",\\\"url\\\":\\\"http://x\\\"}]\\n\");\nelse if (k == \"search repo\") Console.Write(\"[{\\\"name\\\":\\\"local/demo\\\",\\\"version\\\":\\\"2\\\"},{\\\"name\\\":\\\"local/demo-x\\\",\\\"version\\\":\\\"1\\\"}]\\n\");\nelse { Console.Error.Write(\"Error: no repositories found\\n\"); return 1; }")?
+    } else {
+        fake_helm(t.path(), "case \"$$1 $$2\" in\n'show chart') printf 'name: demo\\nversion: 0.10\\nappVersion: 1.36\\ndescription: a chart\\n';;\n'show values') printf 'a: 1\\n';;\n'show readme') echo '# Demo';;\n'repo list') echo '[{\"name\":\"local\",\"url\":\"http://x\"}]';;\n'search repo') echo '[{\"name\":\"local/demo\",\"version\":\"2\"},{\"name\":\"local/demo-x\",\"version\":\"1\"}]';;\n*) echo \"Error: no repositories found\" >&2; exit 1;;\nesac")?
+    }
     std.sys.Env.Test.set("NAUVI_HELM", helm)
     // Numbers in Chart.yaml stay as they were written.
     assert chart_details("local/demo", "0.10")? == HelmChartDetails { chart: "local/demo", version: "0.10", app_version: "1.36", description: "a chart", home: "", readme: "# Demo", values: "a: 1\n" }

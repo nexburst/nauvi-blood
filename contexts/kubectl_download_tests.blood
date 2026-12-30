@@ -42,8 +42,17 @@ test "kubectl: its own version" {
 
 test "kubectl: asks the program for its version" { provide { std.sys.Host } {
     std.test.with_temp_dir("nauvi-kubectl") { d =>
-        write_new_file(under(d, "kubectl"), std.bytes.of_str("#!/bin/sh\necho '{\"clientVersion\":{\"gitVersion\":\"v1.30.4\"}}'\n").view_of(), 0o700)?
-        assert kubectl_version(under(d, "kubectl")) == .Some(KubeVersion { major: 1, minor: 30, patch: 4 }) && kubectl_version(under(d, "none")) == .None
+        let exe = under(d, kube.exe_name("kubectl"))
+        if std.os.windows() {
+            let cs = "$exe.cs"
+            std.sys.Fs.write(cs, std.bytes.of_str("using System; class P { static void Main() { Console.Write(\"{\\\"clientVersion\\\":{\\\"gitVersion\\\":\\\"v1.30.4\\\"}}\\n\"); } }\n"))?
+            let cmd = std.sys.command("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe")
+            std.sys.arg(mut cmd, "/nologo"); std.sys.arg(mut cmd, "/out:${std.text.replace(exe, "/", "\\")}"); std.sys.arg(mut cmd, std.text.replace(cs, "/", "\\"))
+            let _ = std.sys.Process.run(cmd)?
+        } else {
+            write_new_file(exe, std.bytes.of_str("#!/bin/sh\necho '{\"clientVersion\":{\"gitVersion\":\"v1.30.4\"}}'\n").view_of(), 0o700)?
+        }
+        assert kubectl_version(exe) == .Some(KubeVersion { major: 1, minor: 30, patch: 4 }) && kubectl_version(under(d, "none")) == .None
     }?
 } }
 

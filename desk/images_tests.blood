@@ -27,7 +27,17 @@ fn listed(d: Desk, at: Place, again: bool) -> ImageReports needs { kube.Online, 
     d.image_listing(at, mut c, [], [], again)?
 }
 
-fn grype(path: str, dir: str, extra: str) needs { std.sys.Fs } {
+fn grype(path: str, dir: str, extra: str) needs { std.sys.Fs, std.sys.Process } {
+    if std.os.windows() {
+        let cs = "$path.cs"
+        let src = "using System; using System.IO; class P { static string tag = \"$extra\"; static void Main(string[] a) { var a0 = a.Length > 0 ? a[0] : \"\"; File.AppendAllText(\"$dir/ran\", a0 + \"\\n\"); if (a0 == \"db\") Console.Write(\"{\\\"built\\\":\\\"2026-11-24T00:00:00Z\\\"}\\n\"); else if (a0 == \"version\") Console.Write(\"{\\\"version\\\":\\\"0.84.0\\\"}\\n\"); else Console.Write(File.ReadAllText(\"$dir/report\")); if (tag == \"\") Console.Write(\"\"); } }\n"
+        let _ = try std.sys.Fs.write(cs, std.bytes.of_str(src))
+        let cmd = std.sys.command("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe")
+        std.sys.arg(mut cmd, "/nologo"); std.sys.arg(mut cmd, "/out:${std.text.replace(path, "/", "\\")}"); std.sys.arg(mut cmd, std.text.replace(cs, "/", "\\"))
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        let _ = try std.sys.Fs.remove(cs)
+        return
+    }
     let body = "#!/bin/sh\n# $extra\necho \"$$1\" >> $dir/ran\ncase \"$$1\" in db) echo '{\"built\":\"2026-11-24T00:00:00Z\"}';; version) echo '{\"version\":\"0.84.0\"}';; *) cat $dir/report;; esac\n"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755) ?? return
     let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())
@@ -103,8 +113,8 @@ test "an image is scanned once approved, kept, ignored, and not while it is off"
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = rig()?
         defer r.end()
-        let dir = std.sys.Fs.resolve(r.dir)?
-        let bin = "$dir/grype"
+        let dir = kube.host_path(std.sys.Fs.resolve(r.dir)?)
+        let bin = "$dir/${kube.exe_name("grype")}"
         grype(bin, dir, "one")
         std.sys.Fs.write("$dir/report", std.bytes.of_str("{\"matches\":[{\"vulnerability\":{\"id\":\"CVE-2024-1111\",\"severity\":\"High\",\"fix\":{\"versions\":[\"2\"],\"state\":\"fixed\"}},\"artifact\":{\"name\":\"openssl\",\"version\":\"1\"}},{\"vulnerability\":{\"id\":\"CVE-2024-2222\",\"severity\":\"Critical\",\"fix\":{\"versions\":[],\"state\":\"not-fixed\"}},\"artifact\":{\"name\":\"zlib\",\"version\":\"1\"}}]}"))?
         let d = Desk.open("$dir/config", .Some("$dir/kc.yaml"))

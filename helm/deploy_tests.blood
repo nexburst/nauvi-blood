@@ -89,13 +89,23 @@ test "a bad deploy is refused before helm runs" { provide { std.sys.Host } { pro
 test "values go to helm's stdin and the storage to its environment" { provide { std.sys.Host } { provide { std.sys.Env.Test } {
     let t = std.r#test.TempDir.with_prefix("nauvi-deploy")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let dir = t.path()
+    let dir = kube.host_path(t.path())
     std.sys.Fs.write("$dir/out.json", std.bytes.of_str(helm_out("x", "")))?
-    std.sys.Env.Test.set("NAUVI_HELM", fake_helm(dir, "echo \"$$HELM_DRIVER $$*\" > $dir/args\ncat > $dir/values\nhead -c 200000 /dev/zero >&2\ncat $dir/out.json")?)
+    let h1 = if std.os.windows() {
+        fake_helm_win(dir, "File.WriteAllText(\"$dir/args\", Environment.GetEnvironmentVariable(\"HELM_DRIVER\") + \" \" + string.Join(\" \", args) + \"\\n\");\nusing (var fs = File.Create(\"$dir/values\")) { Console.OpenStandardInput().CopyTo(fs); }\nvar zeros = new byte[200000]; Console.OpenStandardError().Write(zeros, 0, zeros.Length);\nConsole.Write(File.ReadAllText(\"$dir/out.json\"));")?
+    } else {
+        fake_helm(dir, "echo \"$$HELM_DRIVER $$*\" > $dir/args\ncat > $dir/values\nhead -c 200000 /dev/zero >&2\ncat $dir/out.json")?
+    }
+    std.sys.Env.Test.set("NAUVI_HELM", h1)
     let values = "a: ${"y".repeat(200_000)}\n"
     let r = helm_install(HelmTarget { context: .Some("c") }, HelmDeployRequest { values: values.clone(), storage: .ConfigMap, ..a_deploy() })?
     assert r.summary == "Installed apps/web (revision 1)" && std.sys.Fs.read_text("$dir/values")? == values
     std.test.assert_eq("args", std.sys.Fs.read_text("$dir/args")?, "configmap install web local/demo --namespace apps --values - --output json --kube-context c\n")
-    std.sys.Env.Test.set("NAUVI_HELM", fake_helm(dir, "echo 'Error: UPGRADE FAILED: \"web\" has no deployed releases' >&2; exit 1")?)
+    let h2 = if std.os.windows() {
+        fake_helm_win(dir, "Console.Error.Write(\"Error: UPGRADE FAILED: \\\"web\\\" has no deployed releases\\n\"); return 1;")?
+    } else {
+        fake_helm(dir, "echo 'Error: UPGRADE FAILED: \"web\" has no deployed releases' >&2; exit 1")?
+    }
+    std.sys.Env.Test.set("NAUVI_HELM", h2)
     std.test.assert_eq("failed", failed(try helm_upgrade(HelmTarget {}, HelmDeployRequest { values, ..a_deploy() })), "Upgrade of web failed: release web was not found in namespace apps (helm looked in its Secrets)")
 } } }

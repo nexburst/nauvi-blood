@@ -9,6 +9,19 @@ fn script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { st
     p
 }
 
+/// Compiles a small C# executable on Windows so process tests exercise real PE binaries without a shell.
+fn win_exe(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let p = "${kube.host_path(dir)}/$name.exe"
+    let cs = "$p.cs"
+    let src = "using System;\nusing System.IO;\nusing System.Diagnostics;\nusing System.Threading;\nusing System.Runtime.InteropServices;\nclass P {\n  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct SIX { public int cb; public string r,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,r2; public IntPtr lr,hi,ho,he,al; }\n  [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr hp,ht; public int pid,tid; }\n  [DllImport(\"kernel32.dll\")] static extern IntPtr GetStdHandle(int n);\n  [DllImport(\"kernel32.dll\")] static extern bool InitializeProcThreadAttributeList(IntPtr lp, int c, int f, ref IntPtr s);\n  [DllImport(\"kernel32.dll\")] static extern bool UpdateProcThreadAttribute(IntPtr lp, uint f, IntPtr a, IntPtr v, IntPtr cb, IntPtr p, IntPtr r);\n  [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode)] static extern bool CreateProcessW(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint fl, IntPtr env, string cwd, ref SIX si, out PI pi);\n  static int spawnStderrOnly(string cmd) {\n    var he = GetStdHandle(-12); IntPtr sz = IntPtr.Zero;\n    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref sz); IntPtr al = Marshal.AllocHGlobal(sz);\n    InitializeProcThreadAttributeList(al, 1, 0, ref sz); IntPtr ha = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(ha, he);\n    UpdateProcThreadAttribute(al, 0, (IntPtr)0x00020002, ha, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero);\n    var si = new SIX { cb = Marshal.SizeOf(typeof(SIX)), fl = 0x100, he = he, al = al }; PI pi;\n    CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, true, 0x00080000, IntPtr.Zero, null, ref si, out pi);\n    return pi.pid;\n  }\n  static int Main(string[] args) {\n$body\n    return 0;\n  }\n}\n"
+    std.sys.Fs.write(cs, std.bytes.of_str(src).view_of().to_vec())?
+    let cmd = std.sys.command("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe")
+    std.sys.arg(mut cmd, "/nologo"); std.sys.arg(mut cmd, "/out:${std.text.replace(p, "/", "\\")}"); std.sys.arg(mut cmd, std.text.replace(cs, "/", "\\"))
+    let _ = std.sys.Process.run(cmd)?
+    let _ = try std.sys.Fs.remove(cs)
+    p
+}
+
 fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 
 fn run_error(r: Result<RunOutput, RunError>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
@@ -40,12 +53,16 @@ test "the binary comes from the variable or an absolute path entry" { provide { 
 test "a scan runs the binary without a shell in its own folder" { provide { std.sys.Host } {
     let t = std.r#test.TempDir.with_prefix("nauvi-run")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let dir = t.path()
-    let work = t.join("work")?
+    let dir = kube.host_path(t.path())
+    let work = kube.host_path(t.join("work")?)
     std.sys.Fs.create_dir_mode(work, 0o755)?
     std.sys.Fs.write("$dir/scan.json", std.bytes.of_str(TRIVY_SCAN_JSON).view_of().to_vec())?
     // Prints each argument on its own line, and the folder it runs in.
-    let fake = script(dir, "trivy", "for a in \"$$@\"; do printf '%s\\n' \"$$a\" >> $dir/argv; done\npwd > $dir/cwd\necho \"$$TRIVY_DISABLE_TELEMETRY $$TRIVY_SKIP_VERSION_CHECK\" > $dir/env\ncat $dir/scan.json")?
+    let fake = if std.os.windows() {
+        win_exe(dir, "trivy", "foreach (var a in args) File.AppendAllText(\"$dir/argv\", a + \"\\n\"); File.WriteAllText(\"$dir/cwd\", Directory.GetCurrentDirectory()); File.WriteAllText(\"$dir/env\", Environment.GetEnvironmentVariable(\"TRIVY_DISABLE_TELEMETRY\") + \" \" + Environment.GetEnvironmentVariable(\"TRIVY_SKIP_VERSION_CHECK\") + \"\\n\"); Console.Write(File.ReadAllText(\"$dir/scan.json\"));")?
+    } else {
+        script(dir, "trivy", "for a in \"$$@\"; do printf '%s\\n' \"$$a\" >> $dir/argv; done\npwd > $dir/cwd\necho \"$$TRIVY_DISABLE_TELEMETRY $$TRIVY_SKIP_VERSION_CHECK\" > $dir/env\ncat $dir/scan.json")?
+    }
     let target = nginx_target()?
     assert scan(.Trivy, fake, "0.58.1", target, ScanOptions {}, work, own_env())?.len() == 3
     assert text_of("$dir/argv").ends_with("\n--\n${target.reference}\n")
@@ -60,6 +77,14 @@ test "a scan runs the binary without a shell in its own folder" { provide { std.
 
 /// Whether the process `pid` ends within 5 s.
 fn ends(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if std.os.windows() {
+        let n = std.num.parse_u64(pid) ?? return true
+        for _ in 0..50 {
+            if (try std.sys.Process.kill(n, 0)) is .Err(_) { return true }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        return false
+    }
     for _ in 0..50 {
         let o = try run_capped("/bin/ps", ["-o", "stat=", "-p", pid.clone()], "/", [], 4096, 5)
         match o { .Ok(o) => if std.text.from_utf8_lossy(o.stdout.view_of()).trim().starts_with("Z") { return true }, .Err(_) => return true }
@@ -71,14 +96,26 @@ fn ends(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
 test "output is capped and a cancelled scan is killed" { provide { std.sys.Host, std.tasks.PoolTasks } {
     let t = std.r#test.TempDir.with_prefix("nauvi-cap")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let dir = t.path()
+    let dir = kube.host_path(t.path())
     let env = own_env()
-    let big = script(dir, "big", "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    let big = if std.os.windows() {
+        win_exe(dir, "big", "var s = new string('a', 4096) + \"\\n\"; while (true) Console.Write(s);")?
+    } else {
+        script(dir, "big", "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    }
     std.test.assert_eq("big", run_error(try run_capped(big, [], dir, env, 1024 * 1024, 20)), "it printed more than 1 MB, so it was stopped")
-    let slow = script(dir, "slow", "sleep 30")?
+    let slow = if std.os.windows() {
+        win_exe(dir, "slow", "Thread.Sleep(30000);")?
+    } else {
+        script(dir, "slow", "sleep 30")?
+    }
     std.test.assert_eq("slow", run_error(try run_capped(slow, [], dir, env, 1024, 1)), "it did not finish within 1 s")
     std.test.assert_eq("missing", run_error(try run_capped("$dir/nope", [], dir, env, 1, 1)), RunError.NotFound.message())
-    let child = script(dir, "child", "echo $$$$ > $dir/pid\nexec sleep 30")?
+    let child = if std.os.windows() {
+        win_exe(dir, "child", "File.WriteAllText(\"$dir/pid\", Process.GetCurrentProcess().Id.ToString()); Thread.Sleep(30000);")?
+    } else {
+        script(dir, "child", "echo $$$$ > $dir/pid\nexec sleep 30")?
+    }
     scope {
         let run = fork { run_error(try run_capped(child, [], dir, env, 1024, 60)) }
         for _ in 0..50 { if text_of("$dir/pid").is_empty() { std.sys.Clock.sleep(std.time.millis(100)) } }
@@ -87,7 +124,11 @@ test "output is capped and a cancelled scan is killed" { provide { std.sys.Host,
     let pid = text_of("$dir/pid").trim().clone()
     assert !pid.is_empty() && ends(pid)
     // Exited, but something it started still holds stderr: the group is killed after a short wait.
-    let holder = script(dir, "holder", "sleep 60 >&2 &\necho $$! > $dir/pid2\necho done")?
+    let holder = if std.os.windows() {
+        win_exe(dir, "holder", "File.WriteAllText(\"$dir/pid2\", spawnStderrOnly(\"cmd.exe /c ping -n 60 127.0.0.1\").ToString()); Console.Write(\"done\\n\");")?
+    } else {
+        script(dir, "holder", "sleep 60 >&2 &\necho $$! > $dir/pid2\necho done")?
+    }
     let started = std.sys.Clock.now()
     assert run_capped(holder, [], dir, env, 1024, 60)?.stdout == b"done\n".to_vec()
     assert std.sys.Clock.now() - started < 20 * RUN_SECOND && ends(text_of("$dir/pid2").trim())
@@ -96,12 +137,24 @@ test "output is capped and a cancelled scan is killed" { provide { std.sys.Host,
 test "versions are read from the scanner" { provide { std.sys.Host } {
     let t = std.r#test.TempDir.with_prefix("nauvi-version")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let dir = t.path()
+    let dir = kube.host_path(t.path())
     let env = own_env()
-    let trivy = script(dir, "trivy", "[ \"$$TRIVY_DISABLE_TELEMETRY\" = true ] && [ \"$$TRIVY_SKIP_VERSION_CHECK\" = true ] || exit 9\necho '{\"Version\":\"0.58.1\",\"VulnerabilityDB\":{\"UpdatedAt\":\"2026-11-25T06:00:00Z\"}}'")?
+    let trivy = if std.os.windows() {
+        win_exe(dir, "trivy", "if (Environment.GetEnvironmentVariable(\"TRIVY_DISABLE_TELEMETRY\") != \"true\" || Environment.GetEnvironmentVariable(\"TRIVY_SKIP_VERSION_CHECK\") != \"true\") return 9; Console.Write(\"{\\\"Version\\\":\\\"0.58.1\\\",\\\"VulnerabilityDB\\\":{\\\"UpdatedAt\\\":\\\"2026-11-25T06:00:00Z\\\"}}\\n\");")?
+    } else {
+        script(dir, "trivy", "[ \"$$TRIVY_DISABLE_TELEMETRY\" = true ] && [ \"$$TRIVY_SKIP_VERSION_CHECK\" = true ] || exit 9\necho '{\"Version\":\"0.58.1\",\"VulnerabilityDB\":{\"UpdatedAt\":\"2026-11-25T06:00:00Z\"}}'")?
+    }
     assert scanner_version(.Trivy, trivy, dir, env)? == ScannerVersion { version: "0.58.1", db: "2026-11-25T06:00:00Z" }
-    let grype = script(dir, "grype", "if [ \"$$1\" = db ]; then echo '{\"built\":\"2026-11-24T00:00:00Z\"}'; else echo '{\"version\":\"0.84.0\"}'; fi")?
+    let grype = if std.os.windows() {
+        win_exe(dir, "grype", "if (args.Length > 0 && args[0] == \"db\") Console.Write(\"{\\\"built\\\":\\\"2026-11-24T00:00:00Z\\\"}\\n\"); else Console.Write(\"{\\\"version\\\":\\\"0.84.0\\\"}\\n\");")?
+    } else {
+        script(dir, "grype", "if [ \"$$1\" = db ]; then echo '{\"built\":\"2026-11-24T00:00:00Z\"}'; else echo '{\"version\":\"0.84.0\"}'; fi")?
+    }
     assert scanner_version(.Grype, grype, dir, env)? == ScannerVersion { version: "0.84.0", db: "2026-11-24T00:00:00Z" }
-    let broken = script(dir, "broken", "echo nope >&2; exit 3")?
+    let broken = if std.os.windows() {
+        win_exe(dir, "broken", "Console.Error.Write(\"nope\\n\"); return 3;")?
+    } else {
+        script(dir, "broken", "echo nope >&2; exit 3")?
+    }
     std.test.assert_eq("broken", error_of(try scanner_version(.Trivy, broken, dir, env)), "trivy version failed: nope")
 } }
