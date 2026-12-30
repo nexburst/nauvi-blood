@@ -180,6 +180,8 @@ test "edit: the other default files are read whole" { provide { std.sys.Host } {
 } }
 
 test "edit: the owner and group stay" { provide { std.sys.Host } {
+    // Not on Windows: files have no Unix owner and group there.
+    if std.os.windows() { return }
     std.test.with_temp_dir("nauvi-edit") { d =>
         let file = put(canonical_path(d), "config", MINE)
         // A group of the user's other than the file's, where there is one: the new file must get it back.

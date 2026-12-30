@@ -3,6 +3,8 @@ namespace contexts
 fn words(command: str) -> str { match try split_command(command) { .Ok(w) => base.join(w.view_of(), "|"), .Err(e) => "error: ${e.message()}" } }
 
 test "ask ai: a prompt full of shell syntax reaches the program as one argument" { provide { std.sys.Host } {
+    // Not on Windows: `then_shell` is not used there.
+    if std.os.windows() { return }
     std.test.with_temp_dir("nauvi-ask") { d =>
         let m = under(d, "pwned")
         let evil = "x\"; touch $m; echo \"$$(touch $m)\" `touch $m` '; touch $m; '\n-n --flag"

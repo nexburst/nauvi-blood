@@ -19,7 +19,7 @@ The original is on the left, the port on the right, each with its own data: the 
 
 ```sh
 ./install.sh                                                # macOS (Apple silicon) and Linux: the newest release
-powershell -ExecutionPolicy Bypass -File install.ps1 -Build # Windows (x86-64): build and install
+powershell -ExecutionPolicy Bypass -File install.ps1        # Windows (x86-64): the newest release
 ```
 
 `--build` / `-Build` builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).

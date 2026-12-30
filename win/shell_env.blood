@@ -115,6 +115,8 @@ test "the shell's PATH comes first and only what is missing is taken" {
 }
 
 test "a shell is asked, and given up on when it hangs" { provide { std.sys.Host } {
+    // Not on Windows: no login shell is asked there.
+    if std.os.windows() { return }
     // Without the user's rc files.
     assert env_of(shell_vars(captured("/bin/sh", ["-c", env_script()], 5_000)), "PATH").is_some()
     let t = std.sys.Clock.now()
@@ -122,6 +124,8 @@ test "a shell is asked, and given up on when it hangs" { provide { std.sys.Host 
 } }
 
 test "what is set is seen by the app and by what it runs" { provide { std.sys.Host, SetEnv, std.mem.Arena } {
+    // Not on Windows: nothing is taken from a login shell there.
+    if std.os.windows() { return }
     put_env("NAUVI_TEST_PUT", "a b=c")
     assert std.sys.Env.var("NAUVI_TEST_PUT") == .Some("a b=c")
     assert env_of(shell_vars(captured("/bin/sh", ["-c", env_script()], 5_000)), "NAUVI_TEST_PUT") == .Some("a b=c")

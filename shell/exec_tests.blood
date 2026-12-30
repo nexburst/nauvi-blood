@@ -44,6 +44,8 @@ test "exec: a shell exits on its own with any code, but not when it is killed or
 }
 
 test "exec: the pod shell prefers bash, then ash, then sh, and parses in a POSIX sh" { provide { std.sys.Host } {
+    // Not on Windows: the script runs in the pod, and there is no sh to try it with.
+    if std.os.windows() { return }
     let script = SHELL_SCRIPT
     std.test.assert_eq("shell", std.text.join(shell_command().to_vec(), " "), "/bin/sh -c $script")
     // The same script with each `exec` turned into an echo. Every branch replaces the script's shell.

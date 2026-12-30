@@ -57,9 +57,11 @@ Code asks `std.os.macos()` or `std.os.target()`; there are no files per system e
 - **Shortcuts** (`front/keys.blood`): Blood calls Ctrl `cmd` on Linux and Windows, and the Windows key `ctrl`. Write `front.MAIN` for "Cmd or
   Ctrl" and read `front.held(mods)`; never look at `mods.ctrl` yourself. A terminal keeps the keys a shell needs (`to_shell`).
 - **Fonts**: the system's on macOS, Segoe UI on Windows, Inter from `fonts/linux` on Linux (`win/linux_fonts.blood` tells Fontconfig).
-- **Zoom** (`win/run.blood`, `outside`): off the Mac, Blood makes the window itself larger; it is given its size back. On Windows, `shell_win.c` suppresses `EV_RESIZE` on programmatic `set_logical_size`, so `outside` syncs `Runner`'s scene viewport directly.
+- **Zoom** (`win/run.blood`, `outside`): off the Mac, Blood makes the window itself larger; it is given its size back. On Windows, Blood does not tell the app
+  about a size the app itself sets, so `outside` also passes it to the scene.
 - **One running app** (`desk/instance.blood`): a Unix socket, on Windows a port of 127.0.0.1 with a token in a private file (`desk/instance_port.blood`).
-- **Tests on Windows**: 1,087 of 1,092 tests pass on Windows; the 5 remaining test POSIX-only features (`/bin/sh` shell wrappers, Unix uid/gid ownership, and Unix login-shell env import). Fake-binary tests compile small PE `.exe` shims with Windows' built-in `.NET Framework` `csc.exe`.
+- **Tests on Windows**: five end at once there, for what only a Unix has (`sh`, owner and group, the login shell). Tests that need a program of their own
+  make a small `.exe` with the `csc.exe` of Windows' .NET Framework.
 - **Folders**: settings are in `~/Library/Application Support/com.nauvi.blood`, `~/.config/com.nauvi.blood` or `%APPDATA%\com.nauvi.blood`.
 
 ## Test the app
