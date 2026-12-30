@@ -129,6 +129,9 @@ pub struct Win {
     /// When the last [[Msg.Tick]] came; 0 before the first.
     ticked: i64 = 0
     zoom: u32 = 0
+    /// Size at 100% zoom and last logical size seen/set, to avoid drift and keep Runner synced on Windows.
+    zoom_base: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    zoom_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     /// Its place (win/place.blood): as text to remember, `width height x y`; the window it was opened from; and where it opens and stands.
     spot: str = ""
     near: u64 = 0

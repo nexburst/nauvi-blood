@@ -336,6 +336,31 @@ fn sized(host: u64, w: f32, h: f32, by: f32) needs { ui.WindowHost } {
     ui.WindowHost.set_logical_size(host, (w * by).round().to_u32(), (h * by).round().to_u32())
 }
 
+fn zoom_dims(base: ui.Size, scale: f32) -> (u32, u32) {
+    ((base.w / scale).round().to_u32(), (base.h / scale).round().to_u32())
+}
+
+/// Syncs Runner's scene viewport after programmatic `set_logical_size` on Windows, where `shell_win.c` suppresses `EV_RESIZE`.
+fn sync_viewport(mut r: ui.app.Runner<u64, Root>, mut w: Win, nw: u32, nh: u32) {
+    let (fw, fh) = (nw.to_f32(), nh.to_f32())
+    w.c.w = fw
+    w.c.h = fh
+    let slot = r.find_slot(w.id) ?? return
+    let s = r.take_slot(slot) ?? return
+    if s.session.scene.slab.v.vw != fw || s.session.scene.slab.v.vh != fh {
+        s.session.scene.slab.v.vw = fw
+        s.session.scene.slab.v.vh = fh
+        if s.session.scene.slab.v.reads_viewport {
+            s.session.scene.staged = false
+            s.session.scene.pending = s.session.scene.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+        } else {
+            s.session.scene.pending = s.session.scene.pending.join(ui.engine.FrameKind.Relayout)
+        }
+        s.session.dirty = true
+    }
+    r.restore_slot(slot, move s)
+}
+
 /// What only the window system can do for a window.
 fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui.WindowHost, std.sys.Stdio } {
     let host = r.window_handle(w.id)
@@ -343,18 +368,35 @@ fn outside(mut r: ui.app.Runner<u64, Root>, mut w: Win, played: bool) needs { ui
     let zoom = w.c.settings.zoom
     if r.window(w.id) is .Some(i) {
         let now = ui.WindowHost.ui_scale(host)
+        if std.os.windows() && (i.w != w.zoom_size.w || i.h != w.zoom_size.h) {
+            w.zoom_base = ui.Size { w: i.w * now, h: i.h * now }
+            w.zoom_size = ui.Size { w: i.w, h: i.h }
+        }
         zoom = fitting(zoom, i.w * now, i.h * now)
     }
     if w.zoom != zoom {
         w.zoom = zoom
         let before = ui.WindowHost.ui_scale(host) * 100.0
         let size = r.window(w.id)
-        let grows = !std.os.macos()
-        // Off the Mac the window itself grows with its zoom: this keeps its size. The smaller step goes first, so it is never larger than it was
-        // and stays where it is.
-        if grows && size is .Some(i) && zoom.to_f32() > before { sized(host, i.w, i.h, before / zoom.to_f32()) }
-        let _ = ui.WindowHost.set_ui_scale(host, zoom.to_u64() * 10)
-        if grows && size is .Some(i) && zoom.to_f32() < before { sized(host, i.w, i.h, before / zoom.to_f32()) }
+        if std.os.windows() && w.zoom_base.w > 0.0 {
+            let est = std.num.clamp(zoom.to_f32() / 100.0, 0.75, 1.6)
+            let (pw, ph) = zoom_dims(w.zoom_base, est)
+            let shrunk = est * 100.0 > before
+            if shrunk { ui.WindowHost.set_logical_size(host, pw, ph) }
+            let _ = ui.WindowHost.set_ui_scale(host, zoom.to_u64() * 10)
+            let after = ui.WindowHost.ui_scale(host)
+            let (nw, nh) = zoom_dims(w.zoom_base, after)
+            if !shrunk || nw != pw || nh != ph { ui.WindowHost.set_logical_size(host, nw, nh) }
+            sync_viewport(mut r, mut w, nw, nh)
+            w.zoom_size = ui.Size { w: nw.to_f32(), h: nh.to_f32() }
+        } else {
+            let grows = !std.os.macos()
+            // Off the Mac the window itself grows with its zoom: this keeps its size. The smaller step goes first, so it is never larger than it was
+            // and stays where it is.
+            if grows && size is .Some(i) && zoom.to_f32() > before { sized(host, i.w, i.h, before / zoom.to_f32()) }
+            let _ = ui.WindowHost.set_ui_scale(host, zoom.to_u64() * 10)
+            if grows && size is .Some(i) && zoom.to_f32() < before { sized(host, i.w, i.h, before / zoom.to_f32()) }
+        }
         r.invalidate(w.id)
     }
     if w.copy is .Some(text) {

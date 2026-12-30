@@ -261,8 +261,9 @@ const CHECKS: [f32; 3] = [68.8, 47.3, 52.3]
 /// How the search is laid out: whether its check boxes need a row of their own, from the first of them that does not fit.
 fn foot_break(w: f32) -> u64 {
     let x: f32 = 7.0 + 146.2 + 55.9 + 78.6 + 45.2
+    let pad: f32 = if std.os.windows() { 22.0 } else { 7.0 }
     for i in 0..3u64 {
-        if x + CHECKS[i] > w - 22.0 { return i }
+        if x + CHECKS[i] > w - pad { return i }
         x += CHECKS[i] + 5.8
     }
     3
