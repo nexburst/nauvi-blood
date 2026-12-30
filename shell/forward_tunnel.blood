@@ -17,6 +17,8 @@ struct Tunnel {
     /// Sending failed.
     broken: bool
     readable: bool
+    poll_r: bool = true
+    poll_w: bool = false
     heard_at: u64
     ping_at: u64
 }

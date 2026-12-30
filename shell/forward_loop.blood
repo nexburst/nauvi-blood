@@ -55,6 +55,8 @@ priv struct Local {
     why: str = ""
     readable: bool
     writable: bool
+    poll_r: bool = true
+    poll_w: bool = false
     /// The client ended its side.
     eof: bool
     /// We told the client that the pod's side is over.
@@ -77,6 +79,8 @@ priv struct Link {
     socket: kube.Socket
     spdy: Session
     readable: bool
+    poll_r: bool = true
+    poll_w: bool = false
     heard_at: u64
     /// Takes no new connections: one through it got an error.
     forgotten: bool
@@ -240,7 +244,7 @@ fn Forwarding.accept(mut f: Forwarding) -> bool needs { std.sys.Net, std.sys.Pol
             .Err(e) => if e.kind == .WouldBlock { f.ringing = false } else { return false }
             .Ok(fd) => {
                 let id = f.take_id()
-                let how = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+                let how = if std.os.windows() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable).with(.Edge) }
                 let ok = try std.sys.Poll.register_fd(mut f.poll, fd.borrow(), std.sys.Token { raw: id }, how)
                 f.locals.push(Local {
                     id, fd, stage: if ok is .Ok(_) { .Opening } else { .Gone }, backends: [], at: 0, link: 0, fresh: false, again: false, fallback: false
@@ -358,6 +362,44 @@ priv fn Forwarding.link_of(f: Forwarding, i: u64) -> Option<u64> {
 priv fn Forwarding.tunnel_of(f: Forwarding, i: u64) -> Option<u64> {
     let id = f.locals[i].id
     f.tunnels.find_index({ t => t.conn == id })
+}
+
+/// Keeps level-triggered Windows poll interests aligned with what can move so `Poll.wait` does not spin.
+fn Forwarding.sync_poll(mut f: Forwarding) needs { std.sys.Poll } {
+    for i in 0..f.locals.len() {
+        let want_r = f.locals[i].stage == .Open && !f.locals[i].eof && (f.locals[i].over || f.waiting_up(i) < UP_LIMIT)
+        let want_w = f.locals[i].stage == .Open && !f.locals[i].down.is_empty()
+        if want_r != f.locals[i].poll_r || want_w != f.locals[i].poll_w {
+            let how = std.sys.Interest.empty()
+            if want_r { how = how.with(.Readable) }
+            if want_w { how = how.with(.Writable) }
+            let _ = try std.sys.Poll.modify_fd(mut f.poll, f.locals[i].fd.borrow(), std.sys.Token { raw: f.locals[i].id }, how)
+            f.locals[i].poll_r = want_r
+            f.locals[i].poll_w = want_w
+        }
+    }
+    for k in 0..f.links.len() {
+        let id = f.links[k].id
+        let paused = f.locals.any({ l => l.link == id && l.down.len() > DOWN_LIMIT })
+        let want_r = !paused && !f.links[k].spdy.closed
+        let want_w = f.links[k].socket.queued() > 0 || !f.links[k].spdy.tx.is_empty()
+        if want_r != f.links[k].poll_r || want_w != f.links[k].poll_w {
+            let _ = try f.links[k].socket.modify_interest(mut f.poll, id, want_r, want_w)
+            f.links[k].poll_r = want_r
+            f.links[k].poll_w = want_w
+        }
+    }
+    for k in 0..f.tunnels.len() {
+        let conn = f.tunnels[k].conn
+        let paused = if f.local(conn) is .Some(i) { f.locals[i].down.len() > DOWN_LIMIT } else { false }
+        let want_r = !paused && !f.tunnels[k].over && !f.tunnels[k].broken
+        let want_w = f.tunnels[k].socket.queued() > 0
+        if want_r != f.tunnels[k].poll_r || want_w != f.tunnels[k].poll_w {
+            let _ = try f.tunnels[k].socket.modify_interest(mut f.poll, conn | TUNNEL_BIT, want_r, want_w)
+            f.tunnels[k].poll_r = want_r
+            f.tunnels[k].poll_w = want_w
+        }
+    }
 }
 
 /// Marks what the poller reported.

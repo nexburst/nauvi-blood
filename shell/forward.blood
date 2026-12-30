@@ -66,7 +66,7 @@ fn start_forward_with(mut c: kube.Client, target: ForwardTarget, remote: RemoteP
         let port = std.sys.Net.local_port(listener)?
         std.sys.Net.set_nonblocking(listener, true)?
         let poll = std.sys.Poll.open()?
-        let how = std.sys.Interest.of(.Readable).with(.Edge)
+        let how = if std.os.windows() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Edge) }
         std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, how)?
         (port, poll)
     }
@@ -177,6 +177,7 @@ pub fn ForwardServer.run(move s: ForwardServer) needs { kube.Online, std.tasks.T
             if !f.jobs.is_empty() { for t in tasks { if t.slow_at > started { at = sooner(at, t.slow_at) } } }
             let now = std.sys.Clock.now()
             let left: Option<u64> = if more { .Some(0) } else if at == 0 { .None } else { .Some(if at > now { at - now } else { 0 }) }
+            if std.os.windows() { f.sync_poll() }
             if (try std.sys.Poll.wait(mut f.poll, mut events, left)) is .Err(_) { break }
             for e in events { f.event(e) }
         }

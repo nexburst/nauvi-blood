@@ -279,13 +279,18 @@ pub fn Socket.next(mut s: Socket, deadline: u64) -> Option<Message>
 
 /// Waits until the socket, a watched descriptor or a waker has something; false when the deadline
 /// passed. Call [[Socket.take]] until it returns `None` and [[Socket.flush]] before it.
-pub fn Socket.wait(mut s: Socket, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { NetError } { s.conn.wait(deadline)? }
+pub fn Socket.wait(mut s: Socket, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { NetError } { s.conn.wait_for(deadline, s.queued() > 0)? }
 
 /// See [[Conn.watch]].
 pub fn Socket.watch(mut s: Socket, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { NetError } { s.conn.watch(fd, token)? }
 
 /// See [[Conn.register]].
 pub fn Socket.register(s: Socket, mut poll: std.sys.Poller, token: u64) needs { std.sys.Poll } fails { NetError } { s.conn.register(mut poll, token)? }
+
+/// See [[Conn.modify_interest]].
+pub fn Socket.modify_interest(s: Socket, mut poll: std.sys.Poller, token: u64, read: bool, write: bool) needs { std.sys.Poll } fails { NetError } {
+    s.conn.modify_interest(mut poll, token, read, write)?
+}
 
 /// See [[Conn.deregister]].
 pub fn Socket.deregister(s: Socket, mut poll: std.sys.Poller) needs { std.sys.Poll } { s.conn.deregister(mut poll) }
