@@ -41,6 +41,7 @@ quiet
 shot target/play/settings-image-security-end.png
 # A Prometheus address that cannot be one.
 tap root/part/prefs/settings/place/dialog/body/side/tabs/metrics
+quiet
 tap root/part/prefs/settings/place/dialog/body/pane-metrics/all/set0/r0/prom
 text nowhere
 quiet
