@@ -217,8 +217,8 @@ const LAST_WORDS_MS: u64 = 500
 const ALIVE_NS: u64 = 1_000_000_000
 
 fn talk_here(mut p: pty.Pty, d: desk.Desk, wire: str, kubectl: str, token: str, say: (move TermMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.windows() { return talk_here_win(mut p, d, wire, kubectl, token, say)? }
     let fd = p.wait_handle().as_raw_fd() ?? fail std.sys.io(.Invalid, "terminal")
-    // ponytail: Windows has no descriptor to wait for; a read_within loop would do there once the app runs on it.
     let _ = try std.os.fcntl_nonblocking(fd, true)
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
@@ -268,6 +268,51 @@ fn talk_here(mut p: pty.Pty, d: desk.Desk, wire: str, kubectl: str, token: str, 
         events.clear()
         if (try std.sys.Poll.wait(mut poll, mut events, .Some(if end.is_some() { 20_000_000 } else { ALIVE_NS }))) is .Err(e) { if std.tasks.scope_cancelled() { return }; fail e.clone() }
         if std.tasks.scope_cancelled() { return }
+    }
+}
+
+/// Windows ConPTY loop: ConPTY exposes a Win32 pipe handle rather than a pollable fd, so read_within drives the wait.
+fn talk_here_win(mut p: pty.Pty, d: desk.Desk, wire: str, kubectl: str, token: str, say: (move TermMsg) -> ()) needs { kube.Online, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    d.open_wire(wire, .None)
+    defer d.close_wire(wire)
+    say(.Opened { kubectl: .Some(kubectl.clone()), token: token.clone() })
+    let (flight, sent) = (0u64, 0u64)
+    let todo: Vec<u8> = []
+    let end: Option<u64> = .None
+    while true {
+        for f in d.fed(wire) {
+            match f {
+                .Bytes { b } => todo.append_cloned(b)
+                .Size { cols, rows } => p.resize(pty.WinSize.new(rows, cols))?
+                .Took { n } => flight = if n > flight { 0 } else { flight - n }
+            }
+        }
+        while sent < todo.len() {
+            match try p.write_some(todo[sent..std.num.min(sent + 1_024, todo.len())]) {
+                .Ok(n) => sent += n
+                .Err(e) => { if !(e.kind is .WouldBlock) { sent = todo.len() }; break }
+            }
+        }
+        if sent == todo.len() { todo.clear(); sent = 0 }
+        if flight >= IN_FLIGHT {
+            if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { return }
+            continue
+        }
+        let got = std.bytes.Bytes.new()
+        let since = std.sys.Clock.now()
+        let wait_ms: i64 = if !todo.is_empty() { 2 } else { 15 }
+        while got.len() < GATHER && std.sys.Clock.now() < since + GATHER_MS * 1_000_000 {
+            let ms: i64 = if got.is_empty() { wait_ms } else { 1 }
+            match try p.read_within(mut got, std.time.millis(ms)) {
+                .Ok(n) => if n == 0 { break }
+                .Err(e) => { if !(e.kind is .TimedOut | .WouldBlock) { fail e.clone() }; break }
+            }
+        }
+        let some = !got.is_empty()
+        if some { flight += got.len(); say(.Data { b: got.into_vec() }) }
+        if p.is_eof() || std.tasks.scope_cancelled() { return }
+        if some { continue }
+        if end is .Some(by) { if std.sys.Clock.now() > by { return } } else if p.try_wait().is_some() { end = .Some(kube.deadline_in(LAST_WORDS_MS)) }
     }
 }
 
