@@ -98,8 +98,14 @@ test "a credential helper runs only from an absolute PATH entry" {
         let found = from_helper("nauvitest", "ghcr.io", "$nowhere$sep$dp")
         assert found == .Some(Credentials { username: "me", secret: "pw" })
         // The same folder through a relative entry: it names a folder by the current one.
+        let up: u64 = if std.os.windows() {
+            let cwd = kube.host_path(std.sys.Fs.resolve(".") ?? "")
+            let n: u64 = 1
+            for i in 0..cwd.len() { if cwd.byte(i) == 47 { n = n + 1 } }
+            n
+        } else { 30 }
         let tail = if std.os.windows() && dp.len() >= 3 && dp.byte(1) == 58 { dp[3..] } else { dp[1..] }
-        let rel = "${"../".repeat(30)}$tail"
+        let rel = "${"../".repeat(up)}$tail"
         assert std.sys.Fs.exists("$rel/$name")?
         assert from_helper("nauvitest", "ghcr.io", rel).is_none()
     }
