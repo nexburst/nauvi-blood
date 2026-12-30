@@ -194,13 +194,37 @@ fn draw_pick(p: Page, sets: Vec<Fieldset>, c: front.Ctx, mut v: ui.View<Msg>) {
     }
 }
 
+fn ctl_width(mut v: ui.View<Msg>, ctl: Ctl) -> f32 {
+    match ctl {
+        .None => 0.0
+        .Toggle { .. } => 44.0
+        .Field { w, unit, .. } => w + if unit.is_empty() { 0.0 } else { 32.0 }
+        .Pick { list, .. } => {
+            let m: f32 = 120.0
+            for o in list { m = std.num.max(m, v.measure_text(o.label, ui.Font.sized(look.SM, look.REGULAR)) + 36.0) }
+            m
+        }
+        .Segments { list } => {
+            let sum: f32 = 8.0
+            for o in list { sum = sum + v.measure_text(o.0, ui.Font.sized(look.SM, look.REGULAR)) + 20.0 }
+            sum
+        }
+        .Buttons { list } => {
+            let sum: f32 = 0.0
+            for i in 0..list.len() { sum = sum + v.measure_text(list[i].label, ui.Font.sized(look.SM, look.REGULAR)) + 22.0 + if i > 0 { 8.0 } else { 0.0 } }
+            sum
+        }
+    }
+}
+
 fn draw_row(mut v: ui.View<Msg>, t: look.Theme, p: Page, f: Fieldset, n: u64, w: f32) {
     let key = "r$n"
     match f.rows[n] {
         .Setting { name, about, ctl } => v.row(key, ui.Box { h: .Hug, min_h: 32.0, align: .Center, gap: 16.0 }) { mut v =>
+            let free = std.num.max(w - ctl_width(mut v, ctl) - 24.0, 120.0)
             v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 para(mut v, "name", name, look.BASE, t.text)
-                para(mut v, "about", about, look.SM, t.muted)
+                bits.code_text(mut v, "about", about, free, look.SM, t.muted, 15.0, false)
             }
             draw_ctl_flat(mut v, t, p, ctl)
         }

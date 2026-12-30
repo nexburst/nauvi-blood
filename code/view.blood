@@ -262,7 +262,7 @@ const CHECKS: [f32; 3] = [68.8, 47.3, 52.3]
 fn foot_break(w: f32) -> u64 {
     let x: f32 = 7.0 + 146.2 + 55.9 + 78.6 + 45.2
     for i in 0..3u64 {
-        if x + CHECKS[i] > w - 7.0 { return i }
+        if x + CHECKS[i] > w - 22.0 { return i }
         x += CHECKS[i] + 5.8
     }
     3
