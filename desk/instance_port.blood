@@ -18,7 +18,7 @@ fn knock_port(dir: str, cwd: str, args: Vec<str>) -> Instance needs { Doors, std
         if (try hand_over(port.to_u16(), said[i + 1..].clone(), launch_text(cwd, args))) is .Ok(true) { return .HandedOver }
     }
     let token = random_token() ?? return .Alone { why: "no secure random numbers" }
-    match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) {
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: !std.os.windows() })) {
         .Err(e) => .Alone { why: "cannot listen: ${kube.io_text(e)}" }
         .Ok(fd) => {
             let kept = try { write_private(path, "${std.sys.Net.local_port(fd)?} $token")? }

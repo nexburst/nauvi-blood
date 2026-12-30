@@ -95,7 +95,7 @@ fn start_forward_with(mut c: kube.Client, target: ForwardTarget, remote: RemoteP
 /// Binds `127.0.0.1` on the requested port, or a random one.
 fn bind_local(local: LocalPort, remote: u16) -> std.os.Fd needs { std.sys.Net } fails { kube.Error } {
     let port = local.preferred(remote) ?? 0
-    let e = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1024 })) { .Ok(fd) => return fd, .Err(e) => e }
+    let e = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: !std.os.windows(), backlog: 1024 })) { .Ok(fd) => return fd, .Err(e) => e }
     // Only the automatic choice falls back to a random port.
     if local == .Auto && port != 0 { return bind_local(.Random, remote)? }
     fail kube.said(if port == 0 { kube.io_text(e) } else { bind_error(port, e) })

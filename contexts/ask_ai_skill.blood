@@ -176,5 +176,5 @@ pub fn remove_skill(root: str) needs { std.sys.Fs, std.sys.Process } fails { kub
         if e.name.starts_with(TEMP_PREFIX) && is_plain_file(path) { let _ = try std.sys.Fs.remove(path) }
     }
     // Fails when the folder holds files of someone else's: they stay.
-    let _ = edit_tool("rmdir", [dir])
+    if std.os.windows() { let _ = try std.sys.Fs.remove(dir) } else { let _ = edit_tool("rmdir", [dir]) }
 }

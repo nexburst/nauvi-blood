@@ -36,7 +36,7 @@ pub linear struct RequestFile { dir: str, path: str }
 
 /// A new private folder in the temp folder, with the token in it.
 pub fn create_request(token: str) -> RequestFile needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let base = std.sys.temp_dir()
+    let base = kube.host_path(std.sys.temp_dir())
     let attempt: u64 = 0
     loop {
         let dir = under(base, "nauvi-show-${std.sys.Process.pid()}-${std.text.fmt_hex_u64(std.sys.Clock.now() % 1_000_000_000, 1)}-$attempt")

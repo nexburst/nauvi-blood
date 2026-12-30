@@ -37,11 +37,13 @@ pub enum News {
 }
 
 pub fn Desk.open(dir: str, kubeconfig: Option<str>) -> Desk needs { std.sys.Fs } {
+    let dir = kube.host_path(dir)
+    let kubeconfig: Option<str> = match kubeconfig { .Some(k) => .Some(kube.host_path(k)), .None => .None }
     let (settings, said) = if dir.is_empty() { (Settings {}, "") } else { load_settings(std.path.join(dir, "settings.json")) }
     let approvals = Approvals.load(in_dir(dir, "exec-approvals.json"))
     let proxies = load_proxies(in_dir(dir, "proxies.json"))
     Desk {
-        dir: dir.clone(), kubeconfig: kubeconfig.clone(),
+        dir, kubeconfig,
         settings: std.sync.Mutex.new(Kept { now: settings, changes: 0, saved: 0, memory: load_memory(in_dir(dir, "ui-state.json")) }),
         sources: std.sync.Mutex.new(Sources { approvals, proxies }),
         links: std.sync.Mutex.new<Vec<Link>>([]),

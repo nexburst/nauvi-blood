@@ -79,7 +79,7 @@ pub fn describe_login_error(e: LoginError, target: AuthTarget) -> str needs { st
 
 /// The message for an exec plugin that is not on `PATH`.
 pub fn not_found_message(cmd: str, ctx: str, path: str) -> str {
-    let searched = if path.is_empty() { "(empty)" } else { std.text.join(std.text.split(path, ":"), ", ") }
+    let searched = if path.is_empty() { "(empty)" } else { std.text.join(std.path.split_paths(path), ", ") }
     "$LOGIN_FAILED$ctx` failed: the `$cmd` command it logs in with was not found. Searched PATH: $searched. Install it, or start nauvi from a terminal."
 }
 
@@ -91,8 +91,9 @@ pub fn exec_failed_message(cmd: str, ctx: str, status: str, stderr: str) -> str 
 
 /// The message for an exec plugin that was stopped. It names the program without its folder.
 pub fn timed_out_message(cmd: str, ctx: str, after_ms: u64) -> str {
-    let slash = cmd.rfind("/") ?? cmd.len()
-    let name = if slash + 1 < cmd.len() { tail_from(cmd, slash + 1) } else { cmd.clone() }
+    let norm = host_path(cmd)
+    let slash = norm.rfind("/") ?? norm.len()
+    let name = if slash + 1 < norm.len() { tail_from(norm, slash + 1) } else { norm }
     "$LOGIN_FAILED$ctx` failed: `$name` did not finish within ${wait_text(after_ms)}, so nauvi stopped it. If it waits for a login in the browser, finish the login and try again."
 }
 

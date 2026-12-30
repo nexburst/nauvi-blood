@@ -33,6 +33,7 @@ pub struct ExecCommand { command: str, contexts: Vec<str>, answer: ExecAnswer }
 
 /// The login commands of the added source `source`.
 pub fn Desk.exec_commands(d: Desk, source: str) -> Vec<ExecCommand> needs { std.sys.Fs, std.sys.Env } {
+    let source = contexts.expand_home(source)
     let out: Vec<ExecCommand> = []
     for c in d.catalog().contexts {
         if c.source != source || c.login_command.is_empty() { continue }
@@ -44,10 +45,14 @@ pub fn Desk.exec_commands(d: Desk, source: str) -> Vec<ExecCommand> needs { std.
     out
 }
 
-fn Desk.answer_of(d: Desk, source: str, command: str) -> ExecAnswer { d.sources.with { mut s => s.approvals.answer(source, command) } }
+fn Desk.answer_of(d: Desk, source: str, command: str) -> ExecAnswer {
+    let source = kube.host_path(source)
+    d.sources.with { mut s => s.approvals.answer(source, command) }
+}
 
 /// Remembers whether `command` of `source` may run, until the source is removed.
-pub fn Desk.answer_exec(d: Desk, source: str, command: str, allow: bool) needs { std.sys.Fs } fails { kube.Error } {
+pub fn Desk.answer_exec(d: Desk, source: str, command: str, allow: bool) needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
+    let source = contexts.expand_home(source)
     d.change_approvals({ mut a => a.set(source, command, allow) })?
 }
 
@@ -140,7 +145,7 @@ pub fn Desk.add_source(d: Desk, path: str) -> Vec<contexts.SourceInfo> needs { s
     let typed = path.trim()
     if typed.is_empty() { fail kube.said("Type the path of a kubeconfig file or folder.") }
     let full = contexts.expand_home(typed)
-    if !std.path.OsPath.from_str(full).is_absolute() { fail kube.said("Use a full path (for example ~/.kube/work.yaml), not $typed.") }
+    if !kube.is_abs(full) { fail kube.said("Use a full path (for example ~/.kube/work.yaml), not $typed.") }
     let real = real_path(full)
     if d.catalog().sources.any({ s => real_path(s.path) == real }) { fail kube.said("$full is already a source.") }
     contexts.check_source(full)?
@@ -148,11 +153,12 @@ pub fn Desk.add_source(d: Desk, path: str) -> Vec<contexts.SourceInfo> needs { s
     d.catalog().sources
 }
 
-fn real_path(p: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(p) ?? p.clone() }
+fn real_path(p: str) -> str needs { std.sys.Fs } { kube.host_path(std.sys.Fs.resolve(p) ?? p.clone()) }
 
 /// Removes an added source. A pasted kubeconfig's file is deleted too; any other stays where it is.
 pub fn Desk.remove_source(d: Desk, path: str) -> Vec<contexts.SourceInfo> needs { std.sys.Fs, std.sys.Env } fails { kube.Error } {
-    if !d.settings().kubeconfig_sources.contains(path) {
+    let norm = kube.host_path(path)
+    if !d.settings().kubeconfig_sources.any({ p => kube.host_path(p) == norm }) {
         fail kube.said("$path was not added in nauvi, so it cannot be removed here. The default kubeconfig comes from KUBECONFIG or ~/.kube/config.")
     }
     let file = contexts.expand_home(path)
@@ -162,8 +168,9 @@ pub fn Desk.remove_source(d: Desk, path: str) -> Vec<contexts.SourceInfo> needs 
         if (try std.sys.Fs.remove(file)) is .Err(e) && e.kind != .NotFound { fail kube.said("Could not delete the pasted kubeconfig $path: $e") }
     }
     d.settings.with { mut k =>
-        k.now.kubeconfig_sources = k.now.kubeconfig_sources.filter({ p => p != path })
+        k.now.kubeconfig_sources = k.now.kubeconfig_sources.filter({ p => kube.host_path(p) != norm })
         let _ = k.now.source_names.shift_remove(path)
+        let _ = k.now.source_names.shift_remove(norm)
         k.changes = k.changes + 1
     }
     d.catalog().sources

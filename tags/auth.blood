@@ -127,9 +127,10 @@ priv struct DockerHome {
 }
 
 fn docker_home() -> DockerHome needs { std.sys.Env } {
-    let dir = std.sys.Env.var("DOCKER_CONFIG") ?? ""
+    let dir = kube.host_path(std.sys.Env.var("DOCKER_CONFIG") ?? "")
     if dir.is_empty() {
-        if std.sys.home_dir() is .Some(home) { dir = std.path.join(home, ".docker") }
+        let home = kube.home()
+        if !home.is_empty() { dir = std.path.join(home, ".docker") }
     }
     DockerHome { dir, path: std.sys.Env.var("PATH") ?? "" }
 }
