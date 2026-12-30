@@ -8,9 +8,9 @@ It installs for your user only, beside an original nauvi and without touching it
 |---|---|
 | Mac with Apple silicon | macOS 15 or newer |
 | Linux, x86-64 or ARM | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), and a Vulkan driver for the window |
+| Windows, x86-64 | Windows 10 or 11 (64-bit); no separate Visual C++ runtime needed |
 
-A Mac with an Intel processor cannot run it: Blood has no build for one. Windows is not ready:
-[AGENTS.md](../AGENTS.md#windows-not-tried-yet) says what there is.
+A Mac with an Intel processor cannot run it: Blood has no build for one.
 
 ## From a release
 
@@ -19,7 +19,8 @@ the one script, and run it:
 
 ```sh
 gh repo clone Arturou/nauvi-blood && cd nauvi-blood
-./install.sh
+./install.sh                                                             # macOS and Linux
+powershell -ExecutionPolicy Bypass -File install.ps1                     # Windows
 ```
 
 It downloads the package for your computer, checks it against the release's `SHA256SUMS`, and installs it. Run it again to update.
@@ -28,7 +29,14 @@ It downloads the package for your computer, checks it against the release's `SHA
 
 ```sh
 scripts/setup-linux.sh                                                   # Linux, once: what the build needs (uses sudo)
-./install.sh --build
+./install.sh --build                                                     # macOS and Linux
+```
+
+On Windows, run `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -SystemOnly` as administrator (for Visual Studio Build Tools and LLVM),
+then `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1` as the normal user (for Blood 0.0.26), and then:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Build
 ```
 
 On macOS you need the Command Line Tools for Xcode 26 and Blood 0.0.26: [AGENTS.md](../AGENTS.md#what-it-needs) has the command.
@@ -39,17 +47,18 @@ On macOS you need the Command Line Tools for Xcode 26 and Blood 0.0.26: [AGENTS.
 |---|---|---|---|
 | macOS | `/Applications/nauvi-blood.app`, or `~/Applications` | `~/.local/bin/nauvi-blood` | `~/Library/Application Support/com.nauvi.blood` |
 | Linux | "nauvi (Blood)" in the menu, and `nauvi-blood-desktop` | `~/.local/bin/nauvi-blood` | `~/.config/com.nauvi.blood` |
+| Windows | "nauvi (Blood)" in the Start menu (`%LOCALAPPDATA%\Programs\nauvi-blood\nauvi-desktop.exe`) | `%LOCALAPPDATA%\Programs\nauvi-blood\bin\nauvi-blood.exe` | `%APPDATA%\com.nauvi.blood` |
 
 The app also opens `nauvi://` links. With both programs installed, the system decides which one gets them.
 
 ## Options
 
-| `install.sh` | |
-|---|---|
-| `--cli` | only the command line |
-| `--build` | build it here instead of downloading it |
-| `--package FILE` | a package you already have |
-| `--uninstall` | take it away; your settings stay |
+| `install.sh` | `install.ps1` | |
+|---|---|---|
+| `--cli` | `-Cli` | only the command line |
+| `--build` | `-Build` | build it here instead of downloading it |
+| `--package FILE` | `-Package FILE` | a package you already have |
+| `--uninstall` | `-Uninstall` | take it away; your settings stay |
 
 `NAUVI_VERSION=v0.5.0` takes that release, `NAUVI_INSTALL_DIR` another folder.
 

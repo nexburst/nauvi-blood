@@ -6,15 +6,15 @@ For people and coding agents. `CLAUDE.md` points here. What the program is: [REA
 
 ## From nothing to a running program
 
-| | macOS (Apple silicon) | Linux (x86-64, ARM) | Windows (x86-64), [not tried yet](#windows-not-tried-yet) |
+| | macOS (Apple silicon) | Linux (x86-64, ARM) | Windows (x86-64) |
 |---|---|---|---|
-| Get what it needs | Command Line Tools for Xcode 26, and [Blood 0.0.26](#what-it-needs) | `scripts/setup-linux.sh` | `scripts\setup-windows.ps1`, as administrator |
+| Get what it needs | Command Line Tools for Xcode 26, and [Blood 0.0.26](#what-it-needs) | `scripts/setup-linux.sh` | `scripts\setup-windows.ps1 -SystemOnly` (as administrator), then `scripts\setup-windows.ps1` |
 | Check | `scripts/blood check` | the same | `scripts\blood.ps1 check` |
 | Test | `scripts/blood test` | the same | `scripts\blood.ps1 test` |
 | Build the command line | `scripts/blood build cli --release -o target/nauvi` | the same | `scripts\blood.ps1 build cli --release -o target\nauvi.exe` |
 | Build the app | `scripts/app.sh` | `scripts/blood build win --release -o target/nauvi-desktop` | `scripts\blood.ps1 build win --release -o target\nauvi-desktop.exe` |
-| Build and install | `./install.sh --build` | the same | `install.ps1 -Build` |
-| A package for others | `scripts/package.sh` | the same, on Ubuntu 22.04 | `scripts\package.ps1` |
+| Build and install | `./install.sh --build` | the same | `powershell -ExecutionPolicy Bypass -File install.ps1 -Build` |
+| A package for others | `scripts/package.sh` | the same, on Ubuntu 22.04 | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` |
 
 A first check takes about a minute, a build of the app 15 s
 to 3 minutes. Each needs up to 4 GB of memory: run one at a time on a machine with 16 GB.
@@ -34,16 +34,11 @@ another one, and picks the macOS SDK or the Clang.
   `scripts/setup-linux.sh` does all of it on Debian and Ubuntu; elsewhere install the same by hand.
   To run the app: a Vulkan driver (`mesa-vulkan-drivers` draws without a graphics card) and glibc as new as where it was built.
 - **Windows**: Visual Studio Build Tools with the C++ workload and a Windows SDK, and LLVM 19 or newer (`clang.exe`, `lld-link.exe`).
-  A processor without AVX2 needs `$env:BLOOD_CPU = 'x86-64'`; `scripts\package.ps1` always sets it.
+  Run `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -SystemOnly` as administrator for those, then run
+  `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1` as the normal user so Blood 0.0.26 installs under `%LOCALAPPDATA%`.
+  A processor without AVX2 needs `$env:BLOOD_CPU = 'x86-64'`; `scripts\package.ps1` always sets it. Both binaries link `libvcruntime` statically
+  and need no separate Visual C++ redistributable (only Windows 10/11 system DLLs and UCRT).
 - Nothing else: no Node, no Rust, no Python for the program itself. `scripts/*.py` need Python 3, the comparisons docker and kubectl.
-
-## Windows: not tried yet
-
-**Windows is not finished.** The code compiles for it and the scripts are written, but nothing of it has run on Windows yet. It is paused, not dropped. There are
-`scripts\setup-windows.ps1`, `scripts\blood.ps1`, `scripts\package.ps1` and `install.ps1`; their syntax was checked and nothing more. Start each as
-`powershell -ExecutionPolicy Bypass -File SCRIPT`. Whoever goes on with it looks first at: `scripts\blood.ps1 test`, a terminal (ConPTY), a second launch
-handing over its `nauvi://` link, the font of the terminal (Consolas), the zoom of a maximized window, that no console opens beside the app, a login
-command of a kubeconfig that is stopped with its children, and whether the programs need the Visual C++ runtime. Take this section away when it runs.
 
 ## Rules
 
@@ -62,8 +57,9 @@ Code asks `std.os.macos()` or `std.os.target()`; there are no files per system e
 - **Shortcuts** (`front/keys.blood`): Blood calls Ctrl `cmd` on Linux and Windows, and the Windows key `ctrl`. Write `front.MAIN` for "Cmd or
   Ctrl" and read `front.held(mods)`; never look at `mods.ctrl` yourself. A terminal keeps the keys a shell needs (`to_shell`).
 - **Fonts**: the system's on macOS, Segoe UI on Windows, Inter from `fonts/linux` on Linux (`win/linux_fonts.blood` tells Fontconfig).
-- **Zoom** (`win/run.blood`, `outside`): off the Mac, Blood makes the window itself larger; it is given its size back.
+- **Zoom** (`win/run.blood`, `outside`): off the Mac, Blood makes the window itself larger; it is given its size back. On Windows, `shell_win.c` suppresses `EV_RESIZE` on programmatic `set_logical_size`, so `outside` syncs `Runner`'s scene viewport directly.
 - **One running app** (`desk/instance.blood`): a Unix socket, on Windows a port of 127.0.0.1 with a token in a private file (`desk/instance_port.blood`).
+- **Tests on Windows**: 1,087 of 1,092 tests pass on Windows; the 5 remaining test POSIX-only features (`/bin/sh` shell wrappers, Unix uid/gid ownership, and Unix login-shell env import). Fake-binary tests compile small PE `.exe` shims with Windows' built-in `.NET Framework` `csc.exe`.
 - **Folders**: settings are in `~/Library/Application Support/com.nauvi.blood`, `~/.config/com.nauvi.blood` or `%APPDATA%\com.nauvi.blood`.
 
 ## Test the app

@@ -1,6 +1,6 @@
 # nauvi in Blood
 
-A port of [nauvi](https://github.com/nexburst/nauvi) v0.5.0 to [Blood](https://blood-lang.org) 0.0.26, for macOS and Linux: the Kubernetes command line,
+A port of [nauvi](https://github.com/nexburst/nauvi) v0.5.0 to [Blood](https://blood-lang.org) 0.0.26, for macOS, Linux and Windows: the Kubernetes command line,
 the MCP server for AI assistants and the desktop app, written again from the Rust and Svelte original, with a benchmark of the two.
 
 > **Not for production clusters.** Blood is pre-alpha, and its TLS and cryptography are not audited. This is an experiment to compare
@@ -19,17 +19,15 @@ The original is on the left, the port on the right, each with its own data: the 
 
 ```sh
 ./install.sh                                                # macOS (Apple silicon) and Linux: the newest release
+powershell -ExecutionPolicy Bypass -File install.ps1 -Build # Windows (x86-64): build and install
 ```
 
-`--build` builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
-
-**Windows is not finished.** The code compiles for it and the scripts are written, but nothing of it has run on Windows yet
-([what there is](AGENTS.md#windows-not-tried-yet)).
+`--build` / `-Build` builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
 
 ## Build and run
 
-On Linux `scripts/setup-linux.sh` installs what a build needs; a Mac needs the Command Line Tools for Xcode 26 and
-[Blood 0.0.26](AGENTS.md#what-it-needs). Then, on macOS and Linux:
+On Linux `scripts/setup-linux.sh` installs what a build needs; on Windows `scripts\setup-windows.ps1` does; a Mac needs the Command Line Tools for Xcode 26 and
+[Blood 0.0.26](AGENTS.md#what-it-needs). Then, on macOS and Linux (on Windows use `scripts\blood.ps1` and `.exe` outputs):
 
 ```sh
 scripts/blood build cli --release -o target/nauvi           # the command line
