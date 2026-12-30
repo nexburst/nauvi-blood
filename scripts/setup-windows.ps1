@@ -1,6 +1,7 @@
 # Installs what building nauvi needs on 64-bit Windows 10, 11 or Server 2022: Visual Studio Build Tools (C++ and a Windows SDK),
 # LLVM 19 and Blood. Does only what is still missing. The first two need an administrator's PowerShell; Blood goes to your user.
 #   powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
+param([switch]$SystemOnly)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $blood = '0.0.26'
@@ -11,7 +12,7 @@ $llvmSum = 'f19ae5bc4823ac69ec01dc2ded503ec80a04ad2208dda1595d1f0413c148ef90'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('nauvi-setup-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     function Need-Admin([string]$what) { if (-not $admin) { throw "$what is missing, and installing it needs an administrator: open PowerShell with 'Run as administrator' and run this again" } }
 
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -41,6 +42,7 @@ try {
         if ($p.ExitCode -ne 0) { throw "the LLVM installer ended with $($p.ExitCode)" }
     }
 
+    if ($SystemOnly) { return }
     $have = Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin\blood.exe'
     if (-not (Test-Path $have) -or "$(& $have --version)" -notlike "blood $blood *") {
         Write-Host "Installing Blood $blood"
