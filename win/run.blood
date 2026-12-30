@@ -246,8 +246,10 @@ pub fn run_app(move app: App, d: desk.Desk, script: Option<str>, shown: bool, do
             if app.wins.is_empty() && door is .Some(at) { app.knocked = at.waiting() }
             if app.knocked && door is .Some(at) {
                 app.knocked = false
-                if at.answer() is .Some(args) && app.launched(d, args) is .Some(win) { raise(r, win) }
-                r.wake_now()
+                if at.waiting() {
+                    if at.answer() is .Some(args) && app.launched(d, args) is .Some(win) { raise(r, win) }
+                    r.wake_now()
+                }
             }
             // Windows that opened or closed.
             let changed = false
