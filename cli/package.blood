@@ -1,6 +1,9 @@
 Package {
     name: "nauvi"
     entry: "nauvi.main"
+    ffi: Ffi {
+        windows: Link { libs: ["libvcruntime"] }
+    }
     deps: [
         Dep { name: "base", caps: [.Clock] }
         Dep { name: "kube", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }

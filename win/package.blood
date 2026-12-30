@@ -4,7 +4,10 @@ Package {
     entry: "win.main"
     version: "0.5.0"
     windows: Windows { icon: "icon.ico", product: "nauvi (Blood)", description: "nauvi (Blood)", company: "nauvi", copyright: "See LICENSE" }
-    ffi: Ffi { symbols: ["blood_ui_post_event", "setenv"] }
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "setenv"]
+        windows: Link { libs: ["libvcruntime"] }
+    }
     deps: [
         Dep { name: "vulns", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
         Dep { name: "shell", caps: [.Fs, .Net, .Clock, .Random, .Env, .Process, .Stdio, .Tty, .Scheduler] }
