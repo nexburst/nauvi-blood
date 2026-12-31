@@ -347,7 +347,7 @@ fn give_skill(d: desk.Desk, cli: str, prompt: str, mut a: AiStart) -> str needs 
     let place = contexts.home_for_cli(cli) ?? return contexts.with_guidance(prompt)
     if !kube.is_abs(home) { a.skill_error = "Cannot find your home folder for the nauvi skill"; return contexts.with_guidance(prompt) }
     let root = contexts.skills_root(place, home, std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "")
-    match try contexts.install_skill(root, desk.VERSION) {
+    match try contexts.install_skill(root, desk.ORIGINAL) {
         .Ok(done) => {
             a.skill = match done { .New => "new", .Updated => "updated", .Unchanged => "current" }
             a.skill_path = std.path.join(root, contexts.SKILL_NAME)

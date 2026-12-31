@@ -25,8 +25,8 @@ fn release_page(version: str) -> str { "$RELEASES_URL/tag/v${version.strip_prefi
 
 fn Checked.summary(k: Checked) -> str {
     match k {
-        .Available { version } => "The original nauvi $version is out (this port to Blood is ${desk.VERSION})."
-        .UpToDate => "nauvi ${desk.VERSION} is the latest version of the original too."
+        .Available { version } => "The original nauvi $version is out (this is a port of ${desk.ORIGINAL})."
+        .UpToDate => "The original is still at nauvi ${desk.ORIGINAL}, which this is a port of."
         .Skipped { why } => why.clone()
     }
 }
@@ -52,7 +52,7 @@ fn check_release() -> Checked needs { kube.Online } fails { kube.Error } {
         body = try { std.sys.Fs.read(file)? } catch { e => fail kube.said("Could not check for updates: $e") }
     } else { body = try { tags.fetch_https("$RELEASES_URL/latest/download/latest.json", RELEASE_HOSTS.to_vec(), LATEST_MAX, 20)? } catch { e => fail kube.said("Could not check for updates: ${e.message()}") } }
     let latest = try { std.json.decode<Latest>(std.text.from_utf8(body)?)? } catch { _ => fail kube.said("Could not check for updates: the release's latest.json is not readable") }
-    match tags.is_newer(desk.VERSION, latest.version) {
+    match tags.is_newer(desk.ORIGINAL, latest.version) {
         .Some(true) => .Available { version: latest.version.strip_prefix("v") ?? latest.version }
         .Some(false) => .UpToDate
         .None => fail kube.said("Could not check for updates: ${kube.debug_text(latest.version)} is not a version")
@@ -98,7 +98,7 @@ fn lines_of(widths: Vec<f32>, gap: f32, room: f32) -> Vec<u64> {
     out
 }
 
-const HOW: str = "It is the one in Rust: this port to Blood is at ${desk.VERSION}."
+const HOW: str = "It is the one in Rust: this is a port of ${desk.ORIGINAL} to Blood."
 
 fn update_banner(u: Updates, c: front.Ctx, mut v: ui.View<Msg>) {
     let t = c.theme

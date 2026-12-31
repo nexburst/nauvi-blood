@@ -144,7 +144,7 @@ fn draw_welcome(h: Welcome, c: front.Ctx, mut v: ui.View<Msg>) {
                 if !none && now.is_none() { look.button(mut v, t, "skip", "Skip to the Overview", "", look.ButtonSpec { h: 24.0 }, .Want { w: .Go { view: "overview" } }) }
                 v.row("docs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                     look.icon(mut v, "icon", .External, 14.0, t.accent)
-                    link(mut v, "t", "Getting started in the docs", "", "", look.SM, look.REGULAR, t.accent, 400.0, .Want { w: .Browse { url: "https://nexburst.github.io/nauvi/docs/v${desk.VERSION}/get-started.html#2-open-it-and-pick-a-cluster" } })
+                    link(mut v, "t", "Getting started in the docs", "", "", look.SM, look.REGULAR, t.accent, 400.0, .Want { w: .Browse { url: "https://nexburst.github.io/nauvi/docs/v${desk.ORIGINAL}/get-started.html#2-open-it-and-pick-a-cluster" } })
                 }
             }
         }

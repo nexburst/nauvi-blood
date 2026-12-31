@@ -88,7 +88,8 @@ A change to what a system does was not tested until it ran there. Say in the com
 
 ## A release
 
-1. The version is in `desk/instance.blood`, `win/package.blood` and `packaging/Info.plist`.
+1. The version is in `desk/instance.blood`, and in five more files that `scripts/package.sh` names and compares. `ORIGINAL` beside it is the
+   nauvi in Rust that this is a port of: it changes only when the port follows a newer one.
 2. Build a package on each system: `scripts/package.sh` on a Mac and on Ubuntu 22.04 (for an older glibc) on both processors, `scripts\package.ps1` on Windows.
 3. Put the packages and one `SHA256SUMS` with a line for each into one release named `v` and the version. `install.sh` and `install.ps1` take the newest
    and refuse a file that `SHA256SUMS` does not name.

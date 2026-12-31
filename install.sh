@@ -12,7 +12,7 @@
 # ~/.local/bin. macOS: nauvi-blood.app in /Applications (or ~/Applications), and the command nauvi-blood.
 # Nothing of an installed original nauvi is touched: every name here ends in -blood.
 #
-# Environment: NAUVI_VERSION=v0.5.0 (a release), NAUVI_INSTALL_DIR (the commands), NAUVI_APP_DIR (macOS: the app).
+# Environment: NAUVI_VERSION=v0.5.1 (a release), NAUVI_INSTALL_DIR (the commands), NAUVI_APP_DIR (macOS: the app).
 # It is one function called on the last line, so a file cut short runs nothing.
 
 install_nauvi() {

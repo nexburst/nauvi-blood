@@ -1,7 +1,7 @@
 /// The `nauvi` binary.
 namespace nauvi
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.5.1"
 priv const BUILT_WITH: str = "Blood 0.0.26"
 
 /// What the commands need of the host.

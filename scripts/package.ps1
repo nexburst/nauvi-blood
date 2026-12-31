@@ -1,4 +1,4 @@
-# Builds what install.ps1 installs: target\dist\nauvi-blood-v0.5.0-windows-x86_64.zip and its line in target\dist\SHA256SUMS.
+# Builds what install.ps1 installs: target\dist\nauvi-blood-v0.5.1-windows-x86_64.zip and its line in target\dist\SHA256SUMS.
 # macOS and Linux have scripts/package.sh. The last line it writes is the path of the package.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

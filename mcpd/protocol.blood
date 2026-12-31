@@ -3,7 +3,7 @@
 /// that each carry their version in `_meta`.
 namespace mcpd
 
-priv const VERSION: str = "0.5.0"
+priv const VERSION: str = "0.5.1"
 priv const VERSIONS: [str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 /// The newest version with an `initialize`, and the first without.
 priv const LAST_SESSION: str = "2025-11-25"

@@ -11,7 +11,9 @@ bundle Doors = { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll }
 
 /// The app's name in the system: not the original's, so both can run, each with its own settings.
 pub const APP_ID: str = "com.nauvi.blood"
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.5.1"
+/// The nauvi in Rust that this is a port of: whose docs it opens, whose skill it installs, and what a newer one is newer than.
+pub const ORIGINAL: str = "0.5.0"
 /// Said where someone starts who has not read the README.
 pub const EXPERIMENTAL: str = "Experimental port to Blood. Its TLS is not audited: do not use it on production clusters."
 

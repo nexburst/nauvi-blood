@@ -193,7 +193,7 @@ fn web_once(mut w: Web, method: str, uri: Uri, headers: Vec<kube.Header>, cap: u
 }
 
 priv const TOO_LONG: str = "the answer is too long"
-priv const VERSION: str = "0.5.0"
+priv const VERSION: str = "0.5.1"
 
 fn web_body(mut w: Web, mut a: kube.Answer, cap: u64, until: u64) -> std.bytes.Bytes
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { kube.NetError } {

@@ -370,6 +370,7 @@ def on_terminal(argv, env, keys, limit):
 
 HASH = "[bcdfghjklmnpqrstvwxz2456789]"
 MASKS = [(re.compile(p), r) for p, r in [
+    (r'(^nauvi |"name":"nauvi","version":")\d+\.\d+\.\d+', r"\1VERSION"),  # each has its own
     (r"(\n|\x1b\[\?2004h)([^\r\n]*# )\r\x1b\[K\r\2", r"\1\2"),  # bash draws its prompt again when the window size arrives late
     (r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?( ?(Z|UTC|[+-]\d\d:?\d\d))?", "TIME"),
     (r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "UID"),

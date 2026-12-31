@@ -277,7 +277,7 @@ fn find_ai(s: desk.Settings) -> AiSetup needs { std.sys.Fs, std.sys.Env } {
     if kube.is_abs(home) {
         for h in contexts.skill_homes() {
             let dir = std.path.join(contexts.skills_root(h, home, std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""), contexts.SKILL_NAME)
-            out.skills.push(AiSkill { id: h.id.clone(), label: h.label.clone(), state: contexts.skill_state(dir, desk.VERSION), path: dir })
+            out.skills.push(AiSkill { id: h.id.clone(), label: h.label.clone(), state: contexts.skill_state(dir, desk.ORIGINAL), path: dir })
         }
     }
     out

@@ -10,7 +10,7 @@
 # It goes to %LOCALAPPDATA%\Programs\nauvi-blood, with "nauvi (Blood)" in the Start menu, nauvi:// links, and the command nauvi-blood on
 # your PATH. Nothing of an installed original nauvi is touched, except that nauvi:// links open the one installed last.
 #
-# Environment: NAUVI_VERSION=v0.5.0 (a release), NAUVI_INSTALL_DIR (another folder).
+# Environment: NAUVI_VERSION=v0.5.1 (a release), NAUVI_INSTALL_DIR (another folder).
 param([switch]$Build, [string]$Package, [switch]$Cli, [switch]$Uninstall)
 
 function Install-Nauvi {

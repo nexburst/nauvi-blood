@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.s
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.ps1))) -Cli
 ```
 
-`NAUVI_VERSION=v0.5.0` takes that release, `NAUVI_INSTALL_DIR` another folder.
+`NAUVI_VERSION=v0.5.1` takes that release, `NAUVI_INSTALL_DIR` another folder.
 
 ## When something is wrong
 

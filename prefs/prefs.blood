@@ -236,7 +236,7 @@ pub fn palette(mut s: State, query: str, c: front.Ctx, mut out: front.Out<Msg, J
 
 pub fn help(mut s: State, item: front.HelpItem, c: front.Ctx, mut out: front.Out<Msg, Job>) {
     match item {
-        .Documentation => out.want(.Browse { url: docs_url(desk.VERSION, "") })
+        .Documentation => out.want(.Browse { url: docs_url(desk.ORIGINAL, "") })
         .ReportBug => out.want(.Browse { url: bug_report_url(s.facts ?? Facts { os: "unknown", arch: "unknown" }) })
         .LogFolder => out.keep(front.Started { cluster: .Some(""), job: .LogFolder })
         .About => preferences(mut s, "about", c, mut out)

@@ -1,11 +1,14 @@
 #!/bin/bash
 # Builds what install.sh installs, for the system and the processor this runs on:
-#   target/dist/nauvi-blood-v0.5.0-SYSTEM-PROCESSOR.tar.gz   and its line in target/dist/SHA256SUMS
+#   target/dist/nauvi-blood-v0.5.1-SYSTEM-PROCESSOR.tar.gz   and its line in target/dist/SHA256SUMS
 # Windows has scripts/package.ps1. A Linux package runs where the C library is as new as the one here, or newer: build a package for
 # others on Ubuntu 22.04.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' desk/instance.blood) root=$PWD
+for f in cli/main.blood mcpd/protocol.blood tags/https.blood win/package.blood packaging/Info.plist; do
+    grep -qE "(VERSION: str = |version: )\"$version\"|<string>$version</string>" $f || { echo "$f has another version than desk/instance.blood ($version)" >&2; exit 1; }
+done
 case $(uname -m) in
     arm64 | aarch64) arch=arm64 ;;
     # For every 64-bit processor, not only those with AVX2.
