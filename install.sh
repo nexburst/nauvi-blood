@@ -99,7 +99,11 @@ EOF
         echo "Installed $home. Start it with: open \"$home\""
     else
         ln -sf "$home/nauvi" "$bin/nauvi-blood"
-        if [ $cli = 1 ]; then rm -rf "$home/nauvi-desktop" "$home/fonts"; else
+        if [ $cli = 1 ]; then
+            # An app that was here before goes, with its menu entry.
+            rm -rf "$home/nauvi-desktop" "$home/fonts" "$bin/nauvi-blood-desktop" "$entry" "$icon"
+            menus
+        else
             ln -sf "$home/nauvi-desktop" "$bin/nauvi-blood-desktop"
             mkdir -p "$(dirname "$entry")" "$(dirname "$icon")"
             cp "$home/icon.png" "$icon"

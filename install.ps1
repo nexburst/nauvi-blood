@@ -39,6 +39,16 @@ function Install-Nauvi {
         [Environment]::SetEnvironmentVariable('NAUVI_INSTALL_REFRESH', $null, 'User')
     }
     function Get-Opens { if (Test-Path "$links\shell\open\command") { (Get-Item "$links\shell\open\command").GetValue('') } }
+    function Remove-AppEntries {
+        if (Test-Path -LiteralPath $menu) { Remove-Item -LiteralPath $menu -Force; Write-Host "removed $menu" }
+        # Only when the links are still this app's, not the original's.
+        if ((Get-Opens) -eq $opens) { Remove-Item $links -Recurse -Force; Write-Host 'removed the nauvi:// links' }
+    }
+    # Windows PowerShell's own error is the whole page that GitHub sends with a 404.
+    function Get-File([string]$name) {
+        try { Invoke-WebRequest "$base/$name" -OutFile "$tmp\$name" -UseBasicParsing }
+        catch { throw "cannot download $base/${name}: $($_.Exception.Message) Does that release exist? See $releases" }
+    }
     function Stop-IfRunning {
         $on = @(Get-Process nauvi-desktop, nauvi-blood -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') })
         if ($on) { throw 'nauvi (Blood) is running: quit it, then run this again' }
@@ -46,9 +56,8 @@ function Install-Nauvi {
 
     if ($Uninstall) {
         Stop-IfRunning
-        foreach ($f in $dir, $menu) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force; Write-Host "removed $f" } }
-        # Only when the links are still this app's, not the original's.
-        if ((Get-Opens) -eq $opens) { Remove-Item $links -Recurse -Force; Write-Host 'removed the nauvi:// links' }
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force; Write-Host "removed $dir" }
+        Remove-AppEntries
         Set-Path $false
         Write-Host 'Your settings were kept.'
         return
@@ -64,12 +73,12 @@ function Install-Nauvi {
         } elseif (-not $file) {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             $base = if ($env:NAUVI_VERSION) { "$releases/download/$env:NAUVI_VERSION" } else { "$releases/latest/download" }
-            Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS" -UseBasicParsing
+            Get-File SHA256SUMS
             # The sums name the package, version and all.
             $name = Get-Content "$tmp\SHA256SUMS" | ForEach-Object { if ($_ -match '  (nauvi-blood-[\w.-]+-windows-x86_64\.zip)$') { $Matches[1] } } | Select-Object -First 1
             if (-not $name) { throw 'the release has no package for Windows; install.ps1 -Build makes one here' }
             $file = "$tmp\$name"
-            Invoke-WebRequest "$base/$name" -OutFile $file -UseBasicParsing
+            Get-File $name
             $want = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $file)
             if (@(Get-Content "$tmp\SHA256SUMS") -cnotcontains $want) { throw "$(Split-Path -Leaf $file) is not the file that SHA256SUMS names; nothing was installed" }
         }
@@ -89,7 +98,7 @@ function Install-Nauvi {
     } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
     Set-Path $true
-    if (-not $Cli) {
+    if ($Cli) { Remove-AppEntries } else {
         $s = (New-Object -ComObject WScript.Shell).CreateShortcut($menu)
         $s.TargetPath = $app
         $s.WorkingDirectory = $dir
