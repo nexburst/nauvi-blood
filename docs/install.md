@@ -79,5 +79,6 @@ curl -fsSL https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.s
 ## When something is wrong
 
 - **Linux: the app does not open, or says something about a GPU.** Install a Vulkan driver. `sudo apt install mesa-vulkan-drivers` draws without a graphics card.
+- **Linux: `error while loading shared libraries`.** A system without a desktop lacks some: `sudo apt install libxkbcommon0 libharfbuzz0b libfontconfig1 libfreetype6`.
 - **Linux: `GLIBC_2.35 not found`.** Your system is older than the package: use `./install.sh --build`.
 - **`nauvi-blood: command not found`.** Put `~/.local/bin` on your PATH.
