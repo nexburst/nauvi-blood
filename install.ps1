@@ -62,7 +62,6 @@ function Install-Nauvi {
         if ($Build) {
             $file = & "$PSScriptRoot\scripts\package.ps1" | Select-Object -Last 1
         } elseif (-not $file) {
-            $ProgressPreference = 'SilentlyContinue'  # the bar makes Windows PowerShell 5.1 download many times slower
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             $base = if ($env:NAUVI_VERSION) { "$releases/download/$env:NAUVI_VERSION" } else { "$releases/latest/download" }
             Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS" -UseBasicParsing
