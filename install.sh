@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs nauvi in Blood for this user on macOS or Linux; no sudo. Windows has install.ps1.
 #
-#   ./install.sh                     the newest release of this repository (needs `gh`, signed in: the repository is private)
+#   curl -fsSL https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.sh | sh      the newest release
+#   ./install.sh                     the same, from a copy of this file
 #   ./install.sh --build             built here first (scripts/setup-linux.sh installs what that needs on Linux)
 #   ./install.sh --package FILE      a package that scripts/package.sh made
 #   ./install.sh --cli               with any of these: only the command line
@@ -16,7 +17,7 @@
 
 install_nauvi() {
     set -eu
-    repo=Arturou/nauvi-blood
+    releases=https://github.com/nexburst/nauvi-blood/releases
     die() { echo "install.sh: $*" >&2; exit 1; }
     cli=0 how=release package=
     while [ $# -gt 0 ]; do
@@ -25,7 +26,7 @@ install_nauvi() {
         --build) how=build ;;
         --package) [ $# -gt 1 ] || die "--package needs a file"; how=package package=$2; shift ;;
         --uninstall) how=uninstall ;;
-        -h | --help) sed -n '2,15s/^# \{0,1\}//p' "$0"; return 0 ;;
+        -h | --help) sed -n '2,16s/^# \{0,1\}//p' "$0"; return 0 ;;
         *) die "unknown option $1 (try --help)" ;;
         esac
         shift
@@ -67,12 +68,18 @@ install_nauvi() {
         package=$(tail -1 "$tmp/said")
         [ -f "$package" ] || die "the build failed"
     elif [ $how = release ]; then
-        command -v gh >/dev/null || die "the repository is private: install gh (https://cli.github.com) and sign in, or use --build"
-        # shellcheck disable=SC2086
-        gh release download ${NAUVI_VERSION:-} --repo $repo --dir "$tmp" --pattern "nauvi-blood-*-$os-$arch.tar.gz" --pattern SHA256SUMS ||
-            die "no release for $os on $arch that you can read; ./install.sh --build makes one here"
-        package=$(ls "$tmp"/nauvi-blood-*.tar.gz)
-        want=$(grep "  $(basename "$package")\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
+        command -v curl >/dev/null || die "curl is needed (for example: sudo apt install curl)"
+        base=$releases/latest/download
+        [ -z "${NAUVI_VERSION:-}" ] || base=$releases/download/$NAUVI_VERSION
+        get() { curl -fsSL --proto '=https' --proto-redir '=https' -o "$tmp/$1" "$base/$1" || die "cannot download $base/$1"; }
+        get SHA256SUMS
+        # The sums name the package, version and all.
+        read -r want name <<EOF || true
+$(grep "  nauvi-blood-[A-Za-z0-9._-]*-$os-$arch\.tar\.gz\$" "$tmp/SHA256SUMS")
+EOF
+        [ -n "$name" ] || die "the release has no package for $os on $arch; ./install.sh --build makes one here"
+        get "$name"
+        package=$tmp/$name
         if command -v sha256sum >/dev/null; then got=$(sha256sum "$package"); else got=$(shasum -a 256 "$package"); fi
         [ -n "$want" ] && [ "$want" = "${got%% *}" ] || die "$(basename "$package") is not the file that SHA256SUMS names; nothing was installed"
     fi

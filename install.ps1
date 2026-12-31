@@ -1,6 +1,7 @@
 # Installs nauvi in Blood for this user on 64-bit Windows; no administrator. macOS and Linux have install.sh.
 #
-#   powershell -ExecutionPolicy Bypass -File install.ps1             the newest release (needs gh, signed in: the repository is private)
+#   irm https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.ps1 | iex      the newest release
+#   powershell -ExecutionPolicy Bypass -File install.ps1             the same, from a copy of this file
 #   ... install.ps1 -Build          built here first (scripts\setup-windows.ps1 installs what that needs)
 #   ... install.ps1 -Package FILE   a package that scripts\package.ps1 made
 #   ... install.ps1 -Cli            with any of these: only the command line
@@ -15,7 +16,7 @@ param([switch]$Build, [string]$Package, [switch]$Cli, [switch]$Uninstall)
 function Install-Nauvi {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $repo = 'Arturou/nauvi-blood'
+    $releases = 'https://github.com/nexburst/nauvi-blood/releases'
     $dir = $env:NAUVI_INSTALL_DIR
     if (-not $dir) { $dir = Join-Path $env:LOCALAPPDATA 'Programs\nauvi-blood' }
     if (-not [IO.Path]::IsPathRooted($dir)) { throw "NAUVI_INSTALL_DIR must be a full path, not $dir" }
@@ -61,11 +62,15 @@ function Install-Nauvi {
         if ($Build) {
             $file = & "$PSScriptRoot\scripts\package.ps1" | Select-Object -Last 1
         } elseif (-not $file) {
-            if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'the repository is private: install gh (https://cli.github.com) and sign in, or use -Build' }
-            $tag = @($env:NAUVI_VERSION | Where-Object { $_ })
-            & gh release download @tag --repo $repo --dir $tmp --pattern 'nauvi-blood-*-windows-x86_64.zip' --pattern SHA256SUMS
-            if ($LASTEXITCODE -ne 0) { throw 'no release for Windows that you can read; install.ps1 -Build makes one here' }
-            $file = (Get-ChildItem "$tmp\nauvi-blood-*.zip")[0].FullName
+            $ProgressPreference = 'SilentlyContinue'  # the bar makes Windows PowerShell 5.1 download many times slower
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $base = if ($env:NAUVI_VERSION) { "$releases/download/$env:NAUVI_VERSION" } else { "$releases/latest/download" }
+            Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS" -UseBasicParsing
+            # The sums name the package, version and all.
+            $name = Get-Content "$tmp\SHA256SUMS" | ForEach-Object { if ($_ -match '  (nauvi-blood-[\w.-]+-windows-x86_64\.zip)$') { $Matches[1] } } | Select-Object -First 1
+            if (-not $name) { throw 'the release has no package for Windows; install.ps1 -Build makes one here' }
+            $file = "$tmp\$name"
+            Invoke-WebRequest "$base/$name" -OutFile $file -UseBasicParsing
             $want = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $file)
             if (@(Get-Content "$tmp\SHA256SUMS") -cnotcontains $want) { throw "$(Split-Path -Leaf $file) is not the file that SHA256SUMS names; nothing was installed" }
         }

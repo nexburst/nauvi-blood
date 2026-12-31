@@ -3,7 +3,7 @@
 namespace prefs
 
 /// Where its bugs go: not to the original, which has another code and other bugs.
-const REPO_URL: str = "https://github.com/Arturou/nauvi-blood"
+const REPO_URL: str = "https://github.com/nexburst/nauvi-blood"
 const DOCS_SITE: str = "https://nexburst.github.io/nauvi/docs/"
 const AI_DOCS: str = "reference/app/ask-ai.html"
 @derive(Eq)

@@ -45,7 +45,9 @@ test "containers of every kind have their state and last end" { provide { std.sy
     assert init.kind == .Init && app.kind == .Regular && debugger.kind == .Ephemeral
     assert init.state.state == "terminated" && init.state.reason == "Completed" && init.image_id == "sha256:init"
     assert app.state.state == "waiting" && app.state.reason == "CrashLoopBackOff" && app.state.message.starts_with("back-off")
-    assert app.last_state.state == "terminated" && app.last_state.reason == "OOMKilled" && app.last_state.exit_code == 137 && app.last_state.since.ends_with("d")
+    assert app.last_state.state == "terminated" && app.last_state.reason == "OOMKilled" && app.last_state.exit_code == 137
+    // "3y1d", but "3y" on the day itself.
+    assert app.last_state.since.ends_with("d") || app.last_state.since.ends_with("y")
     assert app.restarts == 7 && !app.ready
     assert app.requests == Pairs { items: [("cpu", "100m"), ("memory", "64Mi")] } && app.limits == Pairs { items: [("memory", "128Mi")] }
     assert app.ports[0] == PortInfo { name: "http", port: 8080, protocol: "TCP" } && app.ports[1] == PortInfo { name: "", port: 53, protocol: "UDP" }

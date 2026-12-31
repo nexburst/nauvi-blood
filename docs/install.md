@@ -14,13 +14,16 @@ A Mac with an Intel processor cannot run it: Blood has no build for one.
 
 ## From a release
 
-The repository is private, so first install [GitHub's `gh`](https://cli.github.com) and sign in with `gh auth login`. Then get the repository, or only
-the one script, and run it:
+On macOS and Linux:
 
 ```sh
-gh repo clone Arturou/nauvi-blood && cd nauvi-blood
-./install.sh                                                             # macOS and Linux
-powershell -ExecutionPolicy Bypass -File install.ps1                     # Windows
+curl -fsSL https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.ps1 | iex
 ```
 
 It downloads the package for your computer, checks it against the release's `SHA256SUMS`, and installs it. Run it again to update.
@@ -28,6 +31,7 @@ It downloads the package for your computer, checks it against the release's `SHA
 ## Built on your computer
 
 ```sh
+git clone https://github.com/nexburst/nauvi-blood && cd nauvi-blood
 scripts/setup-linux.sh                                                   # Linux, once: what the build needs (uses sudo)
 ./install.sh --build                                                     # macOS and Linux
 ```
@@ -59,6 +63,16 @@ The app also opens `nauvi://` links. With both programs installed, the system de
 | `--build` | `-Build` | build it here instead of downloading it |
 | `--package FILE` | `-Package FILE` | a package you already have |
 | `--uninstall` | `-Uninstall` | take it away; your settings stay |
+
+Without a copy of the script, options go like this:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.sh | sh -s -- --cli
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.ps1))) -Cli
+```
 
 `NAUVI_VERSION=v0.5.0` takes that release, `NAUVI_INSTALL_DIR` another folder.
 

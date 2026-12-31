@@ -17,12 +17,19 @@ The original is on the left, the port on the right, each with its own data: the 
 
 ## Install
 
+macOS (Apple silicon) and Linux:
+
 ```sh
-./install.sh                                                # macOS (Apple silicon) and Linux: the newest release
-powershell -ExecutionPolicy Bypass -File install.ps1        # Windows (x86-64): the newest release
+curl -fsSL https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.sh | sh
 ```
 
-`--build` / `-Build` builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
+Windows (x86-64), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/nexburst/nauvi-blood/main/install.ps1 | iex
+```
+
+From a copy of the repository, `./install.sh --build` or `install.ps1 -Build` builds it on your computer instead. Everything about it, also how to take it away: [docs/install.md](docs/install.md).
 
 ## Build and run
 
