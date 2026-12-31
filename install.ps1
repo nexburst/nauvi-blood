@@ -36,7 +36,8 @@ function Install-Nauvi {
         Set-ItemProperty $key -Name Path -Value ($now -join ';') -Type ExpandString
         # Setting any variable this way tells Explorer that the environment changed.
         [Environment]::SetEnvironmentVariable('NAUVI_INSTALL_REFRESH', '1', 'User')
-        [Environment]::SetEnvironmentVariable('NAUVI_INSTALL_REFRESH', $null, 'User')
+        # $null would arrive as '', which PowerShell 7 keeps as an empty variable.
+        [Environment]::SetEnvironmentVariable('NAUVI_INSTALL_REFRESH', [NullString]::Value, 'User')
     }
     function Get-Opens { if (Test-Path "$links\shell\open\command") { (Get-Item "$links\shell\open\command").GetValue('') } }
     function Remove-AppEntries {
