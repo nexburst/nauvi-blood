@@ -124,7 +124,7 @@ EOF
             echo "Installed the app in $home: \"nauvi (Blood)\" in the menu, or nauvi-blood-desktop."
             # A desktop has these; a server or a container may not.
             lack=$(ldd "$home/nauvi-desktop" 2>/dev/null | sed -n 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/p' | tr '\n' ' ')
-            [ -z "$lack" ] || echo "warning: the app cannot start without $lack(on Debian or Ubuntu: sudo apt install libxkbcommon0 libharfbuzz0b libfontconfig1 libfreetype6)" >&2
+            [ -z "$lack" ] || echo "warning: the app cannot start without $lack(on Debian or Ubuntu: sudo apt install libwayland-client0 libxcb1 libxcb-randr0 libxkbcommon0 libharfbuzz0b libfontconfig1 libfreetype6)" >&2
             # The window draws with Vulkan.
             if [ -z "$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -name "*.json" 2>/dev/null)" ]; then echo "warning: no Vulkan driver found; on Debian or Ubuntu: sudo apt install mesa-vulkan-drivers" >&2; fi
         fi
